@@ -22,7 +22,7 @@ use crate::preflight::{
     agent_program, ensure_agent_binary, ensure_base_ref_current, ensure_phase_reachable_on_base,
     print_fallback_notice_to, validate_fallback_agent, validate_fallback_agent_from_config,
 };
-use crate::staleness::{enforce_build_staleness, run_git_stdout};
+use crate::staleness::{enforce_this_build_staleness, run_git_stdout};
 use crate::verb_line::{Confirmation, Pickup, answer_taken};
 use devflow_core::agent;
 use devflow_core::agent_result;
@@ -1238,12 +1238,7 @@ fn start_reserved(
     // plan. Neither of 999.48's rejected alternatives — rebuilding the
     // driving binary mid-run, or a dogfood bypass flag — is introduced here
     // or anywhere else in this plan's diff.
-    enforce_build_staleness(
-        project_root,
-        &state,
-        env!("DEVFLOW_BUILD_COMMIT"),
-        env!("DEVFLOW_BUILD_DIRTY") == "true",
-    )?;
+    enforce_this_build_staleness(project_root, &state)?;
 
     // WR-11 (13-REVIEW.md), revised: the state is on disk before the runner unit
     // exists, because the runner's first step loads it. If the launch then fails,
@@ -18503,6 +18498,110 @@ mod tests {
 
         let result = start_as_refusal_names(root, phase);
         result.expect("the start the refusal names launches");
+    }
+
+    /// `git` in `root`, asserting success, returning its trimmed stdout.
+    fn git_out(root: &Path, args: &[&str]) -> String {
+        let output = devflow_core::test_support::git_command(root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    }
+
+    /// A repo whose `start` a build embedding the returned commit refuses as a stale
+    /// self-dogfood build (#370, #349): [`init_start_repo`], then DevFlow's workspace
+    /// manifest committed on `develop` (the returned commit), then a later commit adding
+    /// a build input under `crates/`. A build embedding `develop`'s tip is current.
+    fn stale_self_dogfood_repo(root: &Path, phase: PhaseId) -> String {
+        init_start_repo(root, phase);
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/devflow-core\", \"crates/devflow-cli\"]\n",
+        )
+        .unwrap();
+        git_out(root, &["add", "Cargo.toml"]);
+        git_out(root, &["commit", "-q", "-m", "workspace manifest"]);
+        let built = git_out(root, &["rev-parse", "HEAD"]);
+        std::fs::create_dir_all(root.join("crates/devflow-cli/src")).unwrap();
+        std::fs::write(root.join("crates/devflow-cli/src/x.rs"), "// later\n").unwrap();
+        git_out(root, &["add", "crates"]);
+        git_out(
+            root,
+            &["commit", "-q", "-m", "a build input after the build"],
+        );
+        built
+    }
+
+    /// The paths `git worktree list --porcelain` lists in `root`.
+    fn worktree_paths(root: &Path) -> Vec<String> {
+        git_out(root, &["worktree", "list", "--porcelain"])
+            .lines()
+            .filter_map(|line| line.strip_prefix("worktree "))
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// #370, #349 (D-09): a worktree `start` refused for a stale build leaves no phase
+    /// worktree, branch or run state it created, says to start again rather than to
+    /// resume, and a start with a current build then launches rather than being refused
+    /// as a leftover.
+    #[test]
+    fn a_stale_build_refusal_leaves_no_worktree_branch_or_state() {
+        const NAME: &str =
+            "commands::tests::a_stale_build_refusal_leaves_no_worktree_branch_or_state";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            let path_dir = crate::test_support::go_waiting_agent_dir("codex");
+            let output =
+                crate::test_support::run_hermetic_test_in_child(NAME, path_dir.path(), &[]);
+            devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (root, phase) = (dir.path(), PhaseId::new(5801));
+        let built = stale_self_dogfood_repo(root, phase);
+
+        let err = crate::staleness::with_embedded_build(&built, false, || {
+            start_as_refusal_names(root, phase)
+        })
+        .expect_err("a build behind the worktree's HEAD is refused");
+        assert!(err.contains("self-dogfood stale build blocked"), "{err}");
+
+        let wt = worktree::phase_path(root, phase);
+        assert!(
+            !wt.exists(),
+            "the refused start left its worktree {}: {err}",
+            wt.display()
+        );
+        let branch = format!("{FEATURE_PREFIX}phase-{}", phase.padded());
+        assert!(
+            !GitFlow::new(root).branch_exists(&branch),
+            "the refused start left its branch {branch}: {err}"
+        );
+        assert!(
+            !workflow::state_path(root, phase).exists(),
+            "the refused start left run state: {err}"
+        );
+        assert_eq!(
+            worktree_paths(root).len(),
+            1,
+            "only the primary checkout is listed: {:?}",
+            worktree_paths(root)
+        );
+        assert!(
+            err.contains(&format!("devflow start --phase {phase}")),
+            "{err}"
+        );
+        assert!(!err.contains("resum"), "{err}");
+
+        let tip = git_out(root, &["rev-parse", "develop"]);
+        crate::staleness::with_embedded_build(&tip, false, || start_as_refusal_names(root, phase))
+            .expect("a start with a current build launches, not refused as a leftover");
     }
 
     /// Review concern 9 and OD-2: `discard` removes the phase's `devflow_ask`
