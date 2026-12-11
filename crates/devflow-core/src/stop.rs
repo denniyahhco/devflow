@@ -1419,4 +1419,31 @@ pub(crate) mod tests {
             "no member of the agent's group {pgid} may be left running"
         );
     }
+
+    /// The group end on a normal exit does not touch the code taken from
+    /// `child.wait()`: a failing agent still reports its own code (#317).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_failing_agent_exit_keeps_its_exit_code_after_the_group_is_ended() {
+        use crate::test_support::{EXEC_VISIBILITY_WAIT, live_group_members, process_is_live};
+        let (mut agent, pgid, member, _dir) = agent_that_leaves_a_member(3);
+        let _group = GroupGuard(pgid);
+        let token = StopToken::new(OwnerPhase::AgentRunning);
+        let outcome = wait_owned_agent(&token, pgid, agent.child()).expect("wait the agent");
+        agent.0 = None;
+        assert_eq!(
+            outcome,
+            AgentOutcome::Completed(3),
+            "the agent's own exit code survives the group end"
+        );
+        assert!(!token.stop_requested(), "no stop was requested");
+        assert!(
+            wait_until(EXEC_VISIBILITY_WAIT, || !process_is_live(member)),
+            "the member {member} the agent left must not outlive its exit"
+        );
+        assert!(
+            live_group_members(pgid).is_empty(),
+            "no member of the agent's group {pgid} may be left running"
+        );
+    }
 }
