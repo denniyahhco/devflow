@@ -5,16 +5,16 @@ milestone_name: milestone (ACTIVE — Session Continuity)
 current_phase: "54.8"
 current_phase_name: Stop, state and recovery integrity
 status: executing
-stopped_at: Completed 54.8-10-PLAN.md
-last_updated: "2026-12-11T22:21:52.246Z"
+stopped_at: Completed 54.8-12-PLAN.md
+last_updated: "2026-12-11T22:39:43.984Z"
 last_activity: 2026-12-11
 last_activity_desc: Phase 54.8 execution started
-state_head: cff34242b261cc685bb2f70383bd386aa9a22552
+state_head: bd1faf26ab73617c34b0ab1b44218f8e6f8b336a
 progress:
   total_phases: 17
   completed_phases: 1
   total_plans: 264
-  completed_plans: 232
+  completed_plans: 233
   percent: 6
 ---
 
@@ -179,7 +179,7 @@ change earns 2.0.
 ## Current Position
 
 Phase: 54.8 (Stop, state and recovery integrity) — EXECUTING
-Plan: 11 of 42
+Plan: 12 of 42
 Status: Ready to execute
 Last activity: 2026-12-11 — Phase 54.8 execution started
 ## Recently Shipped
@@ -1289,6 +1289,8 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 54.8]: D-13 (#304): record_validate_failure measures the phase's source commits against the run's recorded base (git_flow_for_run); a run with no recorded base still resolves the project's base
 - [Phase 54.8]: D-13 (#293): the guard-order arm passed at HEAD (a test gap, no production change); its failing direction is shown by M3 and M-late, each failing on the config-bytes write assertion
 - [Phase 54.8]: D-13 (#299): resume_loaded passes its --fallback-agent into hand_off_agent, so the agent switch and the fallback re-arm are one state commit; the rate-limit failover passes None and still spends the fallback
+- [Phase 54.8]: D-10 (#421): discard reads and removes its roots registry entry through the new discard_registry module (fallible, via registry::deregister_in); registry::deregister keeps its pub best-effort contract and devflow-core is unchanged
+- [Phase 54.8]: Review finding 10 (#421): only ErrorKind::NotFound (or no cache dir) reads as no registry entry; any other read error refuses discard before its first removal
 
 ## Roadmap Evolution
 
@@ -1630,11 +1632,12 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 54.8 P08 | 9min | 2 tasks | 1 files |
 | Phase 54.8 P09 | 9min | 2 tasks | 1 files |
 | Phase 54.8 P10 | 10min | 2 tasks | 1 files |
+| Phase 54.8 P12 | 14min | 3 tasks | 4 files |
 
 ## Session
 
-**Last session:** 2026-12-11T22:21:43.330Z
-**Stopped at:** Completed 54.8-10-PLAN.md
+**Last session:** 2026-12-11T22:39:36.694Z
+**Stopped at:** Completed 54.8-12-PLAN.md
 **Resume file:** None
 
 ## Operator Next Steps
