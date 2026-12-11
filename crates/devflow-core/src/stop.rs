@@ -1329,4 +1329,86 @@ pub(crate) mod tests {
             "the agent group must be gone"
         );
     }
+
+    /// An agent leading its own group that backgrounds `sleep 60` and then exits by
+    /// itself with `code`, without waiting: the member it leaves is in its group and
+    /// live. Returns the agent, its pgid, the member's pid, and the scratch dir that
+    /// holds the member file (keep it alive for the test).
+    #[cfg(target_os = "linux")]
+    fn agent_that_leaves_a_member(code: i32) -> (ChildGuard, u32, u32, tempfile::TempDir) {
+        use crate::test_support::{EXEC_VISIBILITY_POLL, EXEC_VISIBILITY_WAIT};
+        let dir = tempfile::tempdir().expect("scratch dir");
+        let member_file = dir.path().join("member");
+        let script = format!(
+            "sleep 60 & echo $! > '{}'; exit {code}",
+            member_file.display()
+        );
+        let mut agent = ChildGuard(Some(
+            Command::new("/bin/sh")
+                .arg("-c")
+                .arg(script)
+                .env("PATH", "/usr/bin:/bin")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .process_group(0)
+                .spawn()
+                .expect("spawn the agent"),
+        ));
+        let pgid = agent.child().id();
+        let mut member = None;
+        assert!(
+            wait_until(Duration::from_secs(5), || {
+                member = std::fs::read_to_string(&member_file)
+                    .ok()
+                    .and_then(|text| text.trim().parse::<u32>().ok());
+                member.is_some()
+            }),
+            "the agent must record its member's pid"
+        );
+        let member = member.expect("member pid");
+        assert!(
+            crate::test_support::wait_for_exec_visibility(
+                member,
+                "sleep",
+                EXEC_VISIBILITY_WAIT,
+                EXEC_VISIBILITY_POLL
+            ),
+            "the member must exec sleep"
+        );
+        // The fixture is what it claims: the member is in the agent's group.
+        // SAFETY: getpgid only reads; `member` is a live pid we just saw.
+        let member_pgid = unsafe { libc::getpgid(libc::pid_t::try_from(member).expect("pid")) };
+        assert_eq!(u32::try_from(member_pgid).ok(), Some(pgid));
+        (agent, pgid, member, dir)
+    }
+
+    /// #317 item 5 (D-02): an agent that exits by itself, with no stop requested,
+    /// leaves nothing it backgrounded running into the next stage. Its exit is
+    /// still a completion with its own code.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_clean_agent_exit_leaves_no_group_member_running() {
+        use crate::test_support::{EXEC_VISIBILITY_WAIT, live_group_members, process_is_live};
+        let (mut agent, pgid, member, _dir) = agent_that_leaves_a_member(0);
+        // Cleans the member up whatever the outcome.
+        let _group = GroupGuard(pgid);
+        let token = StopToken::new(OwnerPhase::AgentRunning);
+        let outcome = wait_owned_agent(&token, pgid, agent.child()).expect("wait the agent");
+        agent.0 = None;
+        assert_eq!(
+            outcome,
+            AgentOutcome::Completed(0),
+            "a clean exit completes"
+        );
+        assert!(!token.stop_requested(), "no stop was requested");
+        assert!(
+            wait_until(EXEC_VISIBILITY_WAIT, || !process_is_live(member)),
+            "the member {member} the agent left must not outlive its exit"
+        );
+        assert!(
+            live_group_members(pgid).is_empty(),
+            "no member of the agent's group {pgid} may be left running"
+        );
+    }
 }
