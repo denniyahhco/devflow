@@ -994,6 +994,194 @@ fn cleanup_never_deletes_an_unmerged_branch() {
     }
 }
 
+/// The stdout line of `out` that names `path`, which must exist.
+fn line_naming(out: &Output, path: &Path) -> String {
+    let path = path.display().to_string();
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .find(|line| line.contains(&path))
+        .unwrap_or_else(|| panic!("no stdout line names {path}:\n{}", text(out)))
+        .to_string()
+}
+
+/// #177 (D-05): a recovery worktree under `.worktrees/` that no run record names
+/// survives cleanup with its branch, and cleanup names it.
+#[test]
+fn cleanup_keeps_a_recovery_worktree_under_worktrees() {
+    let case = Case::new(PhaseId::new(64));
+    git(
+        &case.root,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "recovery/x",
+            ".worktrees/recovery-x",
+            "develop",
+        ],
+    );
+    let recovery = case.root.join(".worktrees").join("recovery-x");
+    let tip = case
+        .tip_of("recovery/x")
+        .expect("premise: the branch exists");
+
+    let out = case.cleanup();
+    assert!(out.status.success(), "cleanup failed:\n{}", text(&out));
+    assert!(
+        recovery.is_dir(),
+        "the recovery worktree was removed:\n{}",
+        text(&out)
+    );
+    assert_eq!(
+        case.tip_of("recovery/x"),
+        Some(tip),
+        "the recovery branch was deleted or moved:\n{}",
+        text(&out)
+    );
+    assert!(
+        line_naming(&out, &recovery).contains("no DevFlow run record names it"),
+        "the keep line names the worktree and why:\n{}",
+        text(&out)
+    );
+}
+
+/// #177 (D-05): a finished run's recorded worktree that has a hand-made `feature/*`
+/// branch checked out is removed with its state, and takes no branch with it: only the
+/// phase's derived branch goes with a removed worktree.
+#[test]
+fn cleanup_keeps_another_branch_a_recorded_worktree_holds() {
+    let case = Case::new(PhaseId::new(67));
+    let hand_made = "feature/hand-made";
+    git(&case.root, &["branch", hand_made, "develop"]);
+    devflow_core::worktree::add(&case.root, &case.worktree(), hand_made, hand_made, false).unwrap();
+    case.save_state(finish);
+    let tip = case.tip_of(hand_made).expect("premise: the branch exists");
+
+    let out = case.cleanup();
+    assert!(out.status.success(), "cleanup failed:\n{}", text(&out));
+    assert!(
+        !case.worktree().exists() && !case.state_file().exists(),
+        "premise: the recorded worktree and its state were removed:\n{}",
+        text(&out)
+    );
+    assert_eq!(
+        case.tip_of(hand_made),
+        Some(tip),
+        "the hand-made branch the worktree held was deleted or moved:\n{}",
+        text(&out)
+    );
+}
+
+/// #177 (D-05, review finding 1): cleanup removes a worktree only at the exact path a
+/// loaded run state recorded. Phase 68's recorded `.worktrees/phase-68` goes with its
+/// branch and state; the hand-made `.worktrees/phase-68-manual` beside it, whose name
+/// only resembles the phase's, survives with its branch, and its keep line names
+/// `git worktree remove`, not `devflow discard`.
+#[test]
+fn cleanup_removes_only_the_worktree_path_the_run_record_names() {
+    let case = Case::finished_merged(PhaseId::new(68));
+    git(
+        &case.root,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "manual/phase-68",
+            ".worktrees/phase-68-manual",
+            "develop",
+        ],
+    );
+    let manual = case.root.join(".worktrees").join("phase-68-manual");
+    let tip = case
+        .tip_of("manual/phase-68")
+        .expect("premise: the branch exists");
+
+    let out = case.cleanup();
+    assert!(out.status.success(), "cleanup failed:\n{}", text(&out));
+    assert!(
+        !case.worktree().exists() && !case.state_file().exists(),
+        "the recorded worktree or its state was kept:\n{}",
+        text(&out)
+    );
+    assert_eq!(
+        case.tip_of(&case.branch()),
+        None,
+        "the recorded phase's branch was kept:\n{}",
+        text(&out)
+    );
+    assert!(
+        manual.is_dir(),
+        "the hand-made worktree was removed:\n{}",
+        text(&out)
+    );
+    assert_eq!(
+        case.tip_of("manual/phase-68"),
+        Some(tip),
+        "the hand-made worktree's branch was deleted or moved:\n{}",
+        text(&out)
+    );
+    let line = line_naming(&out, &manual);
+    assert!(
+        line.contains("no DevFlow run record names it") && line.contains("git worktree remove"),
+        "the keep line names the worktree, why, and `git worktree remove`:\n{}",
+        text(&out)
+    );
+    assert!(
+        !String::from_utf8_lossy(&out.stdout).contains("devflow discard --phase 68"),
+        "cleanup names discard for a worktree discard does not remove:\n{}",
+        text(&out)
+    );
+}
+
+/// #177 (D-05, review finding 1): a worktree that only has a recorded phase's derived
+/// branch checked out is not joined to that phase. The dead start's state of phase 69 is
+/// removed; `.worktrees/scratch-69` and `feature/phase-69` survive.
+#[test]
+fn cleanup_keeps_a_worktree_joined_to_a_record_only_by_its_branch() {
+    let case = Case::new(PhaseId::new(69));
+    case.save_state(|state| state.verification_baseline_captured = false);
+    git(
+        &case.root,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            &case.branch(),
+            ".worktrees/scratch-69",
+            "develop",
+        ],
+    );
+    let scratch = case.root.join(".worktrees").join("scratch-69");
+    let tip = case.tip();
+
+    let out = case.cleanup();
+    assert!(out.status.success(), "cleanup failed:\n{}", text(&out));
+    assert!(
+        !case.state_file().exists(),
+        "premise: the dead start's state was removed:\n{}",
+        text(&out)
+    );
+    assert!(
+        scratch.is_dir(),
+        "the worktree joined by its branch was removed:\n{}",
+        text(&out)
+    );
+    assert_eq!(
+        case.tip_of(&case.branch()),
+        Some(tip),
+        "the branch it holds was deleted or moved:\n{}",
+        text(&out)
+    );
+    assert!(
+        line_naming(&out, &scratch).contains("git worktree remove"),
+        "the keep line names `git worktree remove`:\n{}",
+        text(&out)
+    );
+}
+
 /// D-10: discard without `--delete-unmerged-branch` refuses an unmerged branch and
 /// removes nothing, naming the flag with the branch.
 #[test]
