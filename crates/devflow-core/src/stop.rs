@@ -671,19 +671,18 @@ pub(crate) fn wait_owned_agent(
 }
 
 /// The exit decision for an agent already seen to exit, unreaped: under the owner
-/// lock, SIGKILL the group's leftover members on a stop, while the unreaped leader
-/// still holds the pgid (RESEARCH Pitfall 9), then reap it.
+/// lock, SIGKILL the group's leftover members on every exit, stopped or not, while
+/// the unreaped leader still holds the pgid (RESEARCH Pitfall 9), then reap it.
 pub(crate) fn observe_agent_exit(
     token: &StopToken,
     pgid: u32,
     child: &mut std::process::Child,
 ) -> io::Result<AgentOutcome> {
-    token.observe_exit(|stop_requested| {
-        if stop_requested {
-            // The zombie leader still holds the pgid, so this reaches
-            // only the agent's own leftover members.
-            signal_group(pgid, libc::SIGKILL);
-        }
+    token.observe_exit(|_stop_requested| {
+        // The zombie leader still holds the pgid, so this reaches only the
+        // agent's own leftover members; on a clean exit too, so nothing it
+        // backgrounded runs on into the next stage (#317).
+        signal_group(pgid, libc::SIGKILL);
         child.wait().map(exit_code)
     })
 }
