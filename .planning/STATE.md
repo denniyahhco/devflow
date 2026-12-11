@@ -5,16 +5,16 @@ milestone_name: milestone (ACTIVE — Session Continuity)
 current_phase: "54.8"
 current_phase_name: Stop, state and recovery integrity
 status: executing
-stopped_at: Completed 54.8-04-PLAN.md
-last_updated: "2026-12-11T20:47:17.226Z"
+stopped_at: Completed 54.8-05-PLAN.md
+last_updated: "2026-12-11T20:58:59.230Z"
 last_activity: 2026-12-11
 last_activity_desc: Phase 54.8 execution started
-state_head: 58fec4aeaa4294613de6d658da183de49a328197
+state_head: 5ea8aaf7b38101ef26c9c5dbe156ddbfead40e28
 progress:
   total_phases: 17
   completed_phases: 1
   total_plans: 264
-  completed_plans: 226
+  completed_plans: 227
   percent: 6
 ---
 
@@ -179,7 +179,7 @@ change earns 2.0.
 ## Current Position
 
 Phase: 54.8 (Stop, state and recovery integrity) — EXECUTING
-Plan: 5 of 42
+Plan: 6 of 42
 Status: Ready to execute
 Last activity: 2026-12-11 — Phase 54.8 execution started
 ## Recently Shipped
@@ -1281,6 +1281,7 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 54.8]: 54.8-02: the stale-build check runs directly after the fork, before the GSD-derived-paths warning and the auto-chain repair (D-42.1); a refused start undoes only what its StartCreated record says it created
 - [Phase 54.8]: 54.8-03: close-phase.sh refuses a PR branch on origin even when it cut it (re-cut would need a force-push); cut.made only allows a re-cut, cut.ok alone allows push
 - [Phase 54.8]: 54.8-04 (#497, D-14): only a held runner lock is a run confirmed live; cleanup keeps it with exit 0, while an unreadable liveness, a held foreground holder, a unit that will not go inactive, a failed probe or a failed removal stay non-zero
+- [Phase 54.8]: 54.8-05: a state removed between record_runner_stop's load and write is NoRun (exit 143), matching D-42.2
 
 ## Roadmap Evolution
 
@@ -1616,11 +1617,12 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 54.8 P02 | 26min | 3 tasks | 4 files |
 | Phase 54.8 P03 | 5min | 2 tasks | 2 files |
 | Phase 54.8 P04 | 8min | 2 tasks | 5 files |
+| Phase 54.8 P05 | 9 min | 2 tasks | 4 files |
 
 ## Session
 
-**Last session:** 2026-12-11T20:47:12.112Z
-**Stopped at:** Completed 54.8-04-PLAN.md
+**Last session:** 2026-12-11T20:58:43.500Z
+**Stopped at:** Completed 54.8-05-PLAN.md
 **Resume file:** None
 
 ## Operator Next Steps
