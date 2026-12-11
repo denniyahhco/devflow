@@ -18619,6 +18619,99 @@ mod tests {
             .expect("a start with a current build launches, not refused as a leftover");
     }
 
+    /// #370, #349 (D-09): a `--no-worktree` start refused for a stale build leaves the
+    /// primary checkout on the branch the operator had it on, with no phase branch, no
+    /// change to the tree and no run state left behind.
+    #[test]
+    fn a_stale_build_refusal_with_no_worktree_restores_the_checkout() {
+        const NAME: &str =
+            "commands::tests::a_stale_build_refusal_with_no_worktree_restores_the_checkout";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            let path_dir = crate::test_support::go_waiting_agent_dir("codex");
+            let output =
+                crate::test_support::run_hermetic_test_in_child(NAME, path_dir.path(), &[]);
+            devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (root, phase) = (dir.path(), PhaseId::new(5802));
+        let built = stale_self_dogfood_repo(root, phase);
+        git_out(root, &["checkout", "-q", "-b", "elsewhere"]);
+
+        let err =
+            crate::staleness::with_embedded_build(&built, false, || start_for_test(root, phase))
+                .expect_err("a build behind the checkout's HEAD is refused");
+        assert!(err.contains("self-dogfood stale build blocked"), "{err}");
+
+        assert_eq!(
+            git_out(root, &["symbolic-ref", "--short", "HEAD"]),
+            "elsewhere",
+            "the refused start left the checkout off the branch it was on: {err}"
+        );
+        let branch = format!("{FEATURE_PREFIX}phase-{}", phase.padded());
+        assert!(
+            !GitFlow::new(root).branch_exists(&branch),
+            "the refused start left its branch {branch}: {err}"
+        );
+        assert_eq!(
+            git_out(root, &["status", "--porcelain"]),
+            "",
+            "the refused start changed the tree: {err}"
+        );
+        assert!(
+            !workflow::state_path(root, phase).exists(),
+            "the refused start left run state: {err}"
+        );
+    }
+
+    /// #370, #349 (D-09, D-42.1): the stale-build refusal comes before the auto-chain
+    /// repair, so a refused start commits nothing into the branch it created and the
+    /// undo can remove that branch and its worktree.
+    #[test]
+    fn a_stale_build_refusal_comes_before_the_auto_chain_repair() {
+        const NAME: &str =
+            "commands::tests::a_stale_build_refusal_comes_before_the_auto_chain_repair";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            let path_dir = crate::test_support::go_waiting_agent_dir("codex");
+            let output =
+                crate::test_support::run_hermetic_test_in_child(NAME, path_dir.path(), &[]);
+            devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (root, phase) = (dir.path(), PhaseId::new(5803));
+        let built = stale_self_dogfood_repo(root, phase);
+        let config = "{\"workflow\":{\"_auto_chain_active\":true}}\n";
+        std::fs::write(root.join(".planning/config.json"), config).unwrap();
+        git_out(root, &["add", ".planning/config.json"]);
+        git_out(root, &["commit", "-q", "-m", "a leaked auto-chain flag"]);
+        let develop_before = git_out(root, &["rev-parse", "develop"]);
+
+        let err = crate::staleness::with_embedded_build(&built, false, || {
+            start_as_refusal_names(root, phase)
+        })
+        .expect_err("a build behind the worktree's HEAD is refused");
+        assert!(err.contains("self-dogfood stale build blocked"), "{err}");
+
+        let wt = worktree::phase_path(root, phase);
+        assert!(
+            !wt.exists(),
+            "the refused start left its worktree {}: {err}",
+            wt.display()
+        );
+        let branch = format!("{FEATURE_PREFIX}phase-{}", phase.padded());
+        assert!(
+            !GitFlow::new(root).branch_exists(&branch),
+            "the refused start left its branch {branch}: {err}"
+        );
+        assert_eq!(git_out(root, &["rev-parse", "develop"]), develop_before);
+        assert_eq!(
+            git_out(root, &["show", "develop:.planning/config.json"]),
+            config.trim_end(),
+            "develop's config changed"
+        );
+    }
+
     /// Review concern 9 and OD-2: `discard` removes the phase's `devflow_ask`
     /// registration files, the `--mcp-config` file and pi's `-e` extension, with its
     /// other debris. Control: another phase's registrations stay.
