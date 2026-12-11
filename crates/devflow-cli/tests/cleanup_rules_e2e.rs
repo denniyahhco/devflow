@@ -690,18 +690,74 @@ fn cleanup_keeps_the_merged_branch_of_a_kept_state_only_run() {
     );
 }
 
-/// Control for the test above: the same merged branch with no state is swept.
+/// D-40.1 rewrite (#177, D-05; was `cleanup_sweeps_the_same_merged_branch_when_no_state_names_it`):
+/// the same merged branch with no state and no registry entry is named by no run record,
+/// so cleanup keeps it at its tip and names no deletion.
 #[test]
-fn cleanup_sweeps_the_same_merged_branch_when_no_state_names_it() {
+fn cleanup_keeps_a_merged_phase_branch_no_run_record_names() {
     let case = Case::new(PhaseId::new(80));
     git(&case.root, &["branch", &case.branch(), "develop"]);
+    let tip = case.tip();
+
+    let out = case.cleanup();
+    assert!(out.status.success(), "cleanup failed:\n{}", text(&out));
+    assert_eq!(
+        case.tip_of(&case.branch()),
+        Some(tip),
+        "a merged branch no run record names was deleted or moved:\n{}",
+        text(&out)
+    );
+    assert!(
+        !String::from_utf8_lossy(&out.stdout).contains("deleted merged branch"),
+        "cleanup names a deleted branch:\n{}",
+        text(&out)
+    );
+}
+
+/// D-05 control: the merged derived branch of a phase a dead start's state names is
+/// still swept once cleanup has removed that state.
+#[test]
+fn cleanup_sweeps_the_merged_branch_a_dead_starts_state_names() {
+    let case = Case::new(PhaseId::new(65));
+    git(&case.root, &["branch", &case.branch(), "develop"]);
+    case.save_state(|state| state.verification_baseline_captured = false);
+
+    let out = case.cleanup();
+    assert!(out.status.success(), "cleanup failed:\n{}", text(&out));
+    assert!(
+        !case.state_file().exists(),
+        "premise: the dead start's state was removed:\n{}",
+        text(&out)
+    );
+    assert_eq!(
+        case.tip_of(&case.branch()),
+        None,
+        "the recorded phase's merged branch was kept:\n{}",
+        text(&out)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stdout)
+            .contains(&format!("deleted merged branch {}", case.branch())),
+        "the sweep names the branch it deleted:\n{}",
+        text(&out)
+    );
+}
+
+/// D-05 control: a registry entry for this project, with no state, names its phase's
+/// derived branch, so the merged branch is swept.
+#[test]
+fn cleanup_sweeps_a_merged_branch_a_registry_entry_names() {
+    let case = Case::new(PhaseId::new(66));
+    git(&case.root, &["branch", &case.branch(), "develop"]);
+    devflow_core::registry::register_in(&case.home.cache_dir(), &case.root, case.phase)
+        .expect("register the phase");
 
     let out = case.cleanup();
     assert!(out.status.success(), "cleanup failed:\n{}", text(&out));
     assert_eq!(
         case.tip_of(&case.branch()),
         None,
-        "the merged branch was kept:\n{}",
+        "the merged branch a registry entry names was kept:\n{}",
         text(&out)
     );
     assert!(
