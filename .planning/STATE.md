@@ -5,16 +5,16 @@ milestone_name: milestone (ACTIVE — Session Continuity)
 current_phase: "54.8"
 current_phase_name: Stop, state and recovery integrity
 status: executing
-stopped_at: Completed 54.8-32-PLAN.md
-last_updated: "2026-12-11T23:30:44.660Z"
+stopped_at: Completed 54.8-33-PLAN.md
+last_updated: "2026-12-11T23:56:10.719Z"
 last_activity: 2026-12-11
 last_activity_desc: Phase 54.8 execution started
-state_head: 72911d675d9592864ec71bcd438ac2f166a501d4
+state_head: 26ff61b600ee96744e22c02097dd0fb5fb2d4efb
 progress:
   total_phases: 17
   completed_phases: 1
   total_plans: 264
-  completed_plans: 235
+  completed_plans: 236
   percent: 6
 ---
 
@@ -179,7 +179,7 @@ change earns 2.0.
 ## Current Position
 
 Phase: 54.8 (Stop, state and recovery integrity) — EXECUTING
-Plan: 14 of 42
+Plan: 15 of 42
 Status: Ready to execute
 Last activity: 2026-12-11 — Phase 54.8 execution started
 ## Recently Shipped
@@ -1294,6 +1294,9 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 54.8]: 54.8-17 D-02 (#317): observe_agent_exit SIGKILLs the agent's leftover group members on every exit, only when pgid == child.id(); seven leftover test fixtures now leave the group via setsid
 - [Phase 54.8]: 54.8-32: classify_block strips only a chosen label before is_delegation; own-words text is checked as written, matching what precedent_state sends to Jev (#486 item 8)
 - [Phase 54.8]: 54.8-32: D-18 reverses the 54.6 2026-12-08 'not a marker' ruling for (**Recommended**); the pinning 54.6 test was removed, the public strip_recommended_marker is unchanged (D-01a)
+- [Phase 54.8]: 54.8-33: an unreadable non-empty event log takes one newline prefix (readers skip the blank line; a missing one glues an event onto a torn line)
+- [Phase 54.8]: 54.8-33: test_support pipe2 replaced by cloexec_pipe so devflow-core tests build for aarch64-apple-darwin (Rule 3, outside files_modified)
+- [Phase 54.8]: 54.8-33: fixture_scan strips // and nested /* */ comments once; comment-only lines leave the chain window, author-blank lines still count
 
 ## Roadmap Evolution
 
@@ -1638,11 +1641,12 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 54.8 P12 | 14min | 3 tasks | 4 files |
 | Phase 54.8 P17 | 30min | 2 tasks | 3 files |
 | Phase 54.8 P32 | 10 min | 2 tasks | 2 files |
+| Phase 54.8 P33 | 18min | 3 tasks | 5 files |
 
 ## Session
 
-**Last session:** 2026-12-11T23:30:23.025Z
-**Stopped at:** Completed 54.8-32-PLAN.md
+**Last session:** 2026-12-11T23:55:47.495Z
+**Stopped at:** Completed 54.8-33-PLAN.md
 **Resume file:** None
 
 ## Operator Next Steps
