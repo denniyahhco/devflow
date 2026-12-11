@@ -100,7 +100,11 @@ if [ -f "$FAKE_DIR/cutter-replay" ]; then
 else
     git branch -f feature/phase-7.1-pr feature/phase-7.1
 fi
-if [ -f "$FAKE_DIR/cutter-out" ]; then cat "$FAKE_DIR/cutter-out"; fi
+# The real cutter replays an included commit instead of reporting it skipped.
+case " $* " in
+    *" --include "*) ;;
+    *) if [ -f "$FAKE_DIR/cutter-out" ]; then cat "$FAKE_DIR/cutter-out"; fi ;;
+esac
 if [ -f "$FAKE_DIR/cutter-log-to-dir" ]; then
     log="$(cat "$FAKE_DIR/cutter-log-to-dir")"
     rm -f "$log" && mkdir "$log"
@@ -366,8 +370,14 @@ impl Fixture {
     }
 
     fn run(&self, mode: &str) -> Output {
+        self.run_with(mode, &[])
+    }
+
+    /// `run` with `extra` arguments after the phase number.
+    fn run_with(&self, mode: &str, extra: &[&str]) -> Output {
         self.hermetic("bash", &self.repo())
             .args([SCRIPT, mode, PHASE])
+            .args(extra)
             .output()
             .expect("run close-phase.sh")
     }
@@ -534,6 +544,78 @@ fn pr_rerun_refuses_a_pr_branch_it_did_not_approve() {
         1,
         "the cutter must not run again"
     );
+}
+
+/// #522 (D-23): the 54.7 shape. A cut skips two out-of-scope commits made on the phase
+/// branch; the re-run passes one `--include` for each, the cutter gets them after
+/// `--phase`, and the script goes on over the PR branch its own first run cut.
+#[test]
+fn pr_rerun_with_include_completes_the_cut_it_stopped() {
+    let fixture = Fixture::new("passed");
+    let worktree = fixture.worktree();
+    let mut lines = Vec::new();
+    let mut shas = Vec::new();
+    for (file, subject) in [
+        ("one.txt", "fix(x): out of scope one"),
+        ("two.txt", "fix(y): out of scope two"),
+    ] {
+        std::fs::write(worktree.join(file), format!("{subject}\n")).expect("write commit file");
+        fixture.git_in(&worktree, &["add", file]);
+        fixture.git_in(&worktree, &["commit", "-q", "-m", subject]);
+        let sha = fixture.git_in(&worktree, &["rev-parse", "HEAD"]);
+        lines.push(format!("  skipped {} {subject}", &sha[..7]));
+        shas.push(sha);
+    }
+    fixture.ctl("cutter-out", &format!("{}\n", lines.join("\n")));
+    let first = fixture.run("pr");
+    for line in &lines {
+        assert_refused(&first, line);
+    }
+    assert!(
+        !fixture.state_dir().join("cut.ok").exists(),
+        "a cut that skipped commits writes no cut.ok: {}",
+        describe(&first)
+    );
+
+    let out = fixture.run_with("pr", &["--include", &shas[0], "--include", &shas[1]]);
+    assert_succeeded(&out);
+    let cutter_log = fixture.ctl_log("cutter.log");
+    let runs: Vec<&str> = cutter_log.lines().collect();
+    assert_eq!(runs.len(), 2, "the cutter ran again: {cutter_log:?}");
+    let wanted = format!("--phase 7.1 --include {} --include {}", shas[0], shas[1]);
+    assert!(
+        runs[1].contains(&wanted),
+        "expected {wanted:?} in the second cutter run: {cutter_log:?}"
+    );
+    assert!(
+        fixture.state_dir().join("cut.ok").exists(),
+        "{}",
+        describe(&out)
+    );
+}
+
+/// #522 (D-23), without `--include`: a re-run cuts again over the PR branch the first
+/// run cut, and stops on the cutter's report, not on its own branch.
+#[test]
+fn pr_rerun_cuts_again_over_the_pr_branch_it_cut() {
+    let fixture = Fixture::new("passed");
+    fixture.ctl("cutter-out", "  skipped abc1234 fix(x): y\n");
+    assert_refused(&fixture.run("pr"), "skipped abc1234");
+    let out = fixture.run("pr");
+    assert!(
+        !combined(&out).contains("did not approve"),
+        "the script's own PR branch must be accepted: {}",
+        describe(&out)
+    );
+    assert_eq!(
+        fixture.log_lines("cutter.log"),
+        2,
+        "the cutter must run again: {}",
+        describe(&out)
+    );
+    assert_refused(&out, "skipped abc1234 fix(x): y");
+    assert_refused(&out, "close-phase.sh pr 7.1 --include <sha>");
+    assert_eq!(fixture.log_lines("push-count"), 0, "{}", describe(&out));
 }
 
 #[test]
