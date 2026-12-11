@@ -8743,6 +8743,43 @@ mod tests {
         assert!(runner[0]["reason"].is_string(), "{}", runner[0]);
     }
 
+    /// #397 (D-07): an advance's safe-point stop record under a state write lock held
+    /// past its bound returns an error naming the held lock within STOP_HEADROOM,
+    /// writes nothing past the holder and appends no `advance_stopped`.
+    #[test]
+    fn an_advance_stop_under_a_held_state_lock_returns_within_its_bound() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5812);
+        let mut state = State::new(phase, AgentKind::Codex, Mode::Supervise, root.into());
+        workflow::save_state(&state).unwrap();
+        let path = workflow::state_path(root, phase);
+        let before = std::fs::read(&path).unwrap();
+        let holder = StateLockHolder::take(root, phase, Duration::from_secs(5));
+        let started = std::time::Instant::now();
+        let result = record_advance_stop(&mut state, 4);
+        let elapsed = started.elapsed();
+        holder.release();
+        assert!(
+            elapsed < STOP_HEADROOM,
+            "the advance's stop record waited {elapsed:?} on the held lock"
+        );
+        let error = result.expect_err("a stop record under a held lock reported success");
+        assert!(
+            error.to_string().contains("state write lock is still held"),
+            "the error does not name the held write lock: {error}"
+        );
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            before,
+            "the state was written past the held lock"
+        );
+        assert!(
+            events_named(root, "advance_stopped").is_empty(),
+            "an unrecorded advance stop wrote advance_stopped"
+        );
+    }
+
     /// D-10 (#324): an advance stop's reason and its `advance_stopped` event name the
     /// runner, not the supervisor Phase 52.2 removed.
     #[test]
