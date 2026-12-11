@@ -1534,6 +1534,9 @@ fn record_runner_stop(project_root: &Path, phase: PhaseId, source: Option<StopSo
         }
     };
     let written = workflow::update_state(project_root, phase, |state| {
+        if let Some(fault) = crate::stop_record::stop_write_fault() {
+            return Err(CliError::Message(fault));
+        }
         state.stopped = true;
         state.stop_reason = Some(reason.clone());
         Ok::<(), CliError>(())
@@ -12998,6 +13001,20 @@ mod tests {
         gsd: &[devflow_core::gsd_reader::GsdStatus],
         approve: Option<PhaseId>,
     ) -> (tempfile::TempDir, PathBuf, usize) {
+        run_runner_stop_child_with(name, phase, hold, marker, gsd, approve, &[])
+    }
+
+    /// [`run_runner_stop_child`] with `extra_env` appended to the runner child's
+    /// environment (a test-only fault seam, for one).
+    fn run_runner_stop_child_with(
+        name: &str,
+        phase: PhaseId,
+        hold: &str,
+        marker: &str,
+        gsd: &[devflow_core::gsd_reader::GsdStatus],
+        approve: Option<PhaseId>,
+        extra_env: &[(&str, &std::ffi::OsStr)],
+    ) -> (tempfile::TempDir, PathBuf, usize) {
         let path_dir = runner_claude_dir(marker);
         let hold_dir = tempfile::Builder::new()
             .prefix("dfh")
@@ -13015,12 +13032,13 @@ mod tests {
         );
         let cache = hermetic_cache_dir();
         let hold_value = std::ffi::OsString::from(format!("{hold}:{}", release.display()));
-        let env: [(&str, &std::ffi::OsStr); 4] = [
+        let mut env: Vec<(&str, &std::ffi::OsStr)> = vec![
             ("DEVFLOW_CACHE_DIR", cache.path().as_os_str()),
             (HOLD_ENV, hold_value.as_os_str()),
             ("DEVFLOW_GATE_TIMEOUT_SECS", std::ffi::OsStr::new("120")),
             (crate::test_support::TEST_GSD_HOME_ENV, home.as_os_str()),
         ];
+        env.extend_from_slice(extra_env);
         let mut child =
             devflow_core::test_support::spawn_test_in_child(name, path_dir.path(), &env);
         let events = || {
@@ -13217,6 +13235,64 @@ mod tests {
             events_named(&root, "runner_stopped").len(),
             1,
             "stop not recorded: no runner_stopped event"
+        );
+    }
+
+    /// #527 (D-08): a stop the runner cannot write into the state (the stop write fails
+    /// through D-34's `DEVFLOW_TEST_FAIL_STOP_WRITE` seam) does not exit
+    /// STOPPED_EXIT_CODE, the unit's clean stop: the runner exits
+    /// STOP_UNRECORDED_EXIT_CODE, the state does not read stopped, no `runner_stopped`
+    /// is written, and one `runner_stop_unrecorded` names the write's error.
+    #[test]
+    fn a_stop_the_runner_cannot_record_exits_non_zero() {
+        const NAME: &str = "pipeline_launch::tests::a_stop_the_runner_cannot_record_exits_non_zero";
+        let phase = PhaseId::new(5806);
+        if devflow_core::test_support::in_child_test(NAME) {
+            run_runner_in_stop_child(
+                phase,
+                Stage::Plan,
+                crate::stop_record::STOP_UNRECORDED_EXIT_CODE,
+                "an unrecorded stop exited 143",
+            );
+            return;
+        }
+        let (_hold, root, _) = run_runner_stop_child_with(
+            NAME,
+            phase,
+            "before_runner_stage",
+            SUCCESS_MARKER,
+            &[devflow_core::gsd_reader::GsdStatus::Passed; 4],
+            None,
+            &[("DEVFLOW_TEST_FAIL_STOP_WRITE", std::ffi::OsStr::new("1"))],
+        );
+        let events =
+            std::fs::read_to_string(devflow_core::events::events_path(&root)).unwrap_or_default();
+        let state = workflow::load_state(&root, phase).expect("the run keeps its state");
+        assert!(
+            !state.stopped,
+            "a failed stop write still reads stopped: {state:?}"
+        );
+        assert!(
+            events_named(&root, "runner_stopped").is_empty(),
+            "an unrecorded stop wrote runner_stopped; events:\n{events}"
+        );
+        let unrecorded = events_named(&root, "runner_stop_unrecorded");
+        assert_eq!(
+            unrecorded.len(),
+            1,
+            "no runner_stop_unrecorded event; events:\n{events}"
+        );
+        assert!(
+            unrecorded[0]["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("DEVFLOW_TEST_FAIL_STOP_WRITE")),
+            "the event does not name the write's error: {}",
+            unrecorded[0]
+        );
+        assert_eq!(
+            stage_launched_count(&root, phase),
+            1,
+            "the next stage launched after a stop"
         );
     }
 
