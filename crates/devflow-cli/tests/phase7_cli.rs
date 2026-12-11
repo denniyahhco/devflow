@@ -2049,7 +2049,7 @@ fn cleanup_names_why_it_keeps_a_worktree() {
     }
 
     // A live run (D-07, D-12a): another process holds the phase's runner lock. It is
-    // refused.
+    // kept, not refused (#497, 54.8 D-14): keeping a live run is the correct outcome.
     let home = common::HermeticHome::new();
     let repo = tempfile::tempdir().unwrap();
     let phase = PhaseId::new(23);
@@ -2061,8 +2061,8 @@ fn cleanup_names_why_it_keeps_a_worktree() {
         let text = String::from_utf8_lossy(&out.stdout).to_string()
             + &String::from_utf8_lossy(&out.stderr);
         assert!(
-            !out.status.success(),
-            "{args:?}: a live run is refused: {text}"
+            out.status.success(),
+            "{args:?}: a kept live run is not a failure: {text}"
         );
         assert!(
             wt.is_dir(),
@@ -2077,7 +2077,7 @@ fn cleanup_names_why_it_keeps_a_worktree() {
         for other in ["finished", "--until", "devflow resume"] {
             assert!(
                 !text.contains(other),
-                "{args:?}: the live refusal names {other:?}: {text}"
+                "{args:?}: the live keep names {other:?}: {text}"
             );
         }
     }
