@@ -673,6 +673,8 @@ pub(crate) fn wait_owned_agent(
 /// The exit decision for an agent already seen to exit, unreaped: under the owner
 /// lock, SIGKILL the group's leftover members on every exit, stopped or not, while
 /// the unreaped leader still holds the pgid (RESEARCH Pitfall 9), then reap it.
+/// Only a group `child` itself leads is signalled: any other number is not held by
+/// the unreaped leader and may name an unrelated group.
 pub(crate) fn observe_agent_exit(
     token: &StopToken,
     pgid: u32,
@@ -682,7 +684,14 @@ pub(crate) fn observe_agent_exit(
         // The zombie leader still holds the pgid, so this reaches only the
         // agent's own leftover members; on a clean exit too, so nothing it
         // backgrounded runs on into the next stage (#317).
-        signal_group(pgid, libc::SIGKILL);
+        if pgid == child.id() {
+            signal_group(pgid, libc::SIGKILL);
+        } else {
+            tracing::warn!(
+                "agent {} does not lead group {pgid}; not signalling it",
+                child.id()
+            );
+        }
         child.wait().map(exit_code)
     })
 }
