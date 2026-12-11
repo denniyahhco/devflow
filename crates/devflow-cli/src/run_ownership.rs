@@ -6,6 +6,9 @@
 //! never anything chosen by name or ancestry, and deletes a branch only while it has no
 //! commit beyond the base, measured just before. Whatever it does not remove it keeps and
 //! names with `devflow discard --phase N`.
+//!
+//! It also holds [`LivenessKeep`], how `cleanup` tells a run confirmed live (a keep)
+//! from a liveness it could not settle (a failure) (#497, D-14).
 
 use devflow_core::config::GitFlowConfig;
 use devflow_core::git::GitFlow;
@@ -31,6 +34,20 @@ pub(crate) struct StartCreated {
     /// What the primary checkout had checked out before a `--no-worktree` start's
     /// `feature_start` switched it: a branch name, or a commit when HEAD was detached.
     pub(crate) prior_checkout: Option<String>,
+}
+
+/// Why `cleanup` keeps a phase whose liveness it read (#497, 54.8 D-14). A held runner
+/// lock is a run confirmed live: keeping it is the correct outcome, so it is a keep and
+/// does not make `cleanup` exit non-zero. Anything that leaves liveness unknown (an
+/// answer that cannot be read, a unit that does not read inactive within the wait, a
+/// unit that reads stopping again) is unsettled and does. Each carries the reason text
+/// `cleanup` prints on stderr.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum LivenessKeep {
+    /// The phase's runner holds its runner lock.
+    Live(String),
+    /// A live run cannot be ruled out.
+    Unsettled(String),
 }
 
 /// The primary checkout's current branch name, or its HEAD commit when HEAD is

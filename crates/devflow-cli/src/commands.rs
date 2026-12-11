@@ -22,6 +22,7 @@ use crate::preflight::{
     agent_program, ensure_agent_binary, ensure_base_ref_current, ensure_phase_reachable_on_base,
     print_fallback_notice_to, validate_fallback_agent, validate_fallback_agent_from_config,
 };
+use crate::run_ownership::LivenessKeep;
 use crate::staleness::{enforce_this_build_staleness, run_git_stdout};
 use crate::verb_line::{Confirmation, Pickup, answer_taken};
 use devflow_core::agent;
@@ -1786,8 +1787,10 @@ enum CleanupOutcome {
 /// The pass is driven by `worktree::list`, so a worktree with no state is still seen,
 /// then by `workflow::state_file_phases` for each phase no worktree resolved to. Each
 /// phase is handled under its foreground holder, after [`cleanup_liveness`] (D-07,
-/// D-07a). A phase whose run may be live, or whose liveness cannot be read, is kept
-/// and named on stderr, the pass goes on, and cleanup exits non-zero at the end.
+/// D-07a). A phase whose run is live (its runner lock held) is kept and named on stderr
+/// with `devflow stop --phase N`, and is not a failure (#497, D-14). A phase whose
+/// liveness cannot be read, that another verb holds, or whose removal fails is kept and
+/// named on stderr, the pass goes on, and cleanup exits non-zero at the end.
 pub(crate) fn cleanup(project_root: &Path) -> Result<(), CliError> {
     // Project-resolved (45-01): the merged-branch sweep counts "merged" relative to the
     // trunk and treats it as protected, so it must be the configured one.
@@ -1820,7 +1823,8 @@ pub(crate) fn cleanup(project_root: &Path) -> Result<(), CliError> {
         }
     }
     // D-07: a held runner lock is a live run whether or not a state names it, so its
-    // phase is kept and makes the exit non-zero rather than being passed over.
+    // phase is kept rather than passed over (a keep, #497 D-14); a runner lock whose
+    // probe fails is kept too and makes the exit non-zero.
     for phase in runner_lock_phases_not_free(project_root) {
         if !seen.contains(&phase) {
             outcomes.push(cleanup_phase(project_root, phase, None));
@@ -1971,8 +1975,15 @@ fn cleanup_phase(
         Ok(existing) => existing,
         Err(err) => return unsettled(format!("its run state could not be read ({err})")),
     };
-    if let Err(why) = cleanup_liveness(project_root, phase) {
-        return unsettled(why);
+    match cleanup_liveness(project_root, phase) {
+        Ok(()) => {}
+        // #497, D-14: a run confirmed live is kept, which is the correct outcome, so it
+        // does not make cleanup exit non-zero.
+        Err(LivenessKeep::Live(why)) => {
+            eprintln!("keeping phase {phase} ({what}): {why}");
+            return CleanupOutcome::Kept;
+        }
+        Err(LivenessKeep::Unsettled(why)) => return unsettled(why),
     }
     if wt.is_none() && matches!(existing, workflow::Existing::Missing) {
         return CleanupOutcome::Untouched;
@@ -1986,12 +1997,13 @@ fn cleanup_phase(
 /// D-07, D-07a: `Ok` when no run of `phase` is live, as [`runner_liveness`] reads it. A
 /// unit that is still stopping is waited on for [`crate::service::UNIT_STOP_WAIT`], as
 /// `discard` waits, and then read again. Otherwise the reason to keep the phase: a held
-/// runner lock, a unit that does not stop, or a read that failed (systemctl's stderr
-/// included).
-fn cleanup_liveness(project_root: &Path, phase: PhaseId) -> Result<(), String> {
+/// runner lock is [`LivenessKeep::Live`] (#497, D-14); a unit that does not stop or a
+/// read that failed (systemctl's stderr included) is [`LivenessKeep::Unsettled`].
+fn cleanup_liveness(project_root: &Path, phase: PhaseId) -> Result<(), LivenessKeep> {
     let read = || {
-        runner_liveness(project_root, phase)
-            .map_err(|why| format!("{why}, so a live runner cannot be ruled out"))
+        runner_liveness(project_root, phase).map_err(|why| {
+            LivenessKeep::Unsettled(format!("{why}, so a live runner cannot be ruled out"))
+        })
     };
     let answer = match read()? {
         RunnerLiveness::Stopping { unit, state } => {
@@ -2002,10 +2014,10 @@ fn cleanup_liveness(project_root: &Path, phase: PhaseId) -> Result<(), String> {
             );
             crate::service::wait_unit_inactive(&unit, crate::service::UNIT_STOP_WAIT).map_err(
                 |why| {
-                    format!(
+                    LivenessKeep::Unsettled(format!(
                         "its unit {unit} did not read inactive ({why}); run `devflow stop --phase \
                          {phase}` or wait for it to finish"
-                    )
+                    ))
                 },
             )?;
             read()?
@@ -2014,15 +2026,15 @@ fn cleanup_liveness(project_root: &Path, phase: PhaseId) -> Result<(), String> {
     };
     match answer {
         RunnerLiveness::NotLive => Ok(()),
-        RunnerLiveness::Live { pid } => Err(format!(
+        RunnerLiveness::Live { pid } => Err(LivenessKeep::Live(format!(
             "its runner holds the runner lock{}; run `devflow stop --phase {phase}` or wait for \
              it to finish",
             runner_pid_note(pid)
-        )),
-        RunnerLiveness::Stopping { unit, state } => Err(format!(
+        ))),
+        RunnerLiveness::Stopping { unit, state } => Err(LivenessKeep::Unsettled(format!(
             "its unit {unit} reads {state} again after it read inactive; run `devflow stop \
              --phase {phase}` or wait for it to finish"
-        )),
+        ))),
     }
 }
 
@@ -17434,7 +17446,8 @@ mod tests {
             (TableVerb::Start, TableLock::RunnerHeld) => refuse(&[&stop, "refusing to start"]),
             (TableVerb::Resume, TableLock::RunnerHeld) => refuse(&[&stop, "refusing to resume"]),
             (TableVerb::Discard, TableLock::RunnerHeld) => refuse(&[&stop]),
-            (TableVerb::Cleanup, TableLock::RunnerHeld) => refuse(&["may still be live"]),
+            // #497, D-14: a run confirmed live is kept, not a cleanup failure.
+            (TableVerb::Cleanup, TableLock::RunnerHeld) => Expect::Keeps,
             (TableVerb::Status, TableLock::RunnerHeld) => Expect::Word(Some("live")),
             (TableVerb::Stop, TableLock::RunnerHeld) => match state {
                 S::None | S::ReservationOnly => {
