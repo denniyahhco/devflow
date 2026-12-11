@@ -2860,6 +2860,20 @@ fn record_leftover_question(project_root: &Path, phase: PhaseId, stage: Stage) {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static AFTER_HANDOFF: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Run `effect` once, in the next [`resume_loaded`] on this thread whose handoff commits,
+/// right after that commit and before any later write: the point a kill between the
+/// handoff and the resume commit would leave on disk (#299).
+#[cfg(test)]
+fn set_after_handoff(effect: impl FnOnce() + 'static) {
+    AFTER_HANDOFF.with_borrow_mut(|slot| *slot = Some(Box::new(effect)));
+}
+
 /// [`resume_with_fallback`] after its reservation, up to the launch: every refusal and
 /// every state write (gate closing, notes, the handoff, the fallback re-arm) under the
 /// caller's phase holder. `state` is the copy that wrote, which may already be behind the
@@ -2967,7 +2981,15 @@ fn resume_loaded(
             !matches!(handed, Ok(HandoffOutcome::HandedOff { .. })),
         );
         match handed? {
-            HandoffOutcome::HandedOff { from } => eprintln!("handoff: {from} → {requested}"),
+            HandoffOutcome::HandedOff { from } => {
+                eprintln!("handoff: {from} → {requested}");
+                #[cfg(test)]
+                {
+                    if let Some(effect) = AFTER_HANDOFF.with_borrow_mut(Option::take) {
+                        effect();
+                    }
+                }
+            }
             HandoffOutcome::Refused(refusal) => {
                 return Err(resume_handoff_refused(requested, state.stage, refusal));
             }
@@ -6771,6 +6793,62 @@ mod tests {
             1,
             "the run relaunched as the runner unit"
         );
+    }
+
+    /// D-13 (#299): `resume --agent codex --fallback-agent claude` on a run whose old
+    /// fallback is codex writes the switch and the re-arm in one commit. The state on
+    /// disk right after the handoff, where a kill would leave it, already names claude as
+    /// the armed fallback, never codex as the new agent's own unspent fallback.
+    #[test]
+    fn a_resume_handoff_and_its_fallback_rearm_land_in_one_commit() {
+        const NAME: &str =
+            "pipeline_launch::tests::a_resume_handoff_and_its_fallback_rearm_land_in_one_commit";
+        if parent_of_a_claude_and_codex_child(NAME, &[]) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5831);
+        save_stopped_code_run(root, phase, Some(AgentKind::Codex), false);
+
+        let snapshot: std::rc::Rc<std::cell::RefCell<Option<State>>> = std::rc::Rc::default();
+        let seen = std::rc::Rc::clone(&snapshot);
+        let hook_root = root.to_path_buf();
+        set_after_handoff(move || {
+            *seen.borrow_mut() = Some(workflow::load_state(&hook_root, phase).unwrap());
+        });
+
+        let result = resume_with_fallback(
+            root,
+            phase,
+            Some(AgentKind::Codex),
+            Some(AgentKind::Claude),
+            false,
+            false,
+        );
+        let _runners = crate::service::double::LaunchedRunners;
+        result.unwrap();
+
+        let between = snapshot
+            .borrow_mut()
+            .take()
+            .expect("the hook ran after the handoff");
+        assert_eq!(between.agent, AgentKind::Codex, "the handoff committed");
+        assert_eq!(
+            between.fallback_agent,
+            Some(AgentKind::Claude),
+            "the re-arm is in the handoff's commit"
+        );
+        assert!(
+            !between.fallback_consumed,
+            "the re-armed fallback is unspent"
+        );
+
+        let reloaded = workflow::load_state(root, phase).unwrap();
+        assert_eq!(reloaded.agent, AgentKind::Codex);
+        assert_eq!(reloaded.fallback_agent, Some(AgentKind::Claude));
+        assert!(!reloaded.fallback_consumed);
+        assert!(!reloaded.stopped);
     }
 
     /// D-05: a plain `resume` leaves a spent fallback spent.
