@@ -996,4 +996,67 @@ mod tests {
         let last: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
         assert_eq!(last["event"], "probe");
     }
+
+    /// #486 item 2: a writer killed mid-line leaves a torn last line, and a
+    /// log the process may only write cannot be read to see it. The next
+    /// event must still start on its own line, not be glued onto the tear.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_torn_write_only_log_keeps_the_next_event_on_its_own_line() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = events_path(dir.path());
+        let devflow_dir = path.parent().unwrap().to_path_buf();
+        std::fs::create_dir_all(&devflow_dir).unwrap();
+        let complete = r#"{"v":1,"ts":4,"phase":54,"event":"question_asked"}"#;
+        let torn = r#"{"v":1,"ts":5,"phase":54,"event":"question_ask"#;
+        std::fs::write(&path, format!("{complete}\n{torn}")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o200)).unwrap();
+
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        let as_root = unsafe { libc::geteuid() } == 0;
+        if as_root {
+            for owned in [dir.path(), devflow_dir.as_path(), path.as_path()] {
+                std::os::unix::fs::chown(owned, Some(NOBODY), Some(NOBODY)).unwrap();
+            }
+            for traversable in [dir.path(), devflow_dir.as_path()] {
+                std::fs::set_permissions(traversable, std::fs::Permissions::from_mode(0o755))
+                    .unwrap();
+            }
+            // SAFETY: setfsuid changes only this test thread's filesystem uid;
+            // it is restored to 0 below before anything else reads the log.
+            unsafe { libc::setfsuid(NOBODY) };
+        }
+        let readable = std::fs::File::open(&path);
+        let emitted = try_emit(
+            dir.path(),
+            PhaseId::new(54),
+            "after_torn",
+            serde_json::json!({}),
+        );
+        if as_root {
+            // SAFETY: restores the filesystem uid this test changed above.
+            unsafe { libc::setfsuid(0) };
+        }
+        assert_eq!(
+            readable.map(|_| ()).unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied,
+            "precondition: the log must refuse a read open"
+        );
+        emitted.expect("a write-only log takes the append");
+
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(
+            lines.len(),
+            3,
+            "the torn fragment and the event must be separate lines: {text:?}"
+        );
+        let first: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(first["event"], "question_asked");
+        assert_eq!(lines[1], torn, "the torn fragment must stand alone");
+        let last: serde_json::Value = serde_json::from_str(lines[2]).unwrap();
+        assert_eq!(last["event"], "after_torn");
+    }
 }
