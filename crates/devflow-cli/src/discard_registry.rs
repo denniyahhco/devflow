@@ -14,28 +14,44 @@ use std::path::{Path, PathBuf};
 
 /// The roots registry entry for `(project_root, phase)` under `cache`, when one is
 /// there. `Ok(None)` when there is no cache directory or nothing is at the entry's
-/// path; an error naming the path for anything else that keeps the entry from being
-/// read.
+/// path (`NotFound`); for anything else that keeps the entry from being read, an
+/// error that reads `the roots registry entry <path> could not be read (<error>)`.
 pub(crate) fn entry(
     cache: Option<&Path>,
     project_root: &Path,
     phase: PhaseId,
 ) -> Result<Option<PathBuf>, String> {
-    let _ = (cache, project_root, phase);
-    Ok(None)
+    let Some(cache) = cache else {
+        return Ok(None);
+    };
+    let path = registry::entry_path_in(cache, project_root, phase);
+    match path.symlink_metadata() {
+        Ok(_) => Ok(Some(path)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(format!(
+            "the roots registry entry {} could not be read ({err})",
+            path.display()
+        )),
+    }
 }
 
 /// Remove the roots registry entry for `(project_root, phase)` under `cache`. A
-/// missing cache directory or entry is success; a failure names the entry's path.
+/// missing cache directory or entry is success; a failure reads `could not remove the
+/// roots registry entry <path>: <error>`.
 pub(crate) fn remove(
     cache: Option<&Path>,
     project_root: &Path,
     phase: PhaseId,
 ) -> Result<(), String> {
-    if let Some(cache) = cache {
-        let _ = registry::deregister_in(cache, project_root, phase);
-    }
-    Ok(())
+    let Some(cache) = cache else {
+        return Ok(());
+    };
+    registry::deregister_in(cache, project_root, phase).map_err(|err| {
+        format!(
+            "could not remove the roots registry entry {}: {err}",
+            registry::entry_path_in(cache, project_root, phase).display()
+        )
+    })
 }
 
 #[cfg(test)]
