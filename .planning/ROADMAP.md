@@ -956,7 +956,7 @@ removals. Recast 2026-12-05.
      on the operator's approval, and the first plan confirms that file before any fix plan is written.
   3. `scripts/check.sh all` and `scripts/check-in-container.sh` pass at the phase head.
 **Depends on:** Phase 54.7
-**Plans:** 2/42 plans executed
+**Plans:** 3/42 plans executed
 
 Plans:
 **Wave 1**
@@ -964,7 +964,7 @@ Plans:
 
 **Wave 2** *(blocked on Wave 1 completion)*
 - [x] 54.8-02-PLAN.md — a stale-build refusal removes the worktree it created (#370, #349)
-- [ ] 54.8-03-PLAN.md — close-phase.sh passes `--include` and re-cuts its own PR branch (#522)
+- [x] 54.8-03-PLAN.md — close-phase.sh passes `--include` and re-cuts its own PR branch (#522)
 
 **Wave 3** *(blocked on Wave 2 completion)*
 - [ ] 54.8-04-PLAN.md — cleanup over a live run exits 0; a failed removal fails (#497)
@@ -1270,7 +1270,7 @@ exists to fix, only the (unused-by-HYGIENE-03) plans-total figure.
 | 54.5. Test isolation and flaky tests | 15/15 | Complete    | 2026-12-06 |
 | 54.6. Auto-answer correctness and close-out tooling | 26/26 | Complete    | 2026-12-08 |
 | 54.7. Unattended dead ends | 14/14 | Complete    | 2026-12-09 |
-| 54.8. Stop, state and recovery integrity | 2/42 | In Progress | - |
+| 54.8. Stop, state and recovery integrity | 3/42 | In Progress | - |
 | 56. devflow init and run chaining | 0/0 | Not started | - |
 
 ## v2.4.0 milestone (CLOSED 2026-08-06 — Resume Unattended Dogfooding)
