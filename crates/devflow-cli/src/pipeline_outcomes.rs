@@ -6779,6 +6779,81 @@ mod tests {
         assert_eq!(on_disk.phase_validate_failures, 3);
     }
 
+    /// A repository whose `feature/phase-NN` branches off `base`, itself two
+    /// source commits ahead of `develop`, with one commit of its own: the phase's
+    /// count is 1 against `base` and 3 against `develop`.
+    fn repo_with_a_phase_branch_off(root: &Path, phase: PhaseId, base: &str) {
+        init_repo(root);
+        let git = |args: &[&str]| {
+            let ok = devflow_core::test_support::git_command(root)
+                .args(args)
+                .output()
+                .unwrap()
+                .status
+                .success();
+            assert!(ok, "git {args:?} failed");
+        };
+        git(&["checkout", "-q", "-b", base]);
+        for file in ["base-a.txt", "base-b.txt"] {
+            std::fs::write(root.join(file), file).unwrap();
+            git(&["add", file]);
+            git(&["commit", "-q", "-m", file]);
+        }
+        commit_on_feature_branch(root, phase, "seed");
+    }
+
+    /// A Supervise state at Validate with one failure recorded against `baseline`,
+    /// saved under `base_branch`; returns what is on disk at the Validate gate after
+    /// one more failure.
+    fn validate_failure_on_disk(
+        root: &Path,
+        phase: PhaseId,
+        base_branch: Option<&str>,
+        baseline: u32,
+    ) -> State {
+        let mut state = State::new(
+            phase,
+            AgentKind::Claude,
+            Mode::Supervise,
+            root.to_path_buf(),
+        );
+        state.gate_notify_cmd = Some("true".to_string());
+        state.stage = Stage::Validate;
+        state.base_branch = base_branch.map(str::to_string);
+        state.consecutive_failures = 1;
+        state.phase_validate_failures = 1;
+        state.last_validate_failure_commit_count = Some(baseline);
+        workflow::save_state(&state).unwrap();
+        state_on_disk_at_gate(root, phase, Stage::Validate, || {
+            handle_validate_outcome(root, &mut state, ValidateOutcome::Failed).unwrap();
+        })
+    }
+
+    /// D-13 (#304): a Validate failure measures the phase's source commits against
+    /// the base the run recorded, not the project's ambient base. Against `develop`
+    /// the base's own two commits would count as the phase's, read as progress, and
+    /// restart the streak.
+    #[test]
+    fn a_validate_failure_counts_commits_against_the_runs_recorded_base() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5821);
+        repo_with_a_phase_branch_off(root, phase, "workspace/base");
+
+        let on_disk = validate_failure_on_disk(root, phase, Some("workspace/base"), 1);
+
+        assert_eq!(
+            on_disk.last_validate_failure_commit_count,
+            Some(1),
+            "the count is measured against the recorded base"
+        );
+        assert_eq!(
+            on_disk.consecutive_failures, 2,
+            "no progress: the streak continues"
+        );
+        assert_eq!(on_disk.phase_validate_failures, 2);
+    }
+
     /// D-08: an infra outcome increments the counter on disk, not the caller's copy.
     #[test]
     fn an_infra_outcome_increments_the_on_disk_counter() {
