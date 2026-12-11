@@ -5,16 +5,16 @@ milestone_name: milestone (ACTIVE — Session Continuity)
 current_phase: "54.8"
 current_phase_name: Stop, state and recovery integrity
 status: executing
-stopped_at: Completed 54.8-09-PLAN.md
-last_updated: "2026-12-11T22:06:55.170Z"
+stopped_at: Completed 54.8-10-PLAN.md
+last_updated: "2026-12-11T22:21:52.246Z"
 last_activity: 2026-12-11
 last_activity_desc: Phase 54.8 execution started
-state_head: 39a4401fbbde6d306c735cfaffe543528c488e0f
+state_head: cff34242b261cc685bb2f70383bd386aa9a22552
 progress:
   total_phases: 17
   completed_phases: 1
   total_plans: 264
-  completed_plans: 231
+  completed_plans: 232
   percent: 6
 ---
 
@@ -179,7 +179,7 @@ change earns 2.0.
 ## Current Position
 
 Phase: 54.8 (Stop, state and recovery integrity) — EXECUTING
-Plan: 10 of 42
+Plan: 11 of 42
 Status: Ready to execute
 Last activity: 2026-12-11 — Phase 54.8 execution started
 ## Recently Shipped
@@ -1288,6 +1288,7 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 54.8]: 54.8-07: #397 was live (verify-first RED); both stop records now wait at most STOP_RECORD_WAIT (500 ms) for the state write lock, and a held lock ends as an unrecorded stop (runner_stop_unrecorded, exit 1), never a stop written past the holder
 - [Phase 54.8]: D-13 (#304): record_validate_failure measures the phase's source commits against the run's recorded base (git_flow_for_run); a run with no recorded base still resolves the project's base
 - [Phase 54.8]: D-13 (#293): the guard-order arm passed at HEAD (a test gap, no production change); its failing direction is shown by M3 and M-late, each failing on the config-bytes write assertion
+- [Phase 54.8]: D-13 (#299): resume_loaded passes its --fallback-agent into hand_off_agent, so the agent switch and the fallback re-arm are one state commit; the rate-limit failover passes None and still spends the fallback
 
 ## Roadmap Evolution
 
@@ -1628,11 +1629,12 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 54.8 P07 | 12min | 2 tasks | 2 files |
 | Phase 54.8 P08 | 9min | 2 tasks | 1 files |
 | Phase 54.8 P09 | 9min | 2 tasks | 1 files |
+| Phase 54.8 P10 | 10min | 2 tasks | 1 files |
 
 ## Session
 
-**Last session:** 2026-12-11T22:06:33.071Z
-**Stopped at:** Completed 54.8-09-PLAN.md
+**Last session:** 2026-12-11T22:21:43.330Z
+**Stopped at:** Completed 54.8-10-PLAN.md
 **Resume file:** None
 
 ## Operator Next Steps
