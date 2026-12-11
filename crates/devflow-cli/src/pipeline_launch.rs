@@ -12966,11 +12966,40 @@ mod tests {
         gsd: &[devflow_core::gsd_reader::GsdStatus],
         approve: Option<PhaseId>,
     ) -> (tempfile::TempDir, PathBuf, usize) {
-        run_runner_stop_child_with(name, phase, hold, marker, gsd, approve, &[])
+        run_runner_stop_child_with(
+            name,
+            phase,
+            hold,
+            marker,
+            gsd,
+            approve,
+            &StopChildExtras::default(),
+        )
     }
 
-    /// [`run_runner_stop_child`] with `extra_env` appended to the runner child's
-    /// environment (a test-only fault seam, for one).
+    /// What [`run_runner_stop_child_with`] adds to [`run_runner_stop_child`].
+    struct StopChildExtras<'a> {
+        /// Appended to the runner child's environment (a test-only fault seam, for one).
+        env: &'a [(&'a str, &'a std::ffi::OsStr)],
+        /// Called once with the child's repo root after the hold is reached and before
+        /// the SIGTERM (to take the state write lock, for one).
+        at_hold: Option<&'a dyn Fn(&Path)>,
+        /// How long the child may take to exit after the stop.
+        exit_within: Duration,
+    }
+
+    impl Default for StopChildExtras<'_> {
+        fn default() -> Self {
+            Self {
+                env: &[],
+                at_hold: None,
+                exit_within: HANDOFF_STEP_WAIT,
+            }
+        }
+    }
+
+    /// [`run_runner_stop_child`] with `extras`: env appended to the runner child's,
+    /// a hook run at the hold, and the bound on the child's exit after the stop.
     fn run_runner_stop_child_with(
         name: &str,
         phase: PhaseId,
@@ -12978,7 +13007,7 @@ mod tests {
         marker: &str,
         gsd: &[devflow_core::gsd_reader::GsdStatus],
         approve: Option<PhaseId>,
-        extra_env: &[(&str, &std::ffi::OsStr)],
+        extras: &StopChildExtras,
     ) -> (tempfile::TempDir, PathBuf, usize) {
         let path_dir = runner_claude_dir(marker);
         let hold_dir = tempfile::Builder::new()
@@ -13003,7 +13032,7 @@ mod tests {
             ("DEVFLOW_GATE_TIMEOUT_SECS", std::ffi::OsStr::new("120")),
             (crate::test_support::TEST_GSD_HOME_ENV, home.as_os_str()),
         ];
-        env.extend_from_slice(extra_env);
+        env.extend_from_slice(extras.env);
         let mut child =
             devflow_core::test_support::spawn_test_in_child(name, path_dir.path(), &env);
         let events = || {
@@ -13026,6 +13055,9 @@ mod tests {
             fail(&mut child, format!("the hold was never reached: {hold}"));
         }
         let launched_at_hold = stage_launched_count(&root, phase);
+        if let Some(at_hold) = extras.at_hold {
+            at_hold(&root);
+        }
         let pid = libc::pid_t::try_from(child.id()).expect("a pid_t");
         // SAFETY: a plain kill(2) on the child this test spawned and has not reaped.
         assert_eq!(
@@ -13038,12 +13070,15 @@ mod tests {
         let staged = hold_dir.path().join("release.tmp");
         std::fs::write(&staged, "stop").unwrap();
         std::fs::rename(&staged, &release).unwrap();
-        if !poll_until(HANDOFF_STEP_WAIT, || {
+        if !poll_until(extras.exit_within, || {
             child.try_wait().is_ok_and(|status| status.is_some())
         }) {
             fail(
                 &mut child,
-                "the runner did not exit after the stop".to_string(),
+                format!(
+                    "the runner did not exit after the stop, within {:?}",
+                    extras.exit_within
+                ),
             );
         }
         let output = child
@@ -13228,7 +13263,10 @@ mod tests {
             SUCCESS_MARKER,
             &[devflow_core::gsd_reader::GsdStatus::Passed; 4],
             None,
-            &[("DEVFLOW_TEST_FAIL_STOP_WRITE", std::ffi::OsStr::new("1"))],
+            &StopChildExtras {
+                env: &[("DEVFLOW_TEST_FAIL_STOP_WRITE", std::ffi::OsStr::new("1"))],
+                ..StopChildExtras::default()
+            },
         );
         let events =
             std::fs::read_to_string(devflow_core::events::events_path(&root)).unwrap_or_default();
@@ -13258,6 +13296,120 @@ mod tests {
             stage_launched_count(&root, phase),
             1,
             "the next stage launched after a stop"
+        );
+    }
+
+    /// A thread of this test process holding `phase`'s state write lock in `root`
+    /// (#397). flock locks belong to the open file description, so it conflicts with a
+    /// runner child's write; the parent spawns nothing while it holds the lock.
+    struct StateLockHolder {
+        release: std::sync::mpsc::Sender<()>,
+        thread: std::thread::JoinHandle<()>,
+    }
+
+    impl StateLockHolder {
+        /// Take the lock with `workflow::update_state_with`, writing nothing, and keep it
+        /// until released or until `at_most` has passed since it was taken. Returns once
+        /// the lock is held.
+        fn take(root: &Path, phase: PhaseId, at_most: Duration) -> Self {
+            let (ready_tx, ready_rx) = std::sync::mpsc::channel::<()>();
+            let (release, release_rx) = std::sync::mpsc::channel::<()>();
+            let root = root.to_path_buf();
+            let thread = std::thread::spawn(move || {
+                workflow::update_state_with(&root, phase, |_| {
+                    ready_tx.send(()).expect("the test waits for the holder");
+                    let _ = release_rx.recv_timeout(at_most);
+                    Ok::<_, workflow::WorkflowError>((None, ()))
+                })
+                .expect("the holder's locked call");
+            });
+            ready_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("the holder never took the state write lock");
+            Self { release, thread }
+        }
+
+        /// Whether the holder still holds the lock.
+        fn holding(&self) -> bool {
+            !self.thread.is_finished()
+        }
+
+        /// Release the lock and join the holder.
+        fn release(self) {
+            let _ = self.release.send(());
+            self.thread.join().expect("the holder thread panicked");
+        }
+    }
+
+    /// #397 (D-07): a runner SIGTERMed while another process holds the phase's state
+    /// write lock past the unit's kill deadline exits within `TIMEOUT_STOP_SEC` of the
+    /// stop with STOP_UNRECORDED_EXIT_CODE, so the unit fails and `OnFailure=` fires.
+    /// The state is not written past the holder (no lock bypass), no `runner_stopped`
+    /// is written, and one `runner_stop_unrecorded` names the held write lock.
+    #[test]
+    fn a_stop_under_a_held_state_lock_ends_before_the_kill_deadline() {
+        const NAME: &str =
+            "pipeline_launch::tests::a_stop_under_a_held_state_lock_ends_before_the_kill_deadline";
+        let phase = PhaseId::new(5811);
+        if devflow_core::test_support::in_child_test(NAME) {
+            run_runner_in_stop_child(
+                phase,
+                Stage::Plan,
+                crate::stop_record::STOP_UNRECORDED_EXIT_CODE,
+                "a stop under a held lock",
+            );
+            return;
+        }
+        let holder = std::cell::RefCell::new(None);
+        let at_hold = |root: &Path| {
+            *holder.borrow_mut() = Some(StateLockHolder::take(
+                root,
+                phase,
+                crate::service::UNIT_STOP_WAIT,
+            ));
+        };
+        let (_hold, root, _) = run_runner_stop_child_with(
+            NAME,
+            phase,
+            "before_runner_stage",
+            SUCCESS_MARKER,
+            &[devflow_core::gsd_reader::GsdStatus::Passed; 4],
+            None,
+            &StopChildExtras {
+                at_hold: Some(&at_hold),
+                exit_within: crate::service::TIMEOUT_STOP_SEC,
+                ..StopChildExtras::default()
+            },
+        );
+        let holder = holder.take().expect("the hold took the lock");
+        assert!(
+            holder.holding(),
+            "the holder let go before the runner exited"
+        );
+        holder.release();
+        let events =
+            std::fs::read_to_string(devflow_core::events::events_path(&root)).unwrap_or_default();
+        let state = workflow::load_state(&root, phase).expect("the run keeps its state");
+        assert!(
+            !state.stopped,
+            "the stop was written past the held lock: {state:?}"
+        );
+        assert!(
+            events_named(&root, "runner_stopped").is_empty(),
+            "an unrecorded stop wrote runner_stopped; events:\n{events}"
+        );
+        let unrecorded = events_named(&root, "runner_stop_unrecorded");
+        assert_eq!(
+            unrecorded.len(),
+            1,
+            "no runner_stop_unrecorded event; events:\n{events}"
+        );
+        assert!(
+            unrecorded[0]["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("state write lock is still held")),
+            "the event does not name the held write lock: {}",
+            unrecorded[0]
         );
     }
 
