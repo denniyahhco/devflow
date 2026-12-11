@@ -5,16 +5,16 @@ milestone_name: milestone (ACTIVE — Session Continuity)
 current_phase: "54.8"
 current_phase_name: Stop, state and recovery integrity
 status: executing
-stopped_at: Completed 54.8-05-PLAN.md
-last_updated: "2026-12-11T20:58:59.230Z"
+stopped_at: Completed 54.8-06-PLAN.md
+last_updated: "2026-12-11T21:25:54.225Z"
 last_activity: 2026-12-11
 last_activity_desc: Phase 54.8 execution started
-state_head: 5ea8aaf7b38101ef26c9c5dbe156ddbfead40e28
+state_head: 81321d043005ff02a3c6619dbb16e01a97488cee
 progress:
   total_phases: 17
   completed_phases: 1
   total_plans: 264
-  completed_plans: 227
+  completed_plans: 228
   percent: 6
 ---
 
@@ -179,7 +179,7 @@ change earns 2.0.
 ## Current Position
 
 Phase: 54.8 (Stop, state and recovery integrity) — EXECUTING
-Plan: 6 of 42
+Plan: 7 of 42
 Status: Ready to execute
 Last activity: 2026-12-11 — Phase 54.8 execution started
 ## Recently Shipped
@@ -1282,6 +1282,9 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 54.8]: 54.8-03: close-phase.sh refuses a PR branch on origin even when it cut it (re-cut would need a force-push); cut.made only allows a re-cut, cut.ok alone allows push
 - [Phase 54.8]: 54.8-04 (#497, D-14): only a held runner lock is a run confirmed live; cleanup keeps it with exit 0, while an unreadable liveness, a held foreground holder, a unit that will not go inactive, a failed probe or a failed removal stay non-zero
 - [Phase 54.8]: 54.8-05: a state removed between record_runner_stop's load and write is NoRun (exit 143), matching D-42.2
+- [Phase 54.8]: #177 (D-05): cleanup removes a branch or worktree only when a run record names it (a state file, or a registry entry for this project); the merged-branch sweep deletes only a recorded phase's merged derived feature/phase-NN
+- [Phase 54.8]: Review finding 1: cleanup joins a worktree to a run record only by the exact worktree_path a loaded state recorded; any other worktree is kept and named (discard for a derived worktree on its derived branch, else git worktree remove)
+- [Phase 54.8]: D-42.3: after gate abort, cleanup keeps the worktree and names devflow discard --phase N; discard behaviour unchanged
 
 ## Roadmap Evolution
 
@@ -1618,11 +1621,12 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 54.8 P03 | 5min | 2 tasks | 2 files |
 | Phase 54.8 P04 | 8min | 2 tasks | 5 files |
 | Phase 54.8 P05 | 9 min | 2 tasks | 4 files |
+| Phase 54.8 P06 | 24min | 3 tasks | 5 files |
 
 ## Session
 
-**Last session:** 2026-12-11T20:58:43.500Z
-**Stopped at:** Completed 54.8-05-PLAN.md
+**Last session:** 2026-12-11T21:25:47.896Z
+**Stopped at:** Completed 54.8-06-PLAN.md
 **Resume file:** None
 
 ## Operator Next Steps
