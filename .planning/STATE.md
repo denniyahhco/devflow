@@ -5,16 +5,16 @@ milestone_name: milestone (ACTIVE — Session Continuity)
 current_phase: "54.8"
 current_phase_name: Stop, state and recovery integrity
 status: executing
-stopped_at: Completed 54.8-17-PLAN.md
-last_updated: "2026-12-11T23:14:14.880Z"
+stopped_at: Completed 54.8-32-PLAN.md
+last_updated: "2026-12-11T23:30:44.660Z"
 last_activity: 2026-12-11
 last_activity_desc: Phase 54.8 execution started
-state_head: a8c7e4f852920287e4787b32e278439f9414c0ff
+state_head: 72911d675d9592864ec71bcd438ac2f166a501d4
 progress:
   total_phases: 17
   completed_phases: 1
   total_plans: 264
-  completed_plans: 234
+  completed_plans: 235
   percent: 6
 ---
 
@@ -179,7 +179,7 @@ change earns 2.0.
 ## Current Position
 
 Phase: 54.8 (Stop, state and recovery integrity) — EXECUTING
-Plan: 13 of 42
+Plan: 14 of 42
 Status: Ready to execute
 Last activity: 2026-12-11 — Phase 54.8 execution started
 ## Recently Shipped
@@ -1292,6 +1292,8 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 54.8]: D-10 (#421): discard reads and removes its roots registry entry through the new discard_registry module (fallible, via registry::deregister_in); registry::deregister keeps its pub best-effort contract and devflow-core is unchanged
 - [Phase 54.8]: Review finding 10 (#421): only ErrorKind::NotFound (or no cache dir) reads as no registry entry; any other read error refuses discard before its first removal
 - [Phase 54.8]: 54.8-17 D-02 (#317): observe_agent_exit SIGKILLs the agent's leftover group members on every exit, only when pgid == child.id(); seven leftover test fixtures now leave the group via setsid
+- [Phase 54.8]: 54.8-32: classify_block strips only a chosen label before is_delegation; own-words text is checked as written, matching what precedent_state sends to Jev (#486 item 8)
+- [Phase 54.8]: 54.8-32: D-18 reverses the 54.6 2026-12-08 'not a marker' ruling for (**Recommended**); the pinning 54.6 test was removed, the public strip_recommended_marker is unchanged (D-01a)
 
 ## Roadmap Evolution
 
@@ -1635,11 +1637,12 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 54.8 P10 | 10min | 2 tasks | 1 files |
 | Phase 54.8 P12 | 14min | 3 tasks | 4 files |
 | Phase 54.8 P17 | 30min | 2 tasks | 3 files |
+| Phase 54.8 P32 | 10 min | 2 tasks | 2 files |
 
 ## Session
 
-**Last session:** 2026-12-11T23:13:58.075Z
-**Stopped at:** Completed 54.8-17-PLAN.md
+**Last session:** 2026-12-11T23:30:23.025Z
+**Stopped at:** Completed 54.8-32-PLAN.md
 **Resume file:** None
 
 ## Operator Next Steps
