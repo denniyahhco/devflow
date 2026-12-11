@@ -524,12 +524,38 @@ impl Drop for ForkHeldBeforeExec {
     }
 }
 
+/// Open a pipe into `fds` with both ends close-on-exec and `status_flags`
+/// (such as `O_NONBLOCK`) set; returns 0 or -1 like `pipe`. Linux opens it
+/// atomically with `pipe2`. macOS has no `pipe2` (#486 item 1), so there the
+/// flags are set after `pipe`, and a sibling test's fork between the calls
+/// can inherit the ends.
+fn cloexec_pipe(fds: &mut [libc::c_int; 2], status_flags: libc::c_int) -> libc::c_int {
+    // SAFETY: `pipe2` writes two descriptors into the two-element `fds`.
+    #[cfg(target_os = "linux")]
+    let piped = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | status_flags) };
+    // SAFETY: `pipe` writes two descriptors into the two-element `fds`; each
+    // `fcntl` touches only a descriptor `pipe` just returned.
+    #[cfg(not(target_os = "linux"))]
+    let piped = unsafe {
+        let mut piped = libc::pipe(fds.as_mut_ptr());
+        for fd in *fds {
+            if piped == 0 {
+                piped = libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+            }
+            if piped == 0 && status_flags != 0 {
+                piped = libc::fcntl(fd, libc::F_SETFL, status_flags);
+            }
+        }
+        piped
+    };
+    piped
+}
+
 /// Fork a child that parks before any `exec` and holds every descriptor open
 /// in this process right now. See [`ForkHeldBeforeExec`].
 pub fn fork_held_before_exec() -> ForkHeldBeforeExec {
     let mut fds = [0 as libc::c_int; 2];
-    // SAFETY: `pipe2` writes two descriptors into the two-element `fds`.
-    let piped = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) };
+    let piped = cloexec_pipe(&mut fds, 0);
     assert_eq!(
         piped,
         0,
@@ -1416,9 +1442,8 @@ mod tests {
     #[test]
     fn a_fork_held_before_exec_keeps_an_inherited_pipe_open_until_released() {
         let mut fds = [0 as libc::c_int; 2];
-        // SAFETY: `pipe2` writes two descriptors into the two-element `fds`.
-        let piped = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) };
-        assert_eq!(piped, 0, "pipe2: {}", std::io::Error::last_os_error());
+        let piped = cloexec_pipe(&mut fds, libc::O_NONBLOCK);
+        assert_eq!(piped, 0, "pipe: {}", std::io::Error::last_os_error());
         let (read_end, write_end) = (fds[0], fds[1]);
 
         let held = fork_held_before_exec();
@@ -1619,7 +1644,7 @@ mod tests {
         ),
         (
             "crates/devflow-core/src/events.rs",
-            "(&path, std::fs::Permissions::from_mode(0o600))",
+            "(path, std::fs::Permissions::from_mode(0o600))",
             "restores read access so the write-only append test can read the log back; \
              nothing is executed",
         ),
