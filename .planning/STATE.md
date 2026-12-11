@@ -5,16 +5,16 @@ milestone_name: milestone (ACTIVE — Session Continuity)
 current_phase: "54.8"
 current_phase_name: Stop, state and recovery integrity
 status: executing
-stopped_at: Completed 54.8-07-PLAN.md
-last_updated: "2026-12-11T21:41:18.659Z"
+stopped_at: Completed 54.8-08-PLAN.md
+last_updated: "2026-12-11T21:53:47.769Z"
 last_activity: 2026-12-11
 last_activity_desc: Phase 54.8 execution started
-state_head: 899ddf5be52ec2294fc388850a57145915089db5
+state_head: 20a7d56400d26710de37bf1bf0f1559deebb013a
 progress:
   total_phases: 17
   completed_phases: 1
   total_plans: 264
-  completed_plans: 229
+  completed_plans: 230
   percent: 6
 ---
 
@@ -179,7 +179,7 @@ change earns 2.0.
 ## Current Position
 
 Phase: 54.8 (Stop, state and recovery integrity) — EXECUTING
-Plan: 8 of 42
+Plan: 9 of 42
 Status: Ready to execute
 Last activity: 2026-12-11 — Phase 54.8 execution started
 ## Recently Shipped
@@ -1286,6 +1286,7 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 54.8]: Review finding 1: cleanup joins a worktree to a run record only by the exact worktree_path a loaded state recorded; any other worktree is kept and named (discard for a derived worktree on its derived branch, else git worktree remove)
 - [Phase 54.8]: D-42.3: after gate abort, cleanup keeps the worktree and names devflow discard --phase N; discard behaviour unchanged
 - [Phase 54.8]: 54.8-07: #397 was live (verify-first RED); both stop records now wait at most STOP_RECORD_WAIT (500 ms) for the state write lock, and a held lock ends as an unrecorded stop (runner_stop_unrecorded, exit 1), never a stop written past the holder
+- [Phase 54.8]: D-13 (#304): record_validate_failure measures the phase's source commits against the run's recorded base (git_flow_for_run); a run with no recorded base still resolves the project's base
 
 ## Roadmap Evolution
 
@@ -1624,11 +1625,12 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 54.8 P05 | 9 min | 2 tasks | 4 files |
 | Phase 54.8 P06 | 24min | 3 tasks | 5 files |
 | Phase 54.8 P07 | 12min | 2 tasks | 2 files |
+| Phase 54.8 P08 | 9min | 2 tasks | 1 files |
 
 ## Session
 
-**Last session:** 2026-12-11T21:41:04.148Z
-**Stopped at:** Completed 54.8-07-PLAN.md
+**Last session:** 2026-12-11T21:53:38.094Z
+**Stopped at:** Completed 54.8-08-PLAN.md
 **Resume file:** None
 
 ## Operator Next Steps

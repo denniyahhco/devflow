@@ -956,7 +956,7 @@ removals. Recast 2026-12-05.
      on the operator's approval, and the first plan confirms that file before any fix plan is written.
   3. `scripts/check.sh all` and `scripts/check-in-container.sh` pass at the phase head.
 **Depends on:** Phase 54.7
-**Plans:** 7/42 plans executed
+**Plans:** 8/42 plans executed
 
 Plans:
 **Wave 1**
@@ -975,7 +975,7 @@ Plans:
 - [x] 54.8-07-PLAN.md — a stop under a held state lock ends before SIGKILL (#397)
 
 **Wave 5** *(blocked on Wave 4 completion)*
-- [ ] 54.8-08-PLAN.md — Validate failures count against the recorded base (#304)
+- [x] 54.8-08-PLAN.md — Validate failures count against the recorded base (#304)
 - [ ] 54.8-09-PLAN.md — a refused resume over a live run writes nothing (#293)
 - [ ] 54.8-10-PLAN.md — handoff and fallback re-arm in one commit (#299)
 - [ ] 54.8-12-PLAN.md — a failed deregister fails discard and names the entry (#421)
@@ -1270,7 +1270,7 @@ exists to fix, only the (unused-by-HYGIENE-03) plans-total figure.
 | 54.5. Test isolation and flaky tests | 15/15 | Complete    | 2026-12-06 |
 | 54.6. Auto-answer correctness and close-out tooling | 26/26 | Complete    | 2026-12-08 |
 | 54.7. Unattended dead ends | 14/14 | Complete    | 2026-12-09 |
-| 54.8. Stop, state and recovery integrity | 7/42 | In Progress | - |
+| 54.8. Stop, state and recovery integrity | 8/42 | In Progress | - |
 | 56. devflow init and run chaining | 0/0 | Not started | - |
 
 ## v2.4.0 milestone (CLOSED 2026-08-06 — Resume Unattended Dogfooding)
