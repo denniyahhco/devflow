@@ -512,18 +512,41 @@ fn has_content(text: &str) -> bool {
 
 /// The byte range of the first recommendation marker on `line`: a `(` whose
 /// text starts with the word `recommended`, in any ASCII case, after
-/// optional whitespace ([`starts_with_recommended`], the same group test the
-/// public stripper uses), through its first `)`, or to the end of the line
-/// when it is never closed. D-01 rules 1 and 2, operator decision
-/// 2026-12-08: no other form is a marker, and only the parenthetical goes.
+/// optional whitespace and `*`/`_` emphasis
+/// ([`starts_with_emphasised_recommended`], D-18), through the `)` that
+/// balances it (D-19, #486 item 3), or to the end of the line when it is
+/// never closed. D-01 rules 1 and 2, operator decision 2026-12-08: no other
+/// form is a marker, and only the parenthetical goes.
 fn recommended_group(line: &str) -> Option<Range<usize>> {
     let (open, _) = line
         .char_indices()
-        .find(|&(index, ch)| ch == '(' && starts_with_recommended(&line[index + 1..]))?;
-    let end = line[open..]
-        .find(')')
-        .map_or(line.len(), |close| open + close + 1);
-    Some(open..end)
+        .find(|&(index, ch)| ch == '(' && starts_with_emphasised_recommended(&line[index + 1..]))?;
+    let mut depth = 0usize;
+    for (offset, ch) in line[open..].char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(open..open + offset + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+    Some(open..line.len())
+}
+
+/// Whether the first word of `text`, after leading whitespace and leading
+/// `*`/`_` emphasis, is `recommended` in any ASCII case (D-18, #483). The
+/// Jev-only group test: the public [`strip_recommended_marker`] keeps
+/// [`starts_with_recommended`] (54.6 D-01a).
+fn starts_with_emphasised_recommended(text: &str) -> bool {
+    text.trim_start()
+        .trim_start_matches(['*', '_'])
+        .split(|ch: char| !ch.is_alphanumeric())
+        .next()
+        .is_some_and(|word| word.eq_ignore_ascii_case("recommended"))
 }
 
 /// `text` without a recommendation marker, and whether one was removed (D-10).
@@ -1690,13 +1713,6 @@ mod tests {
         #[test]
         fn a_recommended_heading_reaches_jev_unchanged_by_decision() {
             assert_question_reaches_jev_unchanged("## Recommended");
-        }
-
-        /// By the operator decision of 2026-12-08, an emphasised
-        /// parenthetical is not a marker and reaches Jev unchanged.
-        #[test]
-        fn an_emphasised_recommended_parenthetical_reaches_jev_unchanged_by_decision() {
-            assert_question_reaches_jev_unchanged("Use SQLite (**Recommended**)");
         }
 
         #[test]
