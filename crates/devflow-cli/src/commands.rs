@@ -1784,6 +1784,13 @@ enum CleanupOutcome {
 /// verb that removes it. No path deletes a branch with commits not merged into the base
 /// (52.1 D-10).
 ///
+/// #177, D-05: cleanup removes only what a run record names (a `.devflow/state-NN.json`
+/// file, or a registry entry for this project), never a ref chosen by its name prefix or
+/// its ancestry. The merged-branch sweep deletes only the merged derived
+/// `feature/phase-NN` of a recorded phase whose run state is gone after the per-phase
+/// pass ([`crate::run_ownership::sweep_recorded_merged_branches`]); a recovery ref or a
+/// hand-made branch survives whatever its merge state.
+///
 /// The pass is driven by `worktree::list`, so a worktree with no state is still seen,
 /// then by `workflow::state_file_phases` for each phase no worktree resolved to. Each
 /// phase is handled under its foreground holder, after [`cleanup_liveness`] (D-07,
@@ -1798,6 +1805,9 @@ pub(crate) fn cleanup(project_root: &Path) -> Result<(), CliError> {
     let git = GitFlow::with_config(project_root, flow);
     let worktrees_dir = worktree::worktrees_dir(project_root);
     let states = workflow::list_states(project_root);
+    // #177, D-05: what the run records name, read before the per-phase pass removes any
+    // state, so the merged-branch sweep can still name a branch whose state it removed.
+    let recorded = crate::run_ownership::recorded_phases(project_root);
 
     let mut outcomes = Vec::new();
     let mut seen = Vec::new();
@@ -1843,7 +1853,7 @@ pub(crate) fn cleanup(project_root: &Path) -> Result<(), CliError> {
             println!("removed nothing; kept {kept} (each listed above with its reason)");
         }
     }
-    sweep_merged_branches(project_root, &git)?;
+    crate::run_ownership::sweep_recorded_merged_branches(project_root, &git, &recorded)?;
     let unsettled = outcomes
         .iter()
         .filter(|outcome| **outcome == CleanupOutcome::Unsettled)
@@ -1882,36 +1892,6 @@ fn runner_lock_phases_not_free(project_root: &Path) -> Vec<PhaseId> {
         .collect();
     phases.sort();
     phases
-}
-
-/// Delete the branches merged into the trunk. A merged branch that a kept worktree (or
-/// any other checkout) still has checked out is skipped, not left to git to refuse, and
-/// so is the derived branch of every phase whose state file is still on disk after the
-/// per-phase pass: a kept run, or a state that does not load.
-fn sweep_merged_branches(project_root: &Path, git: &GitFlow) -> Result<(), CliError> {
-    let mut keep: Vec<String> = worktree::list(project_root)?
-        .into_iter()
-        .filter_map(|wt| wt.branch)
-        .collect();
-    keep.extend(
-        workflow::state_file_phases(project_root)
-            .into_iter()
-            .map(phase_branch),
-    );
-    match git.cleanup_merged_keeping(&keep) {
-        Ok(merged) => {
-            for branch in merged {
-                println!("deleted merged branch {branch}");
-            }
-        }
-        Err(err) => println!("warning: could not prune merged branches: {err}"),
-    }
-    Ok(())
-}
-
-/// The derived `feature/phase-NN` of `phase`.
-fn phase_branch(phase: PhaseId) -> String {
-    format!("{FEATURE_PREFIX}phase-{padded}", padded = phase.padded())
 }
 
 /// A `.worktrees/` entry no phase owns: removed as before 52.1 D-09.5, through
@@ -3231,7 +3211,7 @@ fn discard_items(
     git: &GitFlow,
     base: String,
 ) -> Result<DiscardItems, CliError> {
-    let branch = phase_branch(phase);
+    let branch = crate::run_ownership::recorded_branch(phase);
     let worktrees = worktree::list(project_root).map_err(|err| {
         CliError::Message(format!(
             "discard refused: this repository's worktrees could not be listed ({err}); \

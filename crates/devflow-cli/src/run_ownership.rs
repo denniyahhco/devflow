@@ -9,13 +9,22 @@
 //!
 //! It also holds [`LivenessKeep`], how `cleanup` tells a run confirmed live (a keep)
 //! from a liveness it could not settle (a failure) (#497, D-14).
+//!
+//! And it holds what `cleanup` may remove (#177, D-05): only what a run record names. A
+//! run record is a `.devflow/state-NN.json` file, or a registry entry whose project root
+//! is this project ([`recorded_phases`]). The merged-branch sweep deletes only a recorded
+//! phase's derived `feature/phase-NN` ([`sweep_recorded_merged_branches`]), never a branch
+//! chosen by its name prefix or by its ancestry, so a recovery ref or a hand-made branch
+//! survives whatever its merge state.
 
 use devflow_core::config::GitFlowConfig;
 use devflow_core::git::GitFlow;
 use devflow_core::phase_id::PhaseId;
-use devflow_core::worktree;
+use devflow_core::{registry, workflow, worktree};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
+use crate::CliError;
 use crate::phase_worktree::unmerged_commits;
 use crate::staleness::run_git_stdout;
 
@@ -48,6 +57,67 @@ pub(crate) enum LivenessKeep {
     Live(String),
     /// A live run cannot be ruled out.
     Unsettled(String),
+}
+
+/// The phases a run record names for `project_root` (#177, D-05): every phase with a
+/// `.devflow/state-NN.json` file, and every phase of a registry entry whose project root
+/// is this one. The roots are compared after `std::fs::canonicalize` of both, each side
+/// falling back to the path as given; another project's entries are ignored.
+pub(crate) fn recorded_phases(project_root: &Path) -> BTreeSet<PhaseId> {
+    let canonical = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let this = canonical(project_root);
+    let mut phases: BTreeSet<PhaseId> = workflow::state_file_phases(project_root)
+        .into_iter()
+        .collect();
+    phases.extend(
+        registry::load_roots()
+            .into_iter()
+            .filter(|entry| canonical(&entry.project_root) == this)
+            .map(|entry| entry.phase),
+    );
+    phases
+}
+
+/// The branch a run record of `phase` names: its derived `feature/phase-NN`.
+pub(crate) fn recorded_branch(phase: PhaseId) -> String {
+    format!(
+        "{}phase-{padded}",
+        devflow_core::config::FEATURE_PREFIX,
+        padded = phase.padded()
+    )
+}
+
+/// Delete the merged derived branch of each phase in `recorded` whose state file is gone
+/// after `cleanup`'s per-phase pass (#177, D-05). A branch is skipped when it does not
+/// exist, when any checkout has it checked out, or when it has a commit not in `git`'s
+/// trunk (or that count does not read); otherwise it is deleted, having just measured
+/// zero commits beyond the trunk. No other branch is considered, whatever its name or
+/// merge state.
+pub(crate) fn sweep_recorded_merged_branches(
+    project_root: &Path,
+    git: &GitFlow,
+    recorded: &BTreeSet<PhaseId>,
+) -> Result<(), CliError> {
+    let checkouts = worktree::list(project_root)?;
+    for &phase in recorded {
+        if workflow::state_path(project_root, phase).exists() {
+            continue;
+        }
+        let branch = recorded_branch(phase);
+        if !git.branch_exists(&branch)
+            || checkouts
+                .iter()
+                .any(|wt| wt.branch.as_deref() == Some(branch.as_str()))
+            || !matches!(git.commits_not_in_develop(&branch), Ok(0))
+        {
+            continue;
+        }
+        match git.delete_branch(&branch, true) {
+            Ok(()) => println!("deleted merged branch {branch}"),
+            Err(err) => println!("warning: could not delete merged branch {branch}: {err}"),
+        }
+    }
+    Ok(())
 }
 
 /// The primary checkout's current branch name, or its HEAD commit when HEAD is
