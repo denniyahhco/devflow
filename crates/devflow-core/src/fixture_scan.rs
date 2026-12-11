@@ -411,3 +411,58 @@ fn every_background_child_allowlist_entry_matches_a_finding() {
         "stale `{ALLOWLIST_KIND}` allowlist entries match no finding of the scan: {stale:?}"
     );
 }
+
+/// #486 item 7: the scanners must read comments the way Rust does, block
+/// comments included, or a comment can silence the #451 guard.
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_block_comment_does_not_silence_the_process_group_guard() {
+        let source = [
+            concat!("    let mut command = ", "Command::", "new(\"sh\");"),
+            "    /* grouped by the caller: /* nested */",
+            "        .process_group(0) */",
+            r#"    command.arg("-c").arg("sleep 30 &");"#,
+        ]
+        .join("\n");
+        assert_eq!(
+            background_child_findings(&source),
+            vec![(1, "sleep 30 &".to_owned())],
+            "a .process_group(0) inside a block comment must not count as the builder's own"
+        );
+    }
+
+    #[test]
+    fn a_string_in_a_trailing_comment_is_not_a_literal() {
+        assert_eq!(
+            string_literals(r#"let x = 1; // "not a literal""#),
+            Vec::<String>::new(),
+            "a quoted word in a line comment is not a string literal"
+        );
+        assert_eq!(
+            string_literals(r#"let x = "kept"; /* "not a literal" */"#),
+            vec!["kept".to_owned()],
+            "a quoted word in a block comment is not a string literal"
+        );
+    }
+
+    #[test]
+    fn a_commented_command_new_does_not_end_the_chain_window() {
+        let source = [
+            concat!(
+                "    let mut command = std::process::",
+                "Command::",
+                "new(\"sh\")"
+            ),
+            concat!("        .arg(\"-c\") // not ", "Command::", "new(\"true\")"),
+            "        .arg(\"sleep 30 &\");",
+        ]
+        .join("\n");
+        assert_eq!(
+            background_child_findings(&source),
+            vec![(1, "sleep 30 &".to_owned())],
+            "a builder named in a comment must not end the real builder's window"
+        );
+    }
+}
