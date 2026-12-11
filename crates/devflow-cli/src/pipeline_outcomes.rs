@@ -6856,6 +6856,30 @@ mod tests {
         assert_eq!(on_disk.phase_validate_failures, 2);
     }
 
+    /// D-13 (#304) control: a run that recorded no base still measures against the
+    /// project's base (`develop` here), so the fix did not make every run read the
+    /// phase branch's parent.
+    #[test]
+    fn a_validate_failure_with_no_recorded_base_counts_against_the_project_base() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5822);
+        repo_with_a_phase_branch_off(root, phase, "workspace/base");
+
+        let on_disk = validate_failure_on_disk(root, phase, None, 3);
+
+        assert_eq!(
+            on_disk.last_validate_failure_commit_count,
+            Some(3),
+            "the count is measured against the project's base"
+        );
+        assert_eq!(
+            on_disk.consecutive_failures, 2,
+            "no progress: the streak continues"
+        );
+        assert_eq!(on_disk.phase_validate_failures, 2);
+    }
+
     /// D-08: an infra outcome increments the counter on disk, not the caller's copy.
     #[test]
     fn an_infra_outcome_increments_the_on_disk_counter() {
