@@ -497,3 +497,65 @@ fn a_refused_discard_keeps_the_phases_roots_registry_entry() {
         text(&out)
     );
 }
+
+/// #421 (D-10): a roots registry entry discard cannot remove (a directory, which
+/// `unlink` refuses with EISDIR even as root) fails the discard, naming the entry,
+/// after the rest of the discard ran.
+#[test]
+fn a_failed_registry_deregister_exits_non_zero_naming_the_entry() {
+    let (case, _) = case_with_a_run(PhaseId::new(87));
+    let entry =
+        devflow_core::registry::entry_path_in(&case.home.cache_dir(), &case.root, case.phase);
+    fs::create_dir_all(&entry).unwrap();
+    let state = devflow_core::workflow::state_path(&case.root, case.phase);
+
+    let out = case.discard();
+    assert!(
+        !out.status.success(),
+        "a discard that left its registry entry exited 0:\n{}",
+        text(&out)
+    );
+    let all = text(&out);
+    assert!(all.contains(&entry.display().to_string()), "{all}");
+    assert!(
+        all.contains("could not remove the roots registry entry"),
+        "{all}"
+    );
+    assert!(
+        !state.exists(),
+        "the rest of the discard did not run:\n{all}"
+    );
+}
+
+/// #421, review finding 10: an entry whose metadata read fails with anything but
+/// NotFound (here ENOTDIR, from a regular file where `roots/` belongs) refuses the
+/// discard before its first removal, naming the entry's path.
+#[test]
+fn a_discard_refuses_a_registry_entry_it_cannot_read() {
+    let (case, _) = case_with_a_run(PhaseId::new(79));
+    let cache = case.home.cache_dir();
+    let roots = devflow_core::registry::roots_dir_in(&cache);
+    if roots.is_dir() {
+        fs::remove_dir_all(&roots).unwrap();
+    }
+    fs::create_dir_all(&cache).unwrap();
+    fs::write(&roots, "not a directory").unwrap();
+    let entry = devflow_core::registry::entry_path_in(&cache, &case.root, case.phase);
+    let state = devflow_core::workflow::state_path(&case.root, case.phase);
+
+    let out = case.discard();
+    assert!(
+        !out.status.success(),
+        "a discard went on past an unreadable registry entry:\n{}",
+        text(&out)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains(&entry.display().to_string()),
+        "{}",
+        text(&out)
+    );
+    assert!(stderr.contains("could not be read"), "{}", text(&out));
+    assert!(stderr.contains("nothing was removed"), "{}", text(&out));
+    assert!(state.exists(), "the run state was removed:\n{}", text(&out));
+}
