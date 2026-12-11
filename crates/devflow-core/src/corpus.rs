@@ -2240,6 +2240,38 @@ mod tests {
         assert_eq!(report.excluded.delegation, 1);
     }
 
+    /// #486 item 8: the delegation check reads the label without its
+    /// recommendation parenthetical, the text Jev reads; a delegation phrase
+    /// outside the parenthetical still classifies the block (control).
+    #[test]
+    fn delegation_words_inside_a_recommended_parenthetical_do_not_classify_the_block() {
+        let (_dir, root) = project();
+        let text = log_file(&[
+            area(
+                "Inside",
+                &[
+                    ("Keep it (Recommended over your call)", "✓"),
+                    ("Drop it", ""),
+                ],
+                "",
+            ),
+            area(
+                "Outside",
+                &[("Keep it, your call (Recommended)", "✓"), ("Drop it", "")],
+                "",
+            ),
+        ]);
+        write_log(&root, ".planning/phases/60-x/60-DISCUSSION-LOG.md", &text);
+
+        let report = mine_project(&root, "p", &[]);
+        let questions: Vec<&str> = log_entries(&report)
+            .iter()
+            .map(|e| e.question.as_str())
+            .collect();
+        assert_eq!(questions, ["Inside"]);
+        assert_eq!(report.excluded.delegation, 1);
+    }
+
     #[test]
     fn a_multi_select_question_is_excluded_and_counted() {
         let (_dir, root) = project();
