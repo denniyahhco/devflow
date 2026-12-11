@@ -4737,7 +4737,9 @@ printf '%s\n' "$turn" > '{turn}'
 printf '%s\n' '{{"event":"init","model":"stub","inputFormat":"stream-json","outputFormat":"stream-json"}}'
 printf '%s\n' '{{"event":"result","result":{{"status":"SUCCESS","response":"DEVFLOW_RESULT: {{\"status\":\"success\"}}"}}}}'
 exec 3<&0
-( cat <&3 > /dev/null; printf 'EOF\n' > '{eof}' ) > /dev/null 2>&1 &
+setsid sh -c 'cat > /dev/null; printf "EOF\n" > "$1"' sh '{eof}' <&3 > /dev/null 2>&1 &
+drain=$!
+i=0; while [ $i -lt 500 ] && [ "$(cut -d' ' -f6 /proc/$drain/stat 2>/dev/null)" != "$drain" ]; do sleep 0.01; i=$((i+1)); done
 exit 0
 "#,
             turn = turn_file.display(),
@@ -4760,8 +4762,10 @@ exit 0
         assert_eq!(code, 0, "stub exited {code}");
         // The close rule must have released stdin (B1): the stub's background
         // drain saw EOF. Without the agent-aware close rule this fails. The
-        // drain runs in a backgrounded subshell, so poll with a bounded wait
-        // (same discipline as the Phase-31 tracer test) rather than asserting
+        // drain runs as a background job in its own session (`setsid`, out of
+        // reach of the exit's group SIGKILL, #317; the stub waits until it has
+        // left the group before exiting), so poll with a bounded wait (same
+        // discipline as the Phase-31 tracer test) rather than asserting
         // synchronously after the child exits.
         let mut saw_eof = false;
         for _ in 0..100 {
@@ -6150,11 +6154,14 @@ exit 0
     }
 
     /// The shell lines a fake agent runs right after starting its holder as
-    /// a background job: record `<pid> <start>` while the holder is still
-    /// its unreaped child, through a temp file and `mv`.
+    /// a `setsid` background job: wait (up to 5 s) until the holder leads its
+    /// own session, so the agent's exit cannot SIGKILL it with the group
+    /// (#317) before it has left, then record `<pid> <start>` while the
+    /// holder is still its unreaped child, through a temp file and `mv`.
     fn record_holder(record: &Path) -> String {
         format!(
             "holder=$!\n\
+             i=0; while [ $i -lt 500 ] && [ \"$(cut -d' ' -f6 /proc/$holder/stat 2>/dev/null)\" != \"$holder\" ]; do sleep 0.01; i=$((i+1)); done\n\
              echo \"$holder $(cut -d' ' -f22 /proc/$holder/stat)\" > '{record}.tmp'\n\
              mv '{record}.tmp' '{record}'\n",
             record = record.display()
@@ -6208,16 +6215,18 @@ exit 0
     }
 
     /// A fake Claude stream agent: it reads its first turn, prints
-    /// [`RESULT_WITH_MARKER`], starts `holder` as a background job (it
-    /// inherits the agent's stdout unless `holder` redirects it, and stays
-    /// in the agent's group), records it at `record`, waits for `go` and
-    /// exits 0.
+    /// [`RESULT_WITH_MARKER`], starts `holder` as a background job in its own
+    /// session (it inherits the agent's stdout unless `holder` redirects it),
+    /// records it at `record`, waits for `go` and exits 0. The holder leaves
+    /// the agent's group through `setsid` (see D) because the exit's group
+    /// SIGKILL (#317) ends every member left in it: a leftover outside the
+    /// group is the one the stdout wait still has to bound.
     fn holder_agent(fixture: &StageFixture, holder: &str, record: &Path, go: &Path) -> PathBuf {
         fixture.agent(
             "claude",
             &format!(
                 "{preamble}printf '%s\\n' '{RESULT_WITH_MARKER}'\n\
-                 {holder} &\n\
+                 setsid {holder} &\n\
                  {record_lines}\
                  while [ ! -e '{go}' ]; do sleep 0.05; done\n\
                  exit 0",
@@ -6358,7 +6367,8 @@ exit 0
     /// C (fail-first): a line a leftover writes after the bound never
     /// reaches the capture, although the detached reader is still alive in
     /// this process when it arrives: only the taken capture handle keeps it
-    /// out.
+    /// out. The leftover runs in its own session (`setsid`, see D), out of
+    /// reach of the exit's group SIGKILL (#317).
     #[test]
     fn no_line_reaches_the_capture_after_the_stdout_wait_expires() {
         let dir = tempfile::tempdir().unwrap();
@@ -6369,7 +6379,7 @@ exit 0
             "PATH=/usr/bin:/bin\n\
              IFS= read -r _turn || exit 91\n\
              printf '%s\\n' '{RESULT_WITH_MARKER}'\n\
-             ( sleep 20; echo {LATE_HOLDER_LINE} ) &\n\
+             setsid sh -c 'sleep 20; echo {LATE_HOLDER_LINE}' &\n\
              {record_lines}exit 0\n",
             record_lines = record_holder(&record)
         );
@@ -6423,7 +6433,9 @@ exit 0
     /// after the agent exited no longer keeps the supervisor from returning
     /// (before the fix every line restarted the idle wait), and it is not
     /// killed by SIGPIPE afterwards: the read end stays open and drained,
-    /// and nothing more reaches the capture.
+    /// and nothing more reaches the capture. The leftover runs in its own
+    /// session (`setsid`, see D), out of reach of the exit's group SIGKILL
+    /// (#317).
     #[test]
     fn a_stream_run_returns_while_a_leftover_process_keeps_writing_to_the_agents_stdout() {
         let dir = tempfile::tempdir().unwrap();
@@ -6434,7 +6446,7 @@ exit 0
             "PATH=/usr/bin:/bin\n\
              IFS= read -r _turn || exit 91\n\
              printf '%s\\n' '{RESULT_WITH_MARKER}'\n\
-             ( i=0; while [ $i -lt 1500 ]; do echo {NOISE_LINE}; sleep 0.2; i=$((i+1)); done ) &\n\
+             setsid sh -c 'i=0; while [ $i -lt 1500 ]; do echo {NOISE_LINE}; sleep 0.2; i=$((i+1)); done' &\n\
              {record_lines}exit 0\n",
             record_lines = record_holder(&record)
         );

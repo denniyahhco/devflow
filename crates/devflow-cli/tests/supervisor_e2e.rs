@@ -745,7 +745,10 @@ fn read_holder_record(record: &Path) -> Option<(u32, u64)> {
 /// A `devflow __runner` started directly over a seeded Code-stage state
 /// (`Mode::Supervise`, `stop_until = Some(Stage::Code)`), with production's
 /// idle timeout, running a fake `claude`: it reads one line, prints
-/// [`HELD_RESULT_LINE`], starts its holder as a background job, records it
+/// [`HELD_RESULT_LINE`], starts its holder as a background job in its own
+/// session (`setsid`: the agent's exit SIGKILLs every member left in its
+/// group, #317, so a leftover outside the group is the one the stdout wait
+/// still has to bound), waits until the holder leads that session, records it
 /// (`<pid> <start>` while the holder is its unreaped child, as the core tests'
 /// fixture rule says) and exits 0.
 ///
@@ -811,8 +814,9 @@ impl HeldStdoutRun {
                  ;;\n\
              esac\n\
              printf '%s\\n' '{HELD_RESULT_LINE}'\n\
-             {holder} &\n\
+             setsid {holder} &\n\
              holder=$!\n\
+             i=0; while [ $i -lt 500 ] && [ \"$(cut -d' ' -f6 /proc/$holder/stat 2>/dev/null)\" != \"$holder\" ]; do sleep 0.01; i=$((i+1)); done\n\
              echo \"$holder $(cut -d' ' -f22 /proc/$holder/stat)\" > '{record}.tmp'\n\
              mv '{record}.tmp' '{record}'\n\
              exit 0",
