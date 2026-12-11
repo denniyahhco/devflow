@@ -53,6 +53,8 @@ mod code_gaps;
 
 mod gate_signoff;
 
+mod stop_record;
+
 #[derive(Debug, Parser)]
 #[command(
     name = "devflow",
