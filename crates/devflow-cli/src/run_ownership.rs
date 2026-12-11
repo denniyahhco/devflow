@@ -153,3 +153,89 @@ fn delete_created_branch(git: &GitFlow, phase: PhaseId, branch: &str) -> String 
         ),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::phase_worktree::ensure_phase_worktree;
+
+    /// `git` in `root`, asserting success, returning its trimmed stdout.
+    fn git_out(root: &Path, args: &[&str]) -> String {
+        let output = devflow_core::test_support::git_command(root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    }
+
+    fn phase_branch(phase: PhaseId) -> String {
+        format!("feature/phase-{}", phase.padded())
+    }
+
+    /// #349 control (D-33): a phase worktree and branch that existed before the start are
+    /// not in its record, so the undo removes neither and says nothing.
+    #[test]
+    fn undo_removes_nothing_this_start_did_not_create() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, phase) = (dir.path(), PhaseId::new(5804));
+        crate::test_support::init_repo(root);
+        let wt = ensure_phase_worktree(root, phase, "develop").unwrap();
+        let branch = phase_branch(phase);
+        let tip = git_out(root, &["rev-parse", &branch]);
+
+        let created = StartCreated {
+            base: "develop".to_string(),
+            ..StartCreated::default()
+        };
+        let lines = undo_refused_start(root, phase, &created);
+
+        assert!(lines.is_empty(), "{lines:?}");
+        assert!(wt.exists(), "the leftover worktree was removed");
+        assert_eq!(git_out(root, &["rev-parse", &branch]), tip);
+    }
+
+    /// #349: a branch this start created but that has a commit beyond the base is kept
+    /// with its worktree, and the line names `devflow discard --phase N`.
+    #[test]
+    fn undo_keeps_a_created_branch_with_commits_beyond_the_base() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, phase) = (dir.path(), PhaseId::new(5805));
+        crate::test_support::init_repo(root);
+        let wt = ensure_phase_worktree(root, phase, "develop").unwrap();
+        std::fs::write(wt.join("work.txt"), "work\n").unwrap();
+        git_out(&wt, &["add", "work.txt"]);
+        git_out(&wt, &["commit", "-q", "-m", "work on the phase"]);
+        let branch = phase_branch(phase);
+        let tip = git_out(root, &["rev-parse", &branch]);
+
+        let created = StartCreated {
+            base: "develop".to_string(),
+            worktree: Some(wt.clone()),
+            branch: Some(branch.clone()),
+            prior_checkout: None,
+        };
+        let lines = undo_refused_start(root, phase, &created);
+
+        assert_eq!(
+            devflow_core::test_support::git_command(root)
+                .args(["rev-parse", "--verify", "--quiet", &branch])
+                .output()
+                .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
+                .unwrap(),
+            tip,
+            "the branch with work on it is not at its tip"
+        );
+        assert!(wt.exists(), "the worktree with work on it was removed");
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("devflow discard --phase 5805")),
+            "{lines:?}"
+        );
+    }
+}
