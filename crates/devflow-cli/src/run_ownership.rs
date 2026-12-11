@@ -15,11 +15,15 @@
 //! is this project ([`recorded_phases`]). The merged-branch sweep deletes only a recorded
 //! phase's derived `feature/phase-NN` ([`sweep_recorded_merged_branches`]), never a branch
 //! chosen by its name prefix or by its ancestry, so a recovery ref or a hand-made branch
-//! survives whatever its merge state.
+//! survives whatever its merge state. A worktree is removed only at the exact path a
+//! loaded run state recorded ([`recorded_worktree_phase`]): no directory-name parse and
+//! no branch match joins a worktree to a record. Every other worktree is kept and named
+//! ([`unrecorded_worktree_keep_line`]).
 
 use devflow_core::config::GitFlowConfig;
 use devflow_core::git::GitFlow;
 use devflow_core::phase_id::PhaseId;
+use devflow_core::state::State;
 use devflow_core::{registry, workflow, worktree};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -118,6 +122,64 @@ pub(crate) fn sweep_recorded_merged_branches(
         }
     }
     Ok(())
+}
+
+/// Whether two paths name the same place: their canonical forms are compared, and a
+/// path that does not resolve is compared as written.
+pub(crate) fn same_path(left: &Path, right: &Path) -> bool {
+    let canonical = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    canonical(left) == canonical(right)
+}
+
+/// The phase whose loaded run state recorded the worktree at `path` (#177, D-05, review
+/// finding 1): the state in `states` whose `worktree_path` is that exact path, compared
+/// with [`same_path`]. Nothing else joins a worktree to a record, so a registry entry or
+/// a state that does not load names no worktree.
+pub(crate) fn recorded_worktree_phase(states: &[State], path: &Path) -> Option<PhaseId> {
+    states
+        .iter()
+        .find(|state| {
+            state
+                .worktree_path
+                .as_deref()
+                .is_some_and(|recorded| same_path(recorded, path))
+        })
+        .map(|state| state.phase)
+}
+
+/// The phase whose derived worktree `wt` is: its last path component is `phase-`
+/// followed by a whole [`PhaseId`], it is that phase's `.worktrees/phase-NN`, and it has
+/// the phase's derived `feature/phase-NN` checked out. That is exactly what `devflow
+/// discard --phase N` removes, so it is the only worktree a keep line names discard for.
+/// It never joins a worktree to a run record.
+pub(crate) fn derived_worktree_phase(
+    project_root: &Path,
+    wt: &worktree::WorktreeInfo,
+) -> Option<PhaseId> {
+    let phase: PhaseId = wt
+        .path
+        .file_name()?
+        .to_str()?
+        .strip_prefix("phase-")?
+        .parse()
+        .ok()?;
+    (same_path(&wt.path, &worktree::phase_path(project_root, phase))
+        && wt.branch.as_deref() == Some(recorded_branch(phase).as_str()))
+    .then_some(phase)
+}
+
+/// The line `cleanup` prints for a worktree at `path` that no run record names: kept,
+/// with the verb that removes it. `phase` is [`derived_worktree_phase`]'s answer: with
+/// one, `devflow discard --phase N`; without, `git worktree remove`.
+pub(crate) fn unrecorded_worktree_keep_line(path: &Path, phase: Option<PhaseId>) -> String {
+    let path = path.display();
+    let verb = match phase {
+        Some(phase) => {
+            format!("run devflow discard --phase {phase} to remove the worktree and its branch")
+        }
+        None => format!("remove it with git worktree remove {path} when it is no longer needed"),
+    };
+    format!("keeping worktree {path}: no DevFlow run record names it, so cleanup leaves it; {verb}")
 }
 
 /// The primary checkout's current branch name, or its HEAD commit when HEAD is

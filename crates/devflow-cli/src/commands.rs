@@ -22,7 +22,7 @@ use crate::preflight::{
     agent_program, ensure_agent_binary, ensure_base_ref_current, ensure_phase_reachable_on_base,
     print_fallback_notice_to, validate_fallback_agent, validate_fallback_agent_from_config,
 };
-use crate::run_ownership::LivenessKeep;
+use crate::run_ownership::{LivenessKeep, same_path};
 use crate::staleness::{enforce_this_build_staleness, run_git_stdout};
 use crate::verb_line::{Confirmation, Pickup, answer_taken};
 use devflow_core::agent;
@@ -1680,57 +1680,6 @@ fn workflow_started_payload(state: &State) -> serde_json::Value {
 // cleanup / status / recover
 // ---------------------------------------------------------------------------
 
-/// Parse the phase number encoded in a `.worktrees/phase-NN[-agent]` path.
-/// Used only as a fallback join key when no persisted `State.worktree_path`
-/// matches the worktree entry (review: Codex MEDIUM — worktree->phase join).
-/// Returns `None` for paths that don't follow this naming, which excludes
-/// them from the liveness guard: such a worktree has no owning phase/agent to
-/// be alive.
-fn phase_from_worktree_path(worktrees_dir: &Path, path: &Path) -> Option<PhaseId> {
-    let name = path.strip_prefix(worktrees_dir).ok()?.to_str()?;
-    let rest = name.strip_prefix("phase-")?;
-    // A dot is part of the identifier (`phase-35.1`), so it must be consumed
-    // here; stopping at the first non-digit would read `phase-35.1` as phase
-    // 35 and join a decimal phase's worktree to its integer sibling's state.
-    // The agent suffix (`phase-07-claude`) still terminates the run.
-    let label: String = rest
-        .chars()
-        .take_while(|c| c.is_ascii_digit() || *c == '.')
-        .collect();
-    label.parse().ok()
-}
-
-/// Join a `git worktree list` entry to its owning phase `State`, preferring
-/// the persisted `worktree_path` (set by `start`) and falling back
-/// to worktree-directory-name or branch-name matching only when no
-/// `worktree_path` match exists (review: Codex MEDIUM). Returns `None` when
-/// no owning state can be found at all (e.g. the phase already shipped and
-/// its state was cleared) — callers treat that as "no liveness signal",
-/// not as an implicit "safe to remove."
-fn state_for_worktree<'a>(
-    states: &'a [State],
-    worktrees_dir: &Path,
-    wt: &worktree::WorktreeInfo,
-) -> Option<&'a State> {
-    if let Some(state) = states
-        .iter()
-        .find(|s| s.worktree_path.as_deref() == Some(wt.path.as_path()))
-    {
-        return Some(state);
-    }
-    if let Some(phase) = phase_from_worktree_path(worktrees_dir, &wt.path)
-        && let Some(state) = states.iter().find(|s| s.phase == phase)
-    {
-        return Some(state);
-    }
-    if let Some(branch) = &wt.branch {
-        return states
-            .iter()
-            .find(|s| *branch == format!("{FEATURE_PREFIX}phase-{}", s.phase.padded()));
-    }
-    None
-}
-
 /// Bounded-backoff retry around `worktree::remove`, absorbing the transient
 /// `Directory not empty` race that can occur even after a phase is confirmed
 /// dead (a lingering fd/writer from the just-exited agent). NOT a substitute
@@ -1777,9 +1726,9 @@ enum CleanupOutcome {
 }
 
 /// Remove what is provably safe to remove, phase by phase (52.1 D-09.5, amended):
-/// a finished run's worktree and state, a dead start's reservation, and a worktree with
-/// no or unloadable state, each only when its branch is merged into the base, its
-/// worktree is clean and no run is live. An incomplete run is kept whatever its branch,
+/// a finished run's recorded worktree and state, and a dead start's reservation, each
+/// only when its branch is merged into the base, its worktree is clean and no run is
+/// live. An incomplete run is kept whatever its branch,
 /// naming `devflow resume` and `devflow discard`. Everything kept prints why, and the
 /// verb that removes it. No path deletes a branch with commits not merged into the base
 /// (52.1 D-10).
@@ -1789,10 +1738,16 @@ enum CleanupOutcome {
 /// its ancestry. The merged-branch sweep deletes only the merged derived
 /// `feature/phase-NN` of a recorded phase whose run state is gone after the per-phase
 /// pass ([`crate::run_ownership::sweep_recorded_merged_branches`]); a recovery ref or a
-/// hand-made branch survives whatever its merge state.
+/// hand-made branch survives whatever its merge state. A worktree is removed only at the
+/// exact path a loaded run state recorded ([`crate::run_ownership::recorded_worktree_phase`]),
+/// and takes only its phase's derived branch with it. Every other worktree is kept and
+/// named, with `devflow discard --phase N` when it is the phase's derived worktree on its
+/// derived branch, else `git worktree remove`: a worktree left after `gate abort`, one
+/// whose state does not load, and a phase worktree made outside DevFlow included.
 ///
-/// The pass is driven by `worktree::list`, so a worktree with no state is still seen,
-/// then by `workflow::state_file_phases` for each phase no worktree resolved to. Each
+/// The pass is driven by `worktree::list`, so a worktree with no state is still seen and
+/// named, then by `workflow::state_file_phases` for each phase no recorded worktree
+/// resolved to. Each
 /// phase is handled under its foreground holder, after [`cleanup_liveness`] (D-07,
 /// D-07a). A phase whose run is live (its runner lock held) is kept and named on stderr
 /// with `devflow stop --phase N`, and is not a failure (#497, D-14). A phase whose
@@ -1815,16 +1770,25 @@ pub(crate) fn cleanup(project_root: &Path) -> Result<(), CliError> {
         .iter()
         .filter(|wt| wt.path.starts_with(&worktrees_dir))
     {
-        let phase = state_for_worktree(&states, &worktrees_dir, wt)
-            .map(|s| s.phase)
-            .or_else(|| phase_from_worktree_path(&worktrees_dir, &wt.path));
-        outcomes.push(match phase {
+        // #177, D-05, review finding 1: a worktree is removed only at the exact path a
+        // loaded run state recorded. Any other worktree is kept and named, and marks no
+        // phase seen, so a recorded phase's state is still handled by the state-only pass.
+        match crate::run_ownership::recorded_worktree_phase(&states, &wt.path) {
             Some(phase) => {
                 seen.push(phase);
-                cleanup_phase(project_root, phase, Some(wt))
+                outcomes.push(cleanup_phase(project_root, phase, Some(wt)));
             }
-            None => cleanup_unowned_worktree(project_root, &git, wt),
-        });
+            None => {
+                println!(
+                    "{}",
+                    crate::run_ownership::unrecorded_worktree_keep_line(
+                        &wt.path,
+                        crate::run_ownership::derived_worktree_phase(project_root, wt),
+                    )
+                );
+                outcomes.push(CleanupOutcome::Kept);
+            }
+        }
     }
     for phase in workflow::state_file_phases(project_root) {
         if !seen.contains(&phase) {
@@ -1892,34 +1856,6 @@ fn runner_lock_phases_not_free(project_root: &Path) -> Vec<PhaseId> {
         .collect();
     phases.sort();
     phases
-}
-
-/// A `.worktrees/` entry no phase owns: removed as before 52.1 D-09.5, through
-/// `git worktree remove` (which refuses a dirty worktree) and `git branch -d` (which
-/// refuses an unmerged branch).
-fn cleanup_unowned_worktree(
-    project_root: &Path,
-    git: &GitFlow,
-    wt: &worktree::WorktreeInfo,
-) -> CleanupOutcome {
-    if let Err(err) = remove_worktree_with_retry(project_root, &wt.path, false) {
-        println!(
-            "warning: could not remove worktree {} after retrying — manually delete this directory: {err}",
-            wt.path.display()
-        );
-        return CleanupOutcome::Kept;
-    }
-    print!("removed worktree {}", wt.path.display());
-    match &wt.branch {
-        Some(branch) if branch.starts_with(FEATURE_PREFIX) => {
-            match git.delete_branch(branch, false) {
-                Ok(()) => println!(" + deleted branch {branch}"),
-                Err(err) => println!(" (branch {branch} kept: {err})"),
-            }
-        }
-        _ => println!(),
-    }
-    CleanupOutcome::Removed
 }
 
 /// One phase of [`cleanup`], under its foreground holder: its worktree `wt` when one
@@ -2059,12 +1995,14 @@ fn cleanup_phase_worktree(
     print!("removed worktree {}", wt.path.display());
     let (_, git) = discard_base(project_root, existing);
     match &wt.branch {
+        // #177, D-05: only the phase's derived branch goes with its recorded worktree.
         // Every commit of it is in the base: just measured, under the holder.
-        Some(branch) if branch.starts_with(FEATURE_PREFIX) => match git.delete_branch(branch, true)
-        {
-            Ok(()) => println!(" + deleted branch {branch}"),
-            Err(err) => println!(" (branch {branch} kept: {err})"),
-        },
+        Some(branch) if *branch == crate::run_ownership::recorded_branch(phase) => {
+            match git.delete_branch(branch, true) {
+                Ok(()) => println!(" + deleted branch {branch}"),
+                Err(err) => println!(" (branch {branch} kept: {err})"),
+            }
+        }
         _ => println!(),
     }
     match existing {
@@ -2242,6 +2180,12 @@ fn clear_run_state(project_root: &Path, phase: PhaseId) {
 /// derived `feature/phase-NN`. The phase's foreground holder is held from the first
 /// check to the last removal, so a `start` cannot begin in between. The lock files
 /// `.holder-NN` and `.runner-NN` are never removed.
+///
+/// D-05 as amended 2026-12-11 (#177, review finding 15): discard is an explicit operator
+/// verb naming a phase, so it may remove that phase's derived worktree, branch and state
+/// whether or not a run record names them. The unattended `cleanup` may not: it removes
+/// only the worktree path a run record names, and names `devflow discard --phase N` for a
+/// derived phase worktree it keeps.
 ///
 /// Every refusal comes before the first removal: a run that is live or may be
 /// ([`phase_run_liveness`]), whatever [`discard_items`] cannot account for, a gate
@@ -3298,13 +3242,6 @@ fn discard_worktree(
         ))
     })?;
     Ok(Some((path, uncommitted)))
-}
-
-/// Whether two paths name the same place: their canonical forms are compared, and a
-/// path that does not resolve is compared as written.
-fn same_path(left: &Path, right: &Path) -> bool {
-    let canonical = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    canonical(left) == canonical(right)
 }
 
 /// Discard's listing of what it will remove (D-09.2), printed before any removal.

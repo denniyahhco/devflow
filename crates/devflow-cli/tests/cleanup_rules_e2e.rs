@@ -897,21 +897,55 @@ fn cleanup_keeps_a_stateless_worktree_on_an_unmerged_branch() {
     );
 }
 
-/// Control for the test above: the same worktree once its branch is merged is
-/// removed, so the pass sees a worktree with no state; the lock files stay.
+/// D-40.1 rewrite (#177, D-05; was `cleanup_removes_a_stateless_worktree_after_its_branch_is_merged`):
+/// the same worktree once its branch is merged is still named by no run record, so
+/// cleanup keeps it and its branch, naming `devflow discard --phase 91`. Then discard,
+/// the explicit operator verb that removes a phase's derived worktree (D-05 as amended
+/// 2026-12-11), removes both. The lock files stay throughout.
 #[test]
-fn cleanup_removes_a_stateless_worktree_after_its_branch_is_merged() {
+fn cleanup_keeps_a_merged_stateless_worktree_no_run_record_names() {
     let case = Case::new(PhaseId::new(91));
     case.add_worktree("develop");
     case.commit_on_branch();
     case.create_lock_files();
     case.merge_into_develop();
+    let tip = case.tip();
 
     let out = case.cleanup();
     assert!(out.status.success(), "cleanup failed:\n{}", text(&out));
     assert!(
+        case.worktree().is_dir(),
+        "a merged stateless worktree no run record names was removed:\n{}",
+        text(&out)
+    );
+    assert_eq!(
+        case.tip_of(&case.branch()),
+        Some(tip),
+        "its branch was deleted or moved:\n{}",
+        text(&out)
+    );
+    assert!(
+        line_naming(&out, &case.worktree()).contains("devflow discard --phase 91"),
+        "the keep line names the worktree and `devflow discard`:\n{}",
+        text(&out)
+    );
+    assert!(
+        case.lock_files_remain(),
+        "a lock file was removed:\n{}",
+        text(&out)
+    );
+
+    let out = case.discard(&[]);
+    assert!(out.status.success(), "discard failed:\n{}", text(&out));
+    assert!(
         !case.worktree().exists(),
-        "merged stateless worktree kept:\n{}",
+        "discard kept the derived worktree:\n{}",
+        text(&out)
+    );
+    assert_eq!(
+        case.tip_of(&case.branch()),
+        None,
+        "discard kept the derived branch:\n{}",
         text(&out)
     );
     assert!(
