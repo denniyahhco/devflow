@@ -4,12 +4,18 @@
 # done, and stops with a message wherever judgment is needed.
 #
 # Usage:
-#   scripts/close-phase.sh pr <N>       cut, require a recorded external review,
+#   scripts/close-phase.sh pr <N> [--include <sha>]...
+#                                       cut, require a recorded external review,
 #                                       push, open the PR, wait for checks (required
 #                                       and org-ruleset workflows such as merge-guard),
-#                                       print any Graphify review (optional) and the merge command
+#                                       print any Graphify review (optional) and the merge command.
+#                                       Each --include <sha> (or --include=<sha>) goes to the
+#                                       cutter, to replay a commit a previous cut skipped
 #   scripts/close-phase.sh finish <N>   after the operator merged the PR: merge the
 #                                       phase back, sync develop, push, reinstall devflow
+#
+# A re-run of pr cuts again over a local PR branch only when its tip is the one this
+# script's last cut left (cut.made); any other PR branch, and one on the remote, is refused.
 #
 # It never merges a PR, never runs devflow discard, never deletes a branch, and
 # removes only its own .worktrees/_close-out-push. Those steps are printed.
@@ -31,6 +37,8 @@ readonly PUSH_WORKTREE_REL=.worktrees/_close-out-push
 readonly REVIEW_NOTES_REF=refs/notes/external-review
 readonly REMOTE_REVIEW_NOTES_REF=refs/notes/external-review-origin
 readonly PHASE_PATTERN='^[0-9]+(\.[0-9]+)*$'
+# Only the shape is checked: it keeps an option-like value out of the cutter's argv.
+readonly INCLUDE_PATTERN='^[0-9a-fA-F]{4,64}$'
 readonly ATTRIBUTION='🤖 Generated with [Claude Code](https://claude.com/claude-code)'
 
 die() {
@@ -43,7 +51,7 @@ say() {
 }
 
 usage() {
-    die "usage: scripts/close-phase.sh pr <N> | finish <N>   (N like 54 or 54.2)"
+    die "usage: scripts/close-phase.sh pr <N> [--include <sha>]... | finish <N>   (N like 54 or 54.2)"
 }
 
 require_prerequisites() {
@@ -157,10 +165,20 @@ phase_worktree() {
     printf '%s\n' "$path"
 }
 
+# Accepts no PR branch, or a local one whose tip is the one this script's last cut
+# left (cut.made): the cutter resets it. One on the remote is refused, since cutting
+# over it would need a force-push. The remote tip is read on its own line so an
+# unreachable remote stops the script instead of reading as no branch.
 reject_unapproved_pr_branch() {
-    if [ -n "$(branch_tip "$PR_BRANCH")" ] || [ -n "$(remote_tip "$PR_BRANCH")" ]; then
-        die "a PR branch $PR_BRANCH exists that this script did not approve; inspect it, delete it yourself, and re-run"
+    local local_tip remote
+    local_tip="$(branch_tip "$PR_BRANCH")"
+    remote="$(remote_tip "$PR_BRANCH")"
+    [ -n "$local_tip" ] || [ -n "$remote" ] || return 0
+    if [ -z "$remote" ] && [ -f "$STATE_DIR/cut.made" ] && [ "$(state_get cut.made pr_branch)" = "$local_tip" ]; then
+        say "Cut: cutting again over $PR_BRANCH, which this script cut"
+        return 0
     fi
+    die "a PR branch $PR_BRANCH exists that this script did not approve; inspect it, delete it yourself, and re-run"
 }
 
 # Drops skipped-commit lines for commits made before the phase forked from the
@@ -178,8 +196,10 @@ phase_problems() {
     done
 }
 
+# cut.made records every cut this script made (it lets a re-run cut again over the
+# PR branch); cut.ok records only a cut with no problems, and alone lets pr push.
 cut_step() {
-    local source worktree rc=0 problems="" lines grc=0
+    local source worktree rc=0 problems="" lines grc=0 pr_tip
     source="$(git rev-parse "$PHASE_BRANCH")"
     if cut_approved "$source"; then
         say "Cut: skipped, $PR_BRANCH already cut from $source"
@@ -187,16 +207,20 @@ cut_step() {
     fi
     reject_unapproved_pr_branch
     worktree="$(phase_worktree)"
-    say "Cut: running $CUTTER --phase $PHASE in $worktree"
-    run_logged cut.log in_dir "$worktree" "$CUTTER" --phase "$PHASE" || rc=$?
+    say "Cut: running $CUTTER --phase $PHASE${INCLUDE_ARGS[*]+ ${INCLUDE_ARGS[*]}} in $worktree"
+    run_logged cut.log in_dir "$worktree" "$CUTTER" --phase "$PHASE" ${INCLUDE_ARGS[@]+"${INCLUDE_ARGS[@]}"} || rc=$?
     [ "$rc" -eq 0 ] || die "the cut exited $rc; log: $STATE_DIR/cut.log"
+    pr_tip="$(branch_tip "$PR_BRANCH")"
+    if [ -n "$pr_tip" ]; then
+        printf 'source=%s\npr_branch=%s\n' "$source" "$pr_tip" >"$STATE_DIR/cut.made"
+    fi
     lines="$(grep -E '^ *skipped [0-9a-f]+ |warning: these paths do not match' "$STATE_DIR/cut.log")" || grc=$?
     # grep exits 1 on no match (a clean cut); anything above 1 means the log was not read.
     [ "$grc" -le 1 ] || die "could not read the cut log $STATE_DIR/cut.log (grep exited $grc); the cut is unchecked, re-run close-phase.sh pr"
     [ -z "$lines" ] || problems="$(phase_problems <<<"$lines" || true)"
     if [ -n "$problems" ]; then
         printf '%s\n' "$problems" >&2
-        die "the cut left out commits or reported paths that differ; resolve them (cut --include) and re-run. Log: $STATE_DIR/cut.log"
+        die "the cut left out commits or reported paths that differ; re-run with scripts/close-phase.sh pr $PHASE --include <sha> for each commit to replay, or resolve them yourself. Log: $STATE_DIR/cut.log"
     fi
     [ -n "$(branch_tip "$PR_BRANCH")" ] || die "the cut reported success but $PR_BRANCH does not exist"
     printf 'source=%s\npr_branch=%s\n' "$source" "$(branch_tip "$PR_BRANCH")" >"$STATE_DIR/cut.ok"
@@ -489,11 +513,38 @@ run_finish() {
     echo "  /gsd-mempalace-capture $PHASE"
 }
 
+# Sets INCLUDE_ARGS from pr's arguments after <N>: --include and a value, per --include.
+parse_pr_args() {
+    local sha
+    INCLUDE_ARGS=()
+    while [ $# -gt 0 ]; do
+        case "$1" in
+        --include)
+            [ $# -ge 2 ] || die "--include needs a commit id"
+            sha="$2"
+            shift 2
+            ;;
+        --include=*)
+            sha="${1#--include=}"
+            shift
+            ;;
+        *) usage ;;
+        esac
+        [[ "$sha" =~ $INCLUDE_PATTERN ]] || die "--include '$sha' is not a commit id (4 to 64 hex characters)"
+        INCLUDE_ARGS+=(--include "$sha")
+    done
+}
+
 main() {
-    [ $# -eq 2 ] || usage
+    [ $# -ge 2 ] || usage
     local mode="$1"
     PHASE="$2"
+    shift 2
     [[ "$PHASE" =~ $PHASE_PATTERN ]] || die "phase '$PHASE' is not a phase number (e.g. 54 or 54.2)"
+    case "$mode" in
+        pr) parse_pr_args "$@" ;;
+        *) [ $# -eq 0 ] || usage ;;
+    esac
     require_prerequisites
     case "$mode" in
         pr) init_context; run_pr ;;

@@ -531,18 +531,20 @@ fn pr_ignores_a_skipped_commit_made_before_the_phase_forked() {
     );
 }
 
+/// The foreign-branch control under D-23 (#522): a PR branch made by hand before any
+/// run is not one this script cut, so it is refused and the cutter never runs. (Before
+/// D-23 this test asserted the opposite case: a re-run refusing the script's own cut.)
 #[test]
 fn pr_rerun_refuses_a_pr_branch_it_did_not_approve() {
     let fixture = Fixture::new("passed");
-    fixture.ctl("cutter-out", "  skipped abc1234 fix(x): y\n");
-    assert_refused(&fixture.run("pr"), "skipped abc1234");
+    fixture.git(&["branch", PR_BRANCH, "develop"]);
     let out = fixture.run("pr");
     assert_refused(&out, "exists that this script did not approve");
     assert_eq!(fixture.log_lines("push-count"), 0, "{}", describe(&out));
-    assert_eq!(
-        fixture.log_lines("cutter.log"),
-        1,
-        "the cutter must not run again"
+    assert!(
+        fixture.ctl_log("cutter.log").is_empty(),
+        "the cutter must not run: {}",
+        describe(&out)
     );
 }
 
