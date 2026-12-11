@@ -5,16 +5,16 @@ milestone_name: milestone (ACTIVE — Session Continuity)
 current_phase: "54.8"
 current_phase_name: Stop, state and recovery integrity
 status: executing
-stopped_at: Completed 54.8-12-PLAN.md
-last_updated: "2026-12-11T22:39:43.984Z"
+stopped_at: Completed 54.8-17-PLAN.md
+last_updated: "2026-12-11T23:14:14.880Z"
 last_activity: 2026-12-11
 last_activity_desc: Phase 54.8 execution started
-state_head: bd1faf26ab73617c34b0ab1b44218f8e6f8b336a
+state_head: a8c7e4f852920287e4787b32e278439f9414c0ff
 progress:
   total_phases: 17
   completed_phases: 1
   total_plans: 264
-  completed_plans: 233
+  completed_plans: 234
   percent: 6
 ---
 
@@ -179,7 +179,7 @@ change earns 2.0.
 ## Current Position
 
 Phase: 54.8 (Stop, state and recovery integrity) — EXECUTING
-Plan: 12 of 42
+Plan: 13 of 42
 Status: Ready to execute
 Last activity: 2026-12-11 — Phase 54.8 execution started
 ## Recently Shipped
@@ -1291,6 +1291,7 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 54.8]: D-13 (#299): resume_loaded passes its --fallback-agent into hand_off_agent, so the agent switch and the fallback re-arm are one state commit; the rate-limit failover passes None and still spends the fallback
 - [Phase 54.8]: D-10 (#421): discard reads and removes its roots registry entry through the new discard_registry module (fallible, via registry::deregister_in); registry::deregister keeps its pub best-effort contract and devflow-core is unchanged
 - [Phase 54.8]: Review finding 10 (#421): only ErrorKind::NotFound (or no cache dir) reads as no registry entry; any other read error refuses discard before its first removal
+- [Phase 54.8]: 54.8-17 D-02 (#317): observe_agent_exit SIGKILLs the agent's leftover group members on every exit, only when pgid == child.id(); seven leftover test fixtures now leave the group via setsid
 
 ## Roadmap Evolution
 
@@ -1633,11 +1634,12 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 54.8 P09 | 9min | 2 tasks | 1 files |
 | Phase 54.8 P10 | 10min | 2 tasks | 1 files |
 | Phase 54.8 P12 | 14min | 3 tasks | 4 files |
+| Phase 54.8 P17 | 30min | 2 tasks | 3 files |
 
 ## Session
 
-**Last session:** 2026-12-11T22:39:36.694Z
-**Stopped at:** Completed 54.8-12-PLAN.md
+**Last session:** 2026-12-11T23:13:58.075Z
+**Stopped at:** Completed 54.8-17-PLAN.md
 **Resume file:** None
 
 ## Operator Next Steps
