@@ -30,6 +30,8 @@ mod auto_answer_score;
 
 mod phase_worktree;
 
+mod run_ownership;
+
 mod service;
 
 mod log_collapse;
