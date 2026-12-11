@@ -1166,9 +1166,61 @@ fn start_reserved(
         if git.branch_exists(&branch) {
             return Err(leftover_refusal(phase, &format!("branch `{branch}`"), base));
         }
+        // #370, #349 (D-09): `feature_start` switches the primary checkout; a refused
+        // start puts it back where it found it (`run_ownership::undo_refused_start`).
+        fork.prior_checkout = crate::run_ownership::current_checkout(project_root);
         let branch = git.feature_start(phase)?;
+        fork.branch = Some(branch.clone());
         eprintln!("created feature branch: {branch}");
     }
+
+    // 25b (D-03): the self-dogfood build-staleness gate, hoisted here from
+    // `pipeline_launch::launch_stage_inner` (17d originally placed it there,
+    // re-running it before every stage launch — which meant a phase that
+    // modified DevFlow's own source could never progress past the first
+    // stage boundary once its own diff tripped the guard). Adjudicated
+    // exactly once per run, here, so it evaluates once and the rest of the
+    // pipeline never re-asks the question.
+    //
+    // Placement is load-bearing: this call sits AFTER `state.worktree_path`
+    // is set by the `if worktree { ... }` branch above, so
+    // `enforce_build_staleness` evaluates against the phase's own worktree
+    // HEAD — not the main checkout, which is what would happen if this ran
+    // any earlier. The block message explicitly promises the operator the
+    // check runs against "this phase's WORKTREE HEAD, not the main
+    // checkout"; placing the call above the worktree fork would silently
+    // break that promise.
+    //
+    // Placement is also deliberately BEFORE `create_run_state` below: a
+    // refusal here must never leave persisted state behind for a run that
+    // is not going to start (mirroring the same "don't persist a run that
+    // will never launch" reasoning `ensure_agent_binary` and
+    // `ensure_phase_reachable_on_base` already follow earlier in this
+    // function).
+    //
+    // D-04 (accepted trade, recorded here rather than hidden): this hoist
+    // means `pipeline_launch::resume` (used after a rate-limit or infra
+    // pause) no longer re-adjudicates staleness mid-run — a *different*
+    // binary resuming a phase is never re-checked. This is accepted because
+    // the scenario is already forbidden by 999.48's rejected alternatives
+    // and the operator's standing 2026-07-27 position that only validated,
+    // pushed code should ever drive a run. If this trade proves wrong, the
+    // reversal path is a persisted `staleness_pin` field on `State`,
+    // re-checked at resume — not reintroduced here.
+    //
+    // D-05 (not weakened): the check itself is relocated, not removed or
+    // softened. `is_self_dogfood_workspace` still gates the whole module on
+    // this repository's exact workspace shape and is unmodified by this
+    // plan. Neither of 999.48's rejected alternatives — rebuilding the
+    // driving binary mid-run, or a dogfood bypass flag — is introduced here
+    // or anywhere else in this plan's diff.
+    //
+    // #370, #349 (D-09, D-42.1): it now also precedes the GSD-derived-paths warning
+    // and the auto-chain repair below. Neither refuses, and the repair can commit into
+    // the branch this call created, which the undo of a refused start would then have
+    // to keep (it deletes a created branch only at zero commits beyond the base).
+    enforce_this_build_staleness(project_root, &state)?;
+
     // #285 (D-13): a warning, never a refusal, after every refusal above so a refused start
     // prints none, and read from the tree the run forks from the base: its worktree, or the
     // primary checkout the feature branch is now checked out in.
@@ -1212,48 +1264,6 @@ fn start_reserved(
     // this flag to tell this run from a state only the guard write left.
     // Persisted by `create_run_state` below rather than by a second write.
     state.verification_baseline_captured = true;
-
-    // 25b (D-03): the self-dogfood build-staleness gate, hoisted here from
-    // `pipeline_launch::launch_stage_inner` (17d originally placed it there,
-    // re-running it before every stage launch — which meant a phase that
-    // modified DevFlow's own source could never progress past the first
-    // stage boundary once its own diff tripped the guard). Adjudicated
-    // exactly once per run, here, so it evaluates once and the rest of the
-    // pipeline never re-asks the question.
-    //
-    // Placement is load-bearing: this call sits AFTER `state.worktree_path`
-    // is set by the `if worktree { ... }` branch above, so
-    // `enforce_build_staleness` evaluates against the phase's own worktree
-    // HEAD — not the main checkout, which is what would happen if this ran
-    // any earlier. The block message explicitly promises the operator the
-    // check runs against "this phase's WORKTREE HEAD, not the main
-    // checkout"; placing the call above the worktree fork would silently
-    // break that promise.
-    //
-    // Placement is also deliberately BEFORE `create_run_state` below: a
-    // refusal here must never leave persisted state behind for a run that
-    // is not going to start (mirroring the same "don't persist a run that
-    // will never launch" reasoning `ensure_agent_binary` and
-    // `ensure_phase_reachable_on_base` already follow earlier in this
-    // function).
-    //
-    // D-04 (accepted trade, recorded here rather than hidden): this hoist
-    // means `pipeline_launch::resume` (used after a rate-limit or infra
-    // pause) no longer re-adjudicates staleness mid-run — a *different*
-    // binary resuming a phase is never re-checked. This is accepted because
-    // the scenario is already forbidden by 999.48's rejected alternatives
-    // and the operator's standing 2026-07-27 position that only validated,
-    // pushed code should ever drive a run. If this trade proves wrong, the
-    // reversal path is a persisted `staleness_pin` field on `State`,
-    // re-checked at resume — not reintroduced here.
-    //
-    // D-05 (not weakened): the check itself is relocated, not removed or
-    // softened. `is_self_dogfood_workspace` still gates the whole module on
-    // this repository's exact workspace shape and is unmodified by this
-    // plan. Neither of 999.48's rejected alternatives — rebuilding the
-    // driving binary mid-run, or a dogfood bypass flag — is introduced here
-    // or anywhere else in this plan's diff.
-    enforce_this_build_staleness(project_root, &state)?;
 
     // WR-11 (13-REVIEW.md), revised: the state is on disk before the runner unit
     // exists, because the runner's first step loads it. If the launch then fails,
