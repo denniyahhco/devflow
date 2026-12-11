@@ -982,6 +982,49 @@ fn a_forbidden_path_git_still_quotes_is_removed() {
     assert_forbidden_path_removed(".planning/back\\slash.md");
 }
 
+/// A forbidden name holding glob characters is data, not a pattern (#486
+/// item 6). The source branch's `.workspace-divergence` declares
+/// `docs/x[1].md` workspace-only, which the cutter's prefix rule forbids
+/// while it allows `docs/x1.md`. Read as a glob, `docs/x[1].md` also matches
+/// `docs/x1.md`, so removing it from a replayed commit must not drop the
+/// allowed sibling the same commit adds.
+#[test]
+fn a_forbidden_path_with_glob_characters_removes_only_itself() {
+    let fixture = Fixture::new();
+    fixture.write_commit(
+        "chore: declare a workspace-only path",
+        ".workspace-divergence",
+        "only docs/x[1].md\n",
+    );
+    fixture.commit(
+        "fix(52.1-review): glob names",
+        &["src/c.txt", "docs/x[1].md", "docs/x1.md"],
+    );
+
+    let out = fixture.cut(&[]);
+
+    assert!(
+        out.status.success(),
+        "the cut must pass: {}",
+        describe(&out)
+    );
+    let paths = pr_tree_paths(&fixture);
+    assert!(
+        paths.iter().any(|path| path == "docs/x1.md"),
+        "the allowed docs/x1.md must be replayed, not removed as a glob match of docs/x[1].md: {paths:?}; {}",
+        describe(&out)
+    );
+    assert!(
+        !paths.iter().any(|path| path == "docs/x[1].md"),
+        "the forbidden docs/x[1].md must not reach the PR branch: {paths:?}"
+    );
+    assert!(
+        !String::from_utf8_lossy(&out.stdout).contains(FIDELITY_WARNING),
+        "a cut that removes only the forbidden path has nothing to warn about: {}",
+        describe(&out)
+    );
+}
+
 #[test]
 fn an_inferred_pr_branch_preserves_a_hyphenated_slug() {
     let fixture = Fixture::new();
