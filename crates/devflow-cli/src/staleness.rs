@@ -522,15 +522,16 @@ fn enforce_build_staleness_to(
                  (.rs/Cargo.toml/Cargo.lock/build.rs/rust-toolchain.toml) changed in {}'s \
                  tracked source since this devflow binary was built, or its embedded commit \
                  is not an ancestor of current HEAD at all — rebuild devflow before driving \
-                 its own workspace (D-18; the Phase 16 false-evidence incident){}",
+                 its own workspace (D-18; the Phase 16 false-evidence incident){}; rebuild \
+                 and reinstall devflow, then run `devflow start --phase {}` again",
                 state.stage,
                 execution_root.display(),
                 if state.worktree_path.is_some() {
-                    " — evaluated against this phase's WORKTREE HEAD, not the main checkout; \
-                     rebuild and reinstall the binary before resuming"
+                    " — evaluated against this phase's WORKTREE HEAD, not the main checkout"
                 } else {
                     ""
-                }
+                },
+                state.phase,
             );
             crate::gate_notify::fire(state.phase, state.stage, &message, true, None, &|| false);
             // WR-02 (18-fix): `message` embeds `execution_root.display()` —

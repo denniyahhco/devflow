@@ -444,7 +444,15 @@ pub(crate) fn start(
     crate::pipeline_launch::launch_test_hold("holder_claimed");
     // D-05, R2-C1: the follow watches this launch, by the id the fresh state carries.
     let launch = state.launch_id.clone();
-    let result = start_reserved(project_root, state, worktree, &mut created);
+    // #370, #349 (D-09, D-33): what this call created before it failed is undone from
+    // its own record, so the next start is not refused as a leftover.
+    let mut fork = crate::run_ownership::StartCreated::default();
+    let result = start_reserved(project_root, state, worktree, &mut created, &mut fork);
+    if result.is_err() {
+        for line in crate::run_ownership::undo_refused_start(project_root, phase, &fork) {
+            eprintln!("{line}");
+        }
+    }
     crate::pipeline_launch::abandon_reservation(project_root, phase, created);
     result?;
     // #258 (D-11): the state as `create_run_state` wrote it, read back from disk, so a
@@ -1014,6 +1022,7 @@ fn start_reserved(
     mut state: State,
     worktree: bool,
     created: &mut bool,
+    fork: &mut crate::run_ownership::StartCreated,
 ) -> Result<(), CliError> {
     let (phase, agent) = (state.phase, state.agent);
     set_aside_leftover_gates(project_root, phase, &mut std::io::stderr());
@@ -1031,6 +1040,7 @@ fn start_reserved(
     // that is not one would be forwarded raw to `git worktree add` (46-02, D-07).
     let resolved_base = crate::preflight::resolve_start_base(project_root)?;
     let base = resolved_base.value.as_str();
+    fork.base = resolved_base.value.clone();
     // CR-02 (45-REVIEW.md): persist the resolved trunk before
     // `create_run_state`, because `advance`, `resume` and the checkout hooks
     // that merge this phase branch all run in SEPARATE processes whose
@@ -1131,6 +1141,11 @@ fn start_reserved(
 
     if worktree {
         let wt = ensure_phase_worktree(project_root, phase, base)?;
+        fork.worktree = Some(wt.clone());
+        fork.branch = Some(format!(
+            "{FEATURE_PREFIX}phase-{padded}",
+            padded = phase.padded()
+        ));
         eprintln!(
             "created worktree: {} (branch {FEATURE_PREFIX}phase-{padded})",
             wt.display(),
