@@ -5,16 +5,16 @@ milestone_name: milestone (ACTIVE — Session Continuity)
 current_phase: "54.8"
 current_phase_name: Stop, state and recovery integrity
 status: executing
-stopped_at: Completed 54.8-01-PLAN.md
-last_updated: "2026-12-11T20:03:55.058Z"
+stopped_at: Completed 54.8-02-PLAN.md
+last_updated: "2026-12-11T20:31:47.032Z"
 last_activity: 2026-12-11
 last_activity_desc: Phase 54.8 execution started
-state_head: c89d6695319a9df4198c2a21fec14b3029f0831e
+state_head: 3075fcee4618472325553de19e16e02bfeb9526c
 progress:
   total_phases: 17
   completed_phases: 1
   total_plans: 264
-  completed_plans: 223
+  completed_plans: 224
   percent: 6
 ---
 
@@ -179,7 +179,7 @@ change earns 2.0.
 ## Current Position
 
 Phase: 54.8 (Stop, state and recovery integrity) — EXECUTING
-Plan: 2 of 42
+Plan: 3 of 42
 Status: Ready to execute
 Last activity: 2026-12-11 — Phase 54.8 execution started
 ## Recently Shipped
@@ -1278,6 +1278,7 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 54.7]: #484 (D-15): reject_route_by_kind has no kind-keyed arm; a reject with a note runs /gsd-quick at every verification gate, and the Quick arm still arms the stale re-verify mark at a human_needed Validate gate
 - [Phase 54.7]: #484 (D-15): signoff is listed by kind (human_needed, disagreement_over_human_needed) on the answer clause and the way-on sentence, and on no other kind
 - [Phase 54.8]: 54.8-01: #254 closure evidence is inaccurate (Cargo.toml lists three workspace members, not two); flagged for the operator, nothing reopened
+- [Phase 54.8]: 54.8-02: the stale-build check runs directly after the fork, before the GSD-derived-paths warning and the auto-chain repair (D-42.1); a refused start undoes only what its StartCreated record says it created
 
 ## Roadmap Evolution
 
@@ -1610,11 +1611,12 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 54.7 P12 | 27min | 2 tasks | 3 files |
 | Phase 54.7 P14 | 52min | 3 tasks | 6 files |
 | Phase 54.8 P01 | 4min | 2 tasks | 1 files |
+| Phase 54.8 P02 | 26min | 3 tasks | 4 files |
 
 ## Session
 
-**Last session:** 2026-12-11T20:03:32.192Z
-**Stopped at:** Completed 54.8-01-PLAN.md
+**Last session:** 2026-12-11T20:31:42.116Z
+**Stopped at:** Completed 54.8-02-PLAN.md
 **Resume file:** None
 
 ## Operator Next Steps
