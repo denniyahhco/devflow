@@ -13413,6 +13413,112 @@ mod tests {
         );
     }
 
+    /// Replace the run's `.devflow/events.jsonl` in `root` with a directory, so no event
+    /// can be appended. A directory, not a permission bit, so this holds as root too.
+    fn make_the_event_log_unwritable(root: &Path) {
+        let log = devflow_core::events::events_path(root);
+        match std::fs::remove_file(&log) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => panic!("remove {}: {err}", log.display()),
+        }
+        std::fs::create_dir(&log).unwrap();
+    }
+
+    /// #397 (REVIEWS finding 11): the record is best-effort, the exit is not. A stop
+    /// under a held state write lock whose `events.jsonl` also takes no append is
+    /// recorded nowhere on disk, and the runner still exits STOP_UNRECORDED_EXIT_CODE
+    /// in time, never the clean stop's 143.
+    #[test]
+    fn a_stop_recorded_nowhere_still_exits_non_zero() {
+        const NAME: &str = "pipeline_launch::tests::a_stop_recorded_nowhere_still_exits_non_zero";
+        let phase = PhaseId::new(5818);
+        if devflow_core::test_support::in_child_test(NAME) {
+            run_runner_in_stop_child(
+                phase,
+                Stage::Plan,
+                crate::stop_record::STOP_UNRECORDED_EXIT_CODE,
+                "a stop recorded nowhere exited 143",
+            );
+            return;
+        }
+        let holder = std::cell::RefCell::new(None);
+        let at_hold = |root: &Path| {
+            *holder.borrow_mut() = Some(StateLockHolder::take(
+                root,
+                phase,
+                crate::service::UNIT_STOP_WAIT,
+            ));
+            make_the_event_log_unwritable(root);
+        };
+        let (_hold, root, _) = run_runner_stop_child_with(
+            NAME,
+            phase,
+            "before_runner_stage",
+            SUCCESS_MARKER,
+            &[devflow_core::gsd_reader::GsdStatus::Passed; 4],
+            None,
+            &StopChildExtras {
+                at_hold: Some(&at_hold),
+                exit_within: crate::service::TIMEOUT_STOP_SEC,
+                ..StopChildExtras::default()
+            },
+        );
+        let holder = holder.take().expect("the hold took the lock");
+        assert!(
+            holder.holding(),
+            "the holder let go before the runner exited"
+        );
+        holder.release();
+        let state = workflow::load_state(&root, phase).expect("the run keeps its state");
+        assert!(
+            !state.stopped,
+            "the stop was written past the held lock: {state:?}"
+        );
+        assert!(
+            devflow_core::events::events_path(&root).is_dir(),
+            "the event log is no longer the directory that refuses appends"
+        );
+    }
+
+    /// #397 (REVIEWS finding 11): a stop the state records exits 143 even when its
+    /// `runner_stopped` event cannot be appended; the state is the record.
+    #[test]
+    fn a_recorded_stop_with_an_unwritable_event_log_still_exits_143() {
+        const NAME: &str =
+            "pipeline_launch::tests::a_recorded_stop_with_an_unwritable_event_log_still_exits_143";
+        let phase = PhaseId::new(5819);
+        if devflow_core::test_support::in_child_test(NAME) {
+            run_runner_in_stop_child(
+                phase,
+                Stage::Plan,
+                STOPPED_EXIT_CODE,
+                "a recorded stop with no event exited non-zero",
+            );
+            return;
+        }
+        let at_hold = |root: &Path| make_the_event_log_unwritable(root);
+        let (_hold, root, _) = run_runner_stop_child_with(
+            NAME,
+            phase,
+            "before_runner_stage",
+            SUCCESS_MARKER,
+            &[devflow_core::gsd_reader::GsdStatus::Passed; 4],
+            None,
+            &StopChildExtras {
+                at_hold: Some(&at_hold),
+                ..StopChildExtras::default()
+            },
+        );
+        let state = workflow::load_state(&root, phase).expect("a stopped run keeps its state");
+        assert!(state.stopped, "the stop was not recorded: {state:?}");
+        assert_eq!(
+            state.stop_reason,
+            Some(runner_stop_reason(Some(StopSource::Signal(libc::SIGTERM)))),
+            "{state:?}"
+        );
+    }
+
     /// D-19 ordering (b), #333: a stop whose token is set after `run_one_stage`'s
     /// pre-launch check (held at `after_stop_check` on the runner's second stage, with
     /// one stage launched) lets that one stage launch, then stops the run: two
