@@ -1,10 +1,11 @@
 //! What a refused `start` undoes (#370, #349; D-09, D-33): a `start` that fails after
 //! forking its run (the stale-build refusal is the case that strands one) removes the
-//! phase worktree and `feature/phase-NN` branch it recorded creating, so the next start
-//! is not refused as a leftover. It removes only what this call recorded in
-//! [`StartCreated`], never anything chosen by name or ancestry, and deletes a branch only
-//! while it has no commit beyond the base, measured just before. Whatever it does not
-//! remove it keeps and names with `devflow discard --phase N`.
+//! phase worktree and `feature/phase-NN` branch it recorded creating, and puts the
+//! primary checkout back where a `--no-worktree` start found it, so the next start is not
+//! refused as a leftover. It removes only what this call recorded in [`StartCreated`],
+//! never anything chosen by name or ancestry, and deletes a branch only while it has no
+//! commit beyond the base, measured just before. Whatever it does not remove it keeps and
+//! names with `devflow discard --phase N`.
 
 use devflow_core::config::GitFlowConfig;
 use devflow_core::git::GitFlow;
@@ -13,6 +14,7 @@ use devflow_core::worktree;
 use std::path::{Path, PathBuf};
 
 use crate::phase_worktree::unmerged_commits;
+use crate::staleness::run_git_stdout;
 
 /// What one `start` call created before it could fail, filled by `start_reserved` as
 /// each step succeeds. Empty fields mean the step did not run or did not succeed, so
@@ -26,20 +28,31 @@ pub(crate) struct StartCreated {
     pub(crate) worktree: Option<PathBuf>,
     /// The phase branch this call created (in the worktree, or by `feature_start`).
     pub(crate) branch: Option<String>,
+    /// What the primary checkout had checked out before a `--no-worktree` start's
+    /// `feature_start` switched it: a branch name, or a commit when HEAD was detached.
+    pub(crate) prior_checkout: Option<String>,
+}
+
+/// The primary checkout's current branch name, or its HEAD commit when HEAD is
+/// detached; `None` when neither reads.
+pub(crate) fn current_checkout(project_root: &Path) -> Option<String> {
+    run_git_stdout(
+        project_root,
+        &["symbolic-ref", "--quiet", "--short", "HEAD"],
+    )
+    .or_else(|| run_git_stdout(project_root, &["rev-parse", "HEAD"]))
+    .map(|out| out.trim().to_string())
+    .filter(|out| !out.is_empty())
 }
 
 /// Undo what `created` records, for a `start` of `phase` that returned an error. Returns
-/// the lines `start` prints on stderr: one per removal, and one naming
+/// the lines `start` prints on stderr: one per removal or restore, and one naming
 /// `devflow discard --phase N` for anything kept.
 pub(crate) fn undo_refused_start(
     project_root: &Path,
     phase: PhaseId,
     created: &StartCreated,
 ) -> Vec<String> {
-    let mut lines = Vec::new();
-    let (Some(wt), Some(branch)) = (created.worktree.as_deref(), created.branch.as_deref()) else {
-        return lines;
-    };
     let git = GitFlow::with_config(
         project_root,
         GitFlowConfig {
@@ -47,6 +60,13 @@ pub(crate) fn undo_refused_start(
             ..GitFlowConfig::default()
         },
     );
+    if let Some(prior) = created.prior_checkout.as_deref() {
+        return undo_checkout_start(project_root, phase, created, &git, prior);
+    }
+    let mut lines = Vec::new();
+    let (Some(wt), Some(branch)) = (created.worktree.as_deref(), created.branch.as_deref()) else {
+        return lines;
+    };
     let keep = |why: String| {
         format!(
             "start: kept the worktree {} and branch `{branch}` that this refused start \
@@ -54,19 +74,9 @@ pub(crate) fn undo_refused_start(
             wt.display()
         )
     };
-    match git.commits_not_in_develop(branch) {
-        Ok(0) => {}
-        Ok(count) => {
-            lines.push(keep(unmerged_commits(count, &created.base)));
-            return lines;
-        }
-        Err(err) => {
-            lines.push(keep(format!(
-                "its commits beyond `{}` could not be counted: {err}",
-                created.base
-            )));
-            return lines;
-        }
+    if let Err(why) = no_commits_beyond_base(&git, branch, &created.base) {
+        lines.push(keep(why));
+        return lines;
     }
     if let Err(err) = worktree::remove(project_root, wt, false) {
         lines.push(keep(format!("the worktree could not be removed: {err}")));
@@ -76,15 +86,70 @@ pub(crate) fn undo_refused_start(
         "start: removed the worktree {} that this refused start created",
         wt.display()
     ));
-    // Just measured: the branch has no commit beyond the base, so `-D` loses nothing.
-    match git.delete_branch(branch, true) {
-        Ok(()) => lines.push(format!(
-            "start: removed the branch `{branch}` that this refused start created"
-        )),
-        Err(err) => lines.push(format!(
-            "start: kept the branch `{branch}` that this refused start created (it could \
-             not be deleted: {err}); run `devflow discard --phase {phase}` to remove it"
+    lines.push(delete_created_branch(&git, phase, branch));
+    lines
+}
+
+/// The `--no-worktree` half of [`undo_refused_start`]: check `prior` out again, then
+/// delete the branch `feature_start` created under the no-commits rule. A failed
+/// checkout keeps the branch, since it may still be the one checked out.
+fn undo_checkout_start(
+    project_root: &Path,
+    phase: PhaseId,
+    created: &StartCreated,
+    git: &GitFlow,
+    prior: &str,
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    if let Err(err) = git.checkout(prior) {
+        let on = current_checkout(project_root).unwrap_or_else(|| "an unreadable HEAD".into());
+        lines.push(match created.branch.as_deref() {
+            Some(branch) => format!(
+                "start: kept the branch `{branch}` that this refused start created (the \
+                 checkout could not be restored to `{prior}`: {err}; it is on `{on}`); run \
+                 `devflow discard --phase {phase}` to remove it"
+            ),
+            None => format!(
+                "start: could not restore the checkout to `{prior}` ({err}); it is on `{on}`"
+            ),
+        });
+        return lines;
+    }
+    lines.push(format!(
+        "start: restored the checkout to `{prior}`, where this refused start found it"
+    ));
+    let Some(branch) = created.branch.as_deref() else {
+        return lines;
+    };
+    match no_commits_beyond_base(git, branch, &created.base) {
+        Ok(()) => lines.push(delete_created_branch(git, phase, branch)),
+        Err(why) => lines.push(format!(
+            "start: kept the branch `{branch}` that this refused start created ({why}); run \
+             `devflow discard --phase {phase}` to remove it"
         )),
     }
     lines
+}
+
+/// `Ok` when `branch` has no commit beyond `base`, else why it is kept.
+fn no_commits_beyond_base(git: &GitFlow, branch: &str, base: &str) -> Result<(), String> {
+    match git.commits_not_in_develop(branch) {
+        Ok(0) => Ok(()),
+        Ok(count) => Err(unmerged_commits(count, base)),
+        Err(err) => Err(format!(
+            "its commits beyond `{base}` could not be counted: {err}"
+        )),
+    }
+}
+
+/// Delete `branch`, which [`no_commits_beyond_base`] just measured at zero commits
+/// beyond the base, so `-D` loses nothing; the line says what happened.
+fn delete_created_branch(git: &GitFlow, phase: PhaseId, branch: &str) -> String {
+    match git.delete_branch(branch, true) {
+        Ok(()) => format!("start: removed the branch `{branch}` that this refused start created"),
+        Err(err) => format!(
+            "start: kept the branch `{branch}` that this refused start created (it could \
+             not be deleted: {err}); run `devflow discard --phase {phase}` to remove it"
+        ),
+    }
 }
