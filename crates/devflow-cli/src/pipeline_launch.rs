@@ -9298,6 +9298,64 @@ mod tests {
         );
     }
 
+    /// D-13 (#299), the control: the rate-limit failover's handoff passes no re-arm, so
+    /// its one commit still spends the fallback and leaves the saved fallback as it was.
+    #[test]
+    fn a_rate_limit_handoff_still_spends_the_fallback() {
+        const NAME: &str = "pipeline_launch::tests::a_rate_limit_handoff_still_spends_the_fallback";
+        enter_agent_free_child!(NAME, "codex");
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        init_repo(root);
+        let phase = PhaseId::new(5832);
+        let mut state = State::new(
+            phase,
+            AgentKind::Claude,
+            Mode::Supervise,
+            root.to_path_buf(),
+        );
+        state.stage = Stage::Code;
+        state.fallback_agent = Some(AgentKind::Codex);
+        state.fallback_consumed = false;
+        workflow::save_state(&state).unwrap();
+
+        let outcome = hand_off_agent(
+            root,
+            &mut state,
+            AgentKind::Codex,
+            HandoffReason::RateLimited,
+            None,
+            &mut std::io::stdout(),
+        )
+        .unwrap();
+        assert_eq!(
+            outcome,
+            HandoffOutcome::HandedOff {
+                from: AgentKind::Claude
+            }
+        );
+
+        let reloaded = workflow::load_state(root, phase).unwrap();
+        assert_eq!(reloaded.agent, AgentKind::Codex);
+        assert!(
+            reloaded.fallback_consumed,
+            "the failover spends the fallback"
+        );
+        assert_eq!(
+            reloaded.fallback_agent,
+            Some(AgentKind::Codex),
+            "the failover leaves the saved fallback as it was"
+        );
+        let handoffs = events_named(root, "agent_handoff");
+        assert_eq!(handoffs.len(), 1, "{handoffs:?}");
+        assert_eq!(
+            handoffs[0]["reason"],
+            HandoffReason::RateLimited.as_wire_str(),
+            "{}",
+            handoffs[0]
+        );
+    }
+
     /// D-08: a Code rate limit with nothing committed on the phase branch still
     /// hands off, through a real `advance`, and the event says so: `commit_count:
     /// 0` on a clean tree. The fallback's `codex` waits, so its supervisor writes
