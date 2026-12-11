@@ -469,7 +469,7 @@ pub(crate) fn precedent_state(precedent: &Precedent) -> Value {
 /// trimmed at both ends. A stripped line left with no letter or digit is
 /// dropped. Lines keep their order. Text with no marker is returned
 /// unchanged; whitespace-only text is returned empty.
-fn strip_recommendation(text: &str) -> String {
+pub(crate) fn strip_recommendation(text: &str) -> String {
     if text.trim().is_empty() {
         return String::new();
     }
