@@ -539,6 +539,37 @@ fn cleanup_exits_zero_keeping_a_live_run_and_removing_a_merged_finished_one() {
     drop(hold);
 }
 
+/// Control for the test above (#497, D-14): only a run confirmed live is a keep. A
+/// merged, finished, clean phase whose worktree git refuses to remove (it is locked) is
+/// kept with its state, and cleanup still exits non-zero.
+#[test]
+fn cleanup_still_exits_non_zero_when_a_merged_runs_worktree_cannot_be_removed() {
+    let case = Case::finished_merged(PhaseId::new(62));
+    let worktree = case.worktree();
+    git(
+        &case.root,
+        &["worktree", "lock", worktree.to_str().expect("a UTF-8 path")],
+    );
+
+    let out = case.cleanup();
+    assert!(
+        case.worktree_and_state_remain(),
+        "the locked worktree or its state was removed:\n{}",
+        text(&out)
+    );
+    assert!(
+        !out.status.success(),
+        "a removal that failed let cleanup exit 0:\n{}",
+        text(&out)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("could not remove worktree") && stderr.contains("cleanup kept 1 item(s)"),
+        "the failed removal is not named:\n{}",
+        text(&out)
+    );
+}
+
 /// 52.1 D-09.5 amendment: an incomplete stopped run is kept even when its branch is
 /// merged and its worktree clean, naming `devflow resume` and `devflow discard`.
 #[test]
