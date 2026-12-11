@@ -18,7 +18,7 @@ use serde_json::Value;
 
 use crate::auto_answer::{
     self, AutoAnswerConfig, JevScores, Precedent, PrecedentAnswer, precedent_state,
-    strip_recommended_marker,
+    strip_recommendation, strip_recommended_marker,
 };
 use crate::events;
 use crate::phase_id::PhaseId;
@@ -651,7 +651,14 @@ fn classify_block(block: &LogBlock, options: &[QuestionOption]) -> LogOutcome {
     if said.is_empty() {
         return LogOutcome::Unparsed;
     }
-    if is_delegation(&said) {
+    // The delegation check reads a chosen label as Jev reads it, without its
+    // recommendation parenthetical (#486 item 8); own words stay as written,
+    // as `precedent_state` sends them.
+    let delegation_text = match &answer {
+        PrecedentAnswer::Option { .. } => strip_recommendation(&said),
+        _ => said,
+    };
+    if is_delegation(&delegation_text) {
         return LogOutcome::Delegation;
     }
     LogOutcome::Label(answer)
