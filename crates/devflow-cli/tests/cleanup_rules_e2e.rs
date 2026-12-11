@@ -501,6 +501,44 @@ fn cleanup_keeps_a_state_only_phase_while_its_runner_lock_is_held() {
     drop(hold);
 }
 
+/// #497 (54.8 D-14): a run confirmed live (its runner lock held) is a keep, not a
+/// failure. Cleanup keeps phase 61, naming `devflow stop --phase 61`, removes the
+/// merged, finished, clean phase 60, and exits 0.
+#[test]
+fn cleanup_exits_zero_keeping_a_live_run_and_removing_a_merged_finished_one() {
+    let case = Case::finished_merged(PhaseId::new(60));
+    let live = PhaseId::new(61);
+    let hold = liveness::claim_runner_lock(&case.root, live).expect("hold phase 61's runner lock");
+
+    let out = case.cleanup();
+    assert!(
+        !case.worktree().exists() && !case.state_file().exists(),
+        "the merged, finished phase was kept:\n{}",
+        text(&out)
+    );
+    assert!(
+        liveness::runner_lock_path(&case.root, live).is_file(),
+        "the live phase's runner lock was removed:\n{}",
+        text(&out)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("devflow stop --phase 61"),
+        "the keep line names `devflow stop --phase 61`:\n{}",
+        text(&out)
+    );
+    assert!(
+        !String::from_utf8_lossy(&out.stdout).contains("no worktrees to clean up"),
+        "cleanup said there was nothing to clean:\n{}",
+        text(&out)
+    );
+    assert!(
+        out.status.success(),
+        "keeping a live run made cleanup fail:\n{}",
+        text(&out)
+    );
+    drop(hold);
+}
+
 /// 52.1 D-09.5 amendment: an incomplete stopped run is kept even when its branch is
 /// merged and its worktree clean, naming `devflow resume` and `devflow discard`.
 #[test]
