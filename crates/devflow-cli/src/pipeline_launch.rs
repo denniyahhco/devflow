@@ -2165,11 +2165,16 @@ enum HandoffOutcome {
 /// each `null` when it could not be measured. The tree is handed over as it is
 /// (D-10): nothing here resets, stashes, cleans or checks out the worktree, and no
 /// commit count is required (D-08).
+///
+/// `rearm` is a resume's `--fallback-agent`: with `Some(fallback)` the same commit sets
+/// it as the armed, unspent fallback, so a resume's re-arm is written with the switch
+/// (#299) and no state between two writes names the new agent as its own fallback.
 fn hand_off_agent(
     project_root: &Path,
     state: &mut State,
     to: AgentKind,
     reason: HandoffReason,
+    rearm: Option<AgentKind>,
     report: &mut dyn std::io::Write,
 ) -> Result<HandoffOutcome, CliError> {
     let from = state.agent;
@@ -2199,6 +2204,11 @@ fn hand_off_agent(
         // on the previous agent's `Confirmed`.
         s.canary = None;
         s.session_id = None;
+        // D-13 (#299): a resume's re-arm rides the switch's commit.
+        if let Some(fallback) = rearm {
+            s.fallback_agent = Some(fallback);
+            s.fallback_consumed = false;
+        }
     })?;
     events::emit(
         project_root,
@@ -2320,6 +2330,7 @@ fn fail_over_on_rate_limit(
         state,
         to,
         HandoffReason::RateLimited,
+        None,
         &mut std::io::stdout(),
     )? {
         HandoffOutcome::HandedOff { from } => {
@@ -2974,6 +2985,7 @@ fn resume_loaded(
             &mut state,
             requested,
             HandoffReason::ResumeAgent,
+            fallback_agent,
             &mut report,
         );
         write_handoff_report(
@@ -3055,7 +3067,8 @@ fn resume_loaded(
         s.gate_pending = false;
         // D-01's re-arm, in the commit every resume makes, so it applies to a stopped
         // run and one whose supervisor exited alike. A plain resume leaves a spent fallback
-        // spent (D-05).
+        // spent (D-05). After a handoff, whose commit already wrote the re-arm (#299),
+        // this writes the same values.
         if let Some(fallback) = fallback_agent {
             s.fallback_agent = Some(fallback);
             s.fallback_consumed = false;
@@ -9194,6 +9207,7 @@ mod tests {
             &mut state,
             AgentKind::Claude,
             HandoffReason::RateLimited,
+            None,
             &mut std::io::stdout(),
         )
         .unwrap();
@@ -9262,6 +9276,7 @@ mod tests {
             &mut state,
             AgentKind::Codex,
             HandoffReason::RateLimited,
+            None,
             &mut std::io::stdout(),
         )
         .unwrap();
