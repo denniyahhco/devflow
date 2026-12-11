@@ -1663,7 +1663,8 @@ fn start_dry_run_without_until_has_no_stop_annotation() {
     );
 }
 
-/// `cleanup` removes a phase worktree once its run has ended.
+/// After `gate abort` ends a run, `cleanup` keeps its worktree, which no run record
+/// names any more, and names `devflow discard --phase N` (D-05, 54.8 D-42.3).
 #[test]
 fn cleanup_worktree_cli_flow() {
     let home = common::HermeticHome::new();
@@ -1786,12 +1787,24 @@ esac
     // cleanup refuses while the lock is held (D-07), so wait for the lock too.
     wait_for_runner_lock_free(root, PhaseId::new(8));
 
-    // cleanup — removes worktrees
+    // cleanup — D-05 (#177, 54.8 D-42.3): `gate abort` cleared the run state and
+    // deregistered the phase, so no run record names the worktree any more. Cleanup
+    // keeps it and names `devflow discard --phase 8`, the verb that removes it.
     let out = run_devflow(&home, root, &fake_bin.path, &["cleanup"]);
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains("removed"));
-
-    assert!(!root.join(".worktrees/phase-08").is_dir());
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.status.success(), "cleanup failed: {text}");
+    assert!(
+        root.join(".worktrees/phase-08").is_dir(),
+        "cleanup removed a worktree no run record names: {text}"
+    );
+    assert!(
+        text.contains("devflow discard --phase 8"),
+        "cleanup's keep line names `devflow discard --phase 8`: {text}"
+    );
 }
 
 /// #330 (D-20): codex runs discuss inside Plan through `devflow_ask`, like
