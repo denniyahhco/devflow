@@ -37,9 +37,7 @@ use devflow_core::phase_id::PhaseId;
 use devflow_core::prompt;
 use devflow_core::stage::Stage;
 use devflow_core::state::{AgentKind, State};
-use devflow_core::stop::{
-    AgentOutcome, OwnerPhase, STOPPED_EXIT_CODE, SafePoint, StopSource, StopToken,
-};
+use devflow_core::stop::{AgentOutcome, OwnerPhase, SafePoint, StopSource, StopToken};
 use devflow_core::{agent_result, agents, canary, events, gsd_config, mode, monitor, workflow};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -973,7 +971,8 @@ pub(crate) const ADVANCE_STOP_REASON: &str =
 
 /// Whether `state`'s recorded stop reason is one the operator's stop paths write: an
 /// advance stopped at a safe point ([`record_advance_stop`]) or the runner's own stop
-/// ([`record_runner_stop`]), built from the same constant and function. Any other
+/// ([`record_runner_stop`](crate::stop_record::record_runner_stop)), built from the same
+/// constant and function. Any other
 /// stopped state that is not a cap or a pause is a failure (D-03, Q1 = A).
 pub(crate) fn operator_stop_recorded(state: &State) -> bool {
     /// The highest signal number the runner's stop reason can name.
@@ -1324,7 +1323,9 @@ fn launch_label(launch: &StageShape) -> &'static str {
 /// A SIGTERM or SIGINT (D-05) reaches the run's token through one signal dispatcher,
 /// started before READY and kept until this returns: it ends a running agent's group,
 /// and flags a stop the advance's safe points and gate wait read. The run then records
-/// `stopped` and returns [`STOPPED_EXIT_CODE`] ([`settle_advance`]).
+/// `stopped` and returns [`STOPPED_EXIT_CODE`](devflow_core::stop::STOPPED_EXIT_CODE)
+/// ([`settle_advance`]), or, when the stop could not be recorded (#527),
+/// [`STOP_UNRECORDED_EXIT_CODE`](crate::stop_record::STOP_UNRECORDED_EXIT_CODE).
 pub(crate) fn run_runner(project_root: &Path, phase: PhaseId) -> Result<i32, CliError> {
     devflow_core::stop::install_signal_pipe().map_err(|err| {
         CliError::Message(format!(
@@ -1393,11 +1394,12 @@ enum Settled {
 /// Read one advance result in the runner's fixed order (review r3 codex-2 + agy-2): a
 /// state on disk that reads finished ends the run with 0 and writes nothing, since a
 /// permitted finish wins over a late stop; then a stop requested on the run's token is
-/// recorded ([`record_runner_stop`]) and ends it with [`STOPPED_EXIT_CODE`], after an
-/// `Ok` or an `Err` alike, so a gate wait a stop ended never reaches the failed-advance
-/// route; then an `Err` is a failed advance ([`recover_failed_advance`]), whose result is
-/// read in the same order; otherwise `Some` runs the next stage and `None` ends the run
-/// with [`runner_exit_code`].
+/// recorded ([`record_runner_stop`](crate::stop_record::record_runner_stop)) and ends it
+/// with [`crate::stop_record::exit_code`] of the record (#527: 143 only for a stop on
+/// disk), after an `Ok` or an `Err` alike, so a gate wait a stop ended never reaches the
+/// failed-advance route; then an `Err` is a failed advance ([`recover_failed_advance`]),
+/// whose result is read in the same order; otherwise `Some` runs the next stage and
+/// `None` ends the run with [`runner_exit_code`].
 fn settle_advance(
     project_root: &Path,
     phase: PhaseId,
@@ -1435,16 +1437,24 @@ fn settled_by_finish_or_stop(
         return Some(Settled::Exit(0));
     }
     if token.stop_requested() {
-        record_runner_stop(project_root, phase, token.stop_source());
-        notify_operator_stop(project_root, phase);
-        return Some(Settled::Exit(STOPPED_EXIT_CODE));
+        let record =
+            crate::stop_record::record_runner_stop(project_root, phase, token.stop_source());
+        if matches!(
+            record,
+            crate::stop_record::StopRecord::Recorded
+                | crate::stop_record::StopRecord::AlreadyRecorded
+        ) {
+            notify_operator_stop(project_root, phase);
+        }
+        return Some(Settled::Exit(crate::stop_record::exit_code(&record)));
     }
     None
 }
 
 /// The one Stopped notification (54.3 C4, D-10): once the stop is recorded, whether
 /// the gate wait recorded it ([`record_advance_stop`]) or the runner did
-/// ([`record_runner_stop`], which notifies nothing itself), a state whose stop is the
+/// ([`record_runner_stop`](crate::stop_record::record_runner_stop), which notifies
+/// nothing itself), a state whose stop is the
 /// operator's runs the hook once with [`StopKind::Stopped`], bounded by
 /// [`STOP_NOTIFY_BOUND`]. A state that does not load, or another stop, sends nothing.
 fn notify_operator_stop(project_root: &Path, phase: PhaseId) {
@@ -1510,52 +1520,6 @@ pub(crate) fn runner_stop_reason(source: Option<StopSource>) -> String {
         Some(source) => format!("stopped by the runner ({source:?})"),
         None => "stopped by the runner".to_string(),
     }
-}
-
-/// Record a stop the runner's token took (D-05): `stopped` with
-/// [`runner_stop_reason`], and a `runner_stopped` event. A state that already reads
-/// stopped (a safe point's [`record_advance_stop`] wrote it) keeps its reason, and an
-/// absent state is not written. Logged, never an error: the runner exits stopped either
-/// way.
-fn record_runner_stop(project_root: &Path, phase: PhaseId, source: Option<StopSource>) {
-    let reason = runner_stop_reason(source);
-    let (stage, launch_id) = match workflow::load_state(project_root, phase) {
-        Ok(state) if state.stopped => {
-            info!(
-                "phase {phase}: the stop is already recorded ({:?})",
-                state.stop_reason
-            );
-            return;
-        }
-        Ok(state) => (state.stage, state.launch_id),
-        Err(err) => {
-            info!("phase {phase}: no state to record the stop in ({err})");
-            return;
-        }
-    };
-    let written = workflow::update_state(project_root, phase, |state| {
-        if let Some(fault) = crate::stop_record::stop_write_fault() {
-            return Err(CliError::Message(fault));
-        }
-        state.stopped = true;
-        state.stop_reason = Some(reason.clone());
-        Ok::<(), CliError>(())
-    });
-    if let Err(err) = written {
-        warn!("phase {phase}: `stopped` was not recorded: {err}");
-        return;
-    }
-    events::emit(
-        project_root,
-        phase,
-        "runner_stopped",
-        serde_json::json!({
-            "stage": stage.to_string(),
-            "reason": reason,
-            "launch_id": launch_id,
-        }),
-    );
-    eprintln!("phase {phase}: {reason}");
 }
 
 /// Run one handed-back stage in this process and advance past it: the advance's result,
@@ -3480,6 +3444,7 @@ mod tests {
     use devflow_core::gates::Gates;
     use devflow_core::mode::Mode;
     use devflow_core::state::AgentKind;
+    use devflow_core::stop::STOPPED_EXIT_CODE;
     use devflow_core::test_support::{answer_open_gate, gate_answer_files, preanswer_gate};
 
     macro_rules! enter_agent_free_child {
@@ -8771,7 +8736,7 @@ mod tests {
         let mut state = State::new(runner_phase, AgentKind::Codex, Mode::Supervise, root.into());
         state.launch_id = Some("00000000000000b2".to_string());
         workflow::save_state(&state).unwrap();
-        record_runner_stop(root, runner_phase, None);
+        crate::stop_record::record_runner_stop(root, runner_phase, None);
         let runner = events_named(root, "runner_stopped");
         assert_eq!(runner.len(), 1, "{runner:?}");
         assert_eq!(runner[0]["launch_id"], "00000000000000b2", "{}", runner[0]);
