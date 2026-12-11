@@ -712,6 +712,67 @@ fn cleanup_sweeps_the_same_merged_branch_when_no_state_names_it() {
     );
 }
 
+/// #177 (D-05): a merged `recovery/*` branch no run record names survives cleanup at its
+/// tip; cleanup never deletes a branch by its merge state alone.
+#[test]
+fn cleanup_keeps_a_merged_recovery_branch() {
+    let case = Case::new(PhaseId::new(63));
+    let recovery = "recovery/phase-63-before-reset";
+    git(&case.root, &["branch", recovery, "develop"]);
+    let tip = case.tip_of(recovery).expect("premise: the branch exists");
+
+    let out = case.cleanup();
+    assert!(out.status.success(), "cleanup failed:\n{}", text(&out));
+    assert_eq!(
+        case.tip_of(recovery),
+        Some(tip),
+        "the merged recovery branch was deleted or moved:\n{}",
+        text(&out)
+    );
+    assert!(
+        !String::from_utf8_lossy(&out.stdout).contains("deleted merged branch recovery/"),
+        "cleanup names a deleted recovery branch:\n{}",
+        text(&out)
+    );
+}
+
+/// #177 (D-05, review finding 1's branch side): a recorded phase's branch is its derived
+/// `feature/phase-NN`, compared byte for byte. With a dead start's state for phase 07,
+/// the hand-made merged `feature/phase-7` and `feature/phase-07-manual` are not its
+/// branch, so both survive while the state is removed.
+#[test]
+fn cleanup_keeps_a_merged_branch_whose_name_only_resembles_a_recorded_phase() {
+    let case = Case::new(PhaseId::new(7));
+    case.save_state(|state| state.verification_baseline_captured = false);
+    let lookalikes = ["feature/phase-7", "feature/phase-07-manual"];
+    let tips: Vec<(&str, String)> = lookalikes
+        .iter()
+        .map(|branch| {
+            git(&case.root, &["branch", branch, "develop"]);
+            (
+                *branch,
+                case.tip_of(branch).expect("premise: the branch exists"),
+            )
+        })
+        .collect();
+
+    let out = case.cleanup();
+    assert!(out.status.success(), "cleanup failed:\n{}", text(&out));
+    assert!(
+        !case.state_file().exists(),
+        "premise: the dead start's state was removed:\n{}",
+        text(&out)
+    );
+    for (branch, tip) in &tips {
+        assert_eq!(
+            case.tip_of(branch).as_ref(),
+            Some(tip),
+            "the look-alike branch {branch} was deleted or moved:\n{}",
+            text(&out)
+        );
+    }
+}
+
 /// D-07a: with the runner lock free and the unit `deactivating`, cleanup waits and
 /// removes nothing of the phase until the unit reads inactive; then it removes it.
 #[test]
