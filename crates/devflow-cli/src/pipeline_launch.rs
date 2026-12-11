@@ -1070,6 +1070,39 @@ pub(crate) fn commit(state: &mut State, apply: impl FnOnce(&mut State)) -> Resul
     Ok(())
 }
 
+/// [`commit`] that waits at most `wait` for the phase's state write lock (#397, D-07),
+/// for a stop record the unit's SIGKILL must not catch waiting on a holder. The same
+/// contract as [`commit`]: `apply` sets only the fields it changes, under the lock, and
+/// the caller's copy is replaced with the state written. A missing state is
+/// [`workflow::WorkflowError::MissingState`] and an unloadable one is its load error, as
+/// in `workflow::update_state`; a lock still held after `wait` is
+/// [`workflow::WorkflowError::WriteLockTimeout`]. On any error nothing is written.
+pub(crate) fn commit_within(
+    state: &mut State,
+    wait: Duration,
+    apply: impl FnOnce(&mut State),
+) -> Result<(), CliError> {
+    let project_root = state.project_root.clone();
+    let phase = state.phase;
+    let committed = workflow::update_state_with_within(&project_root, phase, wait, |existing| {
+        let mut on_disk = match existing {
+            workflow::Existing::Loaded(on_disk) => on_disk,
+            workflow::Existing::Missing => {
+                return Err(workflow::WorkflowError::MissingState(workflow::state_path(
+                    &project_root,
+                    phase,
+                ))
+                .into());
+            }
+            workflow::Existing::Unloadable(error) => return Err(error.into()),
+        };
+        apply(&mut on_disk);
+        Ok::<_, CliError>((Some(on_disk.clone()), on_disk))
+    })?;
+    *state = committed;
+    Ok(())
+}
+
 /// Commit a rejected gate's `note` as the run's relaunch note
 /// ([`State::relaunch_note`], GATE-01 / D-39), for the relaunch of the stage the
 /// gate stopped at. A rejection with a note replaces an earlier one; a rejection
@@ -1111,10 +1144,16 @@ pub(crate) fn stop_requested_at_safe_point() -> bool {
 /// Persist a stop an advance honoured at `safe_point`: `stopped` with
 /// [`ADVANCE_STOP_REASON`] and `gate_pending` cleared in one write, and an
 /// `advance_stopped` event naming the point.
+///
+/// The write waits at most [`STOP_RECORD_WAIT`](crate::stop_record::STOP_RECORD_WAIT)
+/// for the state write lock (#397, D-07). On an error it emits nothing and returns the
+/// error; its callers propagate it, and the runner's own
+/// [`record_runner_stop`](crate::stop_record::record_runner_stop), bounded the same
+/// way, then takes the stop.
 pub(crate) fn record_advance_stop(state: &mut State, safe_point: u8) -> Result<(), CliError> {
     let reason = ADVANCE_STOP_REASON;
     let source = "runner";
-    commit(state, |s| {
+    commit_within(state, crate::stop_record::STOP_RECORD_WAIT, |s| {
         s.stopped = true;
         s.stop_reason = Some(reason.to_string());
         s.gate_pending = false;
@@ -13556,6 +13595,62 @@ mod tests {
         );
     }
 
+    /// #397 (REVIEWS pi 8): lock contention shorter than STOP_RECORD_WAIT does not read
+    /// as an unrecorded stop. A holder that releases the state write lock 400 ms
+    /// (`STOP_RECORD_WAIT * 4 / 5`) after taking it, before the SIGTERM, lets the
+    /// runner's stop record land: exit 143, the state stopped with the SIGTERM reason,
+    /// one `runner_stopped` and no `runner_stop_unrecorded`.
+    #[test]
+    fn a_stop_under_a_briefly_held_state_lock_is_recorded_and_exits_143() {
+        const NAME: &str = "pipeline_launch::tests::a_stop_under_a_briefly_held_state_lock_is_recorded_and_exits_143";
+        let phase = PhaseId::new(5817);
+        if devflow_core::test_support::in_child_test(NAME) {
+            run_runner_in_stop_child(phase, Stage::Plan, STOPPED_EXIT_CODE, "a briefly held lock");
+            return;
+        }
+        let holder = std::cell::RefCell::new(None);
+        let at_hold = |root: &Path| {
+            *holder.borrow_mut() = Some(StateLockHolder::take(
+                root,
+                phase,
+                crate::stop_record::STOP_RECORD_WAIT * 4 / 5,
+            ));
+        };
+        let (_hold, root, _) = run_runner_stop_child_with(
+            NAME,
+            phase,
+            "before_runner_stage",
+            SUCCESS_MARKER,
+            &[devflow_core::gsd_reader::GsdStatus::Passed; 4],
+            None,
+            &StopChildExtras {
+                at_hold: Some(&at_hold),
+                exit_within: crate::service::TIMEOUT_STOP_SEC,
+                ..StopChildExtras::default()
+            },
+        );
+        let holder = holder.take().expect("the hold took the lock");
+        assert!(!holder.holding(), "the holder still holds the lock");
+        holder.release();
+        let events =
+            std::fs::read_to_string(devflow_core::events::events_path(&root)).unwrap_or_default();
+        let state = workflow::load_state(&root, phase).expect("a stopped run keeps its state");
+        assert!(state.stopped, "the stop was not recorded: {state:?}");
+        assert_eq!(
+            state.stop_reason,
+            Some(runner_stop_reason(Some(StopSource::Signal(libc::SIGTERM)))),
+            "{state:?}"
+        );
+        assert_eq!(
+            (
+                events_named(&root, "runner_stopped").len(),
+                events_named(&root, "runner_stop_unrecorded").len()
+            ),
+            (1, 0),
+            "events:\n{events}"
+        );
+    }
+
     /// D-19 ordering (b), #333: a stop whose token is set after `run_one_stage`'s
     /// pre-launch check (held at `after_stop_check` on the runner's second stage, with
     /// one stage launched) lets that one stage launch, then stops the run: two
@@ -14426,6 +14521,18 @@ mod tests {
         assert!(
             took < STOP_NOTIFY_BOUND + HOOK_CANCEL_SLACK,
             "the stop notification held the exit for {took:?}"
+        );
+    }
+
+    /// #397 (D-07): the two stop-record waits (an advance's safe-point record that
+    /// times out, then the runner's) together fit inside the stop budget's headroom, so
+    /// the unit's SIGKILL never lands while a stop record waits on the state write lock.
+    #[test]
+    fn the_stop_record_waits_fit_inside_the_stop_headroom() {
+        assert!(
+            crate::stop_record::STOP_RECORD_WAIT * 2 < STOP_HEADROOM,
+            "two stop-record waits of {:?} overrun STOP_HEADROOM ({STOP_HEADROOM:?})",
+            crate::stop_record::STOP_RECORD_WAIT
         );
     }
 
