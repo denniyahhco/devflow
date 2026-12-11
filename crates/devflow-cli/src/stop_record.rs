@@ -159,3 +159,107 @@ fn stop_write_fault() -> Option<String> {
 fn stop_write_fault() -> Option<String> {
     None
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use devflow_core::mode::Mode;
+    use devflow_core::state::{AgentKind, State};
+
+    /// The run's events named `name`.
+    fn events_named(root: &Path, name: &str) -> Vec<serde_json::Value> {
+        std::fs::read_to_string(devflow_core::events::events_path(root))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .filter(|event| event["event"].as_str() == Some(name))
+            .collect()
+    }
+
+    /// #527 (D-08, D-42.2): only a stop on disk, or no run to hold one, exits 143; a
+    /// stop that is not recorded exits STOP_UNRECORDED_EXIT_CODE.
+    #[test]
+    fn only_a_recorded_stop_exits_143() {
+        let rows = [
+            (StopRecord::Recorded, STOPPED_EXIT_CODE),
+            (StopRecord::AlreadyRecorded, STOPPED_EXIT_CODE),
+            (StopRecord::NoRun, STOPPED_EXIT_CODE),
+            (
+                StopRecord::NotRecorded("the write failed".to_string()),
+                STOP_UNRECORDED_EXIT_CODE,
+            ),
+        ];
+        for (record, expected) in rows {
+            assert_eq!(exit_code(&record), expected, "{record:?}");
+        }
+        assert_eq!((STOPPED_EXIT_CODE, STOP_UNRECORDED_EXIT_CODE), (143, 1));
+    }
+
+    /// A state a safe point already stopped is `AlreadyRecorded`, and its file is not
+    /// rewritten.
+    #[test]
+    fn a_stop_already_recorded_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5807);
+        let mut state = State::new(phase, AgentKind::Codex, Mode::Supervise, root.into());
+        state.stopped = true;
+        state.stop_reason = Some("stopped at a safe point".to_string());
+        workflow::save_state(&state).unwrap();
+        let path = workflow::state_path(root, phase);
+        let before = std::fs::read(&path).unwrap();
+        let record = record_runner_stop(root, phase, None);
+        assert_eq!(record, StopRecord::AlreadyRecorded);
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            before,
+            "the state file was rewritten"
+        );
+        assert!(events_named(root, "runner_stopped").is_empty());
+        assert!(events_named(root, "runner_stop_unrecorded").is_empty());
+    }
+
+    /// A state file that does not parse is `NotRecorded`, with one
+    /// `runner_stop_unrecorded` event.
+    #[test]
+    fn an_unloadable_state_is_not_recorded() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5808);
+        let path = workflow::state_path(root, phase);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "{ not json").unwrap();
+        let record = record_runner_stop(root, phase, None);
+        assert!(
+            matches!(record, StopRecord::NotRecorded(_)),
+            "an unloadable state read as {record:?}"
+        );
+        assert_eq!(exit_code(&record), STOP_UNRECORDED_EXIT_CODE);
+        let unrecorded = events_named(root, "runner_stop_unrecorded");
+        assert_eq!(unrecorded.len(), 1, "{unrecorded:?}");
+        assert!(
+            unrecorded[0]["error"]
+                .as_str()
+                .is_some_and(|e| !e.is_empty()),
+            "{}",
+            unrecorded[0]
+        );
+        assert!(events_named(root, "runner_stopped").is_empty());
+    }
+
+    /// No state file is `NoRun`, and no event is appended.
+    #[test]
+    fn a_missing_state_is_no_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5809);
+        let record = record_runner_stop(root, phase, None);
+        assert_eq!(record, StopRecord::NoRun);
+        assert!(
+            std::fs::read_to_string(devflow_core::events::events_path(root))
+                .unwrap_or_default()
+                .is_empty(),
+            "an event was appended for a run that does not exist"
+        );
+    }
+}
