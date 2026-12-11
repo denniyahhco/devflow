@@ -2213,11 +2213,12 @@ pub(crate) fn discard(
     if items.worktree.is_none()
         && items.state.is_none()
         && items.unmerged.is_none()
+        && items.registry.is_none()
         && debris.is_empty()
     {
         return Err(CliError::Message(format!(
-            "discard refused: phase {phase} has no run state, worktree or branch, and no gate \
-             file or hold temp; nothing to discard"
+            "discard refused: phase {phase} has no run state, worktree or branch, no gate file \
+             or hold temp, and no roots registry entry; nothing to discard"
         )));
     }
     print_discard_listing(phase, &items, &debris);
@@ -3295,6 +3296,9 @@ fn print_discard_listing(phase: PhaseId, items: &DiscardItems, debris: &DiscardD
     }
     for path in &debris.ask_registrations {
         println!("  devflow_ask registration {}", path.display());
+    }
+    if let Some(path) = &items.registry {
+        println!("  roots registry entry {}", path.display());
     }
 }
 
