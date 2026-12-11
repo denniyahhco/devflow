@@ -3143,6 +3143,8 @@ struct DiscardItems {
     /// A checkout other than the phase worktree that has `branch` checked out, and
     /// whether it is the primary checkout. git deletes no branch a checkout holds.
     checked_out_elsewhere: Option<(PathBuf, bool)>,
+    /// The phase's machine-global roots registry entry, when one is there (#421).
+    registry: Option<PathBuf>,
 }
 
 /// Read what discard would remove for `phase`, removing nothing. `git`'s trunk is
@@ -3185,6 +3187,19 @@ fn discard_items(
     } else {
         None
     };
+    // #421, review finding 10: only a NotFound reads as no entry; anything else that
+    // keeps the entry from being read is refused here, before any removal.
+    let registry = crate::discard_registry::entry(
+        registry::cache_dir().as_deref(),
+        project_root,
+        phase,
+    )
+    .map_err(|error| {
+        CliError::Message(format!(
+            "discard refused: {error}; nothing was removed. Fix it or remove it yourself, then \
+             run `devflow discard --phase {phase}` again"
+        ))
+    })?;
     Ok(DiscardItems {
         worktree,
         state,
@@ -3192,6 +3207,7 @@ fn discard_items(
         unmerged,
         base,
         checked_out_elsewhere,
+        registry,
     })
 }
 
@@ -3374,8 +3390,17 @@ fn remove_discarded(
             }
         }
     }
-    if state_gone {
-        registry::deregister(project_root, phase);
+    // #421 (D-10): the entry goes only with the state, and a failed removal fails the
+    // discard; a rerun lists the entry and removes it.
+    if state_gone && let Some(path) = &items.registry {
+        match crate::discard_registry::remove(registry::cache_dir().as_deref(), project_root, phase)
+        {
+            Ok(()) => println!("removed roots registry entry {}", path.display()),
+            Err(error) => {
+                failed = true;
+                println!("warning: {error}");
+            }
+        }
     }
     if items.unmerged.is_some() {
         match git.delete_branch(&items.branch, true) {
