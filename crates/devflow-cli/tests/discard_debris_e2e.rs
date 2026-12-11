@@ -598,3 +598,33 @@ fn a_discard_retry_removes_a_registry_entry_left_behind() {
         text(&out)
     );
 }
+
+/// #421 (D-10): the `state_gone` guard. A discard that could not remove the run state
+/// (here a directory where `.devflow/state-89.json` belongs) keeps the roots registry
+/// entry, says why, and exits non-zero.
+#[test]
+fn a_discard_that_cannot_clear_the_state_keeps_the_registry_entry() {
+    let (case, _) = case_with_a_run(PhaseId::new(89));
+    let cache = case.home.cache_dir();
+    devflow_core::registry::register_in(&cache, &case.root, case.phase).expect("register phase");
+    let entry = devflow_core::registry::entry_path_in(&cache, &case.root, case.phase);
+    let state = devflow_core::workflow::state_path(&case.root, case.phase);
+    fs::remove_file(&state).unwrap();
+    fs::create_dir(&state).unwrap();
+    fs::write(state.join("keep"), "").unwrap();
+
+    let out = case.discard();
+    assert!(
+        !out.status.success(),
+        "a discard that kept the run state exited 0:\n{}",
+        text(&out)
+    );
+    let all = text(&out);
+    assert!(all.contains("could not remove the run state"), "{all}");
+    assert!(all.contains("kept the roots registry entry"), "{all}");
+    assert!(
+        entry.is_file(),
+        "the registry entry of a run state that could not be removed was removed: {}\n{all}",
+        entry.display()
+    );
+}

@@ -3406,6 +3406,12 @@ fn remove_discarded(
             }
         }
     }
+    if !state_gone && let Some(path) = &items.registry {
+        println!(
+            "kept the roots registry entry {}: the run state is still there",
+            path.display()
+        );
+    }
     if items.unmerged.is_some() {
         match git.delete_branch(&items.branch, true) {
             Ok(()) => println!("removed branch {}", items.branch),
