@@ -1001,12 +1001,10 @@ Plans:
 **Wave 8** *(blocked on Wave 7 completion)*
 - [ ] 54.8-15-PLAN.md — verb-by-state invariants and ledger (D-32; #270, #293, #177)
 - [ ] 54.8-18-PLAN.md — the notify hook sees no GIT_* redirects (#252)
-- [ ] 54.8-21-PLAN.md — an unasked unit stop reads as unexpected, naming oom-kill (#531)
 - [ ] 54.8-23-PLAN.md — wait, stop and gate help say what they do and why (#499, #504)
 
 **Wave 9** *(blocked on Wave 8 completion)*
 - [ ] 54.8-19-PLAN.md — cleanup removes a dead phase's orphaned state temp (#291)
-- [ ] 54.8-41-PLAN.md — #269's closure path: no launch while the state reads stopped
 
 **Wave 10** *(blocked on Wave 9 completion)*
 - [ ] 54.8-24-PLAN.md — status does not list a cut PR branch (#498)
@@ -1032,10 +1030,21 @@ Plans:
 
 **Wave 17** *(blocked on Wave 16 completion)*
 - [ ] 54.8-31-PLAN.md — doctor lines lead with aligned marks (#503)
-- [ ] 54.8-38-PLAN.md — an unreadable gate decision keeps the gate pending (#519, #526)
 
 **Wave 18** *(blocked on Wave 17 completion)*
+- [ ] 54.8-21-PLAN.md — an unasked unit stop reads as unexpected, naming oom-kill (#531)
+
+**Wave 19** *(blocked on Wave 18 completion)*
+- [ ] 54.8-41-PLAN.md — #269's closure path: no launch while the state reads stopped
+
+**Wave 20** *(blocked on Wave 19 completion)*
+- [ ] 54.8-38-PLAN.md — an unreadable gate decision keeps the gate pending (#519, #526)
+
+**Wave 21** *(blocked on Wave 20 completion)*
 - [ ] 54.8-42-PLAN.md — SC3: check.sh all and check-in-container.sh at the phase head
+
+**Cross-cutting constraints:** <!-- gsd:generated -->
+- D-16 (confirmed by the operator 2026-12-11): `54.8-D16-PREVIEW.md` is written, approved and committed by the orchestrating session before Code; no plan and no Code-stage checkpoint produces it; Task 1 halts without it
 
 ### Phase 55: Failover Generalized
 
