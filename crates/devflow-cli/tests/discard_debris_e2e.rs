@@ -559,3 +559,42 @@ fn a_discard_refuses_a_registry_entry_it_cannot_read() {
     assert!(stderr.contains("nothing was removed"), "{}", text(&out));
     assert!(state.exists(), "the run state was removed:\n{}", text(&out));
 }
+
+/// #421 (D-10): the roots registry entry is a discard item, so a discard retried after
+/// everything else is gone reaches it: listed, removed, exit 0. Control: the same phase
+/// with no entry left still refuses with nothing to discard.
+#[test]
+fn a_discard_retry_removes_a_registry_entry_left_behind() {
+    let case = Case::new(PhaseId::new(88));
+    let cache = case.home.cache_dir();
+    devflow_core::registry::register_in(&cache, &case.root, case.phase).expect("register phase");
+    let entry = devflow_core::registry::entry_path_in(&cache, &case.root, case.phase);
+
+    let out = case.discard();
+    assert!(out.status.success(), "discard refused:\n{}", text(&out));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let listing = stdout.split("\nremoved ").next().unwrap_or_default();
+    assert!(
+        listing.contains(&entry.display().to_string()),
+        "the listing does not name the entry:\n{}",
+        text(&out)
+    );
+    assert!(
+        stdout.contains("removed roots registry entry"),
+        "{}",
+        text(&out)
+    );
+    assert!(!entry.exists(), "the entry is still there:\n{}", text(&out));
+
+    let out = case.discard();
+    assert!(
+        !out.status.success(),
+        "control: a discard with nothing left succeeded:\n{}",
+        text(&out)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("nothing to discard"),
+        "control: {}",
+        text(&out)
+    );
+}
