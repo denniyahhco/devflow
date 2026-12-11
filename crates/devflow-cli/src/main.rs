@@ -55,6 +55,8 @@ mod gate_signoff;
 
 mod stop_record;
 
+mod discard_registry;
+
 #[derive(Debug, Parser)]
 #[command(
     name = "devflow",
