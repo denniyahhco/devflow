@@ -620,6 +620,83 @@ fn pr_rerun_cuts_again_over_the_pr_branch_it_cut() {
     assert_eq!(fixture.log_lines("push-count"), 0, "{}", describe(&out));
 }
 
+/// Asserts a re-run after a cut that stopped on a skipped line is refused for the PR
+/// branch and the cutter ran only the first time.
+fn assert_rerun_refused_for_the_pr_branch(fixture: &Fixture, out: &Output) {
+    assert_refused(out, "exists that this script did not approve");
+    assert_eq!(
+        fixture.log_lines("cutter.log"),
+        1,
+        "the cutter must not run again: {}",
+        describe(out)
+    );
+    assert_eq!(fixture.log_lines("push-count"), 0, "{}", describe(out));
+}
+
+/// #522 control: the script's own cut, moved by hand afterwards, is no longer its own.
+#[test]
+fn pr_rerun_refuses_its_pr_branch_once_moved_by_hand() {
+    let fixture = Fixture::new("passed");
+    fixture.ctl("cutter-out", "  skipped abc1234 fix(x): y\n");
+    assert_refused(&fixture.run("pr"), "skipped abc1234");
+    fixture.git(&["branch", "-f", PR_BRANCH, "develop"]);
+    let out = fixture.run("pr");
+    assert_rerun_refused_for_the_pr_branch(&fixture, &out);
+}
+
+/// #522 control: the script's own cut, once on origin, is refused; cutting over it would
+/// need a force-push, which the script never does.
+#[test]
+fn pr_rerun_refuses_its_pr_branch_once_on_origin() {
+    let fixture = Fixture::new("passed");
+    fixture.ctl("cutter-out", "  skipped abc1234 fix(x): y\n");
+    assert_refused(&fixture.run("pr"), "skipped abc1234");
+    fixture.git(&["push", "-q", "--no-verify", "origin", PR_BRANCH]);
+    let out = fixture.run("pr");
+    assert_rerun_refused_for_the_pr_branch(&fixture, &out);
+}
+
+/// #522 (T-54.8-06): only a 4 to 64 hex character value reaches the cutter as an
+/// `--include`; anything else, and any other extra argument, is refused before the cut.
+#[test]
+fn pr_refuses_an_include_that_is_not_a_commit_id() {
+    let fixture = Fixture::new("passed");
+    for (extra, needle) in [
+        (
+            &["--include", "--force"][..],
+            "'--force' is not a commit id",
+        ),
+        (&["--include"][..], "--include needs a commit id"),
+        (&["--include", "abc;x"][..], "'abc;x' is not a commit id"),
+        (&["--include=12"][..], "'12' is not a commit id"),
+        (&["--bogus"][..], "usage: scripts/close-phase.sh pr <N>"),
+    ] {
+        let out = fixture.run_with("pr", extra);
+        assert_refused(&out, needle);
+        assert!(
+            fixture.ctl_log("cutter.log").is_empty(),
+            "{extra:?} must be refused before the cutter runs: {}",
+            describe(&out)
+        );
+    }
+}
+
+#[test]
+fn finish_refuses_extra_arguments() {
+    let fixture = Fixture::new("passed");
+    fixture.record_merged_pr(PRIOR_HEAD, PRIOR_HEAD);
+    let out = fixture.run_with("finish", &["--include", "abc1234"]);
+    assert_refused(
+        &out,
+        "usage: scripts/close-phase.sh pr <N> [--include <sha>]... | finish <N>",
+    );
+    assert!(
+        fixture.ctl_log("gh.log").is_empty(),
+        "finish must stop before it reads the PR: {}",
+        describe(&out)
+    );
+}
+
 #[test]
 fn pr_stops_when_the_pr_head_differs_from_the_local_pr_branch() {
     let fixture = Fixture::new("passed");
