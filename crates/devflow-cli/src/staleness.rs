@@ -442,6 +442,56 @@ pub(crate) fn enforce_build_staleness(
     )
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The build [`enforce_this_build_staleness`] judges in place of the embedded one,
+    /// set only by [`with_embedded_build`] (#370, #349): a test runs `start` on its own
+    /// thread, so no cross-process seam is needed.
+    static EMBEDDED_BUILD_OVERRIDE: std::cell::RefCell<Option<(String, bool)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// [`enforce_build_staleness`] for the build this binary embeds (`build.rs`'s
+/// `DEVFLOW_BUILD_COMMIT` and `DEVFLOW_BUILD_DIRTY`): what `start` runs.
+///
+/// A test build reads the commit and dirty flag [`with_embedded_build`] set when one
+/// is set, as an early return ahead of the one `env!` read release and test builds
+/// share (review pi S4): there is no release-only twin of this function.
+pub(crate) fn enforce_this_build_staleness(
+    project_root: &Path,
+    state: &State,
+) -> Result<(), CliError> {
+    #[cfg(test)]
+    {
+        let set = EMBEDDED_BUILD_OVERRIDE.with(|cell| cell.borrow().clone());
+        if let Some((commit, dirty)) = set {
+            return enforce_build_staleness(project_root, state, &commit, dirty);
+        }
+    }
+    enforce_build_staleness(
+        project_root,
+        state,
+        env!("DEVFLOW_BUILD_COMMIT"),
+        env!("DEVFLOW_BUILD_DIRTY") == "true",
+    )
+}
+
+/// Run `body` with [`enforce_this_build_staleness`] judging `commit` and `dirty` as the
+/// embedded build, on this thread only; the override is cleared when `body` returns
+/// or unwinds.
+#[cfg(test)]
+pub(crate) fn with_embedded_build<T>(commit: &str, dirty: bool, body: impl FnOnce() -> T) -> T {
+    struct ClearOnDrop;
+    impl Drop for ClearOnDrop {
+        fn drop(&mut self) {
+            EMBEDDED_BUILD_OVERRIDE.with(|cell| *cell.borrow_mut() = None);
+        }
+    }
+    EMBEDDED_BUILD_OVERRIDE.with(|cell| *cell.borrow_mut() = Some((commit.to_string(), dirty)));
+    let _clear = ClearOnDrop;
+    body()
+}
+
 /// [`enforce_build_staleness`] with its operator output sent to `out`
 /// instead of stdout, so a test can assert what the operator sees.
 fn enforce_build_staleness_to(
@@ -1053,6 +1103,28 @@ mod tests {
             .expect("staleness block must record an event before returning the error");
         assert_eq!(last["reason"], "stale_build_blocked");
         assert_eq!(last["worktree"], true);
+    }
+
+    /// #370, #349 (D-09): the stale-build refusal says to rebuild and run `devflow start`
+    /// again. `start` is the only caller, and a refused start leaves no run to resume.
+    #[test]
+    fn the_stale_build_refusal_names_start_not_resume() {
+        let (outer, worktree_path, embedded_commit) = worktree_staleness_fixture();
+        let project_root = outer.path().join("project");
+        std::fs::write(
+            project_root.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/devflow-core\", \"crates/devflow-cli\"]\n",
+        )
+        .unwrap();
+        let phase = PhaseId::new(90);
+        let mut state = State::new(phase, AgentKind::Claude, Mode::Auto, project_root.clone());
+        state.worktree_path = Some(worktree_path);
+
+        let message = enforce_build_staleness(&project_root, &state, &embedded_commit, false)
+            .unwrap_err()
+            .to_string();
+        assert!(message.contains("devflow start --phase 90"), "{message}");
+        assert!(!message.contains("resum"), "{message}");
     }
 
     /// The armed staleness refusal runs the notify hook once, naming the stale build, so
