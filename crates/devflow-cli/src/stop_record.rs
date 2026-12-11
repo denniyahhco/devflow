@@ -3,17 +3,55 @@
 //! unit's `SuccessExitStatus`) only for a stop that is on disk, and never for a stop
 //! that is not: that one exits [`STOP_UNRECORDED_EXIT_CODE`], which the unit's manager
 //! counts as a failure, and leaves a `runner_stop_unrecorded` event naming why.
+//!
+//! #397 (D-07): the record waits at most [`STOP_RECORD_WAIT`] for the phase's state
+//! write lock, so a holder that outlives the unit's
+//! [`TIMEOUT_STOP_SEC`](crate::service::TIMEOUT_STOP_SEC) cannot keep the runner
+//! waiting until the manager's SIGKILL, which would leave the stop recorded nowhere.
+//! A held lock ends as an unrecorded stop instead: the state is not written past the
+//! holder.
+//!
+//! The exit status per outcome of the record:
+//!
+//! - the state write lands, or a safe point already recorded the stop: 143;
+//! - no state file ([`StopRecord::NoRun`]): 143;
+//! - the state write fails, the state does not load, or the lock stays held past
+//!   [`STOP_RECORD_WAIT`]: 1, whether or not the `runner_stop_unrecorded` event could
+//!   be appended (the event is best-effort; the non-zero exit is not);
+//! - a stop recorded in the state whose `runner_stopped` event cannot be appended: 143
+//!   (the state is the record).
+//!
+//! What survives on disk for an unrecorded stop is the `runner_stop_unrecorded` event
+//! when `.devflow/events.jsonl` takes the append, and otherwise only the runner's line
+//! on stderr (the journal).
+//!
+//! [`STOP_RECORD_WAIT`] bounds the wait for the lock only. The write after the lock
+//! (temp file, fsync, rename, directory fsync) has no bound of its own: a filesystem
+//! that hangs there is ended by the unit's SIGKILL at `TimeoutStopSec`, which systemd
+//! records as `Result=timeout`, failing the unit and firing `OnFailure=`.
 
 use crate::CliError;
 use devflow_core::phase_id::PhaseId;
 use devflow_core::stop::{STOPPED_EXIT_CODE, StopSource};
 use devflow_core::{events, workflow};
 use std::path::Path;
+use std::time::Duration;
 use tracing::info;
 
 /// The exit code of a runner whose stop could not be recorded (#527, D-08): not
 /// `SuccessExitStatus`, so the unit's manager counts the run as failed.
 pub(crate) const STOP_UNRECORDED_EXIT_CODE: i32 = 1;
+
+/// How long a stop record waits for the phase's state write lock (#397, D-07): the
+/// runner's [`record_runner_stop`] and an advance's safe-point
+/// [`record_advance_stop`](crate::pipeline_launch::record_advance_stop).
+///
+/// The unit's SIGKILL at [`TIMEOUT_STOP_SEC`](crate::service::TIMEOUT_STOP_SEC) ends an
+/// unbounded wait with nothing recorded, so the stop records are the two writers that
+/// bound their wait, unlike `workflow::update_state`'s other writers. Both waits
+/// together (an advance's record that times out, then the runner's) fit inside the stop
+/// budget's headroom (`pipeline_launch`'s `STOP_HEADROOM`).
+pub(crate) const STOP_RECORD_WAIT: Duration = Duration::from_millis(500);
 
 /// What [`record_runner_stop`] did with the runner's stop.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,13 +78,30 @@ pub(crate) fn exit_code(record: &StopRecord) -> i32 {
     }
 }
 
+/// What [`record_runner_stop`] found under the state write lock.
+enum Locked {
+    /// `stopped` was written; the stage and launch id of the state written.
+    Recorded(String, Option<String>),
+    /// The state already read stopped, with this reason; nothing was written.
+    AlreadyRecorded(Option<String>),
+    /// No state file exists.
+    NoRun,
+    /// The state file did not load; the load error's text.
+    Unloadable(String),
+}
+
 /// Record a stop the runner's token took (D-05): `stopped` with
 /// [`runner_stop_reason`](crate::pipeline_launch::runner_stop_reason), and a
 /// `runner_stopped` event. A state that already reads stopped (a safe point's
 /// `record_advance_stop` wrote it) keeps its reason and is [`StopRecord::AlreadyRecorded`];
-/// an absent state is [`StopRecord::NoRun`]. A state that does not load, or a write that
-/// fails, is [`StopRecord::NotRecorded`], with a `runner_stop_unrecorded` event and a
-/// line on stderr (#527, D-08).
+/// an absent state is [`StopRecord::NoRun`]. A state that does not load, a write that
+/// fails, or a state write lock still held after [`STOP_RECORD_WAIT`] (#397) is
+/// [`StopRecord::NotRecorded`], with a `runner_stop_unrecorded` event and a line on
+/// stderr (#527, D-08).
+///
+/// The decision is made on the state read under the lock, in one bounded
+/// `workflow::update_state_with_within` call. The lock-free read before it only names
+/// the stage and launch id in an unrecorded stop's event.
 pub(crate) fn record_runner_stop(
     project_root: &Path,
     phase: PhaseId,
@@ -54,60 +109,62 @@ pub(crate) fn record_runner_stop(
 ) -> StopRecord {
     let reason = crate::pipeline_launch::runner_stop_reason(source);
     let (stage, launch_id) = match workflow::load_state(project_root, phase) {
-        Ok(state) if state.stopped => {
-            info!(
-                "phase {phase}: the stop is already recorded ({:?})",
-                state.stop_reason
-            );
+        Ok(state) => (Some(state.stage.to_string()), state.launch_id),
+        Err(_) => (None, None),
+    };
+    let locked =
+        workflow::update_state_with_within(project_root, phase, STOP_RECORD_WAIT, |existing| {
+            if let Some(fault) = stop_write_fault() {
+                return Err(CliError::Message(fault));
+            }
+            Ok::<_, CliError>(match existing {
+                workflow::Existing::Loaded(state) if state.stopped => {
+                    (None, Locked::AlreadyRecorded(state.stop_reason))
+                }
+                workflow::Existing::Loaded(mut state) => {
+                    state.stopped = true;
+                    state.stop_reason = Some(reason.clone());
+                    let written =
+                        Locked::Recorded(state.stage.to_string(), state.launch_id.clone());
+                    (Some(state), written)
+                }
+                workflow::Existing::Missing => (None, Locked::NoRun),
+                workflow::Existing::Unloadable(err) => (None, Locked::Unloadable(err.to_string())),
+            })
+        });
+    let (stage, launch_id) = match locked {
+        Ok(Locked::Recorded(stage, launch_id)) => (stage, launch_id),
+        Ok(Locked::AlreadyRecorded(stop_reason)) => {
+            info!("phase {phase}: the stop is already recorded ({stop_reason:?})");
             return StopRecord::AlreadyRecorded;
         }
-        Ok(state) => (state.stage, state.launch_id),
-        Err(workflow::WorkflowError::MissingState(path)) => {
+        Ok(Locked::NoRun) => {
             info!(
                 "phase {phase}: no state to record the stop in ({})",
-                path.display()
+                workflow::state_path(project_root, phase).display()
             );
             return StopRecord::NoRun;
         }
-        Err(err) => {
-            return not_recorded(project_root, phase, None, None, &reason, err.to_string());
-        }
-    };
-    let written = workflow::update_state(project_root, phase, |state| {
-        if let Some(fault) = stop_write_fault() {
-            return Err(CliError::Message(fault));
-        }
-        state.stopped = true;
-        state.stop_reason = Some(reason.clone());
-        Ok::<(), CliError>(())
-    });
-    match written {
-        Ok(_) => {}
-        // Removed between the load and the write: no run whose stop could be lost.
-        Err(CliError::Workflow(workflow::WorkflowError::MissingState(path))) => {
-            info!(
-                "phase {phase}: the state was removed before the stop was written ({})",
-                path.display()
-            );
-            return StopRecord::NoRun;
+        Ok(Locked::Unloadable(error)) => {
+            return not_recorded(project_root, phase, None, None, &reason, error);
         }
         Err(err) => {
             return not_recorded(
                 project_root,
                 phase,
-                Some(stage.to_string()),
+                stage,
                 launch_id,
                 &reason,
                 err.to_string(),
             );
         }
-    }
+    };
     events::emit(
         project_root,
         phase,
         "runner_stopped",
         serde_json::json!({
-            "stage": stage.to_string(),
+            "stage": stage,
             "reason": reason,
             "launch_id": launch_id,
         }),
