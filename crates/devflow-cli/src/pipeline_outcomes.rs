@@ -2640,9 +2640,11 @@ fn record_validate_failure(project_root: &Path, state: &mut State) -> Result<boo
     // D-34 (52-27): only commits that change a path outside `.planning/` are
     // progress, for every Validate failure. A fix or gap-closure pass whose
     // commits are only GSD's `.planning/` artifacts continues the streak.
+    // D-13 (#304): the count is run-scoped, so it reads the base the run
+    // recorded, like the handoff's count.
     let measured_commit_count = agent_result::phase_source_commit_count(
         project_root,
-        &devflow_core::config::git_flow_for_project(project_root),
+        &devflow_core::config::git_flow_for_run(project_root, state.base_branch.as_deref()),
         state.phase,
     );
     commit(state, |s| {
