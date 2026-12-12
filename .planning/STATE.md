@@ -5,16 +5,16 @@ milestone_name: milestone (ACTIVE — Session Continuity)
 current_phase: "54.8"
 current_phase_name: Stop, state and recovery integrity
 status: executing
-stopped_at: Completed 54.8-26-PLAN.md
-last_updated: "2026-12-12T05:11:19.364Z"
+stopped_at: Completed 54.8-27-PLAN.md
+last_updated: "2026-12-12T05:27:20.909Z"
 last_activity: 2026-12-11
 last_activity_desc: Phase 54.8 execution started
-state_head: 4d05fa71439b97b6dc5caf8e9b0844dcabe20d35
+state_head: 32633952b4f7c640d1e1aeb21734720ab8d925de
 progress:
   total_phases: 17
   completed_phases: 1
   total_plans: 264
-  completed_plans: 254
+  completed_plans: 255
   percent: 6
 ---
 
@@ -179,7 +179,7 @@ change earns 2.0.
 ## Current Position
 
 Phase: 54.8 (Stop, state and recovery integrity) — EXECUTING
-Plan: 33 of 42
+Plan: 34 of 42
 Status: Ready to execute
 Last activity: 2026-12-11 — Phase 54.8 execution started
 ## Recently Shipped
@@ -1329,6 +1329,7 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 54.8]: 54.8-26: option_lines returns one line per option; gate show adds descriptions, so status and the one-line wait outcome reuse it
 - [Phase 54.8]: 54.8-26: the wait question stop-point lists options on one line (; options: a) id: label, ...) so 54.7 D-13 holds
 - [Phase 54.8]: 54.8-26: gate answer reads the gate id and question from one gate-file text and refuses an id mismatch, binding a letter to the answered gate (T-54.8-44)
+- [Phase 54.8]: 54.8-27: gate answer and gate signoff take --gate-id as optional; without it they pick the gate exactly as gate approve does (single open gate / gate open now at --stage); signoff keeps --stage required (#512, D-17)
 
 ## Roadmap Evolution
 
@@ -1692,11 +1693,12 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 54.8 P24 | 7min | 2 tasks | 1 files |
 | Phase 54.8 P25 | 14 min | 2 tasks | 3 files |
 | Phase 54.8 P26 | 11min | 3 tasks | 4 files |
+| Phase 54.8 P27 | 13min | 2 tasks | 6 files |
 
 ## Session
 
-**Last session:** 2026-12-12T05:11:13.675Z
-**Stopped at:** Completed 54.8-26-PLAN.md
+**Last session:** 2026-12-12T05:27:15.249Z
+**Stopped at:** Completed 54.8-27-PLAN.md
 **Resume file:** None
 
 ## Operator Next Steps
