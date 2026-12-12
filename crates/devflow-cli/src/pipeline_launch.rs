@@ -13329,6 +13329,11 @@ mod tests {
         /// before the SIGTERM and keep it until the child exits, as `devflow stop` does;
         /// when true, send the SIGTERM with no intent, a stop no `devflow stop` sent.
         unasked: bool,
+        /// #269: when true, run `at_hold` at the hold, send no SIGTERM and record no
+        /// stop intent, release the hold with `go` rather than `stop`, and skip the
+        /// `release.stop-seen` check (`test_hold` waits on a `stop` release until the
+        /// run's token reads set, which with no SIGTERM it never does).
+        no_signal: bool,
     }
 
     impl Default for StopChildExtras<'_> {
@@ -13338,6 +13343,7 @@ mod tests {
                 at_hold: None,
                 exit_within: HANDOFF_STEP_WAIT,
                 unasked: false,
+                no_signal: false,
             }
         }
     }
@@ -13404,19 +13410,22 @@ mod tests {
         }
         // #531: the call `stop_report` makes before its unit stop, kept until the child
         // exits as `stop_report` keeps it until the unit is down.
-        let intent =
-            (!extras.unasked).then(|| crate::stop_record::record_stop_intent(&root, phase));
-        let pid = libc::pid_t::try_from(child.id()).expect("a pid_t");
-        // SAFETY: a plain kill(2) on the child this test spawned and has not reaped.
-        assert_eq!(
-            unsafe { libc::kill(pid, libc::SIGTERM) },
-            0,
-            "SIGTERM the runner"
-        );
+        let intent = (!extras.unasked && !extras.no_signal)
+            .then(|| crate::stop_record::record_stop_intent(&root, phase));
+        if !extras.no_signal {
+            let pid = libc::pid_t::try_from(child.id()).expect("a pid_t");
+            // SAFETY: a plain kill(2) on the child this test spawned and has not reaped.
+            assert_eq!(
+                unsafe { libc::kill(pid, libc::SIGTERM) },
+                0,
+                "SIGTERM the runner"
+            );
+        }
         // Release with `stop`: the held runner returns only once its stop token reads
         // set. Published by rename, so the hold never reads a created-but-empty file.
+        // With no signal, `go` releases it at once.
         let staged = hold_dir.path().join("release.tmp");
-        std::fs::write(&staged, "stop").unwrap();
+        std::fs::write(&staged, if extras.no_signal { "go" } else { "stop" }).unwrap();
         std::fs::rename(&staged, &release).unwrap();
         if !poll_until(extras.exit_within, || {
             child.try_wait().is_ok_and(|status| status.is_some())
@@ -13434,7 +13443,7 @@ mod tests {
             .expect("collect the child's output");
         drop(intent);
         assert!(
-            hold_dir.path().join("release.stop-seen").exists(),
+            extras.no_signal || hold_dir.path().join("release.stop-seen").exists(),
             "the held runner never saw its stop token set; events:\n{}",
             events()
         );
@@ -13547,6 +13556,87 @@ mod tests {
                 && events_named(&root, "runner_stopped").is_empty(),
             "finished run read stopped: a stop was written"
         );
+    }
+
+    /// D-32, D-02 (#269): a `stopped` flag written by hand through
+    /// `workflow::update_state` (not `devflow stop`, no signal) while the Validate approve
+    /// is committed and not applied (`after_commit`), with the approve's fresh read
+    /// permitting no finish (`gaps_found`), launches no further stage: the run reads
+    /// stopped with the hand-written reason kept, one `runner_stopped` carries it, and the
+    /// runner exits with STOPPED_EXIT_CODE.
+    #[test]
+    fn a_hand_written_stop_after_gate_approval_launches_no_stage() {
+        const NAME: &str =
+            "pipeline_launch::tests::a_hand_written_stop_after_gate_approval_launches_no_stage";
+        const REASON: &str = "hand-written stop (#269)";
+        let phase = PhaseId::new(5871);
+        if devflow_core::test_support::in_child_test(NAME) {
+            run_runner_in_stop_child(
+                phase,
+                Stage::Validate,
+                STOPPED_EXIT_CODE,
+                "a hand-written stop",
+            );
+            return;
+        }
+        use devflow_core::gsd_reader::GsdStatus;
+        let write_stop = |root: &Path| {
+            workflow::update_state(root, phase, |state| {
+                state.stopped = true;
+                state.stop_reason = Some(REASON.to_string());
+                Ok::<_, workflow::WorkflowError>(())
+            })
+            .expect("write the stop by hand");
+        };
+        let (_hold, root, _) = run_runner_stop_child_with(
+            NAME,
+            phase,
+            "after_commit",
+            RUNNER_PASS_MARKER,
+            &[GsdStatus::Passed, GsdStatus::GapsFound],
+            Some(phase),
+            &StopChildExtras {
+                at_hold: Some(&write_stop),
+                no_signal: true,
+                ..StopChildExtras::default()
+            },
+        );
+        let events = || {
+            std::fs::read_to_string(devflow_core::events::events_path(&root)).unwrap_or_default()
+        };
+        let state = workflow::load_state(&root, phase).expect("a stopped run keeps its state");
+        assert!(
+            state.stopped && !state.finished,
+            "the hand-written stop did not hold: {state:?}"
+        );
+        assert_eq!(
+            state.stop_reason.as_deref(),
+            Some(REASON),
+            "the hand-written reason was overwritten"
+        );
+        assert_eq!(
+            stage_launched_count(&root, phase),
+            1,
+            "a stage launched after the approve over a hand-written stop; events:\n{}",
+            events()
+        );
+        assert!(
+            events_named(&root, "runner_advance_failed").is_empty(),
+            "the advance failed; events:\n{}",
+            events()
+        );
+        let open: Vec<Stage> = [Stage::Plan, Stage::Code, Stage::Validate]
+            .into_iter()
+            .filter(|stage| devflow_core::gates::Gates::gate_path(&root, phase, *stage).exists())
+            .collect();
+        assert!(
+            open.is_empty(),
+            "gates open: {open:?}; events:\n{}",
+            events()
+        );
+        let stopped = events_named(&root, "runner_stopped");
+        assert_eq!(stopped.len(), 1, "{stopped:?}");
+        assert_eq!(stopped[0]["reason"], REASON, "{}", stopped[0]);
     }
 
     /// D-05, carried from `a_stop_during_advance_stops_at_the_next_safe_point_and_launches_nothing`:
