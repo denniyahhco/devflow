@@ -11,8 +11,10 @@
 //! context, a question, a reason) passes [`render_gate_context`] before it is printed
 //! (T-54.8-49), and only [`paint`] adds a colour escape.
 
+use crate::CliError;
 use crate::commands::civil_from_days;
 use crate::commands::rate_limit_view::two_units;
+use crate::log_collapse::{HeartbeatCollapse, WaitEnd};
 use crate::pipeline_outcomes::render_gate_context;
 use crate::render::{RunLook, paint};
 use devflow_core::agent_result;
@@ -20,7 +22,7 @@ use devflow_core::events;
 use devflow_core::history::{self, AttemptTimeline};
 use devflow_core::phase_id::PhaseId;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 /// The group an event with no stage is printed under.
@@ -55,7 +57,7 @@ const MONTHS: [&str; 12] = [
 ];
 
 /// The history of `timeline` as printed lines. `attempts` are the phase's retained
-/// captures in attempt order; `tz_offset_secs` is the local UTC offset the clock times
+/// captures in archive order; `tz_offset_secs` is the local UTC offset the clock times
 /// are shown at; `colour` paints the title line. With `verbose`, or with no event to
 /// group, the lines are the timeline's own rendering, every event and its evidence.
 pub(crate) fn render_history(
@@ -87,9 +89,9 @@ pub(crate) fn render_history(
 }
 
 /// The phase's retained attempt captures (their `-stdout` files under
-/// `.devflow/history/phase-NN/`) in attempt order: by the archive stamp's nanoseconds,
-/// then its sequence. `devflow logs --attempt K` prints the K-th; history numbers them
-/// the same way.
+/// `.devflow/history/phase-NN/`) in archive order, by the stamp's nanoseconds then
+/// its sequence. The attempt number is the launch's place among all phase launches,
+/// so pruning the directory leaves the number intact.
 pub(crate) fn retained_attempts(project_root: &Path, phase: PhaseId) -> Vec<PathBuf> {
     let Ok(files) = std::fs::read_dir(agent_result::history_dir(project_root, phase)) else {
         return Vec::new();
@@ -127,14 +129,138 @@ fn capture_stamp(path: &Path) -> Option<&str> {
     path.file_name()?.to_str()?.strip_suffix("-stdout")
 }
 
+/// A capture belongs to the launch before its matching `capture_archived` event.
+/// Older archives without a matching event fall back to the launch before the
+/// stamp's time. The first capture in archive order wins if several name one launch.
+fn launch_captures<'a>(events: &[&Value], attempts: &'a [PathBuf]) -> HashMap<usize, &'a PathBuf> {
+    let mut captures = HashMap::new();
+    for path in attempts {
+        let Some(stamp) = capture_stamp(path) else {
+            continue;
+        };
+        let archived = events.iter().position(|event| {
+            name(event) == "capture_archived" && field(event, "stamp") == Some(stamp)
+        });
+        let launch = match archived {
+            Some(at) => events[..at]
+                .iter()
+                .rposition(|event| name(event) == "stage_launched"),
+            None => stamp_order(stamp).and_then(|(nanos, _)| {
+                let at = i64::try_from(nanos / 1_000_000_000).ok()?;
+                events
+                    .iter()
+                    .rposition(|event| name(event) == "stage_launched" && ts(event) < at)
+            }),
+        };
+        if let Some(launch) = launch {
+            captures.entry(launch).or_insert(path);
+        }
+    }
+    captures
+}
+
+/// A launch's 1-based place among the phase's launch events.
+fn launch_number(events: &[&Value], index: usize) -> usize {
+    1 + events[..index]
+        .iter()
+        .filter(|event| name(event) == "stage_launched")
+        .count()
+}
+
+/// The retained stdout captures by the attempt numbers shown in `history` (#500).
+pub(crate) fn kept_attempts(
+    timeline: &AttemptTimeline,
+    attempts: &[PathBuf],
+) -> BTreeMap<usize, PathBuf> {
+    let events: Vec<&Value> = timeline
+        .entries
+        .iter()
+        .filter_map(|entry| entry.event.as_ref())
+        .collect();
+    launch_captures(&events, attempts)
+        .into_iter()
+        .map(|(index, path)| (launch_number(&events, index), path.clone()))
+        .collect()
+}
+
+/// Print the kept capture for the launch number shown in `history` (Q2).
+/// A number with no kept capture is refused, naming the attempts still kept.
+pub(crate) fn write_kept_attempt(
+    phase: PhaseId,
+    attempt: u32,
+    kept: &BTreeMap<usize, PathBuf>,
+    out: &mut impl std::io::Write,
+    notes: &mut impl std::io::Write,
+) -> Result<(), CliError> {
+    use std::io::Read as _;
+
+    let Some(path) = usize::try_from(attempt)
+        .ok()
+        .and_then(|number| kept.get(&number))
+    else {
+        return Err(no_retained_attempt(
+            phase,
+            attempt,
+            &kept.keys().copied().collect::<Vec<_>>(),
+        ));
+    };
+    let mut bytes = Vec::new();
+    if let Ok(mut file) = std::fs::File::open(path) {
+        file.read_to_end(&mut bytes)
+            .map_err(|err| CliError::Message(format!("could not read capture file: {err}")))?;
+    }
+    let _ = writeln!(
+        notes,
+        "== phase {phase}, attempt {attempt}: {} ==",
+        path.display()
+    );
+    let mut collapse = HeartbeatCollapse::default();
+    let _ = collapse.feed(&bytes, &mut *out, &mut *notes);
+    let _ = collapse.finish(WaitEnd::OutputEnded, out, notes);
+    Ok(())
+}
+
+fn no_retained_attempt(phase: PhaseId, attempt: u32, kept: &[usize]) -> CliError {
+    let phrase = kept_attempts_phrase(kept);
+    CliError::Message(format!(
+        "phase {phase} has no retained attempt {attempt}; {phrase}. `devflow history {phase}` \
+         shows which launch each attempt is"
+    ))
+}
+
+fn kept_attempts_phrase(kept: &[usize]) -> String {
+    match kept {
+        [] => {
+            return "it keeps none yet (a launch's output is kept when the next launch starts)"
+                .into();
+        }
+        [number] => return format!("it keeps attempt {number}"),
+        _ => {}
+    }
+    let mut items = Vec::new();
+    for run in kept.chunk_by(|previous, next| previous.checked_add(1) == Some(*next)) {
+        match run {
+            [first, _, .., last] => items.push(format!("{first} to {last}")),
+            _ => items.extend(run.iter().map(usize::to_string)),
+        }
+    }
+    if let [first] = items.as_slice() {
+        return format!("it keeps attempts {first}");
+    }
+    let (last, leading) = items
+        .split_last()
+        .expect("kept attempts form at least one run");
+    format!("it keeps attempts {} and {last}", leading.join(", "))
+}
+
 /// One phase's events, in log order, how to show their times, and which launches'
 /// output was kept.
 struct View<'a> {
     phase: String,
     events: Vec<&'a Value>,
     tz: i64,
-    /// The attempt number (1-based) of each launch whose output was kept, by the
-    /// launch's event index.
+    /// The 1-based launch number for each kept capture, keyed by the launch's event
+    /// index. Pruning changes which launches appear here, and their numbers stay put.
     outputs: HashMap<usize, usize>,
 }
 
@@ -331,38 +457,12 @@ fn plumbing_name(event: &str) -> &str {
 }
 
 impl View<'_> {
-    /// Which launch each retained attempt holds the output of. A capture is archived
-    /// when the next launch starts, so it is the output of the launch before its
-    /// `capture_archived` event; a capture no event names is placed by its stamp's time
-    /// (archives older than the event).
+    /// History hints use each kept launch's place among the phase's launch events.
     fn kept_outputs(&self, attempts: &[PathBuf]) -> HashMap<usize, usize> {
-        let launch_before = |index: usize| {
-            self.events[..index]
-                .iter()
-                .rposition(|event| name(event) == "stage_launched")
-        };
-        let mut outputs = HashMap::new();
-        for (number, path) in (1..).zip(attempts) {
-            let Some(stamp) = capture_stamp(path) else {
-                continue;
-            };
-            let archived = self.events.iter().position(|event| {
-                name(event) == "capture_archived" && field(event, "stamp") == Some(stamp)
-            });
-            let launch = match archived {
-                Some(at) => launch_before(at),
-                None => stamp_order(stamp).and_then(|(nanos, _)| {
-                    let at = i64::try_from(nanos / 1_000_000_000).ok()?;
-                    self.events
-                        .iter()
-                        .rposition(|event| name(event) == "stage_launched" && ts(event) < at)
-                }),
-            };
-            if let Some(launch) = launch {
-                outputs.entry(launch).or_insert(number);
-            }
-        }
-        outputs
+        launch_captures(&self.events, attempts)
+            .into_keys()
+            .map(|index| (index, launch_number(&self.events, index)))
+            .collect()
     }
 
     fn gate_id(&self, index: usize) -> Option<&str> {
