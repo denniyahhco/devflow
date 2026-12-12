@@ -5235,8 +5235,7 @@ fn gate_answer_error(error: GateError) -> CliError {
             observed,
         } => CliError::Message(format!(
             "the answer for gate {observed} at phase {phase} {stage} was published after that \
-             gate closed: it has been set aside; nothing will act on it, unless that gate's \
-             waiter consumed it before it closed — run `devflow gate list`"
+             gate closed: it has been set aside; nothing will act on it — run `devflow gate list`"
         )),
         other => other.into(),
     }
