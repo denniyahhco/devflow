@@ -237,8 +237,7 @@ enum Command {
         #[arg(default_value = ".")]
         project: PathBuf,
     },
-    /// Inspect and answer human gates (the pause points where the workflow
-    /// waits for approval).
+    /// Inspect and answer gates: the points where a run stops for your answer.
     Gate {
         #[command(subcommand)]
         action: GateCmd,
@@ -259,8 +258,14 @@ enum Command {
         #[arg(default_value = ".")]
         project: PathBuf,
     },
-    /// Wait up to 8 s (`--for` sets 1-600 s) for the run's next stop point; exit 0 at a
-    /// stop, 1 at a failure, 75 while still running.
+    /// Wait for the run's next stop point, so you know when to act (answer a gate, resume,
+    /// or read a failure); exit 0 at a stop, 1 at a failure, 75 while still running.
+    ///
+    /// The run lives in a systemd user unit and keeps going after `start`, `resume` and
+    /// `gate answer` return; `wait` is how a person or a driving agent learns the run needs
+    /// them. Each call is bounded, 8 s by default (`--for` sets 1-600 s), under the 10 s
+    /// after which Codex and Antigravity move a tool call to the background. It only reads,
+    /// so on 75 call it again.
     Wait {
         /// Phase to wait on.
         #[arg(long)]
@@ -358,7 +363,8 @@ enum Command {
         #[arg(default_value = ".")]
         project: PathBuf,
     },
-    /// Stop the phase's DevFlow user service and report how the run ended.
+    /// Stop the phase's run (its DevFlow user service), ending the runner and the coding
+    /// agent, and say whether it was stopped, finished, stopped during launch, or crashed.
     ///
     /// Stops the phase's systemd user unit (`systemctl --user stop`), which ends its
     /// runner and the agent, then reports from the run state: stopped, finished, stopped

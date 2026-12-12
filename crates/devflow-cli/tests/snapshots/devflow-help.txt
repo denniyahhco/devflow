@@ -5,9 +5,9 @@ Usage: devflow <COMMAND>
 Commands:
   start        Begin the workflow for a phase: Plan → Code → Validate
   resume       Resume a phase from its saved stage after a rate limit or infrastructure pause
-  gate         Inspect and answer human gates (the pause points where the workflow waits for approval)
+  gate         Inspect and answer gates: the points where a run stops for your answer
   logs         Print or follow an agent's captured output for a phase
-  wait         Wait up to 8 s (`--for` sets 1-600 s) for the run's next stop point; exit 0 at a stop, 1 at a failure, 75 while still running
+  wait         Wait for the run's next stop point, so you know when to act (answer a gate, resume, or read a failure); exit 0 at a stop, 1 at a failure, 75 while still running
   history      Show a phase's chronological events and retained attempt evidence
   ledger       List a phase's questions from the event log: those auto-answer decided, and those escalated to the operator with the reason, answered or not
   calibration  Approve a threshold proposal that auto-answer calibration wrote; nothing takes effect until the operator approves it
@@ -16,7 +16,7 @@ Commands:
   status       Show current workflow state
   doctor       Audit the environment and report what's installed, missing, or broken
   pause        Stop the phase's run once its running stage finishes; `devflow resume` continues at the next stage
-  stop         Stop the phase's DevFlow user service and report how the run ended
+  stop         Stop the phase's run (its DevFlow user service), ending the runner and the coding agent, and say whether it was stopped, finished, stopped during launch, or crashed
   help         Print this message or the help of the given subcommand(s)
 
 Options:
