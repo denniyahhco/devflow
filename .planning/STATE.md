@@ -5,16 +5,16 @@ milestone_name: milestone (ACTIVE — Session Continuity)
 current_phase: "54.8"
 current_phase_name: Stop, state and recovery integrity
 status: executing
-stopped_at: Completed 54.8-24-PLAN.md
-last_updated: "2026-12-12T04:40:44.506Z"
+stopped_at: Completed 54.8-25-PLAN.md
+last_updated: "2026-12-12T04:57:46.374Z"
 last_activity: 2026-12-11
 last_activity_desc: Phase 54.8 execution started
-state_head: 75cfafe3af06c571fdeb16078ccd6a8fb5e074f7
+state_head: 5c769bf45c41af3ed2312c5363cff714dc777137
 progress:
   total_phases: 17
   completed_phases: 1
   total_plans: 264
-  completed_plans: 252
+  completed_plans: 253
   percent: 6
 ---
 
@@ -179,7 +179,7 @@ change earns 2.0.
 ## Current Position
 
 Phase: 54.8 (Stop, state and recovery integrity) — EXECUTING
-Plan: 31 of 42
+Plan: 32 of 42
 Status: Ready to execute
 Last activity: 2026-12-11 — Phase 54.8 execution started
 ## Recently Shipped
@@ -1323,6 +1323,9 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 54.8]: 54.8-19: clear_orphaned_state_temps re-checks state-NN.json under the state write lock and reports an unremovable temp as an error, so cleanup exits non-zero for it
 - [Phase 54.8]: 54.8-24 (#498): open_branch_lines' compare takes a compared-line label apart from the source, so only a compared non-run line reads (compared with the project's base); not-compared lines keep (the project's base) and the run's-base line is unchanged
 - [Phase 54.8]: 54.8-24 (#498): is_cut_pr_branch matches the literal feature/phase-<PhaseId>-pr that scripts/cut-pr-branch.sh makes, not the configured feature prefix; it filters only branches no run owns
+- [Phase 54.8]: 54.8-25: status's banner shows a rate-limit gate as '!!!: rate limited — waiting for you: phase N <stage> (<age>)'; the reset is rendered at read time in place of the stored clause (#505)
+- [Phase 54.8]: 54.8-25: the spent-allowance line names 'devflow gate approve <phase> --stage <stage>'; an unreadable run state prints that the relaunch is unknown
+- [Phase 54.8]: 54.8-25: gate list and the --all-roots row still print the stored context unchanged (open operator question, D-00d)
 
 ## Roadmap Evolution
 
@@ -1684,11 +1687,12 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 54.8 P23 | 4 min | 2 tasks | 4 files |
 | Phase 54.8 P19 | 15 min | 2 tasks | 4 files |
 | Phase 54.8 P24 | 7min | 2 tasks | 1 files |
+| Phase 54.8 P25 | 14 min | 2 tasks | 3 files |
 
 ## Session
 
-**Last session:** 2026-12-12T04:40:38.869Z
-**Stopped at:** Completed 54.8-24-PLAN.md
+**Last session:** 2026-12-12T04:57:40.776Z
+**Stopped at:** Completed 54.8-25-PLAN.md
 **Resume file:** None
 
 ## Operator Next Steps
