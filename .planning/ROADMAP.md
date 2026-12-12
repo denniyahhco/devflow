@@ -956,7 +956,7 @@ removals. Recast 2026-12-05.
      on the operator's approval, and the first plan confirms that file before any fix plan is written.
   3. `scripts/check.sh all` and `scripts/check-in-container.sh` pass at the phase head.
 **Depends on:** Phase 54.7
-**Plans:** 28/42 plans executed
+**Plans:** 29/42 plans executed
 
 Plans:
 **Wave 1**
@@ -1004,7 +1004,7 @@ Plans:
 - [x] 54.8-23-PLAN.md — wait, stop and gate help say what they do and why (#499, #504)
 
 **Wave 9** *(blocked on Wave 8 completion)*
-- [ ] 54.8-19-PLAN.md — cleanup removes a dead phase's orphaned state temp (#291)
+- [x] 54.8-19-PLAN.md — cleanup removes a dead phase's orphaned state temp (#291)
 
 **Wave 10** *(blocked on Wave 9 completion)*
 - [ ] 54.8-24-PLAN.md — status does not list a cut PR branch (#498)
@@ -1270,7 +1270,7 @@ exists to fix, only the (unused-by-HYGIENE-03) plans-total figure.
 | 54.5. Test isolation and flaky tests | 15/15 | Complete    | 2026-12-06 |
 | 54.6. Auto-answer correctness and close-out tooling | 26/26 | Complete    | 2026-12-08 |
 | 54.7. Unattended dead ends | 14/14 | Complete    | 2026-12-09 |
-| 54.8. Stop, state and recovery integrity | 28/42 | In Progress | - |
+| 54.8. Stop, state and recovery integrity | 29/42 | In Progress | - |
 | 56. devflow init and run chaining | 0/0 | Not started | - |
 
 ## v2.4.0 milestone (CLOSED 2026-08-06 — Resume Unattended Dogfooding)

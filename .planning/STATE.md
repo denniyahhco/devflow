@@ -5,16 +5,16 @@ milestone_name: milestone (ACTIVE — Session Continuity)
 current_phase: "54.8"
 current_phase_name: Stop, state and recovery integrity
 status: executing
-stopped_at: Completed 54.8-23-PLAN.md
-last_updated: "2026-12-12T04:13:44.110Z"
+stopped_at: Completed 54.8-19-PLAN.md
+last_updated: "2026-12-12T04:31:13.283Z"
 last_activity: 2026-12-11
 last_activity_desc: Phase 54.8 execution started
-state_head: 64033c5071e092cc19dd067b90b3781a581d4017
+state_head: ad74ad367a69f58dd743c28ae5d867019e233171
 progress:
   total_phases: 17
   completed_phases: 1
   total_plans: 264
-  completed_plans: 250
+  completed_plans: 251
   percent: 6
 ---
 
@@ -179,7 +179,7 @@ change earns 2.0.
 ## Current Position
 
 Phase: 54.8 (Stop, state and recovery integrity) — EXECUTING
-Plan: 29 of 42
+Plan: 30 of 42
 Status: Ready to execute
 Last activity: 2026-12-11 — Phase 54.8 execution started
 ## Recently Shipped
@@ -1318,6 +1318,9 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 54.8]: 54.8-15: pause at a live devflow_ask question gate is accepted per OPERATIONS.md; question gates are planted with gate_pending false
 - [Phase 54.8]: 54.8-18 D-39.3 (#252): git::scrub_git_redirects (pub(crate), no cwd) is the one GIT_* scrub; hermetic_command_at, the gate notify hook and run_external_verification all use it
 - [Phase 54.8]: 54.8-23: help sweep reworded start, resume and status summaries; logs, history, ledger, calibration, cleanup, discard, doctor, pause left as they were
+- [Phase 54.8]: 54.8-19: phases_on_disk's canonical names come from close's builders (gate_path, answer_path, claim_path, shared stage-temp rule) because Gates::cleanup was deleted under D-05
+- [Phase 54.8]: 54.8-19: phases_on_disk no longer names a phase by a waiter registration or quarantined answer alone; status no longer shows such a phase as Debris
+- [Phase 54.8]: 54.8-19: clear_orphaned_state_temps re-checks state-NN.json under the state write lock and reports an unremovable temp as an error, so cleanup exits non-zero for it
 
 ## Roadmap Evolution
 
@@ -1677,11 +1680,12 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 54.8 P15 | 26min | 3 tasks | 1 files |
 | Phase 54.8 P18 | 5min | 2 tasks | 3 files |
 | Phase 54.8 P23 | 4 min | 2 tasks | 4 files |
+| Phase 54.8 P19 | 15 min | 2 tasks | 4 files |
 
 ## Session
 
-**Last session:** 2026-12-12T04:13:38.459Z
-**Stopped at:** Completed 54.8-23-PLAN.md
+**Last session:** 2026-12-12T04:31:07.655Z
+**Stopped at:** Completed 54.8-19-PLAN.md
 **Resume file:** None
 
 ## Operator Next Steps
