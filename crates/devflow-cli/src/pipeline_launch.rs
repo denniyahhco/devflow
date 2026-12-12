@@ -1145,8 +1145,8 @@ pub(crate) fn record_advance_stop(state: &mut State, safe_point: u8) -> Result<(
     );
     let reason = match cause {
         crate::stop_record::StopCause::Operator => ADVANCE_STOP_REASON.to_string(),
-        crate::stop_record::StopCause::Unasked { cause, .. } => {
-            crate::stop_record::unasked_stop_reason(cause.as_deref())
+        crate::stop_record::StopCause::Unasked { signal, cause, .. } => {
+            crate::stop_record::unasked_stop_reason(cause.as_deref(), signal)
         }
     };
     crate::stop_record::write_advance_stop(state, &reason, safe_point)
@@ -14296,7 +14296,10 @@ mod tests {
         let state = workflow::load_state(&root, phase).expect("a stopped run keeps its state");
         assert_eq!(
             state.stop_reason,
-            Some(crate::stop_record::unasked_stop_reason(Some("oom-kill"))),
+            Some(crate::stop_record::unasked_stop_reason(
+                Some("oom-kill"),
+                libc::SIGTERM
+            )),
             "the gate-wait record kept the operator's reason: {state:?}"
         );
         assert!(!operator_stop_recorded(&state), "{state:?}");
@@ -14391,7 +14394,7 @@ mod tests {
         let state = workflow::load_state(&root, phase).expect("a stopped run keeps its state");
         assert_eq!(
             state.stop_reason,
-            Some(crate::stop_record::unasked_stop_reason(None)),
+            Some(crate::stop_record::unasked_stop_reason(None, libc::SIGTERM)),
             "{state:?}"
         );
         assert!(!operator_stop_recorded(&state), "{state:?}");
