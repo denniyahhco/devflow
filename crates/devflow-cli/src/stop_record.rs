@@ -34,8 +34,8 @@ use crate::CliError;
 use devflow_core::phase_id::PhaseId;
 use devflow_core::stop::{STOPPED_EXIT_CODE, StopSource};
 use devflow_core::{events, workflow};
-use std::path::Path;
-use std::time::Duration;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 use tracing::info;
 
 /// The exit code of a runner whose stop could not be recorded (#527, D-08): not
@@ -217,6 +217,71 @@ fn stop_write_fault() -> Option<String> {
     None
 }
 
+/// How long a stop intent can mark a stop as the operator's (#531, D-41.1): the
+/// longest a `devflow stop` can still be waiting on its unit
+/// ([`UNIT_STOP_WAIT`](crate::service::UNIT_STOP_WAIT) plus
+/// [`SYSTEMCTL_CALL_BOUND`](crate::service::SYSTEMCTL_CALL_BOUND)). An older intent was
+/// left by a `devflow stop` that was killed before it could remove it.
+pub(crate) const STOP_INTENT_TTL: Duration = Duration::from_secs(
+    crate::service::UNIT_STOP_WAIT.as_secs() + crate::service::SYSTEMCTL_CALL_BOUND.as_secs(),
+);
+
+/// Who stopped the runner (#531, D-41.1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum StopCause {
+    /// A `devflow stop` whose stop intent names this launch, or a stop the runner
+    /// asked for itself.
+    Operator,
+    /// A SIGTERM no `devflow stop` sent: `cause` is systemd's unit `Result` when it is
+    /// not `success`, `unit_result` the raw value the read returned.
+    Unasked {
+        cause: Option<String>,
+        unit_result: Option<String>,
+    },
+}
+
+/// RED stand-in.
+pub(crate) fn classify_stop(
+    _project_root: &Path,
+    _phase: PhaseId,
+    _source: Option<StopSource>,
+    _launch_id: Option<&str>,
+) -> StopCause {
+    StopCause::Operator
+}
+
+/// RED stand-in.
+pub(crate) fn unasked_stop_reason(_cause: Option<&str>) -> String {
+    String::new()
+}
+
+/// `.devflow/stop-intent-NN.json`: the stop intent a `devflow stop` records for the
+/// launch it stops (#531).
+pub(crate) fn stop_intent_path(project_root: &Path, phase: PhaseId) -> PathBuf {
+    workflow::devflow_dir(project_root).join(format!("stop-intent-{}.json", phase.padded()))
+}
+
+/// Removes its stop intent when dropped.
+pub(crate) struct StopIntentGuard {
+    #[allow(dead_code)]
+    path: PathBuf,
+}
+
+/// RED stand-in.
+pub(crate) fn record_stop_intent(_project_root: &Path, _phase: PhaseId) -> Option<StopIntentGuard> {
+    None
+}
+
+/// RED stand-in.
+pub(crate) fn stop_intent_names(
+    _project_root: &Path,
+    _phase: PhaseId,
+    _launch_id: Option<&str>,
+    _now: SystemTime,
+) -> bool {
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -302,6 +367,88 @@ mod tests {
             unrecorded[0]
         );
         assert!(events_named(root, "runner_stopped").is_empty());
+    }
+
+    /// A saved Codex Supervise state for `phase` in `root` whose launch id is `launch`.
+    fn save_launched(root: &Path, phase: PhaseId, launch: &str) {
+        let mut state = State::new(phase, AgentKind::Codex, Mode::Supervise, root.into());
+        state.launch_id = Some(launch.to_string());
+        workflow::save_state(&state).unwrap();
+    }
+
+    /// #531 (D-41.1): a stop intent `devflow stop` records names the launch it read, so
+    /// it marks that launch's stop and no other read, until its guard drops and removes
+    /// the file.
+    #[test]
+    fn a_fresh_stop_intent_for_this_launch_marks_this_stop_until_its_guard_drops() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5824);
+        save_launched(root, phase, "L1");
+        let guard = record_stop_intent(root, phase);
+        assert!(guard.is_some(), "no stop intent was recorded");
+        assert!(
+            stop_intent_names(root, phase, Some("L1"), SystemTime::now()),
+            "a fresh intent for L1 does not mark L1's stop"
+        );
+        assert!(
+            !stop_intent_names(root, phase, None, SystemTime::now()),
+            "an intent marks a stop with no launch id"
+        );
+        drop(guard);
+        assert!(
+            !stop_intent_path(root, phase).exists(),
+            "the guard left its intent behind"
+        );
+        assert!(
+            !stop_intent_names(root, phase, Some("L1"), SystemTime::now()),
+            "a removed intent still marks L1's stop"
+        );
+    }
+
+    /// #531 (T-54.8-82): an intent recorded for an older launch never marks a later
+    /// launch's stop (`resume` writes a new launch id).
+    #[test]
+    fn a_stop_intent_for_another_launch_does_not_mark_this_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5825);
+        save_launched(root, phase, "L1");
+        let _guard = record_stop_intent(root, phase);
+        assert!(
+            stop_intent_names(root, phase, Some("L1"), SystemTime::now()),
+            "control: the intent marks the launch it names"
+        );
+        save_launched(root, phase, "L2");
+        assert!(
+            !stop_intent_names(root, phase, Some("L2"), SystemTime::now()),
+            "an intent for L1 marked L2's stop"
+        );
+    }
+
+    /// #531 (T-54.8-82): an intent older than STOP_INTENT_TTL (left by a killed
+    /// `devflow stop`) does not mark a stop, even for the launch it names.
+    #[test]
+    fn an_expired_stop_intent_does_not_mark_this_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5826);
+        save_launched(root, phase, "L1");
+        let _guard = record_stop_intent(root, phase);
+        let now = SystemTime::now();
+        assert!(
+            stop_intent_names(root, phase, Some("L1"), now),
+            "control: the fresh intent marks L1's stop"
+        );
+        assert!(
+            !stop_intent_names(
+                root,
+                phase,
+                Some("L1"),
+                now + STOP_INTENT_TTL + Duration::from_secs(1)
+            ),
+            "an expired intent marked L1's stop"
+        );
     }
 
     /// No state file is `NoRun`, and no event is appended.

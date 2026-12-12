@@ -6545,6 +6545,9 @@ pub(crate) fn stop_report(project_root: &Path, phase: PhaseId) -> Result<String,
             liveness::phase_holder_path(project_root, phase).display()
         )),
     })?;
+    // #531 (D-41.1): the runner reads this intent to tell this stop from one no `devflow
+    // stop` sent; the guard removes it when this function returns, on every path.
+    let _intent = crate::stop_record::record_stop_intent(project_root, phase);
     crate::service::stop_unit(&unit)
         .map_err(|why| CliError::Message(format!("stop: unit {unit} was not stopped: {why}")))?;
     #[cfg(test)]
@@ -22459,6 +22462,45 @@ mod tests {
         assert!(
             result.is_ok() && reached.get(),
             "stop waited on the state write lock before stopping the unit: {result:?}"
+        );
+    }
+
+    /// #531 (D-41.1): stop records a stop intent naming the run's launch id before the
+    /// unit stop, so the runner reads the stop as the operator's, and removes it once it
+    /// returns.
+    #[test]
+    fn stop_records_its_intent_before_the_unit_stop_and_removes_it_after() {
+        use std::{cell::Cell, rc::Rc};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let phase = PhaseId::new(5325);
+        let runner = live_stopped_run(&root, phase);
+        let launch = "00000000000053a5".to_string();
+        let mut state = workflow::load_state(&root, phase).unwrap();
+        state.launch_id = Some(launch.clone());
+        workflow::save_state(&state).unwrap();
+        let seen = Rc::new(Cell::new(false));
+        {
+            let (seen, root) = (Rc::clone(&seen), root.clone());
+            crate::service::double::run_during_stop(move || {
+                seen.set(crate::stop_record::stop_intent_names(
+                    &root,
+                    phase,
+                    Some(&launch),
+                    std::time::SystemTime::now(),
+                ));
+                drop(runner);
+            });
+        }
+        let result = stop_report(&root, phase);
+        assert!(result.is_ok(), "stop of a live run failed: {result:?}");
+        assert!(
+            seen.get(),
+            "no stop intent named the run's launch during the unit stop"
+        );
+        assert!(
+            !crate::stop_record::stop_intent_path(&root, phase).exists(),
+            "stop left its intent behind"
         );
     }
 

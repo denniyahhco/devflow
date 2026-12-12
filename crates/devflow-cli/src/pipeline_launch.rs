@@ -13243,6 +13243,8 @@ mod tests {
         // A stub `claude` cannot answer the stream launch's canary.
         state.canary = Some(canary::CanaryOutcome::Confirmed);
         state.stop_until = None;
+        // #531: every launched run carries a launch id, which a stop intent names.
+        state.launch_id = Some(devflow_core::liveness::new_launch_id());
         workflow::save_state(&state).unwrap();
         let code = run_runner(&root, phase).expect("the runner returns an exit code");
         let events =
@@ -13287,6 +13289,10 @@ mod tests {
         at_hold: Option<&'a dyn Fn(&Path)>,
         /// How long the child may take to exit after the stop.
         exit_within: Duration,
+        /// #531: when false (the default), record a stop intent for the child's launch
+        /// before the SIGTERM and keep it until the child exits, as `devflow stop` does;
+        /// when true, send the SIGTERM with no intent, a stop no `devflow stop` sent.
+        unasked: bool,
     }
 
     impl Default for StopChildExtras<'_> {
@@ -13295,6 +13301,7 @@ mod tests {
                 env: &[],
                 at_hold: None,
                 exit_within: HANDOFF_STEP_WAIT,
+                unasked: false,
             }
         }
     }
@@ -13359,6 +13366,10 @@ mod tests {
         if let Some(at_hold) = extras.at_hold {
             at_hold(&root);
         }
+        // #531: the call `stop_report` makes before its unit stop, kept until the child
+        // exits as `stop_report` keeps it until the unit is down.
+        let intent =
+            (!extras.unasked).then(|| crate::stop_record::record_stop_intent(&root, phase));
         let pid = libc::pid_t::try_from(child.id()).expect("a pid_t");
         // SAFETY: a plain kill(2) on the child this test spawned and has not reaped.
         assert_eq!(
@@ -13385,6 +13396,7 @@ mod tests {
         let output = child
             .wait_with_output()
             .expect("collect the child's output");
+        drop(intent);
         assert!(
             hold_dir.path().join("release.stop-seen").exists(),
             "the held runner never saw its stop token set; events:\n{}",
@@ -13874,6 +13886,192 @@ mod tests {
             (1, 0),
             "events:\n{events}"
         );
+    }
+
+    /// The one `runner_stopped` event of the run in `root`.
+    fn the_runner_stopped_event(root: &Path) -> serde_json::Value {
+        let stopped = events_named(root, "runner_stopped");
+        assert_eq!(
+            stopped.len(),
+            1,
+            "not one runner_stopped event; events:\n{}",
+            std::fs::read_to_string(devflow_core::events::events_path(root)).unwrap_or_default()
+        );
+        stopped[0].clone()
+    }
+
+    /// The runner child of a #531 stop test: a Plan run whose stop is recorded, exit 143.
+    fn run_unasked_stop_child(phase: PhaseId) {
+        run_runner_in_stop_child(
+            phase,
+            Stage::Plan,
+            STOPPED_EXIT_CODE,
+            "a recorded stop, asked for or not, exits 143",
+        );
+    }
+
+    /// #531 (D-41.1): a SIGTERM no `devflow stop` asked for (no stop intent), while
+    /// systemd's unit Result reads `oom-kill`, is recorded as unexpected and names the
+    /// cause: the reason names `oom-kill` and says no `devflow stop` sent it, it is not
+    /// the operator's stop, and one `runner_stopped` carries `unexpected`, `cause` and
+    /// `unit_result`. The runner still exits 143 (the child asserts it).
+    #[test]
+    fn an_unasked_unit_stop_is_recorded_as_unexpected_naming_oom_kill() {
+        const NAME: &str =
+            "pipeline_launch::tests::an_unasked_unit_stop_is_recorded_as_unexpected_naming_oom_kill";
+        let phase = PhaseId::new(5813);
+        if devflow_core::test_support::in_child_test(NAME) {
+            run_unasked_stop_child(phase);
+            return;
+        }
+        let (_hold, root, _) = run_runner_stop_child_with(
+            NAME,
+            phase,
+            "before_runner_stage",
+            SUCCESS_MARKER,
+            &[devflow_core::gsd_reader::GsdStatus::Passed; 4],
+            None,
+            &StopChildExtras {
+                env: &[("DEVFLOW_TEST_UNIT_RESULT", std::ffi::OsStr::new("oom-kill"))],
+                unasked: true,
+                ..StopChildExtras::default()
+            },
+        );
+        let state = workflow::load_state(&root, phase).expect("a stopped run keeps its state");
+        let reason = state.stop_reason.clone().unwrap_or_default();
+        assert!(
+            state.stopped && reason.contains("oom-kill") && reason.contains("not by devflow stop"),
+            "an OOM unit stop was not recorded as unexpected: {state:?}"
+        );
+        assert!(
+            !operator_stop_recorded(&state),
+            "an OOM unit stop reads as the operator's: {reason}"
+        );
+        let event = the_runner_stopped_event(&root);
+        assert_eq!(
+            (
+                event["unexpected"].as_bool(),
+                event["cause"].as_str(),
+                event["unit_result"].as_str()
+            ),
+            (Some(true), Some("oom-kill"), Some("oom-kill")),
+            "{event}"
+        );
+    }
+
+    /// #531 control (D-41.1): a stop whose intent names this launch, the one `devflow
+    /// stop` records, is the operator's even when systemd's Result reads `oom-kill`:
+    /// today's SIGTERM reason, `operator_stop_recorded`, and `unexpected` false.
+    #[test]
+    fn a_stop_with_a_devflow_stop_intent_for_this_launch_reads_as_an_operator_stop() {
+        const NAME: &str = "pipeline_launch::tests::a_stop_with_a_devflow_stop_intent_for_this_launch_reads_as_an_operator_stop";
+        let phase = PhaseId::new(5814);
+        if devflow_core::test_support::in_child_test(NAME) {
+            run_unasked_stop_child(phase);
+            return;
+        }
+        let (_hold, root, _) = run_runner_stop_child_with(
+            NAME,
+            phase,
+            "before_runner_stage",
+            SUCCESS_MARKER,
+            &[devflow_core::gsd_reader::GsdStatus::Passed; 4],
+            None,
+            &StopChildExtras {
+                env: &[("DEVFLOW_TEST_UNIT_RESULT", std::ffi::OsStr::new("oom-kill"))],
+                ..StopChildExtras::default()
+            },
+        );
+        let state = workflow::load_state(&root, phase).expect("a stopped run keeps its state");
+        assert_eq!(
+            state.stop_reason,
+            Some(runner_stop_reason(Some(StopSource::Signal(libc::SIGTERM)))),
+            "{state:?}"
+        );
+        assert!(operator_stop_recorded(&state), "{state:?}");
+        let event = the_runner_stopped_event(&root);
+        assert_eq!(event["unexpected"].as_bool(), Some(false), "{event}");
+    }
+
+    /// #531 control (REVIEWS finding 2): the phase holder is not evidence of a `devflow
+    /// stop`. An outside SIGTERM while another verb holds the phase (as `cleanup` does
+    /// through `claim_foreground_holder`) and no stop intent exists reads as unexpected
+    /// and names `oom-kill`.
+    #[test]
+    fn an_outside_stop_while_another_verb_holds_the_phase_reads_as_unexpected() {
+        const NAME: &str = "pipeline_launch::tests::an_outside_stop_while_another_verb_holds_the_phase_reads_as_unexpected";
+        let phase = PhaseId::new(5820);
+        if devflow_core::test_support::in_child_test(NAME) {
+            run_unasked_stop_child(phase);
+            return;
+        }
+        let holder: std::cell::RefCell<Option<devflow_core::liveness::Hold>> =
+            std::cell::RefCell::new(None);
+        let at_hold = |root: &Path| {
+            *holder.borrow_mut() = Some(
+                devflow_core::liveness::claim_phase_holder(root, phase)
+                    .expect("claim the phase holder as another verb does"),
+            );
+        };
+        let (_hold, root, _) = run_runner_stop_child_with(
+            NAME,
+            phase,
+            "before_runner_stage",
+            SUCCESS_MARKER,
+            &[devflow_core::gsd_reader::GsdStatus::Passed; 4],
+            None,
+            &StopChildExtras {
+                env: &[("DEVFLOW_TEST_UNIT_RESULT", std::ffi::OsStr::new("oom-kill"))],
+                at_hold: Some(&at_hold),
+                unasked: true,
+                ..StopChildExtras::default()
+            },
+        );
+        assert!(holder.borrow().is_some(), "the hold never claimed the phase");
+        let state = workflow::load_state(&root, phase).expect("a stopped run keeps its state");
+        drop(holder.take());
+        let reason = state.stop_reason.clone().unwrap_or_default();
+        assert!(
+            reason.contains("oom-kill") && reason.contains("not by devflow stop"),
+            "an outside stop under another verb's holder read as: {reason}"
+        );
+        assert!(!operator_stop_recorded(&state), "{state:?}");
+    }
+
+    /// #531 empty edge: an unasked stop whose unit Result reads `success` is recorded
+    /// as unexpected with no cause named; the event keeps the raw `unit_result`.
+    #[test]
+    fn an_unasked_stop_with_no_systemd_cause_reads_as_unexpected() {
+        const NAME: &str =
+            "pipeline_launch::tests::an_unasked_stop_with_no_systemd_cause_reads_as_unexpected";
+        let phase = PhaseId::new(5815);
+        if devflow_core::test_support::in_child_test(NAME) {
+            run_unasked_stop_child(phase);
+            return;
+        }
+        let (_hold, root, _) = run_runner_stop_child_with(
+            NAME,
+            phase,
+            "before_runner_stage",
+            SUCCESS_MARKER,
+            &[devflow_core::gsd_reader::GsdStatus::Passed; 4],
+            None,
+            &StopChildExtras {
+                env: &[("DEVFLOW_TEST_UNIT_RESULT", std::ffi::OsStr::new("success"))],
+                unasked: true,
+                ..StopChildExtras::default()
+            },
+        );
+        let state = workflow::load_state(&root, phase).expect("a stopped run keeps its state");
+        assert_eq!(
+            state.stop_reason,
+            Some(crate::stop_record::unasked_stop_reason(None)),
+            "{state:?}"
+        );
+        assert!(!operator_stop_recorded(&state), "{state:?}");
+        let event = the_runner_stopped_event(&root);
+        assert!(event.get("cause").is_none(), "{event}");
+        assert_eq!(event["unit_result"].as_str(), Some("success"), "{event}");
     }
 
     /// D-19 ordering (b), #333: a stop whose token is set after `run_one_stage`'s
