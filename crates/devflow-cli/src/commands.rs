@@ -4452,9 +4452,16 @@ fn banner_answer_lines(project_root: &Path, gate: &OpenGate) -> String {
         Ok(WaiterStatus::Live) => match Gates::read_question(project_root, phase, stage) {
             Ok(Some(question)) => {
                 let ids: Vec<&str> = question.options.iter().map(|o| o.id.as_str()).collect();
+                // #512 (D-17, D-33): the options from the question, in full and lettered,
+                // since the context above is cut.
+                let safe = |text: &str| render_gate_context(text, usize::MAX);
+                let options: String = crate::question_letters::option_lines(&question, &safe)
+                    .iter()
+                    .map(|line| format!("  {line}\n"))
+                    .collect();
                 format!(
-                    "  answer:  devflow gate answer {phase} --stage {stage} --gate-id {} \
-                     (--option <{}> | --text <answer>)\n",
+                    "  options:\n{options}  answer:  devflow gate answer {phase} --stage {stage} \
+                     --gate-id {} (--option <{}> | --text <answer>)\n",
                     gate.gate_id,
                     ids.join("|")
                 )
@@ -5085,7 +5092,7 @@ fn gate_answer_report_by(
 
 /// The question the gate file `text` carries, or `None` when it carries none or
 /// it does not parse.
-fn gate_text_question(text: &str) -> Option<devflow_core::question::QuestionSpec> {
+pub(crate) fn gate_text_question(text: &str) -> Option<devflow_core::question::QuestionSpec> {
     let mut gate: serde_json::Value = serde_json::from_str(text).ok()?;
     serde_json::from_value(gate.get_mut("question")?.take()).ok()
 }
