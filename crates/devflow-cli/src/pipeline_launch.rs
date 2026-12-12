@@ -341,7 +341,8 @@ fn resolve_launch_shape(
     }
 }
 
-/// Entry-point name recorded in the `auto_chain_flag_repaired` payload by
+/// Entry-point name recorded in the `auto_chain_flag_repaired` and
+/// `auto_chain_record_refused` payloads by
 /// [`commands::start`](crate::commands::start).
 pub(crate) const AUTO_CHAIN_REPAIR_FROM_START: &str = "start";
 /// Entry-point name recorded by [`resume_with_fallback`].
@@ -400,25 +401,40 @@ pub(crate) fn repair_leaked_auto_chain_flag(
     if !outcome.repaired_anything() && outcome.commit_refused.is_none() {
         // 52.1 D-22: recording GSD's own `false` is not a repair, and neither
         // is leaving a difference DevFlow cannot attribute uncommitted. Each is
-        // said in the foreground and writes no `auto_chain_flag_repaired`
-        // event. A clean launch has no note at all.
+        // said in the foreground and writes neither `auto_chain_flag_repaired`
+        // nor `auto_chain_record_refused`. A clean launch has no note at all.
         if let Some(note) = note {
             eprintln!("{note}");
         }
         return;
     }
 
-    events::emit(
-        project_root,
-        phase,
-        "auto_chain_flag_repaired",
-        serde_json::json!({
-            "entry_point": entry_point,
-            "working_tree_repaired": outcome.working_tree_repaired,
-            "committed_tree_repaired": outcome.committed_tree_repaired,
-            "commit_refused": outcome.commit_refused,
-        }),
-    );
+    // 54.8 D-13 (#303): each event name means one thing. A repair (with or
+    // without a refused commit after it) is `auto_chain_flag_repaired`; a
+    // refused commit with nothing repaired is `auto_chain_record_refused`.
+    if outcome.repaired_anything() {
+        events::emit(
+            project_root,
+            phase,
+            "auto_chain_flag_repaired",
+            serde_json::json!({
+                "entry_point": entry_point,
+                "working_tree_repaired": outcome.working_tree_repaired,
+                "committed_tree_repaired": outcome.committed_tree_repaired,
+                "commit_refused": outcome.commit_refused,
+            }),
+        );
+    } else {
+        events::emit(
+            project_root,
+            phase,
+            "auto_chain_record_refused",
+            serde_json::json!({
+                "entry_point": entry_point,
+                "commit_refused": outcome.commit_refused,
+            }),
+        );
+    }
 
     if let Some(note) = note {
         eprintln!("{note}");
