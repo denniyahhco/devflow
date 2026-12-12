@@ -27,12 +27,13 @@
 //! when `.devflow/events.jsonl` takes the append, and otherwise only the runner's line
 //! on stderr (the journal).
 //!
-//! #531 (D-41.1): a SIGTERM no `devflow stop` sent reads as unexpected. `devflow stop`
-//! records a stop intent naming the launch it stops ([`record_stop_intent`]) before its
-//! unit stop; the runner's record reads it ([`classify_stop`]), and a stop no fresh
-//! intent names is recorded with [`unasked_stop_reason`], naming systemd's unit `Result`
-//! when it is not `success`. Such a stop that is recorded still exits 143: systemd keeps
-//! its own `Result` for the unit.
+//! #531 (D-41.1): a SIGTERM or SIGINT no `devflow stop` sent reads as unexpected.
+//! `devflow stop` records a stop intent naming the launch it stops
+//! ([`record_stop_intent`]) before its unit stop; the runner's record reads it
+//! ([`classify_stop`]). A stop no fresh intent names is recorded with
+//! [`unasked_stop_reason`], naming systemd's unit `Result` when it is not `success`
+//! and the signal otherwise. Such a stop that is recorded still exits 143: systemd
+//! keeps its own `Result` for the unit.
 //!
 //! [`STOP_RECORD_WAIT`] bounds the wait for the lock only. The write after the lock
 //! (temp file, fsync, rename, directory fsync) has no bound of its own: a filesystem
@@ -127,7 +128,7 @@ pub(crate) fn record_runner_stop(
     let cause = classify_stop(project_root, phase, source, launch_id.as_deref());
     let reason = match &cause {
         StopCause::Operator => crate::pipeline_launch::runner_stop_reason(source),
-        StopCause::Unasked { cause, .. } => unasked_stop_reason(cause.as_deref()),
+        StopCause::Unasked { signal, cause, .. } => unasked_stop_reason(cause.as_deref(), *signal),
     };
     let mut written = None;
     let locked = workflow::update_state_with_within_after_write(
@@ -196,7 +197,10 @@ pub(crate) fn record_runner_stop(
         "launch_id": launch_id,
         "unexpected": matches!(cause, StopCause::Unasked { .. }),
     });
-    if let StopCause::Unasked { cause, unit_result } = cause {
+    if let StopCause::Unasked {
+        cause, unit_result, ..
+    } = cause
+    {
         if let Some(cause) = cause {
             fields["cause"] = serde_json::Value::String(cause);
         }
@@ -375,20 +379,24 @@ pub(crate) enum StopCause {
     /// A `devflow stop` whose stop intent names this launch, or a stop the runner
     /// asked for itself.
     Operator,
-    /// A SIGTERM no `devflow stop` sent: `cause` is systemd's unit `Result` when it is
-    /// not `success`, `unit_result` the raw value the read returned.
+    /// A SIGTERM or SIGINT no `devflow stop` sent.
     Unasked {
+        /// The number of the signal that ended the run.
+        signal: i32,
+        /// Systemd's unit `Result` when it is not `success`.
         cause: Option<String>,
+        /// The raw value the systemd read returned.
         unit_result: Option<String>,
     },
 }
 
 /// Who stopped the runner, for a stop from `source` of the launch `launch_id` (#531,
 /// D-41.1). A stop the runner asked for itself (any source but a signal) is
-/// [`StopCause::Operator`]. A signal is the operator's only when a fresh stop intent
-/// names this launch ([`stop_intent_names`]); the phase holder decides nothing, since
-/// `start`, `resume`, `cleanup` and `discard` claim it too. Any other signal is
-/// [`StopCause::Unasked`], and only then is the unit's `Result` read, bounded by
+/// [`StopCause::Operator`]. A SIGTERM or SIGINT is the operator's only when a fresh
+/// stop intent names this launch ([`stop_intent_names`]); the phase holder decides
+/// nothing, since `start`, `resume`, `cleanup` and `discard` claim it too. A signal
+/// without such an intent is [`StopCause::Unasked`], and only then is the unit's
+/// `Result` read, bounded by
 /// [`UNIT_RESULT_READ_BOUND`](crate::service::UNIT_RESULT_READ_BOUND).
 pub(crate) fn classify_stop(
     project_root: &Path,
@@ -396,9 +404,10 @@ pub(crate) fn classify_stop(
     source: Option<StopSource>,
     launch_id: Option<&str>,
 ) -> StopCause {
-    if !matches!(source, Some(StopSource::Signal(_)))
-        || stop_intent_names(project_root, phase, launch_id, SystemTime::now())
-    {
+    let Some(StopSource::Signal(signal)) = source else {
+        return StopCause::Operator;
+    };
+    if stop_intent_names(project_root, phase, launch_id, SystemTime::now()) {
         return StopCause::Operator;
     }
     // One read per process: a runner process records one stop, and the gate wait's
@@ -418,32 +427,48 @@ pub(crate) fn classify_stop(
         })
         .clone();
     let cause = unit_result.clone().filter(|result| result != "success");
-    StopCause::Unasked { cause, unit_result }
+    StopCause::Unasked {
+        signal,
+        cause,
+        unit_result,
+    }
 }
 
 /// The lead of an unasked stop's reason that names systemd's cause.
 const UNASKED_SYSTEMD_LEAD: &str = "stopped by systemd (";
 
-/// An unasked stop's reason when systemd names no cause.
-const UNASKED_SIGTERM_REASON: &str =
-    "stopped by SIGTERM from outside DevFlow: no devflow stop was running";
+/// The text around the signal name when systemd names no cause.
+const UNASKED_SIGNAL_LEAD: &str = "stopped by ";
+const UNASKED_SIGNAL_TAIL: &str = " from outside DevFlow: no devflow stop was running";
 
-/// The stop reason of a stop no `devflow stop` sent (#531, D-41.1): naming systemd's
-/// `cause` when there is one.
-pub(crate) fn unasked_stop_reason(cause: Option<&str>) -> String {
+fn signal_name(signal: i32) -> String {
+    match signal {
+        libc::SIGINT => "SIGINT".to_string(),
+        libc::SIGTERM => "SIGTERM".to_string(),
+        _ => format!("signal {signal}"),
+    }
+}
+
+/// The stop reason for a SIGTERM or SIGINT no `devflow stop` sent (#531, D-41.1).
+/// The reason names systemd's `cause` when present and the caught signal otherwise.
+pub(crate) fn unasked_stop_reason(cause: Option<&str>, signal: i32) -> String {
     match cause {
         Some(cause) => format!(
             "{UNASKED_SYSTEMD_LEAD}{cause}), not by devflow stop: the run's unit was ended from \
              outside DevFlow"
         ),
-        None => UNASKED_SIGTERM_REASON.to_string(),
+        None => format!(
+            "{UNASKED_SIGNAL_LEAD}{}{UNASKED_SIGNAL_TAIL}",
+            signal_name(signal)
+        ),
     }
 }
 
 /// Whether `state`'s recorded stop reason is one [`unasked_stop_reason`] writes.
 pub(crate) fn unasked_stop_recorded(state: &devflow_core::state::State) -> bool {
     state.stop_reason.as_deref().is_some_and(|reason| {
-        reason.starts_with(UNASKED_SYSTEMD_LEAD) || reason == UNASKED_SIGTERM_REASON
+        reason.starts_with(UNASKED_SYSTEMD_LEAD)
+            || (reason.starts_with(UNASKED_SIGNAL_LEAD) && reason.ends_with(UNASKED_SIGNAL_TAIL))
     })
 }
 
@@ -714,6 +739,26 @@ mod tests {
             state.stop_reason = reason.map(str::to_owned);
             assert_eq!(unasked_stop_recorded(&state), expected, "reason {reason:?}");
         }
+    }
+
+    #[test]
+    fn an_unasked_stop_names_another_signal_by_its_number() {
+        let reason = unasked_stop_reason(None, libc::SIGHUP);
+        assert_eq!(
+            reason,
+            format!(
+                "stopped by signal {} from outside DevFlow: no devflow stop was running",
+                libc::SIGHUP
+            )
+        );
+        let mut state = State::new(
+            PhaseId::new(5863),
+            AgentKind::Codex,
+            Mode::Supervise,
+            ".".into(),
+        );
+        state.stop_reason = Some(reason);
+        assert!(unasked_stop_recorded(&state));
     }
 
     /// #531 (D-41.1): a stop intent `devflow stop` records names the launch it read, so
