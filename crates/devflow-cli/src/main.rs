@@ -4,6 +4,12 @@ use devflow_core::stage::Stage;
 use devflow_core::state::AgentKind;
 use std::path::PathBuf;
 
+// #495 (D-14): the binary's own `println!`/`print!`. This must stay the first module:
+// macro_rules scope is textual, so a module declared above it would use std's
+// `println!`, which panics when stdout closes early.
+#[macro_use]
+mod closed_stdout;
+
 #[cfg(test)]
 mod test_support;
 
@@ -704,8 +710,19 @@ fn follow_and_exit(
     }
 }
 
+/// Whether `command` ends quietly when its stdout closes early (#495, D-14): every
+/// command but the runner and the ask server. Those two keep std's print behaviour, a
+/// failed print panicking as before: the runner's stdout is its unit's journal and the
+/// ask server's is the agent's MCP channel, and neither changes here.
+fn tolerates_closed_stdout(command: &Command) -> bool {
+    !matches!(command, Command::Runner { .. } | Command::Ask { .. })
+}
+
 fn run() -> Result<(), CliError> {
     let cli = Cli::parse();
+    if tolerates_closed_stdout(&cli.command) {
+        closed_stdout::enable();
+    }
     match cli.command {
         Command::Start {
             phase,
