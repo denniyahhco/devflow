@@ -682,19 +682,64 @@ pub fn state_file_phases(project_root: &Path) -> Vec<PhaseId> {
 /// no `state-NN.json`, sorted and deduplicated: the phases [`state_file_phases`] cannot
 /// name, so a caller sweeping by state file still reaches their temps (#291). Named by
 /// file, so no content is read.
-pub fn state_temp_phases(_project_root: &Path) -> Vec<PhaseId> {
-    Vec::new()
+pub fn state_temp_phases(project_root: &Path) -> Vec<PhaseId> {
+    let mut phases = Vec::new();
+    let Ok(entries) = std::fs::read_dir(devflow_dir(project_root)) else {
+        return phases;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(phase) = name.to_str().and_then(state_temp_phase) else {
+            continue;
+        };
+        if !phases.contains(&phase) && !state_path(project_root, phase).exists() {
+            phases.push(phase);
+        }
+    }
+    phases.sort();
+    phases
+}
+
+/// The phase a state write temp's name (`.state-NN.json.<pid>.<seq>.tmp`) belongs to:
+/// the names [`remove_state_temps`] removes for that phase.
+fn state_temp_phase(name: &str) -> Option<PhaseId> {
+    if !name.ends_with(".tmp") {
+        return None;
+    }
+    let (phase, _) = name
+        .strip_prefix('.')?
+        .strip_prefix(STATE_FILE_PREFIX)?
+        .split_once(".json.")?;
+    phase.parse().ok()
 }
 
 /// Remove `phase`'s orphaned state write temps, and only them, under the phase's state
-/// write lock, waiting for it at most `wait` as [`clear_state_within`] does.
+/// write lock, waiting for it at most `wait` as [`clear_state_within`] does (#291).
+///
+/// `Ok(None)` when `state-NN.json` exists under the lock: a run created it after the
+/// caller's scan, so its temps may be its own and nothing is removed. Otherwise the
+/// temps removed, each named. Every state writer creates its temp under this lock, so a
+/// temp seen under it is no writer's work in progress. The state file is never removed
+/// here; [`clear_state`] is the call that removes one. A temp that cannot be removed is
+/// [`WorkflowError::StateTempRemoval`]; on [`WorkflowError::WriteLockTimeout`] nothing
+/// was removed.
 pub fn clear_orphaned_state_temps(
     project_root: &Path,
     phase: PhaseId,
-    _wait: Duration,
+    wait: Duration,
 ) -> Result<Option<Vec<PathBuf>>, WorkflowError> {
-    clear_state(project_root, phase)?;
-    Ok(None)
+    // Nothing to remove, so no lock file to leave behind in a project DevFlow has not
+    // touched.
+    if !devflow_dir(project_root).exists() {
+        return Ok(Some(Vec::new()));
+    }
+    let _lock = lock_for_write(project_root, phase, Some(wait))?;
+    if state_path(project_root, phase).try_exists()? {
+        return Ok(None);
+    }
+    let mut removed = Vec::new();
+    remove_state_temps(project_root, phase, true, &mut removed)?;
+    Ok(Some(removed))
 }
 
 /// Remove a phase's persisted state if present, with its orphaned write temps.
@@ -754,37 +799,52 @@ fn remove_state_files(
             Err(error) => return (removed, Err(error.into())),
         }
     }
+    let mut temps = Vec::new();
+    let result = remove_state_temps(project_root, phase, report_temp_removal_failure, &mut temps);
+    (removed || !temps.is_empty(), result)
+}
+
+/// Remove `phase`'s orphaned state write temps, pushing each removed path to `removed`.
+/// The caller holds the write lock. A temp that cannot be removed is
+/// [`WorkflowError::StateTempRemoval`] when `report_temp_removal_failure`, else a
+/// warning.
+fn remove_state_temps(
+    project_root: &Path,
+    phase: PhaseId,
+    report_temp_removal_failure: bool,
+    removed: &mut Vec<PathBuf>,
+) -> Result<(), WorkflowError> {
+    let path = state_path(project_root, phase);
     let temp_prefix = format!(
         ".{}.",
         path.file_name().unwrap_or_default().to_string_lossy()
     );
-    if let Ok(entries) = std::fs::read_dir(devflow_dir(project_root)) {
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let Some(name) = name.to_str() else { continue };
-            if !name.starts_with(&temp_prefix) || !name.ends_with(".tmp") {
-                continue;
+    let Ok(entries) = std::fs::read_dir(devflow_dir(project_root)) else {
+        return Ok(());
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if !name.starts_with(&temp_prefix) || !name.ends_with(".tmp") {
+            continue;
+        }
+        let temp = entry.path();
+        match crate::durable::remove_durably(&temp) {
+            Ok(true) => removed.push(temp),
+            Ok(false) => {}
+            Err(error) if report_temp_removal_failure => {
+                return Err(WorkflowError::StateTempRemoval {
+                    path: temp,
+                    source: error,
+                });
             }
-            let temp = entry.path();
-            match crate::durable::remove_durably(&temp) {
-                Ok(was_removed) => removed |= was_removed,
-                Err(error) if report_temp_removal_failure => {
-                    return (
-                        removed,
-                        Err(WorkflowError::StateTempRemoval {
-                            path: temp,
-                            source: error,
-                        }),
-                    );
-                }
-                Err(error) => warn!(
-                    "could not remove orphaned state temp {}: {error}",
-                    temp.display()
-                ),
-            }
+            Err(error) => warn!(
+                "could not remove orphaned state temp {}: {error}",
+                temp.display()
+            ),
         }
     }
-    (removed, Ok(()))
+    Ok(())
 }
 
 #[cfg(test)]
