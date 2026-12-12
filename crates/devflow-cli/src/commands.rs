@@ -3967,6 +3967,12 @@ fn auto_answer_line(
 /// approved escalate-all cleared reads `(escalate all)`; two keys with no
 /// value for one reason read `none in force (<reason>)`.
 fn thresholds_line(config: &AutoAnswerConfig) -> String {
+    thresholds_line_naming(config, true)
+}
+
+/// [`thresholds_line`], naming a calibration's proposal id only when `with_id` is set
+/// (#513, D-16: the default view drops it).
+fn thresholds_line_naming(config: &AutoAnswerConfig, with_id: bool) -> String {
     if let (
         ThresholdSource::Unavailable { reason },
         ThresholdSource::Unavailable {
@@ -3979,19 +3985,28 @@ fn thresholds_line(config: &AutoAnswerConfig) -> String {
     }
     format!(
         "  auto-answer thresholds: option {}, pre-check {}",
-        threshold_source_text(&config.threshold_source, config.threshold),
-        threshold_source_text(&config.pre_check_source, config.pre_check_threshold)
+        threshold_source_text(&config.threshold_source, config.threshold, with_id),
+        threshold_source_text(
+            &config.pre_check_source,
+            config.pre_check_threshold,
+            with_id
+        )
     )
 }
 
-/// One key's source as the thresholds line names it, given its value.
-fn threshold_source_text(source: &ThresholdSource, value: Option<f64>) -> String {
+/// One key's source as the thresholds line names it, given its value; a calibration
+/// is named by its proposal id only when `with_id` is set.
+fn threshold_source_text(source: &ThresholdSource, value: Option<f64>, with_id: bool) -> String {
+    let label = match source {
+        ThresholdSource::Calibrated { .. } if !with_id => "calibration".to_string(),
+        _ => source.label(),
+    };
     match source {
-        ThresholdSource::Unavailable { .. } | ThresholdSource::Unmeasured => source.label(),
+        ThresholdSource::Unavailable { .. } | ThresholdSource::Unmeasured => label,
         ThresholdSource::Calibrated { .. } if value.is_none() => {
-            format!("from {} (escalate all)", source.label())
+            format!("from {label} (escalate all)")
         }
-        _ => format!("from {}", source.label()),
+        _ => format!("from {label}"),
     }
 }
 
@@ -4008,6 +4023,20 @@ fn calibration_line(
     window: Option<Result<&Window, &std::io::Error>>,
     history: Result<&CalibrationHistory, &std::io::Error>,
 ) -> String {
+    calibration_lines_for(config, window, history, false).join("\n")
+}
+
+/// [`calibration_line`]'s forms, in its order. With `brief` (#513, D-16, the issue's
+/// comment) a count says whose answers it counts and that nothing is needed, a held
+/// window says nothing is needed, and a pending proposal is named without its id and
+/// followed by its one action, `devflow calibration approve <id>`, on a line of its own.
+fn calibration_lines_for(
+    config: &AutoAnswerConfig,
+    window: Option<Result<&Window, &std::io::Error>>,
+    history: Result<&CalibrationHistory, &std::io::Error>,
+    brief: bool,
+) -> Vec<String> {
+    let (indent, mut action) = (if brief { "" } else { "  " }, None);
     let epoch = window
         .and_then(Result::ok)
         .and_then(|window| window.epoch.as_deref());
@@ -4019,23 +4048,40 @@ fn calibration_line(
         }
         (_, _, Some(Err(error))) => format!("event log unreadable ({error})"),
         (_, Ok(history), window) => match calibration::pending(history, &config.model, epoch) {
+            Some(proposal) if brief => {
+                action = Some(format!(
+                    "  approve: devflow calibration approve {}",
+                    proposal.proposal_id
+                ));
+                pending_proposal_text(proposal, false)
+            }
             Some(proposal) => format!(
                 "{}; approve with devflow calibration approve {}",
-                pending_proposal_text(proposal),
+                pending_proposal_text(proposal, true),
                 proposal.proposal_id
             ),
             None => match window {
-                Some(Ok(window)) => window_progress_text(config, window, history),
+                Some(Ok(window)) => window_progress_text(config, window, history, brief),
                 _ => "not computed".to_string(),
             },
         },
     };
-    format!("  calibration: {text}")
+    std::iter::once(format!("{indent}calibration: {text}"))
+        .chain(action)
+        .collect()
 }
 
-/// A pending proposal as the calibration line shows it.
-fn pending_proposal_text(proposal: &Proposal) -> String {
-    let id = &proposal.proposal_id;
+/// What the default view's calibration line says the operator has to do (#513).
+const NOTHING_TO_DO: &str = "nothing to do until a new proposal appears";
+
+/// A pending proposal as the calibration line shows it, named by its id when
+/// `with_id` is set.
+fn pending_proposal_text(proposal: &Proposal, with_id: bool) -> String {
+    let id = if with_id {
+        format!(" {}", proposal.proposal_id)
+    } else {
+        String::new()
+    };
     let window = proposal.window_labels;
     match (
         proposal.proposed(),
@@ -4043,12 +4089,12 @@ fn pending_proposal_text(proposal: &Proposal) -> String {
         &proposal.proposed_pre_check,
     ) {
         (ProposedThresholds::Thresholds { pre_check, option }, Some(o), Some(p)) => format!(
-            "proposal {id} pending: option threshold {option}, pre-check {pre_check} (option \
+            "proposal{id} pending: option threshold {option}, pre-check {pre_check} (option \
              {} of {} agree, pre-check {} of {} agree; window of {window} labels)",
             o.agreeing, o.answered, p.agreeing, p.answered
         ),
         _ => format!(
-            "proposal {id} pending: send every question to you while Jev keeps scoring \
+            "proposal{id} pending: send every question to you while Jev keeps scoring \
              (window of {window} labels)"
         ),
     }
@@ -4064,11 +4110,29 @@ fn window_progress_text(
     config: &AutoAnswerConfig,
     window: &Window,
     history: &CalibrationHistory,
+    brief: bool,
 ) -> String {
+    // #513 (D-16): the default view's count says whose answers it counts and that
+    // nothing is needed; it says every question comes to you only while no option
+    // threshold is in force or Jev only scores.
+    let collected = |count: usize| {
+        let escalating = config.threshold.is_none() || config.shadow_scoring.is_some();
+        format!(
+            "{count} of {TRIGGER_LABELS} of your answers collected{}; {NOTHING_TO_DO}",
+            if escalating {
+                "; every question comes to you as a gate until then"
+            } else {
+                ""
+            }
+        )
+    };
     let latest = calibration::latest_proposal(history, &config.model, window.epoch.as_deref());
     if let Some(latest) = latest {
         let since = window.labels_total.saturating_sub(latest.labels_total);
         if since < TRIGGER_LABELS {
+            if brief {
+                return collected(since);
+            }
             return format!(
                 "{since} of {TRIGGER_LABELS} new labels since proposal {}",
                 latest.proposal_id
@@ -4076,6 +4140,7 @@ fn window_progress_text(
         }
     }
     match calibration::assess(window, &InForce::of(config)) {
+        Assessment::TooFewLabels { labels } if brief => collected(labels),
         Assessment::TooFewLabels { labels } => format!("{labels} of {TRIGGER_LABELS} labels"),
         Assessment::Held {
             pre_check,
@@ -4094,7 +4159,7 @@ fn window_progress_text(
             .into_iter()
             .filter_map(|(fails, key)| fails.then_some(key))
             .collect();
-            format!(
+            let held = format!(
                 "no proposal at {} labels (failing: {}): at the lowest allowed pair, option \
                  {option} has {option_answered} answered and {option_agreeing} agreeing, \
                  pre-check {pre_check} has {pre_check_answered} answered and \
@@ -4102,7 +4167,12 @@ fn window_progress_text(
                  {MIN_AGREEMENT_PERCENT}% agreeing",
                 window.labels_total,
                 failing.join(", ")
-            )
+            );
+            if brief {
+                format!("{held}; {NOTHING_TO_DO}")
+            } else {
+                held
+            }
         }
         _ => format!(
             "{} labels; the next label writes a proposal",
@@ -4469,20 +4539,59 @@ fn status_report(project_root: &Path, verbose: bool, colour: bool) -> Result<Str
 
 /// `status`'s project-level lines: the auto-answer line, then the thresholds and
 /// calibration lines when auto-answer is configured and on.
+///
+/// Without `verbose` (#513, D-16) the lines lose their indent; while Jev only scores,
+/// the auto-answer line says every question comes to you and the thresholds line, which
+/// would say the same, is left out; the thresholds line names a calibration without its
+/// proposal id; and the calibration lines take their brief forms
+/// ([`calibration_lines_for`]).
 fn project_status_lines(
     project_root: &Path,
     auto_answer: Option<&StatusAutoAnswer>,
     base_url: Option<&str>,
-    _verbose: bool,
+    verbose: bool,
 ) -> Vec<String> {
-    let calibration = auto_answer
-        .and_then(StatusAutoAnswer::config)
-        .map(|config| calibration_status_lines(project_root, config))
-        .unwrap_or_default();
-    project_auto_answer_line(auto_answer, base_url)
-        .into_iter()
-        .chain(calibration)
-        .collect()
+    let config = auto_answer.and_then(StatusAutoAnswer::config);
+    if verbose {
+        let calibration = config
+            .map(|config| calibration_status_lines(project_root, config))
+            .unwrap_or_default();
+        return project_auto_answer_line(auto_answer, base_url)
+            .into_iter()
+            .chain(calibration)
+            .collect();
+    }
+    let scoring_only =
+        config.is_some_and(|config| config.enabled && config.shadow_scoring.is_some());
+    let auto_line = if scoring_only {
+        Some(format!(
+            "auto-answer: on (Jev); every question comes to you while calibration runs{}",
+            via_host(base_url)
+        ))
+    } else {
+        project_auto_answer_line(auto_answer, base_url).map(|line| line.trim_start().to_string())
+    };
+    let mut lines: Vec<String> = auto_line.into_iter().collect();
+    if let Some(config) = config.filter(|config| config.enabled) {
+        if !scoring_only {
+            lines.push(
+                thresholds_line_naming(config, false)
+                    .trim_start()
+                    .to_string(),
+            );
+        }
+        let history = calibration::read_history(project_root);
+        let window = calibration::skip_reason(config)
+            .is_none()
+            .then(|| calibration::window(project_root, config));
+        lines.extend(calibration_lines_for(
+            config,
+            window.as_ref().map(Result::as_ref),
+            history.as_ref(),
+            true,
+        ));
+    }
+    lines
 }
 
 /// One phase as the default `status` view reads it (#513, D-16).
