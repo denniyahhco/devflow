@@ -956,7 +956,7 @@ removals. Recast 2026-12-05.
      on the operator's approval, and the first plan confirms that file before any fix plan is written.
   3. `scripts/check.sh all` and `scripts/check-in-container.sh` pass at the phase head.
 **Depends on:** Phase 54.7
-**Plans:** 42/42 plans executed
+**Plans:** 42/48 plans executed
 
 Plans:
 **Wave 1**
@@ -1042,6 +1042,18 @@ Plans:
 
 **Wave 21** *(blocked on Wave 20 completion)*
 - [x] 54.8-42-PLAN.md — SC3: check.sh all and check-in-container.sh at the phase head
+
+**Wave 22** *(blocked on Wave 21 completion)*
+- [ ] 54.8-43-PLAN.md
+- [ ] 54.8-45-PLAN.md
+- [ ] 54.8-46-PLAN.md
+
+**Wave 23** *(blocked on Wave 22 completion)*
+- [ ] 54.8-44-PLAN.md
+- [ ] 54.8-47-PLAN.md
+
+**Wave 24** *(blocked on Wave 23 completion)*
+- [ ] 54.8-48-PLAN.md
 
 **Cross-cutting constraints:** <!-- gsd:generated -->
 - D-16 (confirmed by the operator 2026-12-11): `54.8-D16-PREVIEW.md` is written, approved and committed by the orchestrating session before Code; no plan and no Code-stage checkpoint produces it; Task 1 halts without it
@@ -1272,7 +1284,7 @@ exists to fix, only the (unused-by-HYGIENE-03) plans-total figure.
 | 54.5. Test isolation and flaky tests | 15/15 | Complete    | 2026-12-06 |
 | 54.6. Auto-answer correctness and close-out tooling | 26/26 | Complete    | 2026-12-08 |
 | 54.7. Unattended dead ends | 14/14 | Complete    | 2026-12-09 |
-| 54.8. Stop, state and recovery integrity | 42/42 | In Progress | - |
+| 54.8. Stop, state and recovery integrity | 42/48 | In Progress | - |
 | 56. devflow init and run chaining | 0/0 | Not started | - |
 
 ## v2.4.0 milestone (CLOSED 2026-08-06 — Resume Unattended Dogfooding)
