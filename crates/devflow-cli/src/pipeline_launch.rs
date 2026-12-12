@@ -8803,6 +8803,51 @@ mod tests {
         ));
     }
 
+    /// #519 WR-01, #526 item 7: an answer whose decision cannot be read (#507) ends the
+    /// runner with that error: no infra recovery, no replaced gate, the answer still
+    /// unclaimed in its slot.
+    #[test]
+    fn an_unreadable_gate_decision_ends_the_runner_with_the_gate_still_pending() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5445);
+        let (_, gate_id) = planted_unrecorded_abort(root, phase, "00000000000000f6");
+        let err = CliError::GateDecisionUnreadable(format!(
+            "phase {phase}: the decision of the answer to code gate {gate_id} could not be \
+             read, so nothing was consumed"
+        ));
+        let text = err.to_string();
+
+        let settled = settle_within(root, phase, Err(err))
+            .expect("settle_advance returned: it opened no gate to wait at");
+
+        let returned = match settled {
+            Err(returned) => returned,
+            Ok(Settled::Next(_)) => panic!("settle_advance recovered the error into a launch"),
+            Ok(Settled::Exit(code)) => panic!("settle_advance recovered the error: exit {code}"),
+        };
+        assert!(
+            matches!(returned, CliError::GateDecisionUnreadable(_)),
+            "{returned:?}"
+        );
+        assert_eq!(returned.to_string(), text);
+        let state = workflow::load_state(root, phase).unwrap();
+        assert_eq!(state.infra_failures, 1, "the infra counter is unchanged");
+        assert_eq!(
+            crate::pipeline_gate::read_gate_file(root, phase, Stage::Code)
+                .map(|gate| gate.gate_id)
+                .as_deref(),
+            Some(gate_id.as_str()),
+            "the gate is still G"
+        );
+        let gate = devflow_core::gates::GateId::parse(&gate_id).unwrap();
+        assert!(!Gates::claim_path(root, phase, Stage::Code, &gate).exists());
+        assert!(matches!(
+            Gates::read_answer(root, phase, Stage::Code, &gate),
+            devflow_core::gates::AnswerRead::Bound(_)
+        ));
+    }
+
     /// 54.3 R3-C4: a direct abort at the infra ceiling whose record failed ends the
     /// runner with that error and leaves the state as it was, with no gate.
     #[test]
