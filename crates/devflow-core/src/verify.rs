@@ -462,6 +462,64 @@ mod tests {
         ));
     }
 
+    /// D-39.3 (#252): an external verification command may run git, so a
+    /// parent's `GIT_DIR`/`GIT_WORK_TREE`/`GIT_INDEX_FILE` must not reach it.
+    /// The variables are set on a child test process (never with `set_var`
+    /// here); the child runs a command that writes its `env` and `pwd -P`.
+    /// The working directory staying the project root is the control.
+    #[test]
+    fn external_verification_sees_no_git_redirect_variables() {
+        const NAME: &str = "verify::tests::external_verification_sees_no_git_redirect_variables";
+        if crate::test_support::in_child_test(NAME) {
+            let root = tempfile::tempdir().unwrap();
+            let out = tempfile::tempdir().unwrap();
+            let env_file = out.path().join("probe-env");
+            let pwd_file = out.path().join("probe-pwd");
+            let cmd = format!(
+                "env > '{}' && pwd -P > '{}'",
+                env_file.display(),
+                pwd_file.display()
+            );
+            assert!(run_external_verification(&cmd, root.path()));
+            let env = std::fs::read_to_string(&env_file).unwrap();
+            // Only these lines are shown on a failure: the rest of the
+            // environment can carry secrets.
+            let shown: Vec<&str> = env
+                .lines()
+                .filter(|line| line.starts_with("GIT_"))
+                .collect();
+            for var in ["GIT_DIR=", "GIT_WORK_TREE=", "GIT_INDEX_FILE="] {
+                assert!(
+                    !env.lines().any(|line| line.starts_with(var)),
+                    "external verification inherited a `{var}` line: {shown:?}"
+                );
+            }
+            let pwd = std::fs::read_to_string(&pwd_file).unwrap();
+            assert_eq!(
+                std::path::Path::new(pwd.trim_end()),
+                std::fs::canonicalize(root.path()).unwrap(),
+                "external verification must run from the project root"
+            );
+            return;
+        }
+        let path_dir = tempfile::tempdir().unwrap();
+        let path = std::env::var_os("PATH").expect("PATH is set");
+        let output = crate::test_support::run_test_in_child(
+            NAME,
+            path_dir.path(),
+            &[
+                ("PATH", path.as_os_str()),
+                ("GIT_DIR", std::ffi::OsStr::new("/nonexistent-252/.git")),
+                ("GIT_WORK_TREE", std::ffi::OsStr::new("/nonexistent-252")),
+                (
+                    "GIT_INDEX_FILE",
+                    std::ffi::OsStr::new("/nonexistent-252/.git/index"),
+                ),
+            ],
+        );
+        crate::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
+    }
+
     // The gate value is assembled at runtime from this const, not written as a
     // literal in fixture bodies below, so this test file itself never contains
     // the raw `gate="blocking-human"` string (28-01 Task 2 action note).
