@@ -1,41 +1,170 @@
 //! A rate-limit gate's reset and relaunch, rendered when printed (#505, D-14).
+//!
+//! A rate-limit gate's file records its kind and its not-before time (the
+//! reset plus [`RATE_LIMIT_RELAUNCH_MARGIN_SECS`]), so the reset's distance and
+//! whether DevFlow relaunches the stage by itself are computed at read time,
+//! never baked in when the gate fired. The read-time reset replaces the stored
+//! reset clause inside the printed context, so a gate file written before
+//! #505, whose context carries a distance computed at fire time, prints its
+//! reset once. Nothing here adds data to a gate or rewrites a gate file
+//! (D-00e): every function takes text or a read gate and returns text.
 
-use devflow_core::gates::GateFile;
+use crate::pipeline_gate::rate_limit_timer_deadline;
+use devflow_core::gates::{GateFile, GateKind};
+use devflow_core::phase_id::PhaseId;
+use devflow_core::reset_time::{RATE_LIMIT_RELAUNCH_MARGIN_SECS, format_utc};
+use devflow_core::stage::Stage;
 use devflow_core::state::State;
+use devflow_core::workflow;
+use std::path::Path;
 
-/// The stored context with its reset clause replaced by the read-time one.
-pub(crate) fn live_context(context: &str, _not_before: Option<i64>, _now: i64) -> String {
-    context.to_string()
+/// The start of the reset clause a rate-limit gate's context carries, before
+/// its UTC time.
+const RESET_CLAUSE: &str = "the limit resets at ";
+
+/// The tail a gate fired with an unreadable clock wrote after its reset time.
+const CLOCK_UNREADABLE: &str =
+    "; the system clock could not be read, so how far off that is is unknown";
+
+/// `context` with its stored reset clause replaced by the read-time one
+/// ([`reset_phrase`]), every other character kept. The reset is `not_before`
+/// less the relaunch margin, and the clause is found by its exact UTC text, so
+/// only a rate-limit gate's own clause is touched. The clause extends over the
+/// distance a gate fired before #505 baked in after it (`, already passed`, or
+/// `, in ` up to the next `;` or `.`) or the unreadable-clock tail. With no
+/// `not_before`, or no such clause (a hand-written context), `context` is
+/// returned unchanged.
+pub(crate) fn live_context(context: &str, not_before: Option<i64>, now: i64) -> String {
+    let Some(not_before) = not_before else {
+        return context.to_string();
+    };
+    let reset = not_before.saturating_sub(RATE_LIMIT_RELAUNCH_MARGIN_SECS);
+    let clause = format!("{RESET_CLAUSE}{}", format_utc(reset));
+    let Some(start) = context.find(&clause) else {
+        return context.to_string();
+    };
+    let after = start + clause.len();
+    let rest = &context[after..];
+    let stored_tail = match rest.strip_prefix(", ") {
+        Some(distance) if distance.starts_with("already passed") => ", already passed".len(),
+        Some(distance) if distance.starts_with("in ") => {
+            ", ".len() + distance.find([';', '.']).unwrap_or(distance.len())
+        }
+        _ if rest.starts_with(CLOCK_UNREADABLE) => CLOCK_UNREADABLE.len(),
+        _ => 0,
+    };
+    format!(
+        "{}the limit {}{}",
+        &context[..start],
+        reset_phrase(reset, now),
+        &context[after + stored_tail..]
+    )
 }
 
-/// The reset as a UTC time and its distance from `now`.
-pub(crate) fn reset_phrase(_reset: i64, _now: i64) -> String {
-    String::new()
+/// The reset as a UTC time and its distance from `now`: `resets <time> (in X)`
+/// before it, `reset <time>, X ago` from it on.
+pub(crate) fn reset_phrase(reset: i64, now: i64) -> String {
+    let at = format_utc(reset);
+    if now < reset {
+        format!("resets {at} ({})", until(reset, now))
+    } else {
+        format!("reset {at}, {}", since(reset, now))
+    }
 }
 
-/// Whether DevFlow relaunches the stage by itself.
-pub(crate) fn rate_limit_lines(_state: &State, _gate: &GateFile, _now: i64) -> Vec<String> {
-    Vec::new()
+/// The relaunch line of a rate-limit gate with a not-before time: DevFlow
+/// relaunches the stage by itself at the not-before time while the run's one
+/// automatic relaunch is unused ([`rate_limit_timer_deadline`]); once it is
+/// spent, no automatic relaunch will come and the approve verb, which the
+/// gate's way-on sentence names as relaunching the stage now, is named. Empty
+/// for any other gate. The reset is never repeated here: it is in the context.
+pub(crate) fn rate_limit_lines(state: &State, gate: &GateFile, _now: i64) -> Vec<String> {
+    if gate.gate_kind != Some(GateKind::RateLimit) || gate.not_before.is_none() {
+        return Vec::new();
+    }
+    let line = match rate_limit_timer_deadline(state, gate) {
+        Some(at) => format!(
+            "DevFlow relaunches the stage by itself at {}, with this run's one automatic \
+             relaunch",
+            format_utc(at)
+        ),
+        None => format!(
+            "no automatic relaunch will come: this run's one automatic relaunch is spent; \
+             `devflow gate approve {} --stage {}` relaunches the stage",
+            gate.phase, gate.stage
+        ),
+    };
+    vec![line]
 }
 
-/// How far `reset` lies past `now`.
-pub(crate) fn until(_reset: i64, _now: i64) -> String {
-    String::new()
+/// The relaunch line of the gate at `phase`'s `stage` when its file is a
+/// rate-limit gate's, read from the gate file and the run's state; `None` for
+/// any other gate or a gate file that does not read. A state that cannot be
+/// read is said, not taken as either answer.
+pub(crate) fn gate_rate_limit_lines(
+    project_root: &Path,
+    phase: PhaseId,
+    stage: Stage,
+    now: i64,
+) -> Option<Vec<String>> {
+    let gate = crate::pipeline_gate::read_gate_file(project_root, phase, stage)?;
+    if gate.gate_kind != Some(GateKind::RateLimit) {
+        return None;
+    }
+    Some(match workflow::load_state(project_root, phase) {
+        Ok(state) => rate_limit_lines(&state, &gate, now),
+        Err(error) => vec![format!(
+            "whether DevFlow relaunches the stage by itself is unknown: the run's state could \
+             not be read ({error})"
+        )],
+    })
 }
 
-/// How long ago `reset` was, at `now`.
-pub(crate) fn since(_reset: i64, _now: i64) -> String {
-    String::new()
+/// How far `reset` lies past `now`, in the two largest whole units that fit
+/// (D-04): `in 2 d 5 h`, `in 1 h 5 m`, `in 4 m`, `in under a minute`, or
+/// `already passed` once `reset` is not after `now`.
+pub(crate) fn until(reset: i64, now: i64) -> String {
+    let left = reset.saturating_sub(now);
+    if left <= 0 {
+        "already passed".to_string()
+    } else {
+        match two_units(left) {
+            Some(units) => format!("in {units}"),
+            None => "in under a minute".to_string(),
+        }
+    }
+}
+
+/// How long before `now` `reset` was, in the same units as [`until`]:
+/// `2 d 5 h ago` down to `under a minute ago`.
+pub(crate) fn since(reset: i64, now: i64) -> String {
+    match two_units(now.saturating_sub(reset)) {
+        Some(units) => format!("{units} ago"),
+        None => "under a minute ago".to_string(),
+    }
+}
+
+/// `secs` floored to the two largest whole units that fit (`2 d 5 h`,
+/// `1 h 5 m`, `4 m`), or `None` below a minute.
+fn two_units(secs: i64) -> Option<String> {
+    const MINUTE: i64 = 60;
+    const HOUR: i64 = 60 * MINUTE;
+    const DAY: i64 = 24 * HOUR;
+    if secs >= DAY {
+        Some(format!("{} d {} h", secs / DAY, secs % DAY / HOUR))
+    } else if secs >= HOUR {
+        Some(format!("{} h {} m", secs / HOUR, secs % HOUR / MINUTE))
+    } else if secs >= MINUTE {
+        Some(format!("{} m", secs / MINUTE))
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use devflow_core::gates::GateKind;
     use devflow_core::mode::Mode;
-    use devflow_core::phase_id::PhaseId;
-    use devflow_core::reset_time::format_utc;
-    use devflow_core::stage::Stage;
     use devflow_core::state::AgentKind;
     use std::path::PathBuf;
 

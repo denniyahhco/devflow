@@ -4398,11 +4398,16 @@ pub(crate) use devflow_core::gates::GATE_CONTEXT_DISPLAY_CHARS;
 /// D-06 (#247): a live question gate is answered with `devflow gate answer`, so it is
 /// offered that verb with its option ids and `--text`, never approve or reject; a
 /// question that cannot be read offers no answer.
+///
+/// #505 (D-14): a rate-limit gate leads with its cause, its reset is rendered at
+/// `now` in place of the stored clause, and a line under the context says whether
+/// DevFlow relaunches the stage by itself ([`rate_limit_view`]).
 fn render_pending_gate_banner(project_root: &Path, open: &[OpenGate], now: u64) -> Option<String> {
     if open.is_empty() {
         return None;
     }
 
+    let read_at = i64::try_from(now).unwrap_or(i64::MAX);
     let mut banner = String::from("==================== PENDING GATE ====================\n");
     for gate in open {
         let timestamp = gate.timestamp.parse::<u64>().ok();
@@ -4410,10 +4415,21 @@ fn render_pending_gate_banner(project_root: &Path, open: &[OpenGate], now: u64) 
             .and_then(|timestamp| now.checked_sub(timestamp))
             .is_some_and(|age| age >= GATE_ESCALATION_THRESHOLD_SECS);
         let marker = if escalated { "!!! ESCALATED" } else { "!!!" };
-        let context = render_gate_context(&gate.context, GATE_CONTEXT_DISPLAY_CHARS);
+        // #505 (D-14): the reset is rendered now, in place of the stored clause.
+        let live = rate_limit_view::live_context(&gate.context, gate.not_before, read_at);
+        let context = render_gate_context(&live, GATE_CONTEXT_DISPLAY_CHARS);
         let stage = gate.stage.to_string();
+        let rate_limit =
+            rate_limit_view::gate_rate_limit_lines(project_root, gate.phase, gate.stage, read_at);
+        let (cause, relaunch) = match &rate_limit {
+            Some(lines) => (
+                "rate limited \u{2014} waiting for you: ",
+                lines.iter().map(|line| format!("  {line}\n")).collect(),
+            ),
+            None => ("", String::new()),
+        };
         banner.push_str(&format!(
-            "{marker}: phase {} {stage} ({})\n  {context}\n{}",
+            "{marker}: {cause}phase {} {stage} ({})\n  {context}\n{relaunch}{}",
             gate.phase,
             format_age(&gate.timestamp),
             banner_answer_lines(project_root, gate),
@@ -6125,6 +6141,13 @@ fn gate_show_report(
         .and_then(|elapsed| i64::try_from(elapsed.as_secs()).ok())
         .unwrap_or(i64::MAX);
     let mut report = render_gate_show(&gate, question.as_ref(), now);
+    if question.is_none()
+        && let Some(lines) = rate_limit_view::gate_rate_limit_lines(project_root, phase, stage, now)
+    {
+        for line in lines {
+            report.push_str(&format!("\n{line}"));
+        }
+    }
     if let Some(by) = answered_by {
         report.push_str(&format!(
             "\nanswered by {} (waiting to be claimed)",
@@ -6167,11 +6190,12 @@ fn answered_unclaimed_gates(project_root: &Path, phase: PhaseId) -> Vec<(OpenGat
 /// `render_gate_context(.., usize::MAX)` (sanitize, never truncate; contrast
 /// `gate_list`'s `render_gate_context(.., GATE_CONTEXT_DISPLAY_CHARS)`). Factored out of `gate_show`
 /// so the untruncated-context guarantee is unit-testable without capturing
-/// process stdout.
+/// process stdout. A rate-limit gate's reset is rendered at `now` in place of
+/// its stored clause ([`rate_limit_view::live_context`], #505).
 fn render_gate_show(
     gate: &OpenGate,
     question: Option<&devflow_core::question::QuestionSpec>,
-    _now: i64,
+    now: i64,
 ) -> String {
     let header = format!(
         "phase {} {} ({})\ngate id: {}",
@@ -6182,9 +6206,13 @@ fn render_gate_show(
     );
     match question {
         Some(spec) => format!("{header}\n{}", render_question_block(spec)),
+        // #505 (D-14): the reset is rendered at `now`, in place of the stored clause.
         None => format!(
             "{header}\n{}",
-            render_gate_context(&gate.context, usize::MAX)
+            render_gate_context(
+                &rate_limit_view::live_context(&gate.context, gate.not_before, now),
+                usize::MAX
+            )
         ),
     }
 }
