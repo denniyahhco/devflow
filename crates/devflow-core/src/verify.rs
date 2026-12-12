@@ -362,10 +362,12 @@ pub fn phase_has_human_only_checkpoint(project_root: &Path, phase: PhaseId) -> b
 /// [`external_verification_approval`]. Spawn failures and non-zero exits fail
 /// closed.
 pub fn run_external_verification(cmd: &str, project_root: &Path) -> bool {
-    std::process::Command::new("sh")
-        .arg("-c")
-        .arg(cmd)
-        .current_dir(project_root)
+    let mut command = std::process::Command::new("sh");
+    command.arg("-c").arg(cmd).current_dir(project_root);
+    // D-39.3 (#252): the probe may run git, so no inherited `GIT_*`
+    // redirect may reach it.
+    crate::git::scrub_git_redirects(&mut command);
+    command
         .output()
         .map(|output| output.status.success())
         .unwrap_or(false)
