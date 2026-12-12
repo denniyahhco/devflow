@@ -7156,7 +7156,10 @@ fn open_branch_lines(
         .collect();
     let mut compared: Vec<(String, String)> = Vec::new();
     let mut not_compared: Vec<String> = Vec::new();
-    let mut compare = |base: &str, source: &str, owns: &dyn Fn(&str) -> bool| {
+    // `source` names whose base it is; `label` closes a compared line, so it can say
+    // what the branch was compared with (#498). A line that was not compared keeps
+    // `source` alone.
+    let mut compare = |base: &str, source: &str, label: &str, owns: &dyn Fn(&str) -> bool| {
         let git = GitFlow::with_config(
             project_root,
             config::GitFlowConfig {
@@ -7194,7 +7197,7 @@ fn open_branch_lines(
         // The base named is the one compared against (45-01).
         for b in branches {
             let line = format!(
-                "  {} — {} ahead, {} behind {base} ({source})",
+                "  {} — {} ahead, {} behind {base} ({label})",
                 b.name, b.ahead, b.behind
             );
             compared.push((b.name, line));
@@ -7202,12 +7205,15 @@ fn open_branch_lines(
     };
     // A PR branch the cutter made is not open work (#498); a run's branch is never
     // dropped, since this filter covers only the branches no run owns.
-    compare(&flow.develop, "the project's base", &|name| {
-        !run_bases.contains_key(name) && !is_cut_pr_branch(name)
-    });
+    compare(
+        &flow.develop,
+        "the project's base",
+        "compared with the project's base",
+        &|name| !run_bases.contains_key(name) && !is_cut_pr_branch(name),
+    );
     let distinct: std::collections::BTreeSet<&String> = run_bases.values().collect();
     for base in distinct {
-        compare(base, "the run's base", &|name| {
+        compare(base, "the run's base", "the run's base", &|name| {
             run_bases.get(name) == Some(base)
         });
     }
@@ -10526,7 +10532,7 @@ mod tests {
             lines.iter().any(|line| line.contains(&feature)
                 && line.contains("2 ahead")
                 && line.contains("develop")
-                && line.contains("the project's base")),
+                && line.contains("(compared with the project's base)")),
             "a branch with no run was not compared against the project's base: {lines:?}"
         );
     }
