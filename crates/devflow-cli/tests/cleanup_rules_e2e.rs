@@ -601,7 +601,80 @@ fn cleanup_names_the_kept_worktree_when_it_clears_a_dead_reservation() {
     );
 }
 
-/// Control for the test above: the same reservation while its runner lock is held is
+/// A state that does not load can have a derived worktree that cleanup keeps.
+#[test]
+fn cleanup_names_the_kept_worktree_of_a_state_that_does_not_load() {
+    let case = Case::new(PhaseId::new(100));
+    case.add_worktree("develop");
+    case.save_state(|_| {});
+    fs::write(case.state_file(), "not json").unwrap();
+
+    let out = case.cleanup();
+    assert!(out.status.success(), "cleanup failed:\n{}", text(&out));
+    let keep_line = line_naming(&out, &case.state_file());
+    assert!(
+        keep_line.starts_with(&format!(
+            "keeping run state {} for phase 100: its run state does not load",
+            case.state_file().display()
+        )),
+        "{keep_line}"
+    );
+    assert!(!keep_line.contains("with no worktree"), "{keep_line}");
+    assert!(
+        keep_line.contains(&format!(
+            "; its worktree {} is kept (no run record names it); run `devflow discard --phase 100` to remove the run's state and the branch",
+            case.worktree().display()
+        )),
+        "{keep_line}"
+    );
+    assert!(case.worktree_and_state_remain());
+}
+
+/// A state that does not load is kept even when its derived worktree is absent.
+#[test]
+fn cleanup_says_an_unloadable_state_has_no_worktree_when_none_is_on_disk() {
+    let case = Case::new(PhaseId::new(101));
+    case.save_state(|_| {});
+    fs::write(case.state_file(), "not json").unwrap();
+
+    let out = case.cleanup();
+    assert!(out.status.success(), "cleanup failed:\n{}", text(&out));
+    let keep_line = line_naming(&out, &case.state_file());
+    assert!(
+        keep_line.contains(", with no worktree; run `devflow discard --phase 101`"),
+        "{keep_line}"
+    );
+    assert!(!keep_line.contains("is kept (no run record names it)"));
+    assert!(case.state_file().is_file());
+}
+
+/// The derived path can contain a plain directory with no registered worktree.
+#[test]
+fn cleanup_does_not_call_a_plain_directory_a_worktree() {
+    let case = Case::new(PhaseId::new(102));
+    case.save_state(|_| {});
+    fs::write(case.state_file(), "not json").unwrap();
+    fs::create_dir_all(case.worktree()).unwrap();
+
+    let out = case.cleanup();
+    assert!(out.status.success(), "cleanup failed:\n{}", text(&out));
+    let keep_line = line_naming(&out, &case.state_file());
+    assert!(
+        keep_line.contains(", with no worktree; run `devflow discard --phase 102`"),
+        "{keep_line}"
+    );
+    assert!(!keep_line.contains("is kept (no run record names it)"));
+    assert!(
+        !String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .any(|line| line.starts_with("keeping worktree")),
+        "{}",
+        text(&out)
+    );
+    assert!(case.worktree_and_state_remain());
+}
+
+/// The same reservation as phase 86 while its runner lock is held is
 /// kept, naming `devflow stop --phase`.
 #[test]
 fn cleanup_keeps_a_state_only_phase_while_its_runner_lock_is_held() {
