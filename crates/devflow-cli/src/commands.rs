@@ -8230,16 +8230,43 @@ pub(crate) fn doctor(project_root: &Path, json: bool) -> Result<(), CliError> {
             serde_json::to_string_pretty(&body).expect("doctor --json body must serialize")
         );
     } else {
-        for c in &checks {
-            println!("{}", check_line(c));
-        }
-        print!("{}", render_reconciliation_text(&facts));
-        print!("{}", render_set_aside_findings_text(&set_aside));
-        print!("{}", render_planning_doc_text(&doc_findings));
-        print!("{}", render_stray_process_text(&stray_findings));
+        print!(
+            "{}",
+            doctor_text(
+                &checks,
+                &facts,
+                &set_aside,
+                &doc_findings,
+                &stray_findings,
+                crate::render::colour_for_stdout(),
+            )
+        );
     }
 
     Ok(())
+}
+
+/// `doctor`'s text report: the environment checks, then the reconciliation,
+/// set-aside, planning-docs and stray-process sections. A pure string builder so a
+/// test can read the whole report without capturing stdout.
+fn doctor_text(
+    checks: &[Check],
+    facts: &[PhaseFacts],
+    set_aside: &[PhaseFinding],
+    doc_findings: &[PlanningDocFinding],
+    stray_findings: &[StrayProcessFinding],
+    _colour: bool,
+) -> String {
+    let mut out = String::new();
+    for c in checks {
+        out.push_str(&check_line(c));
+        out.push('\n');
+    }
+    out.push_str(&render_reconciliation_text(facts));
+    out.push_str(&render_set_aside_findings_text(set_aside));
+    out.push_str(&render_planning_doc_text(doc_findings));
+    out.push_str(&render_stray_process_text(stray_findings));
+    out
 }
 
 /// The `pi subagent dispatch` doctor check: reports whether the vetted
@@ -18503,6 +18530,209 @@ mod tests {
             assert_eq!(staleness.len(), 1);
             assert!(obj.contains_key("stray_processes"));
         }
+    }
+
+    // ------------------------------------------------------------------
+    // #503 (D-16): doctor's marks lead each line in one column; the JSON stays.
+    // ------------------------------------------------------------------
+
+    /// A doctor check row, for the #503 fixtures.
+    fn check_row(name: &str, status: &str, version: Option<&str>, hint: Option<&str>) -> Check {
+        Check {
+            name: name.into(),
+            status: status.into(),
+            version: version.map(Into::into),
+            install_hint: hint.map(Into::into),
+        }
+    }
+
+    /// The tool rows of the #503 fixture: a label and the detail each row prints,
+    /// with versions of very different lengths and a missing and a warning row.
+    fn doctor_tool_rows() -> Vec<(Check, &'static str, &'static str)> {
+        vec![
+            (
+                check_row("git", "ok", Some("git version 2.56.1"), None),
+                "✓",
+                "git version 2.56.1",
+            ),
+            (
+                check_row("sh (POSIX shell)", "ok", Some("built-in"), None),
+                "✓",
+                "built-in",
+            ),
+            (
+                check_row(
+                    "cargo/rust",
+                    "ok",
+                    Some("cargo 1.97.1 (c980f4866 2026-06-30)"),
+                    None,
+                ),
+                "✓",
+                "cargo 1.97.1 (c980f4866 2026-06-30)",
+            ),
+            (
+                check_row(
+                    "hermes",
+                    "ok",
+                    Some("Hermes Agent v1.0.2 (2026.9.24) · stable · local 750c82d8c6ea"),
+                    None,
+                ),
+                "✓",
+                "Hermes Agent v1.0.2 (2026.9.24) · stable · local 750c82d8c6ea",
+            ),
+            (
+                check_row("codex", "missing", None, Some("npm i -g @openai/codex")),
+                "✗",
+                "- — npm i -g @openai/codex",
+            ),
+            (
+                check_row(
+                    "opencode",
+                    "warn",
+                    Some("broken"),
+                    Some("`opencode --version` exited non-zero — reinstall or check PATH"),
+                ),
+                "!",
+                "broken",
+            ),
+        ]
+    }
+
+    /// The character column `needle` starts at on `line`.
+    fn char_column(line: &str, needle: &str) -> usize {
+        let at = line
+            .find(needle)
+            .unwrap_or_else(|| panic!("{needle:?} is not on {line:?}"));
+        line[..at].chars().count()
+    }
+
+    #[test]
+    fn doctor_marks_lead_every_line_in_one_column() {
+        let tools = doctor_tool_rows();
+        let mut checks: Vec<Check> = tools
+            .iter()
+            .map(|(c, _, _)| {
+                check_row(
+                    &c.name,
+                    &c.status,
+                    c.version.as_deref(),
+                    c.install_hint.as_deref(),
+                )
+            })
+            .collect();
+        checks.push(pi_subagent_dispatch_check_for(true));
+        checks.push(opencode_subagent_dispatch_check_for(false));
+        let facts = vec![doctor_reconciliation::agreeing_facts(PhaseId::new(7))];
+        let text = doctor_text(&checks, &facts, &[], &[], &[], false);
+
+        let environment: Vec<&str> = text.lines().take_while(|l| !l.is_empty()).collect();
+        assert_eq!(environment.len(), checks.len(), "{text}");
+        for line in &environment {
+            assert!(
+                ["  ✓ ", "  ✗ ", "  ! "]
+                    .iter()
+                    .any(|lead| line.starts_with(lead)),
+                "every check line starts with its mark:\n{text}"
+            );
+        }
+        let mut columns = Vec::new();
+        for (check, mark, detail) in &tools {
+            let line = environment
+                .iter()
+                .find(|l| {
+                    l.chars()
+                        .skip(4)
+                        .collect::<String>()
+                        .starts_with(&format!("{} ", check.name))
+                })
+                .unwrap_or_else(|| panic!("no line for {}:\n{text}", check.name));
+            assert!(line.starts_with(&format!("  {mark} ")), "{line}");
+            columns.push(char_column(line, detail));
+        }
+        assert!(
+            columns.iter().all(|c| *c == columns[0]),
+            "the detail column is the same on every line ({columns:?}):\n{text}"
+        );
+
+        let section_line = |heading: &str| -> String {
+            let mut lines = text.lines().skip_while(|l| *l != heading);
+            lines.next();
+            lines.next().unwrap_or_default().to_string()
+        };
+        assert!(
+            section_line("reconciliation:").starts_with("  ✓ "),
+            "the reconciliation line leads with its mark:\n{text}"
+        );
+        assert!(
+            section_line("planning docs:").starts_with("  ✓ "),
+            "the planning-docs line leads with its mark:\n{text}"
+        );
+    }
+
+    #[test]
+    fn doctor_json_is_unchanged() {
+        let checks = vec![
+            check_row("git", "ok", Some("git version 2.56.1"), None),
+            check_row("codex", "missing", None, Some("npm i -g @openai/codex")),
+            pi_subagent_dispatch_check_for(true),
+            opencode_subagent_dispatch_check_for(false),
+            check_row("devflow v9.9.9", "ok", Some("9.9.9"), None),
+            rust_log_check(None),
+        ];
+        let facts = vec![doctor_reconciliation::agreeing_facts(PhaseId::new(7))];
+        let doc_findings = vec![PlanningDocFinding {
+            source: "ROADMAP.md".into(),
+            claim: "ROADMAP.md claims v1.7.0".into(),
+            severity: Severity::Problem,
+            detail: "ROADMAP.md claims v1.7.0, but no git tag `v1.7.0` exists".into(),
+            repair: None,
+        }];
+        let set_aside = vec![PhaseFinding {
+            phase: PhaseId::new(7),
+            severity: Severity::Info,
+            detail: "phase 7: an unused answer for the plan gate (gate g1) was set aside: x.json"
+                .into(),
+            repair: Some("inspect it".into()),
+        }];
+        let body = doctor_json_body(&checks, &facts, &doc_findings, &[], &set_aside);
+        let pinned = serde_json::json!({
+            "environment": [
+                {"name": "git", "status": "ok", "version": "git version 2.56.1",
+                 "install_hint": null},
+                {"name": "codex", "status": "missing", "version": null,
+                 "install_hint": "npm i -g @openai/codex"},
+                {"name": "pi subagent dispatch", "status": "ok", "version": "available",
+                 "install_hint": null},
+                {"name": "opencode subagent dispatch", "status": "warn",
+                 "version": "not configured",
+                 "install_hint": "optional — configure a (subagent)/(all)-mode agent via \
+                                  `opencode agent create` to enable subagent dispatch"},
+                {"name": "devflow v9.9.9", "status": "ok", "version": "9.9.9",
+                 "install_hint": null},
+                {"name": "RUST_LOG", "status": "info",
+                 "version": "not set or empty — tracing off",
+                 "install_hint": "Set RUST_LOG=info to see tracing lines"},
+            ],
+            "reconciliation": [
+                {"phase": 7, "severity": "ok", "detail": "phase 7: ok", "repair": null,
+                 "last_event": "stage_launched",
+                 "runner": {"liveness": "live", "pid": 4242},
+                 "gate_waiter": {"stage": null, "gate_id": null, "status": "absent"}},
+            ],
+            "planning_doc_staleness": [
+                {"source": "ROADMAP.md", "claim": "ROADMAP.md claims v1.7.0",
+                 "severity": "problem",
+                 "detail": "ROADMAP.md claims v1.7.0, but no git tag `v1.7.0` exists",
+                 "repair": null},
+            ],
+            "stray_processes": [],
+            "set_aside_gate_answers": [
+                {"phase": 7, "severity": "info",
+                 "detail": "phase 7: an unused answer for the plan gate (gate g1) was set aside: x.json",
+                 "repair": "inspect it"},
+            ],
+        });
+        assert_eq!(body, pinned);
     }
 
     // ------------------------------------------------------------------
