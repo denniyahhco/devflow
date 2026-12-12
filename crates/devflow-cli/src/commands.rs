@@ -8078,8 +8078,6 @@ fn doctor_checks() -> Vec<Check> {
         }
     }
 
-    let devflow_version = env!("CARGO_PKG_VERSION");
-
     vec![
         cmd_check(
             "git",
@@ -8127,14 +8125,20 @@ fn doctor_checks() -> Vec<Check> {
         ),
         pi_subagent_dispatch_check(),
         opencode_subagent_dispatch_check(),
-        Check {
-            name: format!("devflow v{devflow_version}"),
-            status: "ok".into(),
-            version: Some(devflow_version.into()),
-            install_hint: None,
-        },
+        devflow_check(),
         rust_log_check(std::env::var("RUST_LOG").ok().as_deref()),
     ]
+}
+
+/// The doctor row for this devflow binary's own version.
+fn devflow_check() -> Check {
+    let devflow_version = env!("CARGO_PKG_VERSION");
+    Check {
+        name: format!("devflow v{devflow_version}"),
+        status: "ok".into(),
+        version: Some(devflow_version.into()),
+        install_hint: None,
+    }
 }
 
 /// The doctor row for `RUST_LOG`, from its value: `None` when it is unset (or
@@ -18801,6 +18805,57 @@ mod tests {
             ],
         });
         assert_eq!(body, pinned);
+    }
+
+    #[test]
+    fn doctor_prints_the_devflow_version_once() {
+        let version = env!("CARGO_PKG_VERSION");
+        let line = check_line(&devflow_check(), false);
+        assert_eq!(
+            line.matches(version).count(),
+            1,
+            "the devflow line names its version once: {line:?}"
+        );
+        assert!(line.starts_with("  ✓ devflow "), "{line:?}");
+    }
+
+    #[test]
+    fn doctor_rust_log_is_a_plain_note() {
+        let checks = vec![
+            check_row("git", "ok", Some("git version 2.56.1"), None),
+            rust_log_check(None),
+        ];
+        let text = doctor_text(&checks, &[], &[], &[], &[], false);
+        let line = text
+            .lines()
+            .find(|l| l.contains("debug tracing:"))
+            .unwrap_or_else(|| panic!("no debug tracing note:\n{text}"));
+        assert_eq!(
+            line, "  debug tracing: off (set RUST_LOG=info to debug DevFlow)",
+            "an unset RUST_LOG is a plain note:\n{text}"
+        );
+        assert!(
+            !['✓', '✗', '!', '⚠', 'ℹ'].iter().any(|m| line.contains(*m)),
+            "no check mark on the note: {line:?}"
+        );
+    }
+
+    #[test]
+    fn doctor_labels_explain_themselves() {
+        let checks = vec![
+            pi_subagent_dispatch_check_for(true),
+            opencode_subagent_dispatch_check_for(true),
+        ];
+        let facts = vec![doctor_reconciliation::agreeing_facts(PhaseId::new(7))];
+        let text = doctor_text(&checks, &facts, &[], &[], &[], false);
+        for wanted in [
+            "  ✓ pi: typed subagents (optional, for GSD stages that dispatch subagents)\n",
+            "  ✓ opencode: typed subagents (optional, for GSD stages that dispatch subagents)\n",
+            "  ✓ run records agree (state, gates, runner) — phase 7\n",
+            "  ✓ release versions in ROADMAP/STATE all have git tags\n",
+        ] {
+            assert!(text.contains(wanted), "{wanted:?} is missing:\n{text}");
+        }
     }
 
     // ------------------------------------------------------------------
