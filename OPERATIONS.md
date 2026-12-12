@@ -569,6 +569,9 @@ unexpected: the reason names systemd's unit `Result` when it is not `success`
 `stopped by SIGTERM from outside DevFlow: no devflow stop was running`. The
 `runner_stopped` event carries `unexpected`, `cause` and `unit_result`, `wait`
 reports it as a failure, and the notify hook fires once with `unexpected` set.
+The runner unit sets `OOMPolicy=continue`, so the kernel OOM-killing one of
+the agent's children (an MCP server) does not stop the run; the agent sees
+that tool die.
 
 **Platform.** A run needs a systemd user manager ([Run shape](#run-shape)).
 DevFlow is unverified on macOS: no macOS host or CI has run it.
