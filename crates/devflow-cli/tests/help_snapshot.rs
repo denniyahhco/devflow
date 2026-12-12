@@ -113,6 +113,55 @@ fn readme_cleanup_row_states_the_run_record_rule() {
     assert!(states_rule(row), "{row}");
 }
 
+fn attempt_help_line(help: &str) -> &str {
+    let mut lines = help
+        .lines()
+        .filter(|line| line.trim_start().starts_with("--attempt <K>"));
+    let line = lines.next().expect("logs --help lists --attempt <K>");
+    assert!(
+        lines.next().is_none(),
+        "logs --help lists --attempt <K> only once"
+    );
+    line
+}
+
+fn says_k_survives_pruning(text: &str) -> bool {
+    text.contains("pruning old output never changes it") && !text.contains("1 is the oldest")
+}
+
+fn readme_logs_row(readme: &str) -> &str {
+    readme
+        .lines()
+        .find(|line| line.starts_with("| `devflow logs "))
+        .expect("README lists the `devflow logs` row")
+}
+
+#[test]
+fn logs_attempt_help_says_k_survives_pruning() {
+    const ATTEMPT_LINE_BEFORE_500_FIX: &str = "      --attempt <K>    Print a finished attempt's retained output instead: 1 is the oldest attempt `devflow history` lists";
+    assert!(!says_k_survives_pruning(ATTEMPT_LINE_BEFORE_500_FIX));
+
+    let home = common::HermeticHome::new();
+    let output = common::hermetic_devflow(&home)
+        .args(["logs", "--help"])
+        .output()
+        .expect("run devflow logs --help");
+    assert!(output.status.success());
+    let help = String::from_utf8(output.stdout).expect("help is UTF-8");
+    let line = attempt_help_line(&help);
+    assert!(says_k_survives_pruning(line), "{line}");
+    assert!(line.is_ascii(), "{line}");
+}
+
+#[test]
+fn readme_logs_row_says_k_survives_pruning() {
+    const ROW_BEFORE_500_FIX: &str = "| `devflow logs [--phase N] [--follow] [--stderr] [--attempt K]` | Print or follow (`-f`) an agent's captured output for a phase; a `devflow_ask` call waiting for an answer prints one waiting line and one closing line on stderr instead of a heartbeat every 30 s. `--attempt K` prints a finished launch's kept output instead (1 is the oldest; `devflow history` names the attempt on each launch line); an attempt keeps stdout only |";
+    assert!(!says_k_survives_pruning(ROW_BEFORE_500_FIX));
+
+    let row = readme_logs_row(include_str!("../../../README.md"));
+    assert!(says_k_survives_pruning(row), "{row}");
+}
+
 /// Help terms for surface v4.0 removed (D-01, D-03): the Ship and Define stages, the
 /// rate-limit cron arm cut in 52-09/52-10, and the `recover` verb (D-06). Matched
 /// case-insensitively as whole words or phrases, so `shipped`, `relationship`, `undefined`
