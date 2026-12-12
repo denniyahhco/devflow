@@ -15238,6 +15238,43 @@ mod tests {
         assert_eq!(fired[0]["stage"], "code", "{fired:?}");
     }
 
+    /// #374 / #527: a runner stop that landed still settles and notifies once when
+    /// syncing the directory fails after the rename.
+    #[test]
+    fn a_runner_stop_written_but_not_known_durable_exits_143_and_notifies_once() {
+        const NAME: &str = "pipeline_launch::tests::a_runner_stop_written_but_not_known_durable_exits_143_and_notifies_once";
+        const REASON: &str = "stopped by the runner (Socket)";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            assert_eq!(
+                notify_lines_from_a_child(NAME, ""),
+                vec![format!("phase 5861 stopped at code: {REASON}")]
+            );
+            return;
+        }
+        crate::gate_notify::arm();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5861);
+        let mut state = State::new(phase, AgentKind::Claude, Mode::Auto, root.to_path_buf());
+        state.stage = Stage::Code;
+        workflow::save_state(&state).unwrap();
+
+        let path = workflow::state_path(root, phase);
+        devflow_core::test_support::fail_next_dir_fsync_of(path.parent().unwrap());
+        let settled = settled_by_finish_or_stop(root, phase, &a_stopped_token());
+
+        let Some(Settled::Exit(code)) = settled else {
+            panic!("the runner did not settle to an exit code");
+        };
+        assert_eq!(code, STOPPED_EXIT_CODE, "the runner misreported the stop");
+        let on_disk = workflow::load_state(root, phase).unwrap();
+        assert!(on_disk.stopped);
+        assert_eq!(on_disk.stop_reason.as_deref(), Some(REASON));
+        assert_eq!(events_named(root, "runner_stopped").len(), 1);
+        assert!(events_named(root, "runner_stop_unrecorded").is_empty());
+        assert_eq!(stop_notifications(root).len(), 1);
+    }
+
     /// Control: a finished run with a stop requested exits 0 and sends no stop
     /// notification, since the finish wins.
     #[test]
