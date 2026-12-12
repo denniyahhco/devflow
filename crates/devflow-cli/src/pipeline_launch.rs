@@ -1222,6 +1222,8 @@ pub(crate) fn wait_for_gate_response(
     if let Some(token) = &token {
         token.enter(OwnerPhase::GateWait);
     }
+    #[cfg(test)]
+    test_hold("in_gate_wait");
     let outcome = await_bound_answer(project_root, phase, stage, gate_id, timeout_secs, || {
         token.as_ref().is_some_and(StopToken::stop_requested)
     });
@@ -13957,6 +13959,27 @@ mod tests {
             (Some(true), Some("oom-kill"), Some("oom-kill")),
             "{event}"
         );
+        let notified = events_named(&root, "notify_fired");
+        assert_eq!(
+            notified
+                .iter()
+                .map(|event| (event["unexpected"].as_bool(), event["stop"].as_str()))
+                .collect::<Vec<_>>(),
+            vec![(Some(true), Some(StopKind::Failed.name()))],
+            "an unasked stop did not notify once as unexpected: {notified:?}"
+        );
+        let waited = crate::wait::wait(
+            &root,
+            phase,
+            &crate::wait::WaitFrom::Now,
+            std::time::Instant::now() + Duration::from_secs(5),
+        );
+        assert!(
+            waited.code == StopKind::Failed.exit_code()
+                && waited.line.contains("stopped by a failure")
+                && waited.line.contains("oom-kill"),
+            "wait does not show the unasked stop as a failure: {waited:?}"
+        );
     }
 
     /// #531 control (D-41.1): a stop whose intent names this launch, the one `devflow
@@ -13991,6 +14014,86 @@ mod tests {
         assert!(operator_stop_recorded(&state), "{state:?}");
         let event = the_runner_stopped_event(&root);
         assert_eq!(event["unexpected"].as_bool(), Some(false), "{event}");
+        let notified = events_named(&root, "notify_fired");
+        assert_eq!(
+            notified
+                .iter()
+                .map(|event| (event["unexpected"].as_bool(), event["stop"].as_str()))
+                .collect::<Vec<_>>(),
+            vec![(Some(false), Some(StopKind::Stopped.name()))],
+            "the operator's stop did not notify once as Stopped: {notified:?}"
+        );
+        let waited = crate::wait::wait(
+            &root,
+            phase,
+            &crate::wait::WaitFrom::Now,
+            std::time::Instant::now() + Duration::from_secs(5),
+        );
+        assert!(
+            waited.code == StopKind::Stopped.exit_code()
+                && waited.line.contains("stopped (stopped by SIGTERM to the runner)"),
+            "wait does not show the operator's stop: {waited:?}"
+        );
+    }
+
+    /// #531 (D-41.1): the gate-wait safe point's record (`record_advance_stop`) follows
+    /// the same rule: an unasked stop while the runner waits at the Validate gate writes
+    /// the unexpected reason naming `oom-kill`, not ADVANCE_STOP_REASON.
+    #[test]
+    fn an_unasked_stop_at_a_gate_wait_is_recorded_as_unexpected() {
+        const NAME: &str =
+            "pipeline_launch::tests::an_unasked_stop_at_a_gate_wait_is_recorded_as_unexpected";
+        let phase = PhaseId::new(5816);
+        if devflow_core::test_support::in_child_test(NAME) {
+            run_runner_in_stop_child(
+                phase,
+                Stage::Validate,
+                STOPPED_EXIT_CODE,
+                "a stop at a gate wait",
+            );
+            return;
+        }
+        let (_hold, root, _) = run_runner_stop_child_with(
+            NAME,
+            phase,
+            "in_gate_wait",
+            RUNNER_PASS_MARKER,
+            &[devflow_core::gsd_reader::GsdStatus::Passed; 4],
+            None,
+            &StopChildExtras {
+                env: &[("DEVFLOW_TEST_UNIT_RESULT", std::ffi::OsStr::new("oom-kill"))],
+                unasked: true,
+                ..StopChildExtras::default()
+            },
+        );
+        let events =
+            std::fs::read_to_string(devflow_core::events::events_path(&root)).unwrap_or_default();
+        assert_eq!(
+            events_named(&root, "advance_stopped").len(),
+            1,
+            "the stop was not taken at the gate wait; events:\n{events}"
+        );
+        let state = workflow::load_state(&root, phase).expect("a stopped run keeps its state");
+        assert_eq!(
+            state.stop_reason,
+            Some(crate::stop_record::unasked_stop_reason(Some("oom-kill"))),
+            "the gate-wait record kept the operator's reason: {state:?}"
+        );
+        assert!(!operator_stop_recorded(&state), "{state:?}");
+    }
+
+    /// #531 (T-54.8-37): the Result read an unasked stop adds, with the two stop-record
+    /// waits, fits inside the stop budget's headroom.
+    #[test]
+    fn the_stop_cause_read_fits_inside_the_stop_headroom() {
+        assert!(
+            crate::stop_record::STOP_RECORD_WAIT * 2 + crate::service::UNIT_RESULT_READ_BOUND
+                < STOP_HEADROOM,
+            "two stop-record waits of {:?} and a Result read of {:?} overrun STOP_HEADROOM \
+             ({STOP_HEADROOM:?})",
+            crate::stop_record::STOP_RECORD_WAIT,
+            crate::service::UNIT_RESULT_READ_BOUND
+        );
     }
 
     /// #531 control (REVIEWS finding 2): the phase holder is not evidence of a `devflow
