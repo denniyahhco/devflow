@@ -1355,6 +1355,20 @@ mod tests {
         );
     }
 
+    /// #420 item 2: an empty `.git/` directory (no `HEAD`) is not a
+    /// repository, so the walk goes past it to the `.devflow/` root.
+    #[test]
+    fn project_root_walks_past_an_empty_git_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        std::fs::create_dir_all(root.join(".devflow")).unwrap();
+        std::fs::create_dir_all(root.join("src/.git")).unwrap();
+        assert_eq!(
+            project_root(root.join("src")).unwrap(),
+            root.canonicalize().unwrap()
+        );
+    }
+
     /// The `fallback_agent` a `devflow start` command line parses to.
     fn start_fallback(args: &[&str]) -> Result<Option<AgentKind>, clap::Error> {
         let cli = Cli::try_parse_from(args)?;
