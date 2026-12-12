@@ -18,9 +18,9 @@
 //! survives whatever its merge state. A worktree is removed only at the exact path a
 //! loaded run state recorded ([`recorded_worktree_phase`]): no directory-name parse and
 //! no branch match joins a worktree to a record. Every other worktree is kept and named
-//! ([`unrecorded_worktree_keep_line`]). Cleanup's state-only removal line names the
-//! phase's derived worktree only when Git lists it and its directory exists
-//! ([`dead_reservation_removed_line`], WR-01).
+//! ([`unrecorded_worktree_keep_line`]). Cleanup's state-only lines name the phase's
+//! derived worktree only when Git lists it and its directory exists
+//! ([`dead_reservation_removed_line`], [`kept_state_keep_reason`], WR-01).
 
 use devflow_core::config::GitFlowConfig;
 use devflow_core::git::GitFlow;
@@ -184,8 +184,9 @@ pub(crate) fn unrecorded_worktree_keep_line(path: &Path, phase: Option<PhaseId>)
     format!("keeping worktree {path}: no DevFlow run record names it, so cleanup leaves it; {verb}")
 }
 
-/// Describe the phase's derived worktree when cleanup's Git listing includes it
-/// and its directory is on disk (#177, WR-01).
+/// Describe the phase's unrecorded derived worktree when cleanup's Git listing
+/// includes it and its directory is on disk (#177, WR-01). These checks exclude
+/// plain directories and prunable entries whose directories are gone.
 fn kept_worktree_note(
     project_root: &Path,
     phase: PhaseId,
@@ -214,6 +215,24 @@ pub(crate) fn dead_reservation_removed_line(
     format!(
         "removed run state {} for phase {phase}: the start that reserved it never prepared its run{suffix}",
         path.display()
+    )
+}
+
+/// The keep reason for a state with no recorded worktree, naming the derived
+/// worktree when it is on disk (#177, WR-01).
+pub(crate) fn kept_state_keep_reason(
+    project_root: &Path,
+    phase: PhaseId,
+    worktrees: &[worktree::WorktreeInfo],
+    run_description: &str,
+) -> String {
+    let reason = match kept_worktree_note(project_root, phase, worktrees) {
+        Some(note) => format!("{run_description}; {note}"),
+        None => format!("{run_description}, with no worktree"),
+    };
+    format!(
+        "{reason}; run `devflow discard --phase {phase}` to remove the run's state and the branch \
+         (discard refuses a branch with commits not merged into the base unless you name it)"
     )
 }
 
