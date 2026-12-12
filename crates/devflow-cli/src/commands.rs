@@ -12794,6 +12794,101 @@ mod tests {
         registration.finish();
     }
 
+    /// #270 (D-11): an approval its waiter claimed and consumed, closing the gate,
+    /// before the writer's re-check is applied, and `gate approve` reports success.
+    #[test]
+    fn gate_approve_reports_an_answer_its_waiter_consumed_as_applied() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (phase, stage) = (PhaseId::new(5841), Stage::Code);
+        let (opened, registration) = Gates::open_registered(
+            root,
+            phase,
+            stage,
+            devflow_core::gates::GateKind::StageFailure,
+            "g",
+        )
+        .unwrap();
+        let gate = opened.gate_id;
+        let (hook_root, hook_gate) = (root.to_path_buf(), gate.clone());
+
+        let report = devflow_core::test_support::with_answer_after_publish(
+            move || {
+                Gates::claim(&hook_root, phase, stage, &hook_gate).unwrap();
+                Gates::close(&hook_root, phase, stage).unwrap();
+            },
+            || {
+                gate_respond_report(
+                    root,
+                    phase,
+                    Some(stage),
+                    GateAnswerKind::Approve,
+                    None,
+                    Some(gate.to_string()),
+                )
+            },
+        );
+
+        assert!(report.is_ok(), "{report:?}");
+        let written = std::fs::read_to_string(devflow_core::events::events_path(root))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .filter(|event| event["event"] == "gate_response_written")
+            .count();
+        assert_eq!(written, 1);
+        registration.finish();
+    }
+
+    /// #270: an answer set aside after its gate closed is reported as set aside,
+    /// with no "unless": the writer now knows a consumed answer from a set-aside one.
+    #[test]
+    fn an_answer_set_aside_after_its_gate_closed_says_so_plainly() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (phase, stage) = (PhaseId::new(5842), Stage::Code);
+        let (opened, registration) = Gates::open_registered(
+            root,
+            phase,
+            stage,
+            devflow_core::gates::GateKind::StageFailure,
+            "g1",
+        )
+        .unwrap();
+        let g1 = opened.gate_id;
+        let hook_root = root.to_path_buf();
+
+        let err = with_answer_before_publish(
+            move || {
+                Gates::close(&hook_root, phase, stage).unwrap();
+                Gates::open_gate(
+                    &hook_root,
+                    phase,
+                    stage,
+                    devflow_core::gates::GateKind::StageFailure,
+                    "g2",
+                )
+                .unwrap();
+            },
+            || {
+                gate_respond_report(
+                    root,
+                    phase,
+                    Some(stage),
+                    GateAnswerKind::Approve,
+                    None,
+                    Some(g1.to_string()),
+                )
+            },
+        )
+        .expect_err("an answer set aside must exit non-zero")
+        .to_string();
+
+        assert!(err.contains("it has been set aside"), "{err}");
+        assert!(!err.contains("unless"), "{err}");
+        registration.finish();
+    }
+
     /// D-05: a set-aside answer is reported per phase by `status` and `doctor`, and nothing
     /// is said when there is none. `status` names the full path; `doctor`'s findings name it
     /// from the project root, because they never carry a username (T-18-01).
