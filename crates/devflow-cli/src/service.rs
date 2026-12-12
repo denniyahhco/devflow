@@ -519,6 +519,51 @@ pub(crate) fn unit_active_state_within(
     double::read_unit_within(unit, bound)
 }
 
+/// How long the runner's read of its unit's `Result` may take on an unasked stop
+/// (#531, D-41.1): inside the stop budget's headroom with the two stop-record waits.
+pub(crate) const UNIT_RESULT_READ_BOUND: Duration = Duration::from_millis(500);
+
+/// #531 (D-41.1): systemd's `Result` for `unit` (`oom-kill`, `timeout`, `success`, ...),
+/// read with `systemctl --user show -p LoadState,Result` within `bound`. `Some` only when
+/// systemctl exits 0, the unit reads `LoadState=loaded` and the value is non-empty:
+/// systemctl prints `Result=success` for a unit that does not exist (`LoadState=not-found`),
+/// which must not read as a real `success`. Anything else, a timeout included, is `None`.
+#[cfg(not(test))]
+pub(crate) fn unit_result_within(unit: &str, bound: Duration) -> Option<String> {
+    let mut command = tool("systemctl");
+    command.args(["--user", "show", "-p", "LoadState,Result", unit]);
+    let output = run_bounded(command, bound).ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    unit_result_reading(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// The cfg(test) build (D-07b keeps CLI unit tests off real service tools): D-34's seam
+/// `DEVFLOW_TEST_UNIT_RESULT`, empty read as `None`. The parent test sets it on the
+/// runner child it spawns.
+#[cfg(test)]
+pub(crate) fn unit_result_within(_unit: &str, _bound: Duration) -> Option<String> {
+    std::env::var("DEVFLOW_TEST_UNIT_RESULT")
+        .ok()
+        .filter(|value| !value.is_empty())
+}
+
+/// The `Result` value of a `systemctl show -p LoadState,Result` answer, only for a loaded
+/// unit with a non-empty value.
+fn unit_result_reading(text: &str) -> Option<String> {
+    let mut loaded = false;
+    let mut result = None;
+    for line in text.lines() {
+        match line.trim().split_once('=') {
+            Some(("LoadState", value)) => loaded = value == "loaded",
+            Some(("Result", value)) if !value.is_empty() => result = Some(value.to_string()),
+            _ => {}
+        }
+    }
+    result.filter(|_| loaded)
+}
+
 /// D-07a: wait until `unit` reads `inactive` or `failed`, reading its state every
 /// [`UNIT_WAIT_POLL`] and giving each read the time left of `bound`.
 ///
@@ -1553,6 +1598,26 @@ mod tests {
             ["DEVFLOW_GATE_NOTIFY_CMD", "PATH"],
             "control: valid caller names are kept"
         );
+    }
+
+    /// #531: the Result read keeps a value only for a loaded unit; systemctl answers
+    /// `Result=success` for a unit that does not exist, with `LoadState=not-found`.
+    #[test]
+    fn unit_result_reading_keeps_a_value_only_for_a_loaded_unit() {
+        let rows = [
+            ("LoadState=loaded\nResult=oom-kill\n", Some("oom-kill")),
+            ("Result=success\nLoadState=loaded\n", Some("success")),
+            ("LoadState=not-found\nResult=success\n", None),
+            ("LoadState=loaded\nResult=\n", None),
+            ("", None),
+        ];
+        for (text, expected) in rows {
+            assert_eq!(
+                unit_result_reading(text).as_deref(),
+                expected,
+                "{text:?}"
+            );
+        }
     }
 
     /// #279: the runner exits [`STOPPED_EXIT_CODE`] on a stop, so the unit must count

@@ -13944,7 +13944,7 @@ mod tests {
             "an OOM unit stop was not recorded as unexpected: {state:?}"
         );
         assert!(
-            !operator_stop_recorded(&state),
+            !operator_stop_recorded(&state) && crate::stop_record::unasked_stop_recorded(&state),
             "an OOM unit stop reads as the operator's: {reason}"
         );
         let event = the_runner_stopped_event(&root);

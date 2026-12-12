@@ -25,6 +25,13 @@
 //! when `.devflow/events.jsonl` takes the append, and otherwise only the runner's line
 //! on stderr (the journal).
 //!
+//! #531 (D-41.1): a SIGTERM no `devflow stop` sent reads as unexpected. `devflow stop`
+//! records a stop intent naming the launch it stops ([`record_stop_intent`]) before its
+//! unit stop; the runner's record reads it ([`classify_stop`]), and a stop no fresh
+//! intent names is recorded with [`unasked_stop_reason`], naming systemd's unit `Result`
+//! when it is not `success`. Such a stop that is recorded still exits 143: systemd keeps
+//! its own `Result` for the unit.
+//!
 //! [`STOP_RECORD_WAIT`] bounds the wait for the lock only. The write after the lock
 //! (temp file, fsync, rename, directory fsync) has no bound of its own: a filesystem
 //! that hangs there is ended by the unit's SIGKILL at `TimeoutStopSec`, which systemd
@@ -107,10 +114,15 @@ pub(crate) fn record_runner_stop(
     phase: PhaseId,
     source: Option<StopSource>,
 ) -> StopRecord {
-    let reason = crate::pipeline_launch::runner_stop_reason(source);
     let (stage, launch_id) = match workflow::load_state(project_root, phase) {
         Ok(state) => (Some(state.stage.to_string()), state.launch_id),
         Err(_) => (None, None),
+    };
+    // #531: classified before the lock, so the bounded Result read never holds it.
+    let cause = classify_stop(project_root, phase, source, launch_id.as_deref());
+    let reason = match &cause {
+        StopCause::Operator => crate::pipeline_launch::runner_stop_reason(source),
+        StopCause::Unasked { cause, .. } => unasked_stop_reason(cause.as_deref()),
     };
     let locked =
         workflow::update_state_with_within(project_root, phase, STOP_RECORD_WAIT, |existing| {
@@ -159,16 +171,21 @@ pub(crate) fn record_runner_stop(
             );
         }
     };
-    events::emit(
-        project_root,
-        phase,
-        "runner_stopped",
-        serde_json::json!({
-            "stage": stage,
-            "reason": reason,
-            "launch_id": launch_id,
-        }),
-    );
+    let mut fields = serde_json::json!({
+        "stage": stage,
+        "reason": reason,
+        "launch_id": launch_id,
+        "unexpected": matches!(cause, StopCause::Unasked { .. }),
+    });
+    if let StopCause::Unasked { cause, unit_result } = cause {
+        if let Some(cause) = cause {
+            fields["cause"] = serde_json::Value::String(cause);
+        }
+        if let Some(unit_result) = unit_result {
+            fields["unit_result"] = serde_json::Value::String(unit_result);
+        }
+    }
+    events::emit(project_root, phase, "runner_stopped", fields);
     eprintln!("phase {phase}: {reason}");
     StopRecord::Recorded
 }
@@ -240,46 +257,176 @@ pub(crate) enum StopCause {
     },
 }
 
-/// RED stand-in.
+/// Who stopped the runner, for a stop from `source` of the launch `launch_id` (#531,
+/// D-41.1). A stop the runner asked for itself (any source but a signal) is
+/// [`StopCause::Operator`]. A signal is the operator's only when a fresh stop intent
+/// names this launch ([`stop_intent_names`]); the phase holder decides nothing, since
+/// `start`, `resume`, `cleanup` and `discard` claim it too. Any other signal is
+/// [`StopCause::Unasked`], and only then is the unit's `Result` read, bounded by
+/// [`UNIT_RESULT_READ_BOUND`](crate::service::UNIT_RESULT_READ_BOUND).
 pub(crate) fn classify_stop(
-    _project_root: &Path,
-    _phase: PhaseId,
-    _source: Option<StopSource>,
-    _launch_id: Option<&str>,
+    project_root: &Path,
+    phase: PhaseId,
+    source: Option<StopSource>,
+    launch_id: Option<&str>,
 ) -> StopCause {
-    StopCause::Operator
+    if !matches!(source, Some(StopSource::Signal(_)))
+        || stop_intent_names(project_root, phase, launch_id, SystemTime::now())
+    {
+        return StopCause::Operator;
+    }
+    let unit_result = crate::service::unit_name(project_root, phase)
+        .ok()
+        .and_then(|unit| {
+            crate::service::unit_result_within(&unit, crate::service::UNIT_RESULT_READ_BOUND)
+        });
+    let cause = unit_result.clone().filter(|result| result != "success");
+    StopCause::Unasked { cause, unit_result }
 }
 
-/// RED stand-in.
-pub(crate) fn unasked_stop_reason(_cause: Option<&str>) -> String {
-    String::new()
+/// The lead of an unasked stop's reason that names systemd's cause.
+const UNASKED_SYSTEMD_LEAD: &str = "stopped by systemd (";
+
+/// An unasked stop's reason when systemd names no cause.
+const UNASKED_SIGTERM_REASON: &str =
+    "stopped by SIGTERM from outside DevFlow: no devflow stop was running";
+
+/// The stop reason of a stop no `devflow stop` sent (#531, D-41.1): naming systemd's
+/// `cause` when there is one.
+pub(crate) fn unasked_stop_reason(cause: Option<&str>) -> String {
+    match cause {
+        Some(cause) => format!(
+            "{UNASKED_SYSTEMD_LEAD}{cause}), not by devflow stop: the run's unit was ended from \
+             outside DevFlow"
+        ),
+        None => UNASKED_SIGTERM_REASON.to_string(),
+    }
+}
+
+/// Whether `state`'s recorded stop reason is one [`unasked_stop_reason`] writes.
+pub(crate) fn unasked_stop_recorded(state: &devflow_core::state::State) -> bool {
+    state.stop_reason.as_deref().is_some_and(|reason| {
+        reason.starts_with(UNASKED_SYSTEMD_LEAD) || reason == UNASKED_SIGTERM_REASON
+    })
 }
 
 /// `.devflow/stop-intent-NN.json`: the stop intent a `devflow stop` records for the
-/// launch it stops (#531).
+/// launch it stops (#531). The name sorts outside every `.devflow/` scan
+/// (`state-*.json`, `.state-*.tmp`, `events.jsonl`).
 pub(crate) fn stop_intent_path(project_root: &Path, phase: PhaseId) -> PathBuf {
     workflow::devflow_dir(project_root).join(format!("stop-intent-{}.json", phase.padded()))
 }
 
-/// Removes its stop intent when dropped.
+/// Removes its stop intent when dropped, so the intent lives only while the `devflow
+/// stop` that wrote it does.
 pub(crate) struct StopIntentGuard {
-    #[allow(dead_code)]
     path: PathBuf,
 }
 
-/// RED stand-in.
-pub(crate) fn record_stop_intent(_project_root: &Path, _phase: PhaseId) -> Option<StopIntentGuard> {
-    None
+impl Drop for StopIntentGuard {
+    fn drop(&mut self) {
+        match std::fs::remove_file(&self.path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => eprintln!(
+                "warning: could not remove the stop intent at {} ({err})",
+                self.path.display()
+            ),
+        }
+    }
 }
 
-/// RED stand-in.
+/// Record a stop intent for the launch `phase`'s state names (#531, D-41.1): `devflow
+/// stop` calls this before its unit stop and holds the guard until it returns. The
+/// launch id is read lock-free, so a runner wedged on the state write lock can still be
+/// stopped. The file holds `{"launch_id", "requested_at_ms"}`, written through a sibling
+/// temp and a rename. With no launch id, or a failed write, one warning goes to stderr
+/// and nothing is returned: the stop goes ahead, and the runner may read it as
+/// unexpected.
+pub(crate) fn record_stop_intent(project_root: &Path, phase: PhaseId) -> Option<StopIntentGuard> {
+    let path = stop_intent_path(project_root, phase);
+    let written = workflow::load_state(project_root, phase)
+        .map_err(|err| format!("the state did not load: {err}"))
+        .and_then(|state| {
+            state
+                .launch_id
+                .ok_or_else(|| "the run has no launch id".to_string())
+        })
+        .and_then(|launch_id| {
+            write_stop_intent(&path, phase, &launch_id).map_err(|err| err.to_string())
+        });
+    match written {
+        Ok(()) => Some(StopIntentGuard { path }),
+        Err(why) => {
+            eprintln!(
+                "warning: phase {phase}: could not record the stop intent at {} ({why}); the \
+                 runner may record this stop as unexpected",
+                path.display()
+            );
+            None
+        }
+    }
+}
+
+/// Write the intent naming `launch_id` at `path`, published by rename from a sibling
+/// temp (`.stop-intent-NN.json.<pid>.tmp`).
+fn write_stop_intent(path: &Path, phase: PhaseId, launch_id: &str) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let requested_at_ms = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |elapsed| {
+            u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+        });
+    let body = serde_json::json!({
+        "launch_id": launch_id,
+        "requested_at_ms": requested_at_ms,
+    });
+    let temp = path.with_file_name(format!(
+        ".stop-intent-{}.json.{}.tmp",
+        phase.padded(),
+        std::process::id()
+    ));
+    let written = std::fs::File::create(&temp).and_then(|mut file| {
+        file.write_all(body.to_string().as_bytes())?;
+        file.sync_all()
+    });
+    let published = written.and_then(|()| std::fs::rename(&temp, path));
+    if published.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    published
+}
+
+/// Whether a stop intent for `phase` names `launch_id` and is no older than
+/// [`STOP_INTENT_TTL`] at `now` (#531, T-54.8-82): false for no file, a file that does
+/// not parse, no launch id, another launch id, or an intent past the TTL (one dated
+/// more than the TTL ahead of `now` too).
 pub(crate) fn stop_intent_names(
-    _project_root: &Path,
-    _phase: PhaseId,
-    _launch_id: Option<&str>,
-    _now: SystemTime,
+    project_root: &Path,
+    phase: PhaseId,
+    launch_id: Option<&str>,
+    now: SystemTime,
 ) -> bool {
-    false
+    let Some(launch_id) = launch_id else {
+        return false;
+    };
+    let Ok(text) = std::fs::read_to_string(stop_intent_path(project_root, phase)) else {
+        return false;
+    };
+    let Ok(intent) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return false;
+    };
+    let (Some(named), Some(requested_at_ms)) = (
+        intent["launch_id"].as_str(),
+        intent["requested_at_ms"].as_u64(),
+    ) else {
+        return false;
+    };
+    let requested = SystemTime::UNIX_EPOCH + Duration::from_millis(requested_at_ms);
+    let age = now
+        .duration_since(requested)
+        .unwrap_or_else(|ahead| ahead.duration());
+    named == launch_id && age <= STOP_INTENT_TTL
 }
 
 #[cfg(test)]
