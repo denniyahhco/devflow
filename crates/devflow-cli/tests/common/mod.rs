@@ -1105,18 +1105,40 @@ pub fn follow_to_a_stop_with(
 const CONFIRMATION: &str = " taken at the ";
 
 /// The run's stop as a gate verb's one line reports it (#475, D-13): the text after the
-/// first `; ` that follows the first ` taken at the `, re-prefixed `phase {phase}: `. A
-/// line with no confirmation (any verb or `devflow wait` line but an answer's) comes
-/// back unchanged.
+/// confirmation, re-prefixed `phase {phase}: `. The confirmation is found by its full
+/// shape, ` taken at the <stage> gate <id>; ` (a lowercase ASCII stage word, an id of
+/// characters that are neither a space nor `;`), so an answer echo that contains
+/// ` taken at the ` or `; ` cannot mangle the clause (#526). A line with no
+/// ` taken at the ` (any verb or `devflow wait` line but an answer's) comes back
+/// unchanged; a line that has it but not exactly one well-shaped confirmation panics.
 pub fn the_stop_clause(line: &str, phase: &str) -> String {
-    let Some(at) = line.find(CONFIRMATION) else {
+    if !line.contains(CONFIRMATION) {
         return line.to_owned();
-    };
-    let after = &line[at + CONFIRMATION.len()..];
-    match after.find("; ") {
-        Some(join) => format!("phase {phase}: {}", &after[join + 2..]),
-        None => line.to_owned(),
     }
+    let follows: Vec<&str> = line
+        .match_indices(CONFIRMATION)
+        .filter_map(|(at, _)| the_follow_after_confirmation(&line[at + CONFIRMATION.len()..]))
+        .collect();
+    match follows.as_slice() {
+        [follow] => format!("phase {phase}: {follow}"),
+        [] => panic!("no confirmation of the shape ` taken at the <stage> gate <id>; ` in: {line}"),
+        _ => panic!("ambiguous: {} confirmations in: {line}", follows.len()),
+    }
+}
+
+/// The text after `<stage> gate <id>; ` at the start of `rest` (what follows one
+/// ` taken at the `), or `None` when `rest` does not open with that shape.
+fn the_follow_after_confirmation(rest: &str) -> Option<&str> {
+    let stage_len = rest.bytes().take_while(u8::is_ascii_lowercase).count();
+    if stage_len == 0 {
+        return None;
+    }
+    let after_stage = rest[stage_len..].strip_prefix(" gate ")?;
+    let id_len = after_stage.find([' ', ';']).unwrap_or(after_stage.len());
+    if id_len == 0 {
+        return None;
+    }
+    after_stage[id_len..].strip_prefix("; ")
 }
 
 /// Rule case 2 of the e2e adaptation (#376): a verb whose agent parks by design
