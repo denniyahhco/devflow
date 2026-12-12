@@ -660,6 +660,62 @@ mod tests {
         workflow::save_state(&state).unwrap();
     }
 
+    #[test]
+    fn an_unasked_sigint_is_recorded_as_sigint() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5863);
+        save_launched(root, phase, "00000000000000d1");
+        let reason = "stopped by SIGINT from outside DevFlow: no devflow stop was running";
+
+        let record = record_runner_stop(root, phase, Some(StopSource::Signal(libc::SIGINT)));
+        assert!(matches!(record, StopRecord::Recorded), "{record:?}");
+
+        let state = workflow::load_state(root, phase).unwrap();
+        assert!(state.stopped);
+        assert_eq!(state.stop_reason.as_deref(), Some(reason));
+        let events = events_named(root, "runner_stopped");
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0]["unexpected"], true);
+        assert_eq!(events[0]["reason"], reason);
+        assert!(events[0].get("cause").is_none(), "{events:?}");
+        assert!(unasked_stop_recorded(&state));
+    }
+
+    #[test]
+    fn only_an_unasked_reason_reads_as_unasked() {
+        let sigterm = "stopped by SIGTERM from outside DevFlow: no devflow stop was running";
+        let sigint = "stopped by SIGINT from outside DevFlow: no devflow stop was running";
+        let systemd = "stopped by systemd (oom-kill), not by devflow stop: the run's unit was ended from outside DevFlow";
+        let trailing_space = format!("{sigint} ");
+        let operator_sigint =
+            crate::pipeline_launch::runner_stop_reason(Some(StopSource::Signal(libc::SIGINT)));
+        let operator_sigterm =
+            crate::pipeline_launch::runner_stop_reason(Some(StopSource::Signal(libc::SIGTERM)));
+        let rows = [
+            (Some(sigterm), true),
+            (Some(sigint), true),
+            (Some(systemd), true),
+            (None, false),
+            (Some(""), false),
+            (Some("stopped by "), false),
+            (Some(trailing_space.as_str()), false),
+            (Some(operator_sigint.as_str()), false),
+            (Some(operator_sigterm.as_str()), false),
+            (Some(crate::pipeline_launch::ADVANCE_STOP_REASON), false),
+        ];
+        let mut state = State::new(
+            PhaseId::new(5863),
+            AgentKind::Codex,
+            Mode::Supervise,
+            ".".into(),
+        );
+        for (reason, expected) in rows {
+            state.stop_reason = reason.map(str::to_owned);
+            assert_eq!(unasked_stop_recorded(&state), expected, "reason {reason:?}");
+        }
+    }
+
     /// #531 (D-41.1): a stop intent `devflow stop` records names the launch it read, so
     /// it marks that launch's stop and no other read, until its guard drops and removes
     /// the file.
