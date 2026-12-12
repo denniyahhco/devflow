@@ -547,6 +547,13 @@ fn cleanup_removes_a_dead_starts_state_that_has_no_worktree() {
 
     let out = case.cleanup();
     assert!(out.status.success(), "cleanup failed:\n{}", text(&out));
+    assert_eq!(
+        line_naming(&out, &case.state_file()),
+        format!(
+            "removed run state {} for phase 86: the start that reserved it never prepared its run, and it has no worktree",
+            case.state_file().display()
+        )
+    );
     assert!(
         !case.state_file().exists(),
         "state-only dead start kept:\n{}",
@@ -556,6 +563,41 @@ fn cleanup_removes_a_dead_starts_state_that_has_no_worktree() {
         case.lock_files_remain(),
         "a lock file was removed:\n{}",
         text(&out)
+    );
+}
+
+/// A dead reservation can outlive worktree setup without recording the worktree.
+#[test]
+fn cleanup_names_the_kept_worktree_when_it_clears_a_dead_reservation() {
+    let case = Case::new(PhaseId::new(99));
+    case.add_worktree("develop");
+    case.save_state(|state| {
+        state.verification_baseline_captured = false;
+        state.worktree_path = None;
+    });
+
+    let out = case.cleanup();
+    assert!(out.status.success(), "cleanup failed:\n{}", text(&out));
+    assert_eq!(
+        line_naming(&out, &case.state_file()),
+        format!(
+            "removed run state {} for phase 99: the start that reserved it never prepared its run; its worktree {} is kept (no run record names it)",
+            case.state_file().display(),
+            case.worktree().display()
+        ),
+        "{}",
+        text(&out)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(!stdout.contains("has no worktree") && !stdout.contains("with no worktree"));
+    assert!(!case.state_file().exists());
+    assert!(case.worktree().is_dir());
+    assert!(case.tip_of(&case.branch()).is_some());
+    let worktree_line = line_naming(&out, &case.worktree());
+    assert!(
+        worktree_line.contains("no DevFlow run record names it")
+            && worktree_line.contains("devflow discard --phase 99"),
+        "{worktree_line}"
     );
 }
 
