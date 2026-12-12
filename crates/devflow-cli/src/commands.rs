@@ -6834,6 +6834,7 @@ pub(crate) fn logs(
     phase: Option<PhaseId>,
     follow: bool,
     stderr: bool,
+    _attempt: Option<u32>,
 ) -> Result<(), CliError> {
     let phase = match phase {
         Some(p) => p,
@@ -6859,6 +6860,23 @@ pub(crate) fn logs(
         return Ok(());
     }
     follow_capture(project_root, phase, &path, cursor, &mut collapse)
+}
+
+/// Write a retained attempt's capture to `out` (stand-in: the current capture).
+fn write_logs_attempt(
+    project_root: &Path,
+    phase: PhaseId,
+    _attempt: u32,
+    _stderr: bool,
+    out: &mut impl std::io::Write,
+    notes: &mut impl std::io::Write,
+) -> Result<(), CliError> {
+    let path = agent_result::stdout_path(project_root, phase);
+    let read = read_capture_from(&path, &mut CaptureCursor::default())?;
+    let mut collapse = HeartbeatCollapse::default();
+    let _ = collapse.feed(&read.bytes, &mut *out, &mut *notes);
+    let _ = collapse.finish(WaitEnd::OutputEnded, out, notes);
+    Ok(())
 }
 
 /// The stage the phase's state names, `None` when it does not load.
@@ -14514,6 +14532,52 @@ mod tests {
         assert_eq!(describe_worktree_dir("reference"), "");
     }
 
+    /// #500: `logs --attempt K` prints the K-th retained capture, in the order history
+    /// lists attempts, and refuses an attempt past the last naming those that exist.
+    #[test]
+    fn logs_attempt_prints_that_attempts_capture() {
+        let dir = tempfile::tempdir().unwrap();
+        let phase = PhaseId::new(7);
+        let history = agent_result::history_dir(dir.path(), phase);
+        std::fs::create_dir_all(&history).unwrap();
+        std::fs::write(
+            history.join("1796769502361918772-0-stdout"),
+            "first attempt\n",
+        )
+        .unwrap();
+        std::fs::write(history.join("1796769502361918772-0-exit"), "0\n").unwrap();
+        std::fs::write(
+            history.join("1796774965983909503-1-stdout"),
+            "second attempt\n",
+        )
+        .unwrap();
+        std::fs::write(
+            agent_result::stdout_path(dir.path(), phase),
+            "current capture\n",
+        )
+        .unwrap();
+
+        let (mut out, mut notes) = (Vec::new(), Vec::new());
+        write_logs_attempt(dir.path(), phase, 1, false, &mut out, &mut notes).unwrap();
+        let shown = String::from_utf8(out).unwrap();
+        assert_eq!(
+            shown, "first attempt\n",
+            "attempt 1 is the first retained capture"
+        );
+
+        let (mut out, mut notes) = (Vec::new(), Vec::new());
+        let refused = write_logs_attempt(dir.path(), phase, 3, false, &mut out, &mut notes)
+            .expect_err("there is no attempt 3");
+        let CliError::Message(why) = refused else {
+            panic!("a message refusal expected: {refused:?}");
+        };
+        assert!(
+            why.contains("attempts 1 and 2"),
+            "names the attempts that exist: {why}"
+        );
+        assert!(out.is_empty(), "a refused attempt prints nothing");
+    }
+
     #[test]
     fn default_logs_phase_prefers_single_active_state() {
         let dir = tempfile::tempdir().unwrap();
@@ -20684,7 +20748,7 @@ mod tests {
         let (sender, receiver) = std::sync::mpsc::channel();
         let follower_root = root.clone();
         std::thread::spawn(move || {
-            let _ = sender.send(logs(&follower_root, Some(phase), true, false));
+            let _ = sender.send(logs(&follower_root, Some(phase), true, false, None));
         });
         assert!(
             receiver
@@ -20716,7 +20780,7 @@ mod tests {
         let (sender, receiver) = std::sync::mpsc::channel();
         let follower_root = root.clone();
         std::thread::spawn(move || {
-            let _ = sender.send(logs(&follower_root, Some(phase), true, false));
+            let _ = sender.send(logs(&follower_root, Some(phase), true, false, None));
         });
         receiver
             .recv_timeout(WAIT)

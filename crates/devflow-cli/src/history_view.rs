@@ -1123,4 +1123,30 @@ mod tests {
         let event_lines = verbose.iter().filter(|line| line.starts_with('[')).count();
         assert_eq!(event_lines, events.len(), "one line per event:\n{text}");
     }
+
+    #[test]
+    fn a_retained_capture_is_a_logs_hint() {
+        let stamp = "1796774465000000000-0";
+        let mut events = vec![started(DAY), launched(DAY + 10, "plan")];
+        events.push(finished(DAY + 60, "plan"));
+        events.push(
+            serde_json::json!({"ts": DAY + 65, "event": "capture_archived",
+            "stage": "plan", "to_stage": "plan", "stamp": stamp}),
+        );
+        events.push(launched(DAY + 65, "plan"));
+        let capture = PathBuf::from(format!("/root/.devflow/history/phase-07/{stamp}-stdout"));
+        let mut timeline = timeline(&events);
+        timeline.entries[3].capture_files.push(capture.clone());
+        let lines = render_history(&timeline, &[capture], false, 0, false);
+        let text = lines.join("\n");
+        assert!(
+            lines.iter().any(|line| line
+                == "  00:00  launched: Plan · output: devflow logs --phase 7 --attempt 1"),
+            "the launch whose output was kept points to it:\n{text}"
+        );
+        assert!(
+            !text.contains(".devflow/history"),
+            "no capture path:\n{text}"
+        );
+    }
 }
