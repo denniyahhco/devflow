@@ -3,8 +3,8 @@ An opinionated, GSD-native take on AI-driven development automation
 Usage: devflow <COMMAND>
 
 Commands:
-  start        Begin the workflow for a phase: Plan → Code → Validate
-  resume       Resume a phase from its saved stage after a rate limit or infrastructure pause
+  start        Begin a phase's run (Plan → Code → Validate) and report its next stop point, exiting like `devflow wait`
+  resume       Relaunch a phase's run from its saved stage (after a rate limit, an infrastructure failure, an `--until` halt, `devflow pause` or `devflow stop`) and report its next stop point, exiting like `devflow wait`
   gate         Inspect and answer gates: the points where a run stops for your answer
   logs         Print or follow an agent's captured output for a phase
   wait         Wait for the run's next stop point, so you know when to act (answer a gate, resume, or read a failure); exit 0 at a stop, 1 at a failure, 75 while still running
@@ -13,7 +13,7 @@ Commands:
   calibration  Approve a threshold proposal that auto-answer calibration wrote; nothing takes effect until the operator approves it
   cleanup      Remove what is safe to remove: a finished run, a dead start's reservation, or a worktree with no run state, once its branch is merged into the base, its worktree is clean and no run is live. Says why it keeps the rest, and names `devflow discard` (or `devflow resume` for an incomplete run)
   discard      Remove a phase's worktree, its uncommitted changes, its run state, its feature branch, and the gate files and hold temps a killed run left, after listing them. Refuses a live run or a gate something still waits on; refuses an unmerged branch unless `--delete-unmerged-branch` names it
-  status       Show current workflow state
+  status       Show each phase's run: whether it is live, its stage, open gate, fallback and stop reason
   doctor       Audit the environment and report what's installed, missing, or broken
   pause        Stop the phase's run once its running stage finishes; `devflow resume` continues at the next stage
   stop         Stop the phase's run (its DevFlow user service), ending the runner and the coding agent, and say whether it was stopped, finished, stopped during launch, or crashed

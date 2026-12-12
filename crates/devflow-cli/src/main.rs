@@ -76,7 +76,8 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Begin the workflow for a phase: Plan → Code → Validate.
+    /// Begin a phase's run (Plan → Code → Validate) and report its next stop point,
+    /// exiting like `devflow wait`.
     ///
     /// It launches the run, then waits up to 8 s for the run's next stop (the bound
     /// covers that wait, not the launch) and exits 0, 1 or 75 like `devflow wait`,
@@ -191,7 +192,9 @@ enum Command {
         #[arg(long, default_value = devflow_core::auto_answer::DEFAULT_MODEL)]
         model: String,
     },
-    /// Resume a phase from its saved stage after a rate limit or infrastructure pause.
+    /// Relaunch a phase's run from its saved stage (after a rate limit, an infrastructure
+    /// failure, an `--until` halt, `devflow pause` or `devflow stop`) and report its next
+    /// stop point, exiting like `devflow wait`.
     ///
     /// Unlike `start`, this loads the persisted per-phase state and
     /// relaunches its saved stage — it does NOT create a new branch/worktree
@@ -332,7 +335,8 @@ enum Command {
         #[arg(default_value = ".")]
         project: PathBuf,
     },
-    /// Show current workflow state.
+    /// Show each phase's run: whether it is live, its stage, open gate, fallback and stop
+    /// reason.
     Status {
         /// Project root.
         #[arg(default_value = ".")]
