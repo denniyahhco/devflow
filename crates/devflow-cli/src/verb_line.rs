@@ -265,10 +265,11 @@ mod tests {
         );
     }
 
-    /// The no-waiter branch is reachable from the CLI only in the window between
-    /// `refuse_a_gate_with_no_waiter` and the post-write check (both read the waiter),
-    /// so it is tested here at the formatter; the CLI's refusal path is covered by
-    /// `ask_e2e`'s refused-approve control.
+    /// The no-waiter line at the formatter. The branch is reachable from the CLI only in
+    /// the window between `refuse_a_gate_with_no_waiter` and the post-write check (both
+    /// read the waiter); its print-and-exit-1 is covered by
+    /// `print_and_exit_with_no_waiter_prints_the_repair_and_exits_1`, and the CLI's
+    /// refusal path by `ask_e2e`'s refused-approve control.
     #[test]
     fn a_written_answer_with_no_waiter_names_the_repair_and_no_still_running_clause() {
         let line = no_waiter_line(PhaseId::new(PHASE), &confirmation(Pickup::NoWaiter));
@@ -276,6 +277,48 @@ mod tests {
         assert!(line.contains("no registered waiter will act"), "{line}");
         assert!(line.contains("devflow resume --phase 7"), "{line}");
         assert!(!line.contains("still running"), "{line}");
+    }
+
+    /// `print_and_exit` with a written answer nothing will act on prints the no-waiter
+    /// line and exits the process with 1 (#526 item 2). It exits, so it runs in a child
+    /// with `--nocapture`: captured output would be lost at the exit.
+    #[test]
+    fn print_and_exit_with_no_waiter_prints_the_repair_and_exits_1() {
+        const NAME: &str =
+            "verb_line::tests::print_and_exit_with_no_waiter_prints_the_repair_and_exits_1";
+        if std::env::var_os(devflow_core::test_support::CHILD_TEST_ENV).is_some() {
+            let (dir, phase, _gate) = answered_gate_with_no_waiter();
+            let _ = print_and_exit(
+                dir.path(),
+                phase,
+                Some((confirmation(Pickup::NoWaiter), WaitFrom::Now)),
+            );
+            panic!("print_and_exit returned for an answer with no waiter");
+        }
+        // The child exits before its fixture's TempDir drops; its TMPDIR is a scratch
+        // directory this parent owns, so the leftover goes with it.
+        let scratch = tempfile::tempdir().expect("scratch for the child's temp files");
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([NAME, "--exact", "--test-threads=1", "--nocapture"])
+            .env(devflow_core::test_support::CHILD_TEST_ENV, NAME)
+            .env("TMPDIR", scratch.path())
+            .output()
+            .expect("run the child test");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let context = format!("\n--- child stdout ---\n{stdout}\n--- child stderr ---\n{stderr}");
+        assert_eq!(output.status.code(), Some(1), "{context}");
+        assert!(
+            stdout
+                .lines()
+                .any(|line| line.contains("no registered waiter will act")
+                    && line.contains("devflow resume --phase")),
+            "no stdout line names the repair{context}"
+        );
+        assert!(
+            !stdout.lines().any(|line| line.contains("still running")),
+            "a stdout line carries a still-running clause{context}"
+        );
     }
 
     #[test]
