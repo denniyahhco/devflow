@@ -10464,6 +10464,43 @@ mod tests {
         registration.finish();
     }
 
+    /// #512 (D-17, D-33), in a process of its own: a question gate whose context
+    /// is past the display cut shows the cut context, then every option with its
+    /// letter in full, read from the question rather than from the cut context.
+    #[test]
+    fn status_lists_a_question_gates_lettered_options_after_its_context() {
+        const NAME: &str =
+            "commands::tests::status_lists_a_question_gates_lettered_options_after_its_context";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            run_runner_liveness_child(NAME, &[]);
+            return;
+        }
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        let (phase, stage) = (PhaseId::new(5323), Stage::Code);
+        let mut spec = lettered_spec(&["amend", "keep", "defer"], None);
+        spec.question = format!("Which way? {}", "q".repeat(GATE_CONTEXT_DISPLAY_CHARS));
+        let (_opened, registration) =
+            Gates::open_question_registered(root, phase, stage, &spec).unwrap();
+        let open = Gates::list_open(root);
+        assert_eq!(open.len(), 1, "{open:?}");
+
+        let banner = render_pending_gate_banner(root, &open, 10_000).unwrap();
+
+        let cut = banner
+            .find("[truncated")
+            .unwrap_or_else(|| panic!("the context is not cut: {banner}"));
+        let safe = |text: &str| render_gate_context(text, usize::MAX);
+        for line in crate::question_letters::option_lines(&spec, &safe) {
+            assert!(line.contains(") "), "control: letters are offered: {line}");
+            let at = banner
+                .find(&line)
+                .unwrap_or_else(|| panic!("`{line}` missing from: {banner}"));
+            assert!(at > cut, "`{line}` is not after the cut context: {banner}");
+        }
+        registration.finish();
+    }
+
     /// D-06 control, in a process of its own: an approval gate with a live waiter
     /// still offers approve and reject, and no `gate answer`.
     #[test]
