@@ -316,7 +316,9 @@ pub fn preanswer_gate(
         .expect("create the gates directory");
     let body = serde_json::to_string_pretty(response).expect("serialize the response");
     let path = crate::gates::Gates::preanswer_path(root, phase, stage);
-    crate::durable::replace_durably(&path, body.as_bytes()).expect("write the pre-answer");
+    crate::durable::replace_durably(&path, body.as_bytes())
+        .map_err(std::io::Error::from)
+        .expect("write the pre-answer");
 }
 
 /// Answer the gate the gate file names, as a human answering the gate they see.

@@ -81,18 +81,39 @@ fn write_synced_temp(path: &Path, contents: &[u8]) -> std::io::Result<PathBuf> {
     Ok(tmp)
 }
 
+/// How [`replace_durably`] failed (#374, D-12).
+#[derive(Debug)]
+pub(crate) enum ReplaceError {
+    /// The new bytes are not at the target: the temp write, the temp fsync or the
+    /// rename failed, and the target holds what it held before.
+    NotWritten(std::io::Error),
+    /// The new bytes were renamed into place, so readers see them, but the
+    /// directory fsync after the rename failed: the write is not known durable,
+    /// and a power loss before the next sync could lose it.
+    NotDurable(std::io::Error),
+}
+
+impl From<ReplaceError> for std::io::Error {
+    fn from(error: ReplaceError) -> Self {
+        match error {
+            ReplaceError::NotWritten(error) | ReplaceError::NotDurable(error) => error,
+        }
+    }
+}
+
 /// Replace `path` with `contents`: temp, fsync, rename, directory fsync.
 ///
-/// An error after the rename (the directory fsync failed) leaves the new bytes in
-/// place: the caller is told the write is not known durable, not that it failed
-/// to happen.
-pub(crate) fn replace_durably(path: &Path, contents: &[u8]) -> std::io::Result<()> {
-    let tmp = write_synced_temp(path, contents)?;
+/// A failure up to and including the rename is [`ReplaceError::NotWritten`] and
+/// leaves the target as it was. A failure of the directory fsync after the rename
+/// is [`ReplaceError::NotDurable`]: the new bytes are in place, so the caller is
+/// told the write is not known durable, not that it failed to happen.
+pub(crate) fn replace_durably(path: &Path, contents: &[u8]) -> Result<(), ReplaceError> {
+    let tmp = write_synced_temp(path, contents).map_err(ReplaceError::NotWritten)?;
     if let Err(error) = std::fs::rename(&tmp, path) {
         let _ = std::fs::remove_file(&tmp);
-        return Err(error);
+        return Err(ReplaceError::NotWritten(error));
     }
-    fsync_dir(parent_of(path))
+    fsync_dir(parent_of(path)).map_err(ReplaceError::NotDurable)
 }
 
 /// How [`publish_exclusive_durably`] ended.

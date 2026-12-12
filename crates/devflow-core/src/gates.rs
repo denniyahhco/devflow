@@ -2729,11 +2729,13 @@ fn publish_response_exclusive(
 
 /// Write `contents` to `path` through [`crate::durable::replace_durably`], so
 /// readers never see a partial write and a power loss cannot lose the rename.
+/// A write renamed into place whose directory sync failed is still
+/// [`GateError::Io`] here, like one that never happened (#374, D-12).
 fn write_atomic(path: &Path, contents: &str) -> Result<(), GateError> {
     if let Some(parent) = path.parent() {
         crate::workflow::ensure_devflow_dir(parent)?;
     }
-    crate::durable::replace_durably(path, contents.as_bytes())?;
+    crate::durable::replace_durably(path, contents.as_bytes()).map_err(std::io::Error::from)?;
     Ok(())
 }
 
