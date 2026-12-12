@@ -1038,6 +1038,9 @@ fn unattended_planned_checkpoint_condition(launch_root: &Path, state: &State) ->
             ));
         }
     };
+    // Rule 6 does not read phase-plan-index's `blocked_by`, so a human-only
+    // plan behind a halted dependency is refused although execute-phase would
+    // skip it: the refusal is the safe direction (#519 IN-c).
     let still_to_run = plans
         .human_only()
         .any(|plan| !progress.is_executed(&plan.plan_file));
@@ -3515,6 +3518,38 @@ mod tests {
             result.is_ok(),
             "a plan with a complete candidate SUMMARY is summarized for GSD: {result:?}"
         );
+    }
+
+    /// Rule 6's pass control: a human-only plan whose SUMMARY is `status:
+    /// complete` or `status: halted` is executed for GSD and does not refuse
+    /// (#519 IN-b).
+    #[test]
+    fn a_blocking_human_plan_with_a_complete_or_halted_summary_does_not_refuse() {
+        for status in ["complete", "halted"] {
+            let phase = PhaseId::new(86);
+            let (dir, state) = blocking_human_fixture(phase);
+            let summary = format!("{}-01-SUMMARY.md", phase.padded());
+            std::fs::create_dir_all(dir.path().join("p")).unwrap();
+            std::fs::write(
+                dir.path().join("p").join(&summary),
+                format!("---\nstatus: {status}\n---\n"),
+            )
+            .unwrap();
+            let stub = GsdStub::answering(dir.path(), &[]);
+            stub.script_init_execute_phase(
+                &serde_json::json!({
+                    "phase_found": true, "phase_dir": "p", "plans": [plan_file_for_phase(phase)],
+                    "summaries": [summary], "incomplete_plans": [], "incomplete_count": 0
+                })
+                .to_string(),
+            );
+
+            let result = preflight_unattended_launch_check(dir.path(), &state);
+            assert!(
+                result.is_ok(),
+                "a human-only plan whose SUMMARY is `status: {status}` must not refuse: {result:?}"
+            );
+        }
     }
 
     /// #432 must-trip: the same plan still listed as incomplete refuses.
