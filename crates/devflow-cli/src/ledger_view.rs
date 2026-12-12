@@ -478,4 +478,162 @@ mod tests {
         );
         assert!(!outcome.contains("stay_additive"), "{outcome}");
     }
+
+    /// #501 item 3: a Jev decision within 2 points at or above its threshold is
+    /// flagged on its own outcome line; one 3 points above is not.
+    #[test]
+    fn a_near_threshold_jev_call_is_flagged() {
+        let mut events = five_questions();
+        events.extend(jev_decided(
+            T + 500,
+            "q-warm",
+            "Keep the cache warm?",
+            options(("warm", "Keep it warm"), ("cold", "Let it go cold")),
+            "warm",
+            0.95,
+            0.92,
+        ));
+        let lines = view(&events);
+        assert_eq!(
+            outcome_of(&lines, "If an agent writes nothing"),
+            "→ Leave #378 open for that agent · Jev 92%, needs 92%   ⚑ at the threshold",
+            "{}",
+            lines.join("\n")
+        );
+        assert_eq!(
+            outcome_of(&lines, "Keep the cache warm?"),
+            "→ Keep it warm · Jev 95%, needs 92%",
+            "{}",
+            lines.join("\n")
+        );
+    }
+
+    /// #501 item 3: an operator answer against the recommendation is flagged on the
+    /// entry itself, naming the recommended option; one that follows it is not.
+    #[test]
+    fn an_answer_against_the_recommendation_is_flagged() {
+        let lines = view(&five_questions());
+        assert_eq!(
+            outcome_of(&lines, "How should OpenCode and Hermes be handled?"),
+            "→ Narrow the goal to Codex and pi · you   ⚑ against the recommendation (Add OpenCode and Hermes)",
+            "{}",
+            lines.join("\n")
+        );
+        assert_eq!(
+            outcome_of(&lines, "Fix the review warnings now?"),
+            "→ Fix #507 and #508 now · you",
+            "{}",
+            lines.join("\n")
+        );
+    }
+
+    /// #501 item 4: an escalation reason prints once, in plain words, never as its code.
+    #[test]
+    fn an_escalation_reason_prints_once_in_plain_words() {
+        let lines = view(&five_questions());
+        let text = lines.join("\n");
+        let plain = "Jev was unsure: 91% for Add OpenCode and Hermes, needs 92%";
+        assert_eq!(
+            lines.iter().filter(|line| line.trim() == plain).count(),
+            1,
+            "{text}"
+        );
+        assert_eq!(text.matches("Jev was unsure").count(), 1, "{text}");
+        assert!(!text.contains("top_probability_below_threshold"), "{text}");
+        assert!(!text.contains("calibrated_escalate_all"), "{text}");
+    }
+
+    /// #501 item 5 and 6: no empty section, no passing pre-check, no uniform
+    /// `(plan, decision)`, every id at the end with a ready override command, and the
+    /// times each question was asked and answered.
+    #[test]
+    fn empty_sections_are_omitted_and_ids_move_to_the_end() {
+        let lines = view(&five_questions());
+        let text = lines.join("\n");
+        assert!(
+            !lines
+                .iter()
+                .any(|line| line.starts_with("Audited") || line.trim() == "none"),
+            "{text}"
+        );
+        assert!(!text.contains("pre-check"), "{text}");
+        assert!(
+            !text.contains("(plan") && !text.contains("decision)"),
+            "{text}"
+        );
+        let ids_at = lines
+            .iter()
+            .position(|line| line.starts_with("ids and overrides:"))
+            .unwrap_or_else(|| panic!("no ids at the end:\n{text}"));
+        for id in [
+            "q-additive",
+            "q-leave-open",
+            "q-research",
+            "q-trials",
+            "q-review",
+        ] {
+            assert!(
+                !lines[..ids_at].iter().any(|line| line.contains(id)),
+                "{id} before the ids:\n{text}"
+            );
+            assert!(
+                lines[ids_at..].iter().any(|line| line.contains(id)),
+                "{id} missing at the end:\n{text}"
+            );
+        }
+        assert!(
+            lines[ids_at..].iter().any(|line| line.trim()
+                == "devflow ledger override 54 --question-id <id> --option <option>"),
+            "{text}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line == "    asked Dec 8 14:00 · answered at once"),
+            "{text}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line == "    asked Dec 8 14:05 · answered 14:36 (31 m)"),
+            "{text}"
+        );
+
+        // Control: a failed pre-check shows, and with two stages each question names
+        // its own.
+        let mut events = five_questions();
+        events.push(asked(
+            T + 600,
+            "code",
+            "q-precheck",
+            "Ship the fix now?",
+            options(("ship", "Ship it"), ("hold", "Hold it")),
+            json!({
+                "recommended": "ship", "gate_id": "g-precheck",
+                "auto_answer": {
+                    "outcome": "escalated", "reason": "pre_check_below_threshold",
+                    "pre_check": 0.30, "pre_check_threshold": 0.37, "model": "jev-test",
+                },
+            }),
+        ));
+        let lines = view(&events);
+        let text = lines.join("\n");
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.trim() == "Jev's pre-check failed: 30%, needs 37%"),
+            "{text}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.trim() == "(code) Ship the fix now?"),
+            "{text}"
+        );
+        assert!(
+            lines.iter().any(|line| line.trim()
+                == "(plan) D-20 conflicts with D-03, D-05 and D-15. How should 54.7 resolve it?"),
+            "{text}"
+        );
+    }
 }
