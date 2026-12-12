@@ -186,7 +186,10 @@ So:
   ```
 
   The body explains what the leaked value meant. The repair is also recorded as
-  an `auto_chain_flag_repaired` entry in `.devflow/events.jsonl`.
+  an `auto_chain_flag_repaired` entry in `.devflow/events.jsonl`. A commit that
+  was refused when nothing needed repairing (for example, a hook rejected the
+  commit recording GSD's own `false`) is recorded as an
+  `auto_chain_record_refused` entry carrying the reason instead.
 
 - **The repair declines to commit if you edited that file too.** If
   `.planning/config.json` carries changes of yours beyond the flag, DevFlow
