@@ -8,7 +8,6 @@
 //! |-------|--------|
 //! | `plan_file` | [`verify::phase_plan_files`] (file names only) |
 //! | `human_only_checkpoint` | [`verify::phase_checkpoint_declarations`], `blocking_human OR human_action` |
-//! | `committed` | a caller-supplied list of uncommitted plan paths (git, #305) |
 //! | `executed` | GSD's `init.execute-phase`: not in `incomplete_plans` (which drops superseded plans and counts any SUMMARY as done), and the plan's SUMMARY in `summaries` is not `status: blocked` |
 //! | `commit_refs` | git subjects `{type}(<plan id>): …` on `base..HEAD` and `base..worktree-agent-*` |
 //!
@@ -31,8 +30,6 @@ pub struct PlanState {
     pub plan_file: String,
     /// Whether a task declares a checkpoint no GSD mode auto-approves.
     pub human_only_checkpoint: bool,
-    /// Whether the plan file is committed; `None` until read.
-    pub committed: Option<bool>,
     /// Whether GSD counts the plan as executed; `None` until read.
     pub executed: Option<bool>,
     /// The refs carrying this plan's executor commits; `None` until read.
@@ -45,7 +42,6 @@ impl PlanState {
         PlanState {
             plan_file,
             human_only_checkpoint,
-            committed: None,
             executed: None,
             commit_refs: None,
         }
@@ -115,31 +111,6 @@ impl PhasePlans {
 }
 
 impl PhasePlans {
-    /// Set `committed` from git's uncommitted plan paths (repo-relative, as
-    /// #305's `uncommitted_plan_files` returns them), matched on file name:
-    /// `Some(false)` for a listed plan, `Some(true)` for every other. A listed
-    /// plan the snapshot did not read from disk (a deleted tracked plan) is
-    /// added, so no listed plan is dropped.
-    #[must_use]
-    pub fn with_uncommitted(mut self, uncommitted: &[String]) -> PhasePlans {
-        let names: BTreeSet<&str> = uncommitted
-            .iter()
-            .map(|path| path.rsplit('/').next().unwrap_or(path))
-            .collect();
-        for plan in &mut self.plans {
-            plan.committed = Some(!names.contains(plan.plan_file.as_str()));
-        }
-        for name in names {
-            if !self.plans.iter().any(|plan| plan.plan_file == name) {
-                let mut added = PlanState::unread(name.to_owned(), false);
-                added.committed = Some(false);
-                self.plans.push(added);
-            }
-        }
-        self.plans.sort_by(|a, b| a.plan_file.cmp(&b.plan_file));
-        self
-    }
-
     /// Set `commit_refs` from [`read_commit_refs`]; a plan with no entry has
     /// no executor commits, an empty list.
     #[must_use]
@@ -614,7 +585,6 @@ mod tests {
         let snapshot = PhasePlans::read(dir.path(), PhaseId::new(92));
 
         let plan = &snapshot.plans[0];
-        assert_eq!(plan.committed, None);
         assert_eq!(plan.executed, None);
         assert_eq!(plan.commit_refs, None);
     }
@@ -1004,7 +974,6 @@ mod tests {
         PlanState {
             plan_file: "92-01-PLAN.md".to_owned(),
             human_only_checkpoint: false,
-            committed: Some(true),
             executed,
             commit_refs: commit_refs.map(|refs| refs.iter().map(|r| (*r).to_owned()).collect()),
         }
@@ -1100,34 +1069,5 @@ mod tests {
         }
         .with_commit_refs(&refs(&[("92-02-PLAN.md", &["feature"])]));
         assert_eq!(snapshot.plans[0].commit_refs, Some(Vec::new()));
-    }
-
-    #[test]
-    fn with_uncommitted_marks_the_listed_plans_and_keeps_absent_ones() {
-        let dir = tempfile::tempdir().unwrap();
-        write_plan(dir.path(), "92-01-PLAN.md", &task("type=\"auto\""));
-        write_plan(dir.path(), "92-02-PLAN.md", &task("type=\"auto\""));
-        let read = PhasePlans::read(dir.path(), PhaseId::new(92));
-
-        let marked = read.clone().with_uncommitted(&files(&[
-            ".planning/phases/92-probe/92-02-PLAN.md",
-            ".planning/phases/92-probe/92-03-PLAN.md",
-        ]));
-        let committed: Vec<_> = marked
-            .plans
-            .iter()
-            .map(|p| (p.plan_file.as_str(), p.committed))
-            .collect();
-        assert_eq!(
-            committed,
-            [
-                ("92-01-PLAN.md", Some(true)),
-                ("92-02-PLAN.md", Some(false)),
-                ("92-03-PLAN.md", Some(false)),
-            ]
-        );
-
-        let clean = read.with_uncommitted(&[]);
-        assert!(clean.plans.iter().all(|p| p.committed == Some(true)));
     }
 }
