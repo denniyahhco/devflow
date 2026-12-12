@@ -5,16 +5,16 @@ milestone_name: milestone (ACTIVE — Session Continuity)
 current_phase: "54.8"
 current_phase_name: Stop, state and recovery integrity
 status: executing
-stopped_at: Completed 54.8-33-PLAN.md
-last_updated: "2026-12-11T23:56:10.719Z"
+stopped_at: Completed 54.8-34-PLAN.md
+last_updated: "2026-12-12T00:14:48.288Z"
 last_activity: 2026-12-11
 last_activity_desc: Phase 54.8 execution started
-state_head: 26ff61b600ee96744e22c02097dd0fb5fb2d4efb
+state_head: 743a8e7dda8dd93b9265f01b8967750a5bd58fd0
 progress:
   total_phases: 17
   completed_phases: 1
   total_plans: 264
-  completed_plans: 236
+  completed_plans: 237
   percent: 6
 ---
 
@@ -179,7 +179,7 @@ change earns 2.0.
 ## Current Position
 
 Phase: 54.8 (Stop, state and recovery integrity) — EXECUTING
-Plan: 15 of 42
+Plan: 16 of 42
 Status: Ready to execute
 Last activity: 2026-12-11 — Phase 54.8 execution started
 ## Recently Shipped
@@ -1297,6 +1297,8 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 54.8]: 54.8-33: an unreadable non-empty event log takes one newline prefix (readers skip the blank line; a missing one glues an event onto a torn line)
 - [Phase 54.8]: 54.8-33: test_support pipe2 replaced by cloexec_pipe so devflow-core tests build for aarch64-apple-darwin (Rule 3, outside files_modified)
 - [Phase 54.8]: 54.8-33: fixture_scan strips // and nested /* */ comments once; comment-only lines leave the chain window, author-blank lines still count
+- [Phase 54.8]: cut.made is written when the cutter exited 0 and left the PR branch, even if the cut log failed, so the named plain re-run cuts again over it (54.8-34, #486)
+- [Phase 54.8]: close-phase.sh cut refusals name the step that works; git branch -D <pr branch> appears only when the PR branch tip has no cut.made record (54.8-34, #486)
 
 ## Roadmap Evolution
 
@@ -1642,11 +1644,12 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 54.8 P17 | 30min | 2 tasks | 3 files |
 | Phase 54.8 P32 | 10 min | 2 tasks | 2 files |
 | Phase 54.8 P33 | 18min | 3 tasks | 5 files |
+| Phase 54.8 P34 | 15min | 2 tasks | 4 files |
 
 ## Session
 
-**Last session:** 2026-12-11T23:55:47.495Z
-**Stopped at:** Completed 54.8-33-PLAN.md
+**Last session:** 2026-12-12T00:14:23.922Z
+**Stopped at:** Completed 54.8-34-PLAN.md
 **Resume file:** None
 
 ## Operator Next Steps
