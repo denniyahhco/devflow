@@ -1245,6 +1245,78 @@ mod tests {
         );
     }
 
+    /// Run `git` in `dir` with `args`, which may be non-UTF-8 paths, and
+    /// assert it succeeded.
+    fn git_ok(dir: &std::path::Path, args: &[&std::ffi::OsStr]) {
+        let out = devflow_core::test_support::git_command(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    /// A real checkout at `<base>/checkout` with one commit and `.devflow/`,
+    /// plus a linked worktree at `<checkout>/.worktrees/phase-9`. With
+    /// `separate_git_dir`, the checkout is made by
+    /// `git init --separate-git-dir <base>/storage`, so its `.git` is a file
+    /// and the common git dir is not named `.git`. Returns
+    /// `(checkout, worktree)`.
+    fn checkout_with_linked_worktree(
+        base: &std::path::Path,
+        separate_git_dir: bool,
+    ) -> (PathBuf, PathBuf) {
+        use std::ffi::OsStr;
+        let os = |s: &'static str| OsStr::new(s);
+        let checkout = base.join("checkout");
+        let storage = base.join("storage");
+        std::fs::create_dir_all(base).unwrap();
+        let mut init = vec![os("init"), os("-q")];
+        if separate_git_dir {
+            init.extend([os("--separate-git-dir"), storage.as_os_str()]);
+        }
+        init.push(checkout.as_os_str());
+        git_ok(base, &init);
+        for (key, value) in [
+            ("user.email", "devflow@example.com"),
+            ("user.name", "DevFlow Tests"),
+            ("commit.gpgsign", "false"),
+            ("core.hooksPath", "/dev/null"),
+        ] {
+            git_ok(&checkout, &[os("config"), os(key), os(value)]);
+        }
+        std::fs::write(checkout.join("README"), "fixture\n").unwrap();
+        git_ok(&checkout, &[os("add"), os("README")]);
+        git_ok(&checkout, &[os("commit"), os("-q"), os("-m"), os("init")]);
+        std::fs::create_dir_all(checkout.join(".devflow")).unwrap();
+        let worktree = checkout.join(".worktrees/phase-9");
+        git_ok(
+            &checkout,
+            &[os("worktree"), os("add"), os("-q"), worktree.as_os_str()],
+        );
+        (checkout, worktree)
+    }
+
+    /// #420 item 1: a linked worktree of a `git init --separate-git-dir`
+    /// checkout resolves to that checkout, as the conventional `.git` case
+    /// does.
+    #[test]
+    fn project_root_resolves_a_separate_git_dir_linked_worktree_to_its_checkout() {
+        let dir = tempfile::tempdir().unwrap();
+        let (checkout, worktree) = checkout_with_linked_worktree(dir.path(), true);
+        assert!(
+            checkout.join(".git").is_file(),
+            "--separate-git-dir leaves a `.git` file in the checkout"
+        );
+        assert_eq!(
+            project_root(worktree).unwrap(),
+            checkout.canonicalize().unwrap()
+        );
+    }
+
     /// The `fallback_agent` a `devflow start` command line parses to.
     fn start_fallback(args: &[&str]) -> Result<Option<AgentKind>, clap::Error> {
         let cli = Cli::try_parse_from(args)?;
