@@ -16,6 +16,9 @@ mod render;
 // #500 (D-16, D-33): `devflow history`'s readable view, grouped by stage.
 mod history_view;
 
+// #501 (D-16): `devflow ledger`'s readable view, outcome first.
+mod ledger_view;
+
 #[cfg(test)]
 mod test_support;
 
