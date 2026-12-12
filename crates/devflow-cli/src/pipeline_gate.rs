@@ -1343,7 +1343,7 @@ fn open_and_await(
                         Ok(decision) => decision,
                         Err(error) => {
                             registration.finish();
-                            return Err(CliError::Message(format!(
+                            return Err(CliError::GateDecisionUnreadable(format!(
                                 "phase {}: the decision of the answer to {stage} gate {gate_id} \
                                  could not be read, so nothing was consumed: {error}",
                                 state.phase
