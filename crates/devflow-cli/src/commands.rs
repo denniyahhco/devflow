@@ -9644,6 +9644,276 @@ mod tests {
         );
     }
 
+    /// #501 control: `ledger --json` of a fixture with every ledger section, an
+    /// override and a fallback is byte-for-byte the JSON it produced before the text
+    /// view was reshaped (pinned on 9bdbbe5, the parent of plan 54.8-30).
+    #[test]
+    fn ledger_json_is_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        write_triaged_and_escalated_questions(dir.path());
+        let options = serde_json::json!([
+            {"id": "research", "label": "Research first"},
+            {"id": "skip", "label": "Skip research"},
+        ]);
+        let more = [
+            serde_json::json!({
+                "v": 1, "ts": 20, "phase": 54, "event": "question_asked",
+                "stage": "plan", "question_id": "q-rule", "kind": "decision",
+                "question": "Research first?", "options": options,
+                "recommended": "research", "run_started_at": "100",
+                "standing_answer": {"name": "research-first", "option_id": "research"},
+            }),
+            serde_json::json!({
+                "v": 1, "ts": 20, "phase": 54, "event": "question_answered",
+                "stage": "plan", "question_id": "q-rule",
+                "answer": {"option_id": "research"}, "policy": "standing_answer",
+                "answered_by": "rule:research-first",
+            }),
+            serde_json::json!({
+                "v": 1, "ts": 30, "phase": 54, "event": "question_asked",
+                "stage": "plan", "question_id": "q-audit", "gate_id": "g-3",
+                "kind": "decision", "question": "Skip research?", "options": options,
+                "recommended": "skip", "run_started_at": "100",
+                "auto_answer": {
+                    "outcome": "audit", "pre_check": 0.9, "top_option": "skip",
+                    "top_probability": 0.97, "threshold": 0.92,
+                    "pre_check_threshold": 0.37, "model": "jev-test",
+                },
+            }),
+            serde_json::json!({
+                "v": 1, "ts": 95, "phase": 54, "event": "question_answered",
+                "stage": "plan", "question_id": "q-audit",
+                "answer": {"option_id": "research"}, "policy": "operator_via_gate",
+                "answered_by": "op",
+            }),
+            serde_json::json!({
+                "v": 1, "ts": 40, "phase": 54, "event": "question_asked",
+                "stage": "code", "question_id": "q-fallback", "gate_id": "g-4",
+                "kind": "decision", "question": "Ship it?", "options": options,
+                "recommended": null, "run_started_at": "100",
+                "auto_answer": {"outcome": "fallback", "reason": "timeout"},
+            }),
+            serde_json::json!({
+                "v": 1, "ts": 41, "phase": 54, "event": "auto_answer_fallback",
+                "stage": "code", "question_id": "q-fallback", "reason": "timeout",
+                "detail": "no reply in 30 s",
+            }),
+            serde_json::json!({
+                "v": 1, "ts": 50, "phase": 54, "event": "question_closed",
+                "stage": "code", "question_id": "q-fallback", "reason": "run_aborted",
+            }),
+            serde_json::json!({
+                "v": 1, "ts": 60, "phase": 54, "event": "question_overridden",
+                "stage": "code", "question_id": "q-decided", "override_id": "o-1",
+                "answer": {"option_id": "drop"}, "was": {"option_id": "keep"},
+                "overridden_by": "op", "run_started_at": "100",
+            }),
+        ];
+        let path = devflow_core::events::events_path(dir.path());
+        let mut text = std::fs::read_to_string(&path).unwrap();
+        for line in more {
+            text.push_str(&format!("{line}\n"));
+        }
+        std::fs::write(&path, text).unwrap();
+
+        let json = ledger_report(dir.path(), PhaseId::new(54), true).unwrap();
+        assert_eq!(json, PINNED_LEDGER_JSON, "ledger --json changed:\n{json}");
+    }
+
+    /// `ledger --json` of [`ledger_json_is_unchanged`]'s fixture as 9bdbbe5 printed it.
+    const PINNED_LEDGER_JSON: &str = r#"{
+  "phase": 54,
+  "decided": [
+    {
+      "question_id": "q-decided",
+      "asked_at": 10,
+      "stage": "code",
+      "kind": "decision",
+      "question": "Keep the cache?",
+      "options": [
+        {
+          "id": "keep",
+          "label": "Keep the cache"
+        },
+        {
+          "id": "drop",
+          "label": "Drop the cache"
+        }
+      ],
+      "recommended": "keep",
+      "run_started_at": "100",
+      "auto_answer": {
+        "outcome": "decided",
+        "pre_check": 0.93,
+        "top_option": "keep",
+        "top_probability": 0.91,
+        "threshold": 0.85,
+        "pre_check_threshold": 0.8,
+        "model": "jev-test"
+      },
+      "answer": {
+        "option_id": "keep"
+      },
+      "answered_by": "triage:jev",
+      "policy": "triage",
+      "overrides": [
+        {
+          "override_id": "o-1",
+          "answer": {
+            "option_id": "drop"
+          },
+          "was": {
+            "option_id": "keep"
+          },
+          "overridden_by": "op",
+          "at": 60
+        }
+      ],
+      "effective_answer": {
+        "option_id": "drop"
+      }
+    }
+  ],
+  "standing": [
+    {
+      "question_id": "q-rule",
+      "asked_at": 20,
+      "stage": "plan",
+      "kind": "decision",
+      "question": "Research first?",
+      "options": [
+        {
+          "id": "research",
+          "label": "Research first"
+        },
+        {
+          "id": "skip",
+          "label": "Skip research"
+        }
+      ],
+      "recommended": "research",
+      "run_started_at": "100",
+      "standing_answer": {
+        "name": "research-first",
+        "option_id": "research"
+      },
+      "answer": {
+        "option_id": "research"
+      },
+      "answered_by": "rule:research-first",
+      "policy": "standing_answer",
+      "overrides": [],
+      "effective_answer": {
+        "option_id": "research"
+      }
+    }
+  ],
+  "audited": [
+    {
+      "question_id": "q-audit",
+      "asked_at": 30,
+      "stage": "plan",
+      "kind": "decision",
+      "question": "Skip research?",
+      "options": [
+        {
+          "id": "research",
+          "label": "Research first"
+        },
+        {
+          "id": "skip",
+          "label": "Skip research"
+        }
+      ],
+      "recommended": "skip",
+      "gate_id": "g-3",
+      "run_started_at": "100",
+      "auto_answer": {
+        "outcome": "audit",
+        "pre_check": 0.9,
+        "top_option": "skip",
+        "top_probability": 0.97,
+        "threshold": 0.92,
+        "pre_check_threshold": 0.37,
+        "model": "jev-test"
+      },
+      "answer": {
+        "option_id": "research"
+      },
+      "answered_by": "op",
+      "policy": "operator_via_gate",
+      "overrides": [],
+      "effective_answer": {
+        "option_id": "research"
+      },
+      "jev_agreed": false
+    }
+  ],
+  "escalated": [
+    {
+      "question_id": "q-escalated",
+      "asked_at": 12,
+      "stage": "code",
+      "kind": "decision",
+      "question": "Drop the index?",
+      "options": [
+        {
+          "id": "keep",
+          "label": "Keep the cache"
+        },
+        {
+          "id": "drop",
+          "label": "Drop the cache"
+        }
+      ],
+      "gate_id": "g-2",
+      "run_started_at": "100",
+      "auto_answer": {
+        "outcome": "escalated",
+        "pre_check": 0.93,
+        "top_option": "keep",
+        "top_probability": 0.91,
+        "threshold": 0.85,
+        "pre_check_threshold": 0.8,
+        "model": "jev-test",
+        "reason": "top_probability_below_threshold"
+      },
+      "reason": "top_probability_below_threshold",
+      "overrides": []
+    },
+    {
+      "question_id": "q-fallback",
+      "asked_at": 40,
+      "stage": "code",
+      "kind": "decision",
+      "question": "Ship it?",
+      "options": [
+        {
+          "id": "research",
+          "label": "Research first"
+        },
+        {
+          "id": "skip",
+          "label": "Skip research"
+        }
+      ],
+      "gate_id": "g-4",
+      "run_started_at": "100",
+      "auto_answer": {
+        "outcome": "fallback",
+        "reason": "timeout"
+      },
+      "reason": "timeout",
+      "fallback": {
+        "reason": "timeout",
+        "detail": "no reply in 30 s"
+      },
+      "closed": "run_aborted",
+      "overrides": []
+    }
+  ]
+}"#;
+
     /// The phase-54 events in the fixture's log of kind `kind`, in log order.
     fn logged_events_of(root: &Path, kind: &str) -> Vec<serde_json::Value> {
         std::fs::read_to_string(devflow_core::events::events_path(root))
