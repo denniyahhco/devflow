@@ -330,11 +330,13 @@ pub fn answer_open_gate(
 }
 
 /// Run `body` with `hook` installed for this thread, to run once inside the first
-/// answer `body` publishes, after its id check and before its publish. That is the
-/// only point at which a gate can close under a writer's publish, so a CLI test of how
-/// a writer reports `GateClosedAfterPublish` installs it here; a hook run before
-/// `Gates::answer` yields `GateIdMismatch` instead. No gate lock is held when it runs,
-/// so it may close and open gates. A hook `body` never reached is dropped unrun.
+/// answer `body` publishes, after its id check and before its publish. A gate closed
+/// here closes before the answer lands, so its answer is set aside unconsumed and a
+/// CLI test of how a writer reports `GateClosedAfterPublish` installs it here; a hook
+/// run before `Gates::answer` yields `GateIdMismatch` instead. The point at which a
+/// waiter can consume the answer before the writer's re-check is
+/// [`with_answer_after_publish`]'s. No gate lock is held when it runs, so it may close
+/// and open gates. A hook `body` never reached is dropped unrun.
 pub fn with_answer_before_publish<R>(hook: impl FnOnce() + 'static, body: impl FnOnce() -> R) -> R {
     /// Clears the slot however `body` ends, so a later answer on this thread runs
     /// no hook.

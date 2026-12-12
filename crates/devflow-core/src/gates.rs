@@ -332,11 +332,12 @@ pub enum GateError {
         observed: String,
         current: String,
     },
-    /// The answer was published for a gate that closed while it was being written.
-    /// It cannot answer the next gate. It was set aside, unless that gate's waiter
-    /// consumed it before the re-check ran.
+    /// The answer was published for a gate that closed while it was being written,
+    /// and was set aside unconsumed: it cannot answer the next gate. An answer the
+    /// gate's waiter consumed before the gate closed is applied, and
+    /// [`Gates::answer`] returns `Ok` for it (#270).
     #[error(
-        "the answer for gate {observed} at phase {phase} stage {stage} was published after that gate closed, and it was set aside unless its waiter had already consumed it"
+        "the answer for gate {observed} at phase {phase} stage {stage} was published after that gate closed, and it was set aside"
     )]
     GateClosedAfterPublish {
         phase: PhaseId,
@@ -1450,9 +1451,10 @@ impl Gates {
     /// Under the gate lock: the gate file must name `observed`, and a body in its
     /// slot that does not bind is moved, so a refused answer never blocks a valid
     /// one (D-05). Then the exclusive publish, outside the lock. Then under the gate
-    /// lock again: if the gate closed meanwhile, this writer sets its own publish
-    /// aside, so a decision about one gate can never be read as a decision about the
-    /// next.
+    /// lock again: if the gate closed meanwhile, this writer sets aside whatever is
+    /// left at its path, so a decision about one gate can never be read as a decision
+    /// about the next, and reports its own answer applied when its waiter consumed it
+    /// first (no quarantined body carries this publish's id, #270).
     fn answer_with_hook(
         project_root: &Path,
         phase: PhaseId,
@@ -1505,10 +1507,12 @@ impl Gates {
             gate_id: observed.to_string(),
             response: response.clone(),
         };
+        let publication = crate::liveness::new_launch_id();
         let body = WithChoice {
             answer: &answer,
             choice,
             decision,
+            publication: Some(&publication),
         };
         publish_response_exclusive(&path, &serde_json::to_string_pretty(&body)?, phase, stage)?;
         info!(
@@ -1533,6 +1537,13 @@ impl Gates {
         {
             return Ok(path);
         }
+        // The gate is gone. Whatever is still at the path cannot answer the next
+        // gate, so it is set aside, as before. This writer's answer was then either
+        // set aside (here, by the gate's close, or by another writer's re-check) or
+        // consumed by its waiter before the gate closed: a quarantined body that
+        // carries this publish's id says which (#270). A count of quarantines could
+        // not, since another publisher's late answer can be set aside into the slot
+        // a consumed one vacated.
         set_aside_if_present(
             project_root,
             phase,
@@ -1541,11 +1552,17 @@ impl Gates {
             observed.as_str(),
             REASON_GATE_CLOSED,
         )?;
-        Err(GateError::GateClosedAfterPublish {
-            phase,
-            stage,
-            observed: observed.to_string(),
-        })
+        if publication_set_aside(project_root, phase, stage, observed.as_str(), &publication) {
+            return Err(GateError::GateClosedAfterPublish {
+                phase,
+                stage,
+                observed: observed.to_string(),
+            });
+        }
+        info!(
+            "gate answer for phase {phase} {stage} gate {observed} was consumed before its gate closed"
+        );
+        Ok(path)
     }
 
     /// The id the stage's gate file names, or `None` with no gate file.
@@ -2623,9 +2640,9 @@ struct QuestionKey {
     question: Option<QuestionSpec>,
 }
 
-/// An answer body as published: the [`GateAnswer`], plus a question's choice
-/// and an answer's decision, each under its own key. A reader of
-/// [`GateAnswer`] ignores the extra keys.
+/// An answer body as published: the [`GateAnswer`], plus a question's choice,
+/// an answer's decision and the publish's own id, each under its own key. A
+/// reader of [`GateAnswer`] ignores the extra keys.
 #[derive(Serialize)]
 struct WithChoice<'a> {
     #[serde(flatten)]
@@ -2634,6 +2651,39 @@ struct WithChoice<'a> {
     choice: Option<&'a QuestionChoice>,
     #[serde(skip_serializing_if = "Option::is_none")]
     decision: Option<GateDecision>,
+    /// Unique to one publish, so the writer's re-check can tell its own body,
+    /// set aside, from another publisher's (#270).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    publication: Option<&'a str>,
+}
+
+/// The `publication` key of an answer body, read on its own.
+#[derive(Deserialize)]
+struct PublicationKey {
+    #[serde(default)]
+    publication: Option<String>,
+}
+
+/// Whether the answer published as `publication` for `gate` was set aside: a
+/// quarantined answer for this phase, stage and gate id carries it, or one cannot
+/// be read or parsed (fail closed, so an answer is never reported applied on a
+/// body nobody can check). Read under the gate lock the caller's re-check holds.
+fn publication_set_aside(
+    project_root: &Path,
+    phase: PhaseId,
+    stage: Stage,
+    gate: &str,
+    publication: &str,
+) -> bool {
+    Gates::quarantined(project_root)
+        .into_iter()
+        .filter(|entry| entry.phase == phase && entry.stage == stage && entry.label == gate)
+        .any(|entry| {
+            std::fs::read(&entry.path)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<PublicationKey>(&bytes).ok())
+                .is_none_or(|key| key.publication.as_deref() == Some(publication))
+        })
 }
 
 /// The `choice` key of an answer body, read on its own.
@@ -5657,11 +5707,23 @@ mod tests {
         let code = listed.iter().find(|q| q.stage == Stage::Code).unwrap();
         assert_eq!(code.phase, PhaseId::new(7));
         assert_eq!(code.label, first.as_str());
+        // The body is moved unchanged; its `publication` id is fresh per publish
+        // (#270), so it is read back to rebuild the expected bytes.
+        let moved = std::fs::read_to_string(&code.path).unwrap();
+        let publication = serde_json::from_str::<PublicationKey>(&moved)
+            .unwrap()
+            .publication
+            .expect("a published answer carries its publication id");
         assert_eq!(
-            std::fs::read_to_string(&code.path).unwrap(),
-            serde_json::to_string_pretty(&GateAnswer {
-                gate_id: first.to_string(),
-                response: approved(),
+            moved,
+            serde_json::to_string_pretty(&WithChoice {
+                answer: &GateAnswer {
+                    gate_id: first.to_string(),
+                    response: approved(),
+                },
+                choice: None,
+                decision: None,
+                publication: Some(&publication),
             })
             .unwrap()
         );
