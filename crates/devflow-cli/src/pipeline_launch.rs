@@ -9048,6 +9048,39 @@ mod tests {
         assert!(runner[0]["reason"].is_string(), "{}", runner[0]);
     }
 
+    /// #374: a renamed advance stop keeps its state and event after a failed directory sync.
+    #[test]
+    fn an_advance_stop_written_but_not_known_durable_keeps_its_event() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5862);
+        let mut state = State::new(phase, AgentKind::Codex, Mode::Supervise, root.into());
+        state.launch_id = Some("00000000000000c1".to_string());
+        state.gate_pending = true;
+        workflow::save_state(&state).unwrap();
+
+        let path = workflow::state_path(root, phase);
+        devflow_core::test_support::fail_next_dir_fsync_of(path.parent().unwrap());
+        record_advance_stop(&mut state, 2).expect("the advance stop landed on disk");
+
+        assert!(state.stopped);
+        assert_eq!(state.stop_reason.as_deref(), Some(ADVANCE_STOP_REASON));
+        assert!(!state.gate_pending);
+        let on_disk = workflow::load_state(root, phase).unwrap();
+        assert!(on_disk.stopped);
+        assert_eq!(on_disk.stop_reason.as_deref(), Some(ADVANCE_STOP_REASON));
+        assert!(!on_disk.gate_pending);
+        let advance = events_named(root, "advance_stopped");
+        assert_eq!(advance.len(), 1, "{advance:?}");
+        assert_eq!(advance[0]["safe_point"], 2);
+        assert_eq!(advance[0]["launch_id"], "00000000000000c1");
+
+        let runner = crate::stop_record::record_runner_stop(root, phase, None);
+        assert_eq!(runner, crate::stop_record::StopRecord::AlreadyRecorded);
+        assert_eq!(crate::stop_record::exit_code(&runner), STOPPED_EXIT_CODE);
+        assert!(events_named(root, "runner_stop_unrecorded").is_empty());
+    }
+
     /// #397 (D-07): an advance's safe-point stop record under a state write lock held
     /// past its bound returns an error naming the held lock within STOP_HEADROOM,
     /// writes nothing past the holder and appends no `advance_stopped`.
