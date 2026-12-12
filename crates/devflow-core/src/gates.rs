@@ -6480,6 +6480,37 @@ mod tests {
         );
     }
 
+    /// #291 R-8: a stray `NN-*` file in the gates directory names no phase, so nothing
+    /// takes that phase's lock for it; a gate file, an answer file and a gate write temp
+    /// each still name theirs (the control).
+    #[test]
+    fn phases_on_disk_ignores_a_non_gate_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let gates = Gates::dir(root);
+        std::fs::create_dir_all(&gates).unwrap();
+        std::fs::write(gates.join("05-notes.txt"), "not a gate file").unwrap();
+        Gates::open_gate(
+            root,
+            PhaseId::new(6),
+            Stage::Validate,
+            GateKind::StageFailure,
+            "a real gate",
+        )
+        .unwrap();
+        std::fs::write(
+            Gates::answer_path(root, PhaseId::new(7), Stage::Code, &GateId::new()),
+            "{}",
+        )
+        .unwrap();
+        std::fs::write(gates.join(".09-plan.json.1.0.tmp"), "").unwrap();
+
+        assert_eq!(
+            Gates::phases_on_disk(root),
+            [6, 7, 9].into_iter().map(PhaseId::new).collect(),
+        );
+    }
+
     #[test]
     fn live_waiter_holders_names_the_registered_waiter() {
         let dir = tempfile::tempdir().unwrap();
