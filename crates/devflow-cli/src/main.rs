@@ -268,8 +268,8 @@ enum Command {
         /// Show the agent's stderr capture instead of stdout.
         #[arg(long)]
         stderr: bool,
-        /// Print a finished attempt's retained output instead: 1 is the oldest attempt
-        /// `devflow history` lists.
+        /// Print a finished launch's kept output instead. `devflow history` shows K as
+        /// that launch's number among the phase's launches, and pruning old output never changes it.
         #[arg(long, value_name = "K", value_parser = clap::value_parser!(u32).range(1..), conflicts_with = "follow")]
         attempt: Option<u32>,
         /// Project root.
