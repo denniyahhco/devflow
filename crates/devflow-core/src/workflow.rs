@@ -60,6 +60,20 @@ pub enum WorkflowError {
         /// the recorded start time.
         holder: Option<u32>,
     },
+    /// The state was renamed into place at `path`, so readers see it, but the
+    /// directory sync after the rename failed: the write is not known durable
+    /// (#374, D-12). A power loss before the next sync could lose it.
+    #[error(
+        "state was written to {path} but its directory sync failed ({source}), so the write \
+         is not known durable"
+    )]
+    NotDurable {
+        /// The state file that holds the new bytes.
+        path: PathBuf,
+        /// The directory sync's error.
+        #[source]
+        source: std::io::Error,
+    },
 }
 
 /// A timed-out wait's description of who holds the lock.
@@ -234,12 +248,20 @@ pub(crate) fn create_unique_temp(
 
 /// Write state through [`crate::durable::replace_durably`], so readers never
 /// observe a truncated file and a power loss cannot lose the rename (D-09).
+///
+/// A write renamed into place whose directory sync failed is
+/// [`WorkflowError::NotDurable`]; any earlier failure is [`WorkflowError::Io`].
 fn write_state_atomic(path: &Path, contents: &str) -> Result<(), WorkflowError> {
     if let Some(parent) = path.parent() {
         ensure_devflow_dir(parent)?;
     }
-    crate::durable::replace_durably(path, contents.as_bytes())?;
-    Ok(())
+    crate::durable::replace_durably(path, contents.as_bytes()).map_err(|error| match error {
+        crate::durable::ReplaceError::NotDurable(source) => WorkflowError::NotDurable {
+            path: path.to_path_buf(),
+            source,
+        },
+        crate::durable::ReplaceError::NotWritten(error) => WorkflowError::Io(error),
+    })
 }
 
 /// Load workflow state for a phase from `.devflow/state-{NN}.json`.
@@ -432,8 +454,10 @@ pub fn update_state_with_within<T, E: From<WorkflowError>>(
 /// no other writer can act on the new state before the record is made.
 ///
 /// `after_write` is not run when `apply` returns `None` (nothing is written) or
-/// when the write fails. Like `apply`, it must not block, spawn or take another
-/// lock.
+/// when the write fails. A write renamed into place whose directory sync failed
+/// is on disk, so `after_write` runs for it and the call then returns
+/// [`WorkflowError::NotDurable`] (#374). Like `apply`, it must not block, spawn or
+/// take another lock.
 pub fn update_state_with_within_after_write<T, E: From<WorkflowError>>(
     project_root: &Path,
     phase: PhaseId,
@@ -471,8 +495,16 @@ fn update_state_with_wait<T, E: From<WorkflowError>>(
             .into());
         }
         let contents = serde_json::to_string_pretty(&state).map_err(WorkflowError::from)?;
-        write_state_atomic(&state_path(project_root, phase), &contents)?;
-        after_write(&value);
+        match write_state_atomic(&state_path(project_root, phase), &contents) {
+            Ok(()) => after_write(&value),
+            // #374: the new state is in place, so what records the write is made;
+            // the caller is still told the write is not known durable.
+            Err(error @ WorkflowError::NotDurable { .. }) => {
+                after_write(&value);
+                return Err(error.into());
+            }
+            Err(error) => return Err(error.into()),
+        }
     }
     Ok(value)
 }

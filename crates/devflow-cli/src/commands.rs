@@ -5545,7 +5545,9 @@ enum PauseOutcome {
 /// in one state write, deciding on the state it re-reads under the write lock, and
 /// records `pause_requested` after that write lands, with the lock still held (WR-03).
 /// A supervise-mode run in Validate is refused (WR-01): that stage ends at a gate,
-/// and the gate clears a pause.
+/// and the gate clears a pause. A write renamed into place whose directory sync failed
+/// is on disk, and the runner acts on it, so it is accepted with its event, and the line
+/// says its durability is not confirmed (#374, D-12, D-42.5: exit 0).
 pub(crate) fn pause_report(project_root: &Path, phase: PhaseId) -> Result<String, CliError> {
     let refused =
         |why: String| CliError::Message(format!("pause: phase {phase}: {why}; nothing was paused"));
@@ -5594,7 +5596,10 @@ pub(crate) fn pause_report(project_root: &Path, phase: PhaseId) -> Result<String
                 liveness::phase_holder_path(project_root, phase).display()
             )),
         })?;
-    let outcome = workflow::update_state_with_within_after_write(
+    // #374: the accepted outcome `after_write` recorded its event for, kept so a write
+    // that is on disk but not known durable is reported as the pause it is.
+    let mut written: Option<(Stage, Mode)> = None;
+    let result = workflow::update_state_with_within_after_write(
         project_root,
         phase,
         workflow::WRITE_LOCK_REPAIR_WAIT,
@@ -5708,7 +5713,8 @@ pub(crate) fn pause_report(project_root: &Path, phase: PhaseId) -> Result<String
         // records nothing and no runner event that acts on the request can precede it.
         // `emit` takes no lock.
         |outcome| {
-            if let PauseOutcome::Accepted { stage, .. } = outcome {
+            if let PauseOutcome::Accepted { stage, mode } = outcome {
+                written = Some((*stage, *mode));
                 events::emit(
                     project_root,
                     phase,
@@ -5717,11 +5723,16 @@ pub(crate) fn pause_report(project_root: &Path, phase: PhaseId) -> Result<String
                 );
             }
         },
-    )
-    .map_err(|err| match err {
-        CliError::Workflow(err) => refused(err.to_string()),
-        other => other,
-    })?;
+    );
+    let (outcome, unconfirmed) = match (result, written) {
+        (Ok(outcome), _) => (outcome, None),
+        (
+            Err(CliError::Workflow(workflow::WorkflowError::NotDurable { source, .. })),
+            Some((stage, mode)),
+        ) => (PauseOutcome::Accepted { stage, mode }, Some(source)),
+        (Err(CliError::Workflow(err)), _) => return Err(refused(err.to_string())),
+        (Err(other), _) => return Err(other),
+    };
     #[cfg(test)]
     {
         if matches!(outcome, PauseOutcome::Accepted { .. })
@@ -5731,7 +5742,7 @@ pub(crate) fn pause_report(project_root: &Path, phase: PhaseId) -> Result<String
         }
     }
     let resume = format!("continue it then with `devflow resume --phase {phase}`");
-    match outcome {
+    let report = match outcome {
         // D-06: the question's id is read only to word the line; no gate file is opened,
         // answered, closed or written.
         PauseOutcome::Accepted {
@@ -5755,7 +5766,14 @@ pub(crate) fn pause_report(project_root: &Path, phase: PhaseId) -> Result<String
              nothing was written"
         )),
         PauseOutcome::Refused(text) => Err(CliError::Message(text)),
-    }
+    };
+    report.map(|line| match unconfirmed {
+        Some(error) => format!(
+            "{line}; the request is on disk, but its directory sync failed ({error}), so its \
+             durability is not confirmed"
+        ),
+        None => line,
+    })
 }
 
 #[cfg(test)]
