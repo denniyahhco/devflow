@@ -995,22 +995,33 @@ fn project_root(project: PathBuf) -> Result<PathBuf, CliError> {
 /// against `dir` when relative. `None` when `.git` is not a readable pointer
 /// file.
 fn gitdir_pointer(dir: &std::path::Path) -> Option<PathBuf> {
-    let dot_git = std::fs::read_to_string(dir.join(".git")).ok()?;
-    let raw_gitdir = dot_git
-        .lines()
-        .next()?
-        .trim()
-        .strip_prefix("gitdir:")?
-        .trim();
-    if raw_gitdir.is_empty() {
-        return None;
-    }
-    let gitdir_path = std::path::Path::new(raw_gitdir);
+    let gitdir_path = first_line_path(&dir.join(".git"), "gitdir:")?;
     Some(if gitdir_path.is_absolute() {
-        gitdir_path.to_path_buf()
+        gitdir_path
     } else {
         dir.join(gitdir_path)
     })
+}
+
+/// The first line of `file`, trimmed, with `prefix` stripped and the rest
+/// trimmed, as a path; `None` when the file is unreadable, the prefix is
+/// absent, or the rest is empty. Unix reads raw bytes so a valid non-UTF-8
+/// path survives (#420); other targets read UTF-8.
+fn first_line_path(file: &std::path::Path, prefix: &str) -> Option<PathBuf> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let bytes = std::fs::read(file).ok()?;
+        let line = bytes.split(|&byte| byte == b'\n').next()?.trim_ascii();
+        let rest = line.strip_prefix(prefix.as_bytes())?.trim_ascii();
+        (!rest.is_empty()).then(|| PathBuf::from(std::ffi::OsStr::from_bytes(rest)))
+    }
+    #[cfg(not(unix))]
+    {
+        let text = std::fs::read_to_string(file).ok()?;
+        let rest = text.lines().next()?.trim().strip_prefix(prefix)?.trim();
+        (!rest.is_empty()).then(|| PathBuf::from(rest))
+    }
 }
 
 /// If `worktree` is a git linked worktree (its `.git` file points to a gitdir
@@ -1022,14 +1033,9 @@ fn gitdir_pointer(dir: &std::path::Path) -> Option<PathBuf> {
 /// `.git` files, and a worktree no ancestor checkout owns.
 fn linked_worktree_main_root(worktree: &std::path::Path) -> Option<PathBuf> {
     let gitdir = gitdir_pointer(worktree)?;
-    let raw_commondir = std::fs::read_to_string(gitdir.join("commondir")).ok()?;
-    let raw_commondir = raw_commondir.lines().next()?.trim();
-    if raw_commondir.is_empty() {
-        return None;
-    }
-    let commondir_path = std::path::Path::new(raw_commondir);
+    let commondir_path = first_line_path(&gitdir.join("commondir"), "")?;
     let commondir = if commondir_path.is_absolute() {
-        commondir_path.to_path_buf()
+        commondir_path
     } else {
         gitdir.join(commondir_path)
     };
