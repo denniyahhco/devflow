@@ -517,9 +517,10 @@ enum GateCmd {
         /// Stage of the gate: only `validate` is accepted.
         #[arg(long = "stage")]
         stage: Stage,
-        /// The gate id `gate list` showed; a gate opened since is refused.
+        /// The gate id `gate list` showed. Without it the command answers the
+        /// gate open now; with it, a gate opened since is refused.
         #[arg(long = "gate-id")]
-        gate_id: String,
+        gate_id: Option<String>,
         /// The sign-off results `/gsd-verify-work` records.
         #[arg(long)]
         note: String,
@@ -858,7 +859,8 @@ fn run() -> Result<(), CliError> {
                 project,
             } => {
                 let root = project_root(project)?;
-                let answered = gate_signoff::gate_signoff(&root, phase, stage, &gate_id, &note)?;
+                let answered =
+                    gate_signoff::gate_signoff(&root, phase, stage, gate_id.as_deref(), &note)?;
                 verb_line::print_and_exit(&root, phase, answered)
             }
             GateCmd::Abort {
