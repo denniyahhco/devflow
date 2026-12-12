@@ -236,8 +236,11 @@ fn holds_within(within: Duration, mut done: impl FnMut() -> bool) -> bool {
     }
 }
 
-/// The stop reason the runner records for a SIGTERM (`runner_stop_reason`).
-const RUNNER_SIGTERM_REASON: &str = "stopped by SIGTERM to the runner";
+/// The stop reason the runner records for a SIGTERM no `devflow stop` sent (#531,
+/// D-41.1: `stop_record::unasked_stop_reason` with no systemd cause, since the fake
+/// service manager answers no `Result` read).
+const UNASKED_SIGTERM_REASON: &str =
+    "stopped by SIGTERM from outside DevFlow: no devflow stop was running";
 
 /// The phase's unit name as the binary derives it (`service::unit_name`).
 fn unit_name(root: &Path, phase: PhaseId) -> String {
@@ -360,7 +363,7 @@ fn sigterm_stops_for(shape: Shape, phase: PhaseId) {
     assert!(state.stopped, "{shape:?}: state.stopped after the signal");
     assert_eq!(
         state.stop_reason.as_deref(),
-        Some(RUNNER_SIGTERM_REASON),
+        Some(UNASKED_SIGTERM_REASON),
         "{shape:?}: the runner's stop reason"
     );
     assert_eq!(

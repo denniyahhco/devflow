@@ -275,11 +275,22 @@ pub(crate) fn classify_stop(
     {
         return StopCause::Operator;
     }
-    let unit_result = crate::service::unit_name(project_root, phase)
-        .ok()
-        .and_then(|unit| {
-            crate::service::unit_result_within(&unit, crate::service::UNIT_RESULT_READ_BOUND)
-        });
+    // One read per process: a runner process records one stop, and the gate wait's
+    // record and the runner's own may both classify it, so the stop path spends at
+    // most one UNIT_RESULT_READ_BOUND.
+    static UNIT_RESULT: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let unit_result = UNIT_RESULT
+        .get_or_init(|| {
+            crate::service::unit_name(project_root, phase)
+                .ok()
+                .and_then(|unit| {
+                    crate::service::unit_result_within(
+                        &unit,
+                        crate::service::UNIT_RESULT_READ_BOUND,
+                    )
+                })
+        })
+        .clone();
     let cause = unit_result.clone().filter(|result| result != "success");
     StopCause::Unasked { cause, unit_result }
 }

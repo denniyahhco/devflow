@@ -560,6 +560,16 @@ launches no next stage, and records `stopped`. A runner waiting at a gate
 closes the gate and records `stopped`, so the run stays resumable. `devflow
 stop` sends them through the unit's manager.
 
+`devflow stop` records a stop intent for the launch it stops
+(`.devflow/stop-intent-NN.json`, removed when it returns), and the runner reads
+it when it records the stop (#531). A stop no such intent names (systemd
+ending the unit, a hand `systemctl --user stop`, a raw `kill`) reads as
+unexpected: the reason names systemd's unit `Result` when it is not `success`
+(`stopped by systemd (oom-kill), not by devflow stop: …`), otherwise it reads
+`stopped by SIGTERM from outside DevFlow: no devflow stop was running`. The
+`runner_stopped` event carries `unexpected`, `cause` and `unit_result`, `wait`
+reports it as a failure, and the notify hook fires once with `unexpected` set.
+
 **Platform.** A run needs a systemd user manager ([Run shape](#run-shape)).
 DevFlow is unverified on macOS: no macOS host or CI has run it.
 
