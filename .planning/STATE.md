@@ -5,16 +5,16 @@ milestone_name: milestone (ACTIVE — Session Continuity)
 current_phase: "54.8"
 current_phase_name: Stop, state and recovery integrity
 status: executing
-stopped_at: Completed 54.8-25-PLAN.md
-last_updated: "2026-12-12T04:57:46.374Z"
+stopped_at: Completed 54.8-26-PLAN.md
+last_updated: "2026-12-12T05:11:19.364Z"
 last_activity: 2026-12-11
 last_activity_desc: Phase 54.8 execution started
-state_head: 5c769bf45c41af3ed2312c5363cff714dc777137
+state_head: 4d05fa71439b97b6dc5caf8e9b0844dcabe20d35
 progress:
   total_phases: 17
   completed_phases: 1
   total_plans: 264
-  completed_plans: 253
+  completed_plans: 254
   percent: 6
 ---
 
@@ -179,7 +179,7 @@ change earns 2.0.
 ## Current Position
 
 Phase: 54.8 (Stop, state and recovery integrity) — EXECUTING
-Plan: 32 of 42
+Plan: 33 of 42
 Status: Ready to execute
 Last activity: 2026-12-11 — Phase 54.8 execution started
 ## Recently Shipped
@@ -1326,6 +1326,9 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 54.8]: 54.8-25: status's banner shows a rate-limit gate as '!!!: rate limited — waiting for you: phase N <stage> (<age>)'; the reset is rendered at read time in place of the stored clause (#505)
 - [Phase 54.8]: 54.8-25: the spent-allowance line names 'devflow gate approve <phase> --stage <stage>'; an unreadable run state prints that the relaunch is unknown
 - [Phase 54.8]: 54.8-25: gate list and the --all-roots row still print the stored context unchanged (open operator question, D-00d)
+- [Phase 54.8]: 54.8-26: option_lines returns one line per option; gate show adds descriptions, so status and the one-line wait outcome reuse it
+- [Phase 54.8]: 54.8-26: the wait question stop-point lists options on one line (; options: a) id: label, ...) so 54.7 D-13 holds
+- [Phase 54.8]: 54.8-26: gate answer reads the gate id and question from one gate-file text and refuses an id mismatch, binding a letter to the answered gate (T-54.8-44)
 
 ## Roadmap Evolution
 
@@ -1688,11 +1691,12 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 54.8 P19 | 15 min | 2 tasks | 4 files |
 | Phase 54.8 P24 | 7min | 2 tasks | 1 files |
 | Phase 54.8 P25 | 14 min | 2 tasks | 3 files |
+| Phase 54.8 P26 | 11min | 3 tasks | 4 files |
 
 ## Session
 
-**Last session:** 2026-12-12T04:57:40.776Z
-**Stopped at:** Completed 54.8-25-PLAN.md
+**Last session:** 2026-12-12T05:11:13.675Z
+**Stopped at:** Completed 54.8-26-PLAN.md
 **Resume file:** None
 
 ## Operator Next Steps

@@ -956,7 +956,7 @@ removals. Recast 2026-12-05.
      on the operator's approval, and the first plan confirms that file before any fix plan is written.
   3. `scripts/check.sh all` and `scripts/check-in-container.sh` pass at the phase head.
 **Depends on:** Phase 54.7
-**Plans:** 31/42 plans executed
+**Plans:** 32/42 plans executed
 
 Plans:
 **Wave 1**
@@ -1013,7 +1013,7 @@ Plans:
 - [x] 54.8-25-PLAN.md — status renders the rate-limit reset at read time (#505)
 
 **Wave 12** *(blocked on Wave 11 completion)*
-- [ ] 54.8-26-PLAN.md — gate answer takes a letter; gate show lists the mapping (#512)
+- [x] 54.8-26-PLAN.md — gate answer takes a letter; gate show lists the mapping (#512)
 
 **Wave 13** *(blocked on Wave 12 completion)*
 - [ ] 54.8-27-PLAN.md — gate answer without --gate-id answers the one open gate (#512)
@@ -1270,7 +1270,7 @@ exists to fix, only the (unused-by-HYGIENE-03) plans-total figure.
 | 54.5. Test isolation and flaky tests | 15/15 | Complete    | 2026-12-06 |
 | 54.6. Auto-answer correctness and close-out tooling | 26/26 | Complete    | 2026-12-08 |
 | 54.7. Unattended dead ends | 14/14 | Complete    | 2026-12-09 |
-| 54.8. Stop, state and recovery integrity | 31/42 | In Progress | - |
+| 54.8. Stop, state and recovery integrity | 32/42 | In Progress | - |
 | 56. devflow init and run chaining | 0/0 | Not started | - |
 
 ## v2.4.0 milestone (CLOSED 2026-08-06 — Resume Unattended Dogfooding)
