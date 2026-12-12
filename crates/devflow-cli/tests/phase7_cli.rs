@@ -1730,8 +1730,9 @@ esac
         "worktree not created"
     );
 
-    // status — lists active worktrees
-    let out = run_devflow(&home, root, &fake_bin.path, &["status"]);
+    // status --verbose — lists active worktrees (a run's standard worktree is the
+    // verbose view's since #513, D-16)
+    let out = run_devflow(&home, root, &fake_bin.path, &["status", "--verbose"]);
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
         stdout.contains(".worktrees/phase-08"),
