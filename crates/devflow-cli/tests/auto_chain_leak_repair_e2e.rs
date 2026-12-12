@@ -340,15 +340,20 @@ impl Fixture {
         value["workflow"]["_auto_chain_active"].to_string()
     }
 
-    fn repair_events(&self) -> Vec<serde_json::Value> {
+    /// Every line named `name` in the project's event log.
+    fn events_named(&self, name: &str) -> Vec<serde_json::Value> {
         let path = devflow_core::events::events_path(&self.root);
         let Ok(raw) = fs::read_to_string(path) else {
             return Vec::new();
         };
         raw.lines()
             .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-            .filter(|line| line["event"] == "auto_chain_flag_repaired")
+            .filter(|line| line["event"] == name)
             .collect()
+    }
+
+    fn repair_events(&self) -> Vec<serde_json::Value> {
+        self.events_named("auto_chain_flag_repaired")
     }
 
     fn child_pid(&self) -> Option<u32> {
@@ -803,7 +808,8 @@ fn assert_no_recording_or_killed_run_note(printed: &str) {
 }
 
 /// The recording commit fails (a pre-commit hook rejects it). `resume` warns
-/// in the foreground, naming the recording commit and git's own reason.
+/// in the foreground, naming the recording commit and git's own reason, and
+/// logs the refusal as `auto_chain_record_refused`, never as a repair (#303).
 #[test]
 fn a_recording_commit_that_fails_is_warned_about_at_resume() {
     let fixture = Fixture::new(false);
@@ -832,6 +838,25 @@ fn a_recording_commit_that_fails_is_warned_about_at_resume() {
         "the warning must carry git's own reason: {warning}"
     );
     assert_no_recording_or_killed_run_note(&printed);
+    // #303 (54.8 D-13): the event log names what happened.
+    let repairs = fixture.repair_events();
+    assert!(
+        repairs.is_empty(),
+        "nothing was repaired, so no auto_chain_flag_repaired event may be written: {repairs:?}"
+    );
+    let refused = fixture.events_named("auto_chain_record_refused");
+    assert_eq!(
+        refused.len(),
+        1,
+        "exactly one auto_chain_record_refused event: {refused:?}"
+    );
+    assert_eq!(refused[0]["entry_point"], "resume");
+    assert!(
+        refused[0]["commit_refused"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("the hook says no")),
+        "the event must carry the hook's refusal: {refused:?}"
+    );
 }
 
 /// The recording commit lands and the file then differs from the branch tip
