@@ -5,16 +5,16 @@ milestone_name: milestone (ACTIVE — Session Continuity)
 current_phase: "54.8"
 current_phase_name: Stop, state and recovery integrity
 status: executing
-stopped_at: Completed 54.8-15-PLAN.md
-last_updated: "2026-12-12T03:59:53.444Z"
+stopped_at: Completed 54.8-18-PLAN.md
+last_updated: "2026-12-12T04:07:34.195Z"
 last_activity: 2026-12-11
 last_activity_desc: Phase 54.8 execution started
-state_head: 055546dab9758d6a8ce6655c429fc7ef30f808ae
+state_head: 6e4e2d80c8f32d91b10f945b56a8d5034350fd5f
 progress:
   total_phases: 17
   completed_phases: 1
   total_plans: 264
-  completed_plans: 248
+  completed_plans: 249
   percent: 6
 ---
 
@@ -179,7 +179,7 @@ change earns 2.0.
 ## Current Position
 
 Phase: 54.8 (Stop, state and recovery integrity) — EXECUTING
-Plan: 27 of 42
+Plan: 28 of 42
 Status: Ready to execute
 Last activity: 2026-12-11 — Phase 54.8 execution started
 ## Recently Shipped
@@ -1316,6 +1316,7 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 54.8]: 54.8-22 (#495, D-14): every verb but __runner/__ask swallows a broken pipe through closed_stdout.rs's println!/print! and exits with its own status; SIGPIPE disposition untouched
 - [Phase 54.8]: D-32 matrix (54.8-15): 375 cells over five commands::tests tables, each with planted-branch, write-nothing and claimed-write invariants; KNOWN_FAILING_CELLS empty at the plan head
 - [Phase 54.8]: 54.8-15: pause at a live devflow_ask question gate is accepted per OPERATIONS.md; question gates are planted with gate_pending false
+- [Phase 54.8]: 54.8-18 D-39.3 (#252): git::scrub_git_redirects (pub(crate), no cwd) is the one GIT_* scrub; hermetic_command_at, the gate notify hook and run_external_verification all use it
 
 ## Roadmap Evolution
 
@@ -1673,11 +1674,12 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 54.8 P16 | 11min | 2 tasks | 2 files |
 | Phase 54.8 P22 | 21min | 2 tasks | 4 files |
 | Phase 54.8 P15 | 26min | 3 tasks | 1 files |
+| Phase 54.8 P18 | 5min | 2 tasks | 3 files |
 
 ## Session
 
-**Last session:** 2026-12-12T03:59:47.762Z
-**Stopped at:** Completed 54.8-15-PLAN.md
+**Last session:** 2026-12-12T04:07:28.678Z
+**Stopped at:** Completed 54.8-18-PLAN.md
 **Resume file:** None
 
 ## Operator Next Steps
