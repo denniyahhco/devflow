@@ -5,16 +5,16 @@ milestone_name: milestone (ACTIVE — Session Continuity)
 current_phase: "54.8"
 current_phase_name: Stop, state and recovery integrity
 status: executing
-stopped_at: Completed 54.8-34-PLAN.md
-last_updated: "2026-12-12T00:14:48.288Z"
+stopped_at: Completed 54.8-35-PLAN.md
+last_updated: "2026-12-12T00:22:55.974Z"
 last_activity: 2026-12-11
 last_activity_desc: Phase 54.8 execution started
-state_head: 743a8e7dda8dd93b9265f01b8967750a5bd58fd0
+state_head: 7490596adc06895f36f7a3bc3fd7c709491a46a1
 progress:
   total_phases: 17
   completed_phases: 1
   total_plans: 264
-  completed_plans: 237
+  completed_plans: 238
   percent: 6
 ---
 
@@ -179,7 +179,7 @@ change earns 2.0.
 ## Current Position
 
 Phase: 54.8 (Stop, state and recovery integrity) — EXECUTING
-Plan: 16 of 42
+Plan: 17 of 42
 Status: Ready to execute
 Last activity: 2026-12-11 — Phase 54.8 execution started
 ## Recently Shipped
@@ -1299,6 +1299,7 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 54.8]: 54.8-33: fixture_scan strips // and nested /* */ comments once; comment-only lines leave the chain window, author-blank lines still count
 - [Phase 54.8]: cut.made is written when the cutter exited 0 and left the PR branch, even if the cut log failed, so the named plain re-run cuts again over it (54.8-34, #486)
 - [Phase 54.8]: close-phase.sh cut refusals name the step that works; git branch -D <pr branch> appears only when the PR branch tip has no cut.made record (54.8-34, #486)
+- [Phase 54.8]: 54.8-35: D-40.3 semver break taken for exactly PhasePlans::with_uncommitted and PlanState::committed (semver-checks vs origin/develop: 2 major fails, nothing else); 54.7 records left as written, cross-referenced in 54.8-35-SUMMARY
 
 ## Roadmap Evolution
 
@@ -1645,11 +1646,12 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 54.8 P32 | 10 min | 2 tasks | 2 files |
 | Phase 54.8 P33 | 18min | 3 tasks | 5 files |
 | Phase 54.8 P34 | 15min | 2 tasks | 4 files |
+| Phase 54.8 P35 | 4 min | 1 tasks | 1 files |
 
 ## Session
 
-**Last session:** 2026-12-12T00:14:23.922Z
-**Stopped at:** Completed 54.8-34-PLAN.md
+**Last session:** 2026-12-12T00:22:35.590Z
+**Stopped at:** Completed 54.8-35-PLAN.md
 **Resume file:** None
 
 ## Operator Next Steps
