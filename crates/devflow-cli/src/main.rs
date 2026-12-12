@@ -654,6 +654,10 @@ pub(crate) enum CliError {
     /// nothing was consumed, closed or cleared (#376, 54.3 R2-M4, R3-C4).
     #[error("{0}")]
     AbortNotRecorded(String),
+    /// A gate answer whose decision could not be read; nothing was consumed and the
+    /// gate stays pending (#507, #519 WR-01).
+    #[error("{0}")]
+    GateDecisionUnreadable(String),
 }
 
 /// `--version`'s text after the binary name: the package version, then the
