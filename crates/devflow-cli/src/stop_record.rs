@@ -13,7 +13,9 @@
 //!
 //! The exit status per outcome of the record:
 //!
-//! - the state write lands, or a safe point already recorded the stop: 143;
+//! - the state write lands, or a safe point already recorded the stop: 143. If
+//!   the write was renamed into place but the directory sync failed (#374), the
+//!   stderr line says the stop's durability is not confirmed;
 //! - no state file ([`StopRecord::NoRun`]): 143;
 //! - the state write fails, the state does not load, or the lock stays held past
 //!   [`STOP_RECORD_WAIT`]: 1, whether or not the `runner_stop_unrecorded` event could
@@ -101,14 +103,16 @@ enum Locked {
 /// [`runner_stop_reason`](crate::pipeline_launch::runner_stop_reason), and a
 /// `runner_stopped` event. A state that already reads stopped (a safe point's
 /// `record_advance_stop` wrote it) keeps its reason and is [`StopRecord::AlreadyRecorded`];
-/// an absent state is [`StopRecord::NoRun`]. A state that does not load, a write that
-/// fails, or a state write lock still held after [`STOP_RECORD_WAIT`] (#397) is
+/// an absent state is [`StopRecord::NoRun`]. A write that lands with a failed directory
+/// sync is [`StopRecord::Recorded`], with a caveat on stderr (#374). A state that does
+/// not load, a write that never lands, or a state write lock still held after
+/// [`STOP_RECORD_WAIT`] (#397) is
 /// [`StopRecord::NotRecorded`], with a `runner_stop_unrecorded` event and a line on
 /// stderr (#527, D-08).
 ///
 /// The decision is made on the state read under the lock, in one bounded
-/// `workflow::update_state_with_within` call. The lock-free read before it only names
-/// the stage and launch id in an unrecorded stop's event.
+/// `workflow::update_state_with_within_after_write` call. The lock-free read before
+/// it only names the stage and launch id in an unrecorded stop's event.
 pub(crate) fn record_runner_stop(
     project_root: &Path,
     phase: PhaseId,
@@ -124,8 +128,12 @@ pub(crate) fn record_runner_stop(
         StopCause::Operator => crate::pipeline_launch::runner_stop_reason(source),
         StopCause::Unasked { cause, .. } => unasked_stop_reason(cause.as_deref()),
     };
-    let locked =
-        workflow::update_state_with_within(project_root, phase, STOP_RECORD_WAIT, |existing| {
+    let mut written = None;
+    let locked = workflow::update_state_with_within_after_write(
+        project_root,
+        phase,
+        STOP_RECORD_WAIT,
+        |existing| {
             if let Some(fault) = stop_write_fault() {
                 return Err(CliError::Message(fault));
             }
@@ -143,24 +151,34 @@ pub(crate) fn record_runner_stop(
                 workflow::Existing::Missing => (None, Locked::NoRun),
                 workflow::Existing::Unloadable(err) => (None, Locked::Unloadable(err.to_string())),
             })
-        });
-    let (stage, launch_id) = match locked {
-        Ok(Locked::Recorded(stage, launch_id)) => (stage, launch_id),
-        Ok(Locked::AlreadyRecorded(stop_reason)) => {
+        },
+        |outcome| {
+            if let Locked::Recorded(stage, launch_id) = outcome {
+                written = Some((stage.clone(), launch_id.clone()));
+            }
+        },
+    );
+    let (stage, launch_id, unconfirmed) = match (locked, written) {
+        (Ok(Locked::Recorded(stage, launch_id)), _) => (stage, launch_id, None),
+        (Ok(Locked::AlreadyRecorded(stop_reason)), _) => {
             info!("phase {phase}: the stop is already recorded ({stop_reason:?})");
             return StopRecord::AlreadyRecorded;
         }
-        Ok(Locked::NoRun) => {
+        (Ok(Locked::NoRun), _) => {
             info!(
                 "phase {phase}: no state to record the stop in ({})",
                 workflow::state_path(project_root, phase).display()
             );
             return StopRecord::NoRun;
         }
-        Ok(Locked::Unloadable(error)) => {
+        (Ok(Locked::Unloadable(error)), _) => {
             return not_recorded(project_root, phase, None, None, &reason, error);
         }
-        Err(err) => {
+        (
+            Err(CliError::Workflow(workflow::WorkflowError::NotDurable { source, .. })),
+            Some((stage, launch_id)),
+        ) => (stage, launch_id, Some(source)),
+        (Err(err), _) => {
             return not_recorded(
                 project_root,
                 phase,
@@ -186,7 +204,14 @@ pub(crate) fn record_runner_stop(
         }
     }
     events::emit(project_root, phase, "runner_stopped", fields);
-    eprintln!("phase {phase}: {reason}");
+    if let Some(error) = unconfirmed {
+        eprintln!(
+            "phase {phase}: {reason}; the stop is on disk, but its directory sync failed \
+             ({error}), so its durability is not confirmed"
+        );
+    } else {
+        eprintln!("phase {phase}: {reason}");
+    }
     StopRecord::Recorded
 }
 
