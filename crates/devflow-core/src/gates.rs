@@ -3337,6 +3337,27 @@ mod tests {
         assert!(path.exists());
     }
 
+    /// #374 (D-12): a gate file written through `write_atomic` whose directory sync
+    /// fails after the rename is still `GateError::Io` to the gate writer (no new
+    /// `GateError` variant, F6). Control: the same open with no fault succeeds.
+    #[test]
+    fn a_gate_write_whose_directory_sync_fails_is_an_io_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let (phase, stage) = (PhaseId::new(13), Stage::Validate);
+        let gates_dir = Gates::dir(dir.path());
+        crate::workflow::ensure_devflow_dir(&gates_dir).unwrap();
+
+        crate::durable::fail_next_dir_fsync_of(&gates_dir);
+        let result = Gates::open_gate(dir.path(), phase, stage, GateKind::StageFailure, "ctx");
+        assert!(
+            matches!(&result, Err(GateError::Io(error)) if error.to_string().contains("injected directory fsync failure")),
+            "a gate write not known durable must be an I/O error: {result:?}"
+        );
+
+        Gates::open_gate(dir.path(), phase, stage, GateKind::StageFailure, "ctx")
+            .expect("control: with no fault the gate opens");
+    }
+
     #[test]
     fn close_removes_a_claimed_gates_three_files_idempotently() {
         let dir = tempfile::tempdir().unwrap();

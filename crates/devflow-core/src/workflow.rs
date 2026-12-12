@@ -1251,6 +1251,43 @@ mod tests {
         assert!(path.is_dir());
     }
 
+    /// #374 (D-12): a state write renamed into place whose directory sync failed is on
+    /// disk, so `after_write` runs once for it, and the call returns `NotDurable`.
+    /// Control: `after_write_does_not_run_when_the_write_fails`.
+    #[test]
+    fn a_state_write_not_known_durable_runs_after_write_and_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, phase) = (dir.path(), PhaseId::new(50));
+        save_state(&state_in(root, phase, Stage::Code)).unwrap();
+        let path = state_path(root, phase);
+        let mut calls = 0_u32;
+
+        crate::durable::fail_next_dir_fsync_of(path.parent().unwrap());
+        let result = update_state_with_within_after_write(
+            root,
+            phase,
+            Duration::from_secs(5),
+            |existing| {
+                let Existing::Loaded(mut state) = existing else {
+                    panic!("the saved state must load, got {existing:?}");
+                };
+                state.stage = Stage::Validate;
+                Ok::<_, WorkflowError>((Some(state), ()))
+            },
+            |()| calls += 1,
+        );
+
+        assert!(
+            matches!(&result, Err(WorkflowError::NotDurable { path: at, .. }) if *at == path),
+            "a write not known durable must say so: {result:?}"
+        );
+        assert_eq!(
+            calls, 1,
+            "after_write runs once for a write that is on disk"
+        );
+        assert_eq!(load_state(root, phase).unwrap().stage, Stage::Validate);
+    }
+
     #[test]
     fn update_state_with_refuses_a_state_for_another_phase() {
         let dir = tempfile::tempdir().unwrap();
