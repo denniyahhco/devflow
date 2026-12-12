@@ -17305,7 +17305,7 @@ mod tests {
     /// The dir that child writes `held` into and waits for `release` in.
     const VERB_TABLE_MARKS_ENV: &str = "VERB_TABLE_MARKS";
 
-    /// A verb of D-07's table.
+    /// A verb of D-07's table, and of D-32's extension of it.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum TableVerb {
         Start,
@@ -17314,17 +17314,51 @@ mod tests {
         Stop,
         Cleanup,
         Status,
+        /// `devflow gate approve <phase> --gate-id <id>`.
+        GateApprove,
+        /// `devflow gate reject <phase> --note <text> --gate-id <id>`.
+        GateReject,
+        /// `devflow gate abort <phase> --gate-id <id>`.
+        GateAbort,
     }
 
     /// Which lock a cell holds, each in a child process of its own.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum TableLock {
-        /// The runner lock is held: a live run.
+        /// The runner lock is held: a live run. In a gate state the test also holds the
+        /// gate's waiter registration for the cell's duration.
         RunnerHeld,
-        /// Neither lock is held.
+        /// Neither lock is held. In a gate state the gate's waiter registration is left
+        /// unheld, as a crashed runner leaves it.
         Free,
         /// The phase holder is held and the runner lock is free: a verb in progress.
         HolderHeld,
+        /// [`TableLock::RunnerHeld`], and the live waiter claims and closes the answer
+        /// between its publish and the writer's re-check (#270, 54.8-13), through
+        /// `devflow_core::test_support::with_answer_after_publish`.
+        RunnerHeldConsuming,
+    }
+
+    /// The answer family a gate state samples (D-32: by family, not all 14 kinds).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum GateFamily {
+        /// A `GateKind::StageFailure` gate at Code: approve, reject and abort apply.
+        Approval,
+        /// A `devflow_ask` question at Code: answer and abort apply.
+        Question,
+        /// A `GateKind::HumanNeeded` gate at Validate, GSD reading `human_needed`:
+        /// approve, reject (with a note), signoff and abort apply.
+        Verification,
+    }
+
+    impl GateFamily {
+        /// The stage the family's gate opens at.
+        fn stage(self) -> Stage {
+            match self {
+                GateFamily::Approval | GateFamily::Question => Stage::Code,
+                GateFamily::Verification => Stage::Validate,
+            }
+        }
     }
 
     /// The state a cell plants.
@@ -17336,6 +17370,55 @@ mod tests {
         Stopped,
         Finished,
         Unloadable,
+        /// A running run waiting at a gate of this family.
+        RunningAtGate(GateFamily),
+        /// A run parked at a gate of this family with `stopped` set (#269's state).
+        StoppedAtGate(GateFamily),
+        /// What an aborted run leaves (54.8-06, D-05): no state file and no gate file,
+        /// `.worktrees/phase-NN` on `feature/phase-NN` with one unmerged commit.
+        AbortedLeftovers,
+    }
+
+    impl TableState {
+        /// The family of the gate this state opens, if it opens one.
+        fn gate_family(self) -> Option<GateFamily> {
+            match self {
+                TableState::RunningAtGate(family) | TableState::StoppedAtGate(family) => {
+                    Some(family)
+                }
+                _ => None,
+            }
+        }
+    }
+
+    /// D-07's six run states.
+    const RUN_STATES: [TableState; 6] = [
+        TableState::None,
+        TableState::ReservationOnly,
+        TableState::Running,
+        TableState::Stopped,
+        TableState::Finished,
+        TableState::Unloadable,
+    ];
+
+    /// D-32's gate axis and the aborted run's leftovers.
+    const GATE_AXIS_STATES: [TableState; 7] = [
+        TableState::RunningAtGate(GateFamily::Approval),
+        TableState::RunningAtGate(GateFamily::Question),
+        TableState::RunningAtGate(GateFamily::Verification),
+        TableState::StoppedAtGate(GateFamily::Approval),
+        TableState::StoppedAtGate(GateFamily::Question),
+        TableState::StoppedAtGate(GateFamily::Verification),
+        TableState::AbortedLeftovers,
+    ];
+
+    /// All 13 states of D-32's table.
+    fn every_table_state() -> Vec<TableState> {
+        RUN_STATES
+            .iter()
+            .chain(&GATE_AXIS_STATES)
+            .copied()
+            .collect()
     }
 
     /// What a cell expects. Every arm but `Launch` and `Removes` also expects the state
@@ -17364,6 +17447,38 @@ mod tests {
             absent: Vec<String>,
             stop_calls: usize,
         },
+        /// D-32: a gate verb returns Ok having written one answer to the planted gate's
+        /// id, which stays in the slot for the live waiter, and recorded one
+        /// `gate_response_written` for it; nothing but the gate files and the events
+        /// log changed.
+        Answers,
+        /// D-32, #270: as [`Expect::Answers`], but the live waiter claimed and closed the
+        /// answer before the writer's re-check, so the gate file is gone and the verb
+        /// still reports the answer applied.
+        AnswerApplied,
+    }
+
+    impl Expect {
+        /// Whether the expectation says the verb writes nothing at all.
+        fn writes_nothing(&self) -> bool {
+            match self {
+                Expect::Refuse { .. } | Expect::Keeps | Expect::Word(_) => true,
+                Expect::Stop { stop_calls, .. } => *stop_calls == 0,
+                Expect::Launch | Expect::Removes | Expect::Answers | Expect::AnswerApplied => false,
+            }
+        }
+
+        /// The snapshot fields the verb may change, `None` for any.
+        fn may_change(&self) -> Option<&'static [&'static str]> {
+            match self {
+                _ if self.writes_nothing() => Some(&[]),
+                // `stop` answers no gate and writes no state; the runner records its own
+                // stop (OPERATIONS.md, `devflow stop`).
+                Expect::Stop { .. } => Some(&["events"]),
+                Expect::Answers | Expect::AnswerApplied => Some(&["gates", "events"]),
+                _ => None,
+            }
+        }
     }
 
     /// What a cell did.
@@ -17377,6 +17492,18 @@ mod tests {
         state_after: Option<String>,
         /// Whether the runner lock reads held once the verb returned.
         runner_live_after: bool,
+        /// What the verb printed on stdout and stderr while it ran.
+        output: String,
+    }
+
+    impl Observed {
+        /// The verb's result text and what it printed, as one text to search.
+        fn said(&self) -> String {
+            let result = match &self.result {
+                Ok(text) | Err(text) => text,
+            };
+            format!("{result}\n{}", self.output)
+        }
     }
 
     /// A child process holding one of a cell's locks. Dropping it releases and reaps the
@@ -17443,15 +17570,37 @@ mod tests {
         true
     }
 
-    /// Plant `state` for `phase` under `root`, as a Codex Supervise run.
-    fn plant_table_state(root: &Path, phase: PhaseId, state: TableState) {
+    /// What a cell's fixture planted that lives for the cell: the gate it opened, the
+    /// waiter registration the test holds for it, and the GSD stub a verification gate
+    /// reads through.
+    #[derive(Default)]
+    struct PlantedCell {
+        gate: Option<(Stage, GateId)>,
+        _registration: Option<WaiterRegistration>,
+        _gsd: Option<crate::test_support::GsdStub>,
+    }
+
+    /// Plant `state` for `phase` under `root`, as a Codex Supervise run. A gate state
+    /// opens its gate after the state is saved: with its waiter registered and held
+    /// for a held lock, and with the registration dropped unheld (as a crashed runner
+    /// leaves it) for [`TableLock::Free`].
+    fn plant_table_state(
+        root: &Path,
+        phase: PhaseId,
+        state: TableState,
+        lock: TableLock,
+    ) -> PlantedCell {
         let mut planted = State::new(phase, AgentKind::Codex, Mode::Supervise, root.into());
         match state {
-            TableState::None => return,
+            TableState::None => return PlantedCell::default(),
             TableState::Unloadable => {
                 std::fs::create_dir_all(root.join(".devflow")).unwrap();
                 std::fs::write(workflow::state_path(root, phase), "{ not json").unwrap();
-                return;
+                return PlantedCell::default();
+            }
+            TableState::AbortedLeftovers => {
+                plant_aborted_leftovers(root, phase);
+                return PlantedCell::default();
             }
             TableState::ReservationOnly => {}
             TableState::Running => {
@@ -17470,8 +17619,88 @@ mod tests {
                 planted.stopped = true;
                 planted.finished = true;
             }
+            TableState::RunningAtGate(family) | TableState::StoppedAtGate(family) => {
+                planted.verification_baseline_captured = true;
+                planted.stage = family.stage();
+                planted.gate_pending = true;
+                if matches!(state, TableState::StoppedAtGate(_)) {
+                    planted.stopped = true;
+                    planted.stop_reason = Some("operator stop".to_string());
+                }
+            }
         }
         workflow::save_state(&planted).unwrap();
+        let Some(family) = state.gate_family() else {
+            return PlantedCell::default();
+        };
+        let stage = family.stage();
+        let gsd = (family == GateFamily::Verification).then(|| {
+            let human_needed =
+                crate::test_support::gsd_says(devflow_core::gsd_reader::GsdStatus::HumanNeeded);
+            crate::test_support::validate_evidence(root, phase, &[human_needed; 8])
+        });
+        let (opened, registration) = match family {
+            GateFamily::Question => open_budget_question(root, phase, stage),
+            GateFamily::Approval => Gates::open_registered(
+                root,
+                phase,
+                stage,
+                devflow_core::gates::GateKind::StageFailure,
+                "matrix: the stage failed",
+            )
+            .unwrap(),
+            GateFamily::Verification => Gates::open_registered(
+                root,
+                phase,
+                stage,
+                devflow_core::gates::GateKind::HumanNeeded,
+                "matrix: GSD reads human_needed",
+            )
+            .unwrap(),
+        };
+        let registration = match lock {
+            TableLock::RunnerHeld | TableLock::RunnerHeldConsuming => Some(registration),
+            // Dropped without `finish`: the unheld registration file a crashed runner
+            // leaves, which reads as no waiter.
+            TableLock::Free | TableLock::HolderHeld => {
+                drop(registration);
+                None
+            }
+        };
+        PlantedCell {
+            gate: Some((stage, opened.gate_id)),
+            _registration: registration,
+            _gsd: gsd,
+        }
+    }
+
+    /// `phase`'s derived worktree and branch, as `gate abort` leaves them (54.8-06,
+    /// D-05): `.worktrees/phase-NN` on `feature/phase-NN` with one commit the base does
+    /// not have, and no state file.
+    fn plant_aborted_leftovers(root: &Path, phase: PhaseId) {
+        let worktree = worktree::worktrees_dir(root).join(format!("phase-{phase}"));
+        let branch = format!("feature/phase-{phase}");
+        let git = |dir: &Path, args: &[&str]| {
+            let output = devflow_core::test_support::git_command(dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "git {args:?} failed: {output:?}");
+        };
+        git(
+            root,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                &branch,
+                worktree.to_str().unwrap(),
+            ],
+        );
+        std::fs::write(worktree.join("aborted-work.txt"), "work the abort left\n").unwrap();
+        git(&worktree, &["add", "aborted-work.txt"]);
+        git(&worktree, &["commit", "-q", "-m", "work the abort left"]);
     }
 
     /// The outcome D-07's table gives `verb` over `lock` and `state`; `holder_pid` is
@@ -17484,6 +17713,14 @@ mod tests {
         holder_pid: u32,
     ) -> Expect {
         use TableState as S;
+        if !RUN_STATES.contains(&state)
+            || matches!(
+                verb,
+                TableVerb::GateApprove | TableVerb::GateReject | TableVerb::GateAbort
+            )
+        {
+            return d32_expectation(verb, lock, state, phase);
+        }
         let stop = format!("devflow stop --phase {phase}");
         let resume = format!("devflow resume --phase {phase}");
         let discard = format!("devflow discard --phase {phase}");
@@ -17524,6 +17761,7 @@ mod tests {
                 S::Finished => stopped(true, &["had already finished"], &[], 1),
                 S::Running => stopped(false, &["crashed", &resume, &discard], &[], 1),
                 S::Unloadable => stopped(false, &["does not load", &discard], &[&resume], 1),
+                _ => unreachable!("a D-32 state is expected by d32_expectation"),
             },
             (TableVerb::Stop, TableLock::Free) => stopped(true, &["has no live run"], &[], 0),
             (TableVerb::Start, TableLock::Free) => match state {
@@ -17531,6 +17769,7 @@ mod tests {
                 S::Running | S::Stopped => refuse(&["incomplete run", &resume, &discard]),
                 S::Finished => refuse(&["finished", &discard]),
                 S::Unloadable => refuse(&["does not load", &discard]),
+                _ => unreachable!("a D-32 state is expected by d32_expectation"),
             },
             (TableVerb::Resume, TableLock::Free) => match state {
                 S::None => refuse(&["nothing to resume", &start]),
@@ -17538,6 +17777,7 @@ mod tests {
                 S::Running | S::Stopped => Expect::Launch,
                 S::Finished => refuse(&["nothing to resume", &discard]),
                 S::Unloadable => refuse(&["does not load", &discard]),
+                _ => unreachable!("a D-32 state is expected by d32_expectation"),
             },
             (TableVerb::Discard, TableLock::Free) => match state {
                 S::None => refuse(&["nothing to discard"]),
@@ -17554,16 +17794,86 @@ mod tests {
                 S::Stopped => Some("stopped"),
                 S::Finished => Some("finished"),
                 S::Unloadable => Some("unloadable"),
+                _ => unreachable!("a D-32 state is expected by d32_expectation"),
             }),
+            _ => unreachable!("a D-32 cell is expected by d32_expectation"),
         }
     }
 
+    /// D-32's expectation for `verb` over `lock` and `state`, written from each verb's
+    /// documented contract (its OPERATIONS.md row and help; D-00d: one verb, one job,
+    /// every other state refused), never from an observed outcome.
+    ///
+    /// The gate verbs: no open gate refuses with `no open gate`; a gate whose waiter is
+    /// not live refuses with `no registered waiter`; `gate approve` and `gate reject`
+    /// on a question gate are refused naming `devflow gate answer`; every other answer
+    /// to a gate with a live waiter is written, and under
+    /// [`TableLock::RunnerHeldConsuming`] reported applied (#270). The gate verbs do not
+    /// read `stopped`, so a gate parked with `stopped` set is answered as a running one
+    /// (#269's verb side; what the runner then does is 54.8-16's).
+    fn d32_expectation(
+        verb: TableVerb,
+        lock: TableLock,
+        state: TableState,
+        phase: PhaseId,
+    ) -> Expect {
+        let refuse = |needles: &[&str]| Expect::Refuse {
+            needles: needles.iter().map(|n| (*n).to_string()).collect(),
+            absent: Vec::new(),
+        };
+        let held = matches!(lock, TableLock::RunnerHeld | TableLock::RunnerHeldConsuming);
+        let answered = || {
+            if lock == TableLock::RunnerHeldConsuming {
+                Expect::AnswerApplied
+            } else {
+                Expect::Answers
+            }
+        };
+        let _ = phase;
+        match verb {
+            TableVerb::GateApprove | TableVerb::GateReject | TableVerb::GateAbort => {
+                match state.gate_family() {
+                    None => refuse(&["no open gate"]),
+                    Some(_) if !held => refuse(&["no registered waiter"]),
+                    Some(GateFamily::Question) if verb != TableVerb::GateAbort => {
+                        refuse(&["devflow gate answer"])
+                    }
+                    Some(_) => answered(),
+                }
+            }
+            _ => unreachable!("{verb:?} has no D-32 cells yet"),
+        }
+    }
+
+    /// The id a gate verb answers: the planted gate's, or a fresh one with no gate.
+    fn table_gate_id(gate: Option<&(Stage, GateId)>) -> String {
+        gate.map_or_else(|| GateId::new().to_string(), |(_, id)| id.to_string())
+    }
+
     /// Run `verb` over `root`'s `phase` as the CLI does, through its library function.
-    fn run_table_verb(verb: TableVerb, root: &Path, phase: PhaseId) -> Result<String, String> {
+    /// A gate verb answers `gate`'s id (or a fresh one when no gate was planted) with
+    /// no `--stage`, as an operator who copied the id from `devflow gate list` does.
+    fn run_table_verb(
+        verb: TableVerb,
+        root: &Path,
+        phase: PhaseId,
+        gate: Option<&(Stage, GateId)>,
+    ) -> Result<String, String> {
         let text = |result: Result<(), CliError>| {
             result
                 .map(|()| String::new())
                 .map_err(|err| err.to_string())
+        };
+        let respond = |kind: GateAnswerKind, note: Option<&str>| {
+            gate_respond_report(
+                root,
+                phase,
+                None,
+                kind,
+                note.map(str::to_string),
+                Some(table_gate_id(gate)),
+            )
+            .map_err(|err| err.to_string())
         };
         match verb {
             TableVerb::Start => start_for_test(root, phase).map(|()| String::new()),
@@ -17577,7 +17887,169 @@ mod tests {
                     .map_or("no row", |status| status.word())
                     .to_string())
             }
+            TableVerb::GateApprove => respond(GateAnswerKind::Approve, None),
+            TableVerb::GateReject => respond(GateAnswerKind::Reject, Some("matrix: fix it")),
+            TableVerb::GateAbort => respond(GateAnswerKind::Abort, None),
         }
+    }
+
+    /// Run `body` with this process's stdout and stderr (fds 1 and 2) sent to a temp
+    /// file, and return what was written there. The table tests run their child with
+    /// `RUST_TEST_NOCAPTURE`, so a verb's `println!`/`eprintln!` reach the descriptors
+    /// rather than libtest's buffer, and a fixture's git output never lands between the
+    /// child's `test ... ok` words.
+    fn captured<R>(body: impl FnOnce() -> R) -> (R, String) {
+        use std::io::{Read as _, Seek as _, Write as _};
+        use std::os::fd::AsRawFd as _;
+        let mut sink = tempfile::tempfile().unwrap();
+        let _ = std::io::stdout().flush();
+        let _ = std::io::stderr().flush();
+        // SAFETY: duplicating and restoring this process's own std descriptors; the
+        // saved copies are closed once restored.
+        let saved = unsafe { [libc::dup(1), libc::dup(2)] };
+        assert!(saved.iter().all(|fd| *fd >= 0), "dup the std descriptors");
+        // SAFETY: as above; `sink` outlives both redirections.
+        unsafe {
+            libc::dup2(sink.as_raw_fd(), 1);
+            libc::dup2(sink.as_raw_fd(), 2);
+        }
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(body));
+        let _ = std::io::stdout().flush();
+        let _ = std::io::stderr().flush();
+        // SAFETY: restore the saved descriptors, then close the copies.
+        unsafe {
+            libc::dup2(saved[0], 1);
+            libc::dup2(saved[1], 2);
+            libc::close(saved[0]);
+            libc::close(saved[1]);
+        }
+        let mut bytes = Vec::new();
+        sink.seek(std::io::SeekFrom::Start(0)).unwrap();
+        sink.read_to_end(&mut bytes).unwrap();
+        match result {
+            Ok(value) => (value, String::from_utf8_lossy(&bytes).into_owned()),
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
+    }
+
+    /// Everything a verb could change in a cell's root (D-32): the state's bytes, every
+    /// gate-dir file's name and bytes, the events log's bytes, `.planning/config.json`'s
+    /// bytes, HEAD, the `refs/heads` listing and `git worktree list --porcelain`.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct CellSnapshot {
+        state: Option<Vec<u8>>,
+        gates: std::collections::BTreeMap<String, Vec<u8>>,
+        events: Option<Vec<u8>>,
+        config: Option<Vec<u8>>,
+        head: String,
+        branches: String,
+        worktrees: String,
+    }
+
+    impl CellSnapshot {
+        /// Take the snapshot of `root`'s `phase`.
+        fn take(root: &Path, phase: PhaseId) -> Self {
+            let git = |args: &[&str]| {
+                let output = devflow_core::test_support::git_command(root)
+                    .args(args)
+                    .output()
+                    .unwrap();
+                format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                )
+            };
+            let mut gates = std::collections::BTreeMap::new();
+            let mut dirs = vec![Gates::dir(root)];
+            while let Some(dir) = dirs.pop() {
+                let Ok(entries) = std::fs::read_dir(&dir) else {
+                    continue;
+                };
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        dirs.push(path);
+                    } else {
+                        let name = path
+                            .strip_prefix(Gates::dir(root))
+                            .unwrap()
+                            .display()
+                            .to_string();
+                        gates.insert(name, std::fs::read(&path).unwrap_or_default());
+                    }
+                }
+            }
+            CellSnapshot {
+                state: std::fs::read(workflow::state_path(root, phase)).ok(),
+                gates,
+                events: std::fs::read(devflow_core::events::events_path(root)).ok(),
+                config: std::fs::read(root.join(".planning/config.json")).ok(),
+                head: git(&["rev-parse", "HEAD"]) + &git(&["symbolic-ref", "-q", "HEAD"]),
+                branches: git(&[
+                    "for-each-ref",
+                    "--format=%(refname) %(objectname)",
+                    "refs/heads",
+                ]),
+                worktrees: git(&["worktree", "list", "--porcelain"]),
+            }
+        }
+
+        /// The names of the fields that differ from `other`.
+        fn changed(&self, other: &CellSnapshot) -> Vec<&'static str> {
+            let mut changed = Vec::new();
+            for (name, differs) in [
+                ("state", self.state != other.state),
+                ("gates", self.gates != other.gates),
+                ("events", self.events != other.events),
+                ("config", self.config != other.config),
+                ("head", self.head != other.head),
+                ("branches", self.branches != other.branches),
+                ("worktrees", self.worktrees != other.worktrees),
+            ] {
+                if differs {
+                    changed.push(name);
+                }
+            }
+            changed
+        }
+
+        /// The events log's records named `event`, for `gate` when given.
+        fn events_named(&self, event: &str, gate: Option<&GateId>) -> usize {
+            let Some(bytes) = &self.events else {
+                return 0;
+            };
+            String::from_utf8_lossy(bytes)
+                .lines()
+                .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                .filter(|record| record["event"] == event)
+                .filter(|record| gate.is_none_or(|gate| record["gate_id"] == gate.as_str()))
+                .count()
+        }
+    }
+
+    /// The merged branches every cell plants at the fixture's base commit, which no run
+    /// owns and no verb may remove or move (D-32, #177): a recovery ref and a hand-made
+    /// branch.
+    fn planted_branches(phase: PhaseId) -> [String; 2] {
+        [
+            format!("recovery/phase-{phase}-matrix"),
+            "operator/kept".to_string(),
+        ]
+    }
+
+    /// The uncommitted `.planning/config.json` every cell plants: the leaked GSD
+    /// chain flag a refused verb must leave as it is (#293).
+    const PLANTED_CONFIG: &str = "{\"workflow\":{\"_auto_chain_active\":true}}\n";
+
+    /// One cell's run: what the verb did, and the root around it before and after.
+    struct CellRun {
+        observed: Observed,
+        holder_pid: u32,
+        gate: Option<(Stage, GateId)>,
+        base: String,
+        before: CellSnapshot,
+        after: CellSnapshot,
     }
 
     /// Build one cell's fixture in a scratch root, run its verb and say what it did.
@@ -17588,16 +18060,33 @@ mod tests {
         state: TableState,
         phase: PhaseId,
         path_dir: &Path,
-    ) -> (Observed, u32) {
+    ) -> CellRun {
         use crate::service::double;
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        init_start_repo(root, phase);
-        plant_table_state(root, phase, state);
+        let (planted, base) = captured(|| {
+            init_start_repo(root, phase);
+            let base = run_git_stdout(root, &["rev-parse", "HEAD"])
+                .unwrap()
+                .trim()
+                .to_string();
+            for branch in planted_branches(phase) {
+                let status = devflow_core::test_support::git_command(root)
+                    .args(["branch", branch.as_str()])
+                    .status()
+                    .unwrap();
+                assert!(status.success(), "plant {branch}");
+            }
+            std::fs::write(root.join(".planning/config.json"), PLANTED_CONFIG).unwrap();
+            (plant_table_state(root, phase, state, lock), base)
+        })
+        .0;
         let state_file = workflow::state_path(root, phase);
         let mut holder = match lock {
             TableLock::Free => None,
-            TableLock::RunnerHeld => Some(hold_in_a_child(name, root, "runner", path_dir)),
+            TableLock::RunnerHeld | TableLock::RunnerHeldConsuming => {
+                Some(hold_in_a_child(name, root, "runner", path_dir))
+            }
             TableLock::HolderHeld => Some(hold_in_a_child(name, root, "holder", path_dir)),
         };
         let holder_pid = holder.as_ref().map_or(0, |holder| holder.pid);
@@ -17607,9 +18096,25 @@ mod tests {
             let unit = crate::service::unit_name(root, phase).unwrap();
             double::register_stop_target(&unit, holder.child.take().unwrap());
         }
+        let before = CellSnapshot::take(root, phase);
         let state_before = std::fs::read_to_string(&state_file).ok();
         let (launches, stops) = (double::launched_units().len(), double::stop_calls());
-        let result = run_table_verb(verb, root, phase);
+        let gate = planted.gate.clone();
+        let (result, output) = captured(|| match (lock, &gate) {
+            (TableLock::RunnerHeldConsuming, Some((stage, id))) => {
+                // The live waiter claims the answer and closes the gate between the
+                // writer's publish and its re-check (#270).
+                let (hook_root, hook_stage, hook_id) = (root.to_path_buf(), *stage, id.clone());
+                devflow_core::test_support::with_answer_after_publish(
+                    move || {
+                        Gates::claim(&hook_root, phase, hook_stage, &hook_id).unwrap();
+                        Gates::close(&hook_root, phase, hook_stage).unwrap();
+                    },
+                    || run_table_verb(verb, root, phase, gate.as_ref()),
+                )
+            }
+            _ => run_table_verb(verb, root, phase, gate.as_ref()),
+        });
         let observed = Observed {
             result,
             launched: double::launched_units().len() - launches,
@@ -17618,10 +18123,20 @@ mod tests {
             state_after: std::fs::read_to_string(&state_file).ok(),
             runner_live_after: liveness::probe(&liveness::runner_lock_path(root, phase))
                 .is_ok_and(|held| held == liveness::Held::Live),
+            output,
         };
-        double::end_runners(None, crate::service::TIMEOUT_STOP_SEC);
+        let after = CellSnapshot::take(root, phase);
+        captured(|| double::end_runners(None, crate::service::TIMEOUT_STOP_SEC));
         drop(holder);
-        (observed, holder_pid)
+        drop(planted);
+        CellRun {
+            observed,
+            holder_pid,
+            gate,
+            base,
+            before,
+            after,
+        }
     }
 
     /// Why `observed` does not meet `expect`, or `None` when it does.
@@ -17653,6 +18168,7 @@ mod tests {
                         && observed.state_after.is_none()
                 }
                 Expect::Keeps => unchanged && observed.result.is_ok(),
+                Expect::Answers | Expect::AnswerApplied => unchanged && observed.result.is_ok(),
                 Expect::Word(word) => {
                     unchanged && observed.result.as_deref() == Ok(word.unwrap_or("no row"))
                 }
@@ -17674,6 +18190,159 @@ mod tests {
         (!met).then(|| format!("expected {expect:?}, got {observed:?}"))
     }
 
+    /// Whether `text` says an answer was written to a gate.
+    fn claims_an_answer(text: &str) -> bool {
+        text.contains("response was written")
+            || text.contains("answered the question gate")
+            || text.contains(" taken at the ")
+    }
+
+    /// D-32's three invariants on one cell, `None` when they hold: the planted merged
+    /// branches survive where they were; a verb whose expectation writes nothing changed
+    /// no snapshot field (and a verb that writes changed only the fields its contract
+    /// names); and a write the verb's printed result claims shows in the snapshot.
+    fn cell_invariants(expect: &Expect, run: &CellRun, phase: PhaseId) -> Option<String> {
+        let mut broken = Vec::new();
+        for branch in planted_branches(phase) {
+            let line = format!("refs/heads/{branch} {}", run.base);
+            if !run.after.branches.lines().any(|listed| listed == line) {
+                broken.push(format!(
+                    "the merged, run-unowned branch {branch} was removed or moved"
+                ));
+            }
+        }
+        let changed = run.before.changed(&run.after);
+        if let Some(allowed) = expect.may_change() {
+            let unexpected: Vec<&str> = changed
+                .iter()
+                .copied()
+                .filter(|field| !allowed.contains(field))
+                .collect();
+            if !unexpected.is_empty() {
+                broken.push(format!(
+                    "the verb changed {unexpected:?}, which its expectation leaves unchanged"
+                ));
+            }
+        }
+        if run.observed.result.is_ok() {
+            let said = run.observed.said();
+            let gate_id = run.gate.as_ref().map(|(_, id)| id);
+            if claims_an_answer(&said) {
+                let written = run
+                    .after
+                    .events_named("gate_response_written", gate_id)
+                    .saturating_sub(run.before.events_named("gate_response_written", gate_id));
+                if written != 1 || !changed.contains(&"gates") {
+                    broken.push(format!(
+                        "the verb says an answer was written, but the snapshot shows {written} \
+                         gate_response_written record(s) for the gate and changed {changed:?}"
+                    ));
+                }
+            }
+            if said.contains("removed") && !said.contains("removed nothing") && changed.is_empty() {
+                broken.push("the verb says it removed something, but nothing changed".to_string());
+            }
+        }
+        match (expect, &run.gate) {
+            (Expect::Answers, Some((stage, id))) => {
+                let slot = Gates::answer_path(Path::new(""), phase, *stage, id);
+                let slot = slot.strip_prefix(Gates::dir(Path::new(""))).unwrap();
+                if !run.after.gates.contains_key(&slot.display().to_string()) {
+                    broken.push(format!(
+                        "no answer for gate {id} is in its slot after the verb: {:?}",
+                        run.after.gates.keys().collect::<Vec<_>>()
+                    ));
+                }
+            }
+            (Expect::AnswerApplied, Some((stage, _))) => {
+                let gate_file = Gates::gate_path(Path::new(""), phase, *stage);
+                let gate_file = gate_file.strip_prefix(Gates::dir(Path::new(""))).unwrap();
+                if run
+                    .after
+                    .gates
+                    .contains_key(&gate_file.display().to_string())
+                {
+                    broken.push("the consuming waiter's gate is still open".to_string());
+                }
+            }
+            (Expect::Answers | Expect::AnswerApplied, None) => {
+                broken.push("an answer is expected but no gate was planted".to_string());
+            }
+            _ => {}
+        }
+        (!broken.is_empty()).then(|| broken.join("; "))
+    }
+
+    /// D-32's ledger of cells that fail on today's code with no fix in this phase:
+    /// `(label, reason)`, the label in the `"{verb:?} x {lock:?} x {state:?}"` form, the
+    /// reason `#NNN`, `unfiled: <what>` or `DATA LOSS unfiled: <what>`. A table test
+    /// asserts that the cells of its own that fail are exactly the ledger's, so a
+    /// ledgered cell that starts passing turns the test red: remove its entry then (a
+    /// later plan's fix does so as its RED step).
+    const KNOWN_FAILING_CELLS: &[(&str, &str)] = &[];
+
+    /// Assert that the labels in `failures` that `ran` holds are exactly the
+    /// [`KNOWN_FAILING_CELLS`] entries `ran` holds; `failures` is `(label, why)`.
+    fn assert_failures_match_the_ledger(ran: &[String], failures: &[(String, String)]) {
+        let failing: BTreeSet<&str> = failures.iter().map(|(label, _)| label.as_str()).collect();
+        let ledgered: BTreeSet<&str> = KNOWN_FAILING_CELLS
+            .iter()
+            .map(|(label, _)| *label)
+            .filter(|label| ran.iter().any(|ran| ran == label))
+            .collect();
+        let unledgered: Vec<String> = failures
+            .iter()
+            .filter(|(label, _)| !ledgered.contains(label.as_str()))
+            .map(|(label, why)| format!("{label}: {why}"))
+            .collect();
+        let now_passing: Vec<&str> = ledgered.difference(&failing).copied().collect();
+        assert!(
+            unledgered.is_empty() && now_passing.is_empty(),
+            "{} of {} cells broke the table and are not in KNOWN_FAILING_CELLS:\n{}\n\
+             ledgered cells that now pass (remove their entries): {now_passing:?}",
+            unledgered.len(),
+            ran.len(),
+            unledgered.join("\n")
+        );
+    }
+
+    /// Walk `cells` of `name`'s table for `phase`: run each, compare it with its
+    /// expectation and the invariants, and assert the failures are the ledger's.
+    fn walk_the_table(name: &str, phase: PhaseId, cells: &[(TableVerb, TableLock, TableState)]) {
+        let path_dir = PathBuf::from(std::env::var_os("PATH").expect("the child's PATH"));
+        let mut ran = Vec::new();
+        let mut failures = Vec::new();
+        for &(verb, lock, state) in cells {
+            let label = format!("{verb:?} x {lock:?} x {state:?}");
+            let run = run_table_cell(name, verb, lock, state, phase, &path_dir);
+            let expect = table_expectation(verb, lock, state, phase, run.holder_pid);
+            let why: Vec<String> = [
+                table_mismatch(&expect, &run.observed, lock),
+                cell_invariants(&expect, &run, phase),
+            ]
+            .into_iter()
+            .flatten()
+            .collect();
+            if !why.is_empty() {
+                failures.push((label.clone(), why.join("; ")));
+            }
+            ran.push(label);
+        }
+        assert_failures_match_the_ledger(&ran, &failures);
+    }
+
+    /// Run `name`'s table in a child test process with libtest's capture off, so the
+    /// cells can read what each verb prints ([`captured`]).
+    fn run_the_table_in_a_child(name: &str) {
+        let path_dir = crate::test_support::go_waiting_agent_dir("codex");
+        let output = crate::test_support::run_hermetic_test_in_child(
+            name,
+            path_dir.path(),
+            &[("RUST_TEST_NOCAPTURE", std::ffi::OsStr::new("1"))],
+        );
+        devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, name);
+    }
+
     /// D-07 / 999.237: every verb x lock (held, free) x state (none, reservation-only,
     /// running, stopped, finished, unloadable), 72 cells, plus 6 `stop` cells with the
     /// phase holder held and the runner lock free (review pi-10), walked in one test. Each
@@ -17683,23 +18352,21 @@ mod tests {
     /// and each refusal none; the lock-free `stop` cells answer "no live run" with exit 0,
     /// against the holder-held cells' non-zero refusal; the running and unloadable cells of
     /// a stop under a held lock say crashed and unloadable, against the absent and
-    /// reservation-only cells' `stopped during launch`.
+    /// reservation-only cells' `stopped during launch`. D-32: every cell also runs
+    /// [`cell_invariants`] (the planted merged branches survive, a refusal writes nothing,
+    /// a claimed write shows), and its failures are compared with the ledger.
     #[test]
     fn every_verb_follows_the_lock_and_state_table() {
         const NAME: &str = "commands::tests::every_verb_follows_the_lock_and_state_table";
         let phase = PhaseId::new(5171);
         if !devflow_core::test_support::in_child_test(NAME) {
-            let path_dir = crate::test_support::go_waiting_agent_dir("codex");
-            let output =
-                crate::test_support::run_hermetic_test_in_child(NAME, path_dir.path(), &[]);
-            devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
+            run_the_table_in_a_child(NAME);
             return;
         }
         if hold_if_a_table_holder(phase) {
             return;
         }
         let _runners = crate::service::double::LaunchedRunners;
-        let path_dir = PathBuf::from(std::env::var_os("PATH").expect("the child's PATH"));
         let verbs = [
             TableVerb::Start,
             TableVerb::Resume,
@@ -17708,40 +18375,92 @@ mod tests {
             TableVerb::Cleanup,
             TableVerb::Status,
         ];
-        let states = [
-            TableState::None,
-            TableState::ReservationOnly,
-            TableState::Running,
-            TableState::Stopped,
-            TableState::Finished,
-            TableState::Unloadable,
-        ];
         let mut cells = Vec::new();
         for verb in verbs {
             for lock in [TableLock::RunnerHeld, TableLock::Free] {
-                for state in states {
+                for state in RUN_STATES {
                     cells.push((verb, lock, state));
                 }
             }
         }
-        for state in states {
+        for state in RUN_STATES {
             cells.push((TableVerb::Stop, TableLock::HolderHeld, state));
         }
         assert_eq!(cells.len(), 78, "the table's cells");
-        let mut failures = Vec::new();
-        for (verb, lock, state) in cells {
-            let (observed, holder_pid) = run_table_cell(NAME, verb, lock, state, phase, &path_dir);
-            let expect = table_expectation(verb, lock, state, phase, holder_pid);
-            if let Some(why) = table_mismatch(&expect, &observed, lock) {
-                failures.push(format!("{verb:?} x {lock:?} x {state:?}: {why}"));
+        walk_the_table(NAME, phase, &cells);
+    }
+
+    /// D-32: `gate approve`, `gate reject` and `gate abort` x lock (held, free) x the 13
+    /// states (D-07's six, an open gate of each answer family with the run running and
+    /// with `stopped` set, and the aborted run's leftovers), plus the three verbs under a
+    /// live waiter that consumes the answer before the writer's re-check (#270): 81
+    /// cells. Each expectation is written from OPERATIONS.md's gate rows
+    /// ([`d32_expectation`]); every cell runs [`cell_invariants`], and the failing cells
+    /// must be exactly the ledger's.
+    #[test]
+    fn the_approval_gate_verbs_follow_the_lock_and_state_table() {
+        const NAME: &str =
+            "commands::tests::the_approval_gate_verbs_follow_the_lock_and_state_table";
+        let phase = PhaseId::new(5853);
+        if !devflow_core::test_support::in_child_test(NAME) {
+            run_the_table_in_a_child(NAME);
+            return;
+        }
+        if hold_if_a_table_holder(phase) {
+            return;
+        }
+        let _runners = crate::service::double::LaunchedRunners;
+        let verbs = [
+            TableVerb::GateApprove,
+            TableVerb::GateReject,
+            TableVerb::GateAbort,
+        ];
+        let mut cells = Vec::new();
+        for verb in verbs {
+            for lock in [TableLock::RunnerHeld, TableLock::Free] {
+                for state in every_table_state() {
+                    cells.push((verb, lock, state));
+                }
             }
         }
-        assert!(
-            failures.is_empty(),
-            "{} of 78 cells broke the table:\n{}",
-            failures.len(),
-            failures.join("\n")
-        );
+        for verb in verbs {
+            cells.push((
+                verb,
+                TableLock::RunnerHeldConsuming,
+                TableState::RunningAtGate(GateFamily::Approval),
+            ));
+        }
+        assert_eq!(cells.len(), 81, "the approval gate verbs' cells");
+        walk_the_table(NAME, phase, &cells);
+    }
+
+    /// D-32: the ledger's labels are unique, each names a cell in the
+    /// `"{verb:?} x {lock:?} x {state:?}"` form, and each reason is an issue number
+    /// (`#NNN`), `unfiled: <what>` or `DATA LOSS unfiled: <what>`.
+    #[test]
+    fn the_known_failing_cells_ledger_is_well_formed() {
+        let mut seen = BTreeSet::new();
+        for (label, reason) in KNOWN_FAILING_CELLS {
+            assert!(seen.insert(*label), "{label} is ledgered twice");
+            assert_eq!(
+                label.split(" x ").count(),
+                3,
+                "{label} is not a `verb x lock x state` label"
+            );
+            let issue = reason.strip_prefix('#').is_some_and(|number| {
+                !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit())
+            });
+            let unfiled = ["unfiled: ", "DATA LOSS unfiled: "].iter().any(|prefix| {
+                reason
+                    .strip_prefix(prefix)
+                    .is_some_and(|what| !what.trim().is_empty())
+            });
+            assert!(
+                issue || unfiled,
+                "{label}'s reason {reason:?} is not `#NNN`, `unfiled: <what>` or `DATA LOSS \
+                 unfiled: <what>`"
+            );
+        }
     }
 
     /// D-01: `start --fallback-agent` persists the fallback, unused, in the run state the
