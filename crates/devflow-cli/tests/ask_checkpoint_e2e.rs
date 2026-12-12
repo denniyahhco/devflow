@@ -269,10 +269,11 @@ impl Fixture {
         output
     }
 
-    /// `devflow history <phase> <root>`'s stdout; asserts it rendered the run.
+    /// `devflow history <phase> <root> --verbose`'s stdout (the question rows are
+    /// verbose lines since #500); asserts it rendered the run.
     fn history(&self) -> String {
         let root = self.root.to_string_lossy().into_owned();
-        let output = self.run(&["history", &self.phase.to_string(), &root]);
+        let output = self.run(&["history", &self.phase.to_string(), &root, "--verbose"]);
         let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
         assert!(
             stdout.contains(&format!("attempt history for phase {}", self.phase)),

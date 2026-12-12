@@ -57,7 +57,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-mod rate_limit_view;
+pub(crate) mod rate_limit_view;
 
 // ---------------------------------------------------------------------------
 // start / pipeline driving
@@ -3561,7 +3561,7 @@ fn format_local_iso8601(secs: i64, offset_secs: i64) -> String {
 
 /// The proleptic Gregorian (year, month, day) of `days` since 1970-01-01, by
 /// the era arithmetic of Howard Hinnant's `civil_from_days`.
-fn civil_from_days(days: i64) -> (i64, i64, i64) {
+pub(crate) fn civil_from_days(days: i64) -> (i64, i64, i64) {
     const DAYS_PER_ERA: i64 = 146_097;
     let shifted = days + 719_468;
     let era = shifted.div_euclid(DAYS_PER_ERA);
@@ -7026,18 +7026,36 @@ pub(crate) fn post_exit_line(
     }
 }
 
-/// Render the read-only cross-attempt view for one phase.
-pub(crate) fn history_cmd(project_root: &Path, phase: Option<PhaseId>) -> Result<(), CliError> {
+/// Render the read-only cross-attempt view for one phase (#500): grouped by stage at
+/// the local clock, or with `verbose` every event and its evidence. The local UTC offset
+/// is read once, at the time of the call.
+pub(crate) fn history_cmd(
+    project_root: &Path,
+    phase: Option<PhaseId>,
+    verbose: bool,
+) -> Result<(), CliError> {
     let phase = match phase {
         Some(phase) => phase,
         None => single_active_phase(project_root)?.ok_or_else(|| {
             CliError::Message("no active phase — pass a phase number to `devflow history`".into())
         })?,
     };
-    println!(
-        "{}",
-        history::render_timeline(&history::attempt_timeline(project_root, phase))
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| {
+            i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX)
+        });
+    let tz_offset_secs = local_utc_offset_secs(now)
+        .and_then(|offset| i32::try_from(offset).ok())
+        .unwrap_or(0);
+    let lines = crate::history_view::render_history(
+        &history::attempt_timeline(project_root, phase),
+        &[],
+        verbose,
+        tz_offset_secs,
+        crate::render::colour_for_stdout(),
     );
+    println!("{}", lines.join("\n"));
     Ok(())
 }
 
