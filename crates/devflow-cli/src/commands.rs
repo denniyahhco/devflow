@@ -4965,7 +4965,9 @@ pub(crate) fn question_answer_line(phase: PhaseId, stage: Stage, gate_id: &GateI
 /// [`gate_respond_report`]'s order, and everything is refused before anything
 /// is written: a malformed id, a gate the id does not name, a gate with no
 /// waiter, a gate that is not a question, and an option the question did not
-/// offer (exact string equality). A text answer, empty included, skips the
+/// offer: neither an exact option id nor, when the question offers letters, a
+/// letter (#512, D-17; [`crate::question_letters::resolve_choice`], against the
+/// question of the gate answered). A text answer, empty included, skips the
 /// option check.
 #[cfg(test)]
 pub(crate) fn gate_answer_report(
@@ -4998,13 +5000,26 @@ fn gate_answer_report_by(
     require_gate_file_names(project_root, phase, stage, &observed)?;
     refuse_a_gate_with_no_waiter(project_root, phase, stage, &observed)?;
     let responded_by = answerer?;
-    let gate =
-        crate::pipeline_gate::read_gate_file(project_root, phase, stage).ok_or_else(|| {
+    // One read gives both the gate's id and its question, so the question an option
+    // or letter is resolved against is the question of the gate answered (#512, D-17).
+    let gate_text = std::fs::read_to_string(Gates::gate_path(project_root, phase, stage)).ok();
+    let gate = gate_text
+        .as_deref()
+        .and_then(crate::pipeline_gate::parse_gate_file)
+        .ok_or_else(|| {
             CliError::Message(format!(
                 "phase {phase} {stage}'s gate file could not be read, so DevFlow cannot tell what \
                  this answer would run; no response was written"
             ))
         })?;
+    if gate.gate_id != observed.as_str() {
+        return Err(CliError::Message(gate_changed_message(
+            phase,
+            stage,
+            observed.as_str(),
+            &gate.gate_id,
+        )));
+    }
     if gate.gate_kind != Some(GateKind::Question) {
         return Err(CliError::Message(format!(
             "phase {phase} {stage}'s gate is not a question gate, so `gate answer` cannot answer \
@@ -5012,22 +5027,34 @@ fn gate_answer_report_by(
              reject --note <text>` or `devflow gate abort`"
         )));
     }
-    let spec = Gates::read_question(project_root, phase, stage)?.ok_or_else(|| {
-        CliError::Message(format!(
-            "phase {phase} {stage}'s question gate carries no question; no response was written"
-        ))
-    })?;
-    // A text answer is not checked against the options (ASK-02 empty).
-    if let QuestionChoice::Option { option_id } = choice
-        && !spec.options.iter().any(|offered| offered.id == *option_id)
-    {
-        let offered: Vec<&str> = spec.options.iter().map(|o| o.id.as_str()).collect();
-        return Err(CliError::Message(format!(
-            "`{option_id}` is not an option of phase {phase} {stage}'s question; no response was \
-             written. The options offered: {}",
-            offered.join(", ")
-        )));
-    }
+    let spec = gate_text
+        .as_deref()
+        .and_then(gate_text_question)
+        .ok_or_else(|| {
+            CliError::Message(format!(
+                "phase {phase} {stage}'s question gate carries no question; no response was \
+                 written"
+            ))
+        })?;
+    // A text answer is not checked against the options (ASK-02 empty). An option is
+    // an exact id or, when the question offers letters, a letter (#512, D-17); the
+    // id is what is written.
+    let resolved;
+    let choice = match choice {
+        QuestionChoice::Option { option_id } => {
+            let Some(option_id) = crate::question_letters::resolve_choice(&spec, option_id) else {
+                let offered: Vec<&str> = spec.options.iter().map(|o| o.id.as_str()).collect();
+                return Err(CliError::Message(format!(
+                    "`{option_id}` is not an option of phase {phase} {stage}'s question; no \
+                     response was written. The options offered: {}",
+                    offered.join(", ")
+                )));
+            };
+            resolved = QuestionChoice::Option { option_id };
+            &resolved
+        }
+        QuestionChoice::Text { .. } => choice,
+    };
     let path = Gates::answer_question(project_root, phase, stage, &observed, choice, &responded_by)
         .map_err(gate_answer_error)?;
     let (choice_key, choice_value, answered_with) = match choice {
@@ -5054,6 +5081,13 @@ fn gate_answer_report_by(
     );
     let confirmation = Confirmation::new(answer_taken(choice), stage, observed, pickup.0);
     Ok((report, confirmation))
+}
+
+/// The question the gate file `text` carries, or `None` when it carries none or
+/// it does not parse.
+fn gate_text_question(text: &str) -> Option<devflow_core::question::QuestionSpec> {
+    let mut gate: serde_json::Value = serde_json::from_str(text).ok()?;
+    serde_json::from_value(gate.get_mut("question")?.take()).ok()
 }
 
 /// The post-write pickup of the answer to `stage`'s gate `observed`
@@ -6228,17 +6262,10 @@ fn render_question_block(spec: &devflow_core::question::QuestionSpec) -> String 
         lines.push(format!("context: {}", safe(context)));
     }
     lines.push("options:".to_string());
-    for option in &spec.options {
-        let marker = if spec.recommended.as_deref() == Some(option.id.as_str()) {
-            " (recommended)"
-        } else {
-            ""
-        };
-        lines.push(format!(
-            "  {}: {}{marker}",
-            safe(&option.id),
-            safe(&option.label)
-        ));
+    // #512 (D-17): each option with its letter when the question offers letters.
+    let option_lines = crate::question_letters::option_lines(spec, &safe);
+    for (line, option) in option_lines.into_iter().zip(&spec.options) {
+        lines.push(line);
         if let Some(description) = &option.description {
             lines.push(format!("    {}", safe(description)));
         }
@@ -12038,7 +12065,8 @@ mod tests {
     }
 
     /// D-09, ASK-01 ordering: `gate show` prints the question, its context and
-    /// each option in payload order, the recommended one marked. Control: a
+    /// each option in payload order with its letter (#512, D-17), the recommended
+    /// one marked. Control: a
     /// stage-failure gate has no options block.
     #[test]
     fn gate_show_prints_a_questions_options_and_recommended_marker() {
@@ -12059,9 +12087,9 @@ mod tests {
             at("question: Pick a budget"),
             at("context: the probe needs a bound"),
             at("options:"),
-            at("  budget-30: 30 s"),
-            at("  budget-120: 120 s (recommended)"),
-            at("  budget-300: 300 s"),
+            at("  a) budget-30: 30 s"),
+            at("  b) budget-120: 120 s (recommended)"),
+            at("  c) budget-300: 300 s"),
             at("    the slow path"),
         ];
         assert!(order.is_sorted(), "out of order: {show}");
