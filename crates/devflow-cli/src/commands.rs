@@ -5744,21 +5744,24 @@ pub(crate) fn pause_report(project_root: &Path, phase: PhaseId) -> Result<String
     let resume = format!("continue it then with `devflow resume --phase {phase}`");
     let report = match outcome {
         // D-06: the question's id is read only to word the line; no gate file is opened,
-        // answered, closed or written.
-        PauseOutcome::Accepted {
-            stage: Stage::Validate,
-            mode: Mode::Auto,
-        } => Ok(format!(
-            "pause: phase {phase} will stop after validate completes unless Validate passes, \
-             which finishes the run and clears the pause; {resume}"
-        )),
-        PauseOutcome::Accepted { stage, .. } => {
+        // answered, closed or written. An auto-mode Validate names its question like every
+        // other stage, and its two endings that clear the pause (#374, D-12).
+        PauseOutcome::Accepted { stage, mode } => {
+            let endings = if stage == Stage::Validate && mode == Mode::Auto {
+                " unless Validate passes (the run finishes) or ends at a gate; either clears the \
+                 pause"
+            } else {
+                ""
+            };
             Ok(match open_question_gate_id(project_root, phase, stage) {
                 Some(gate_id) => format!(
-                    "pause: phase {phase} will stop after {stage} completes; its question gate \
-                 {gate_id} stays open and the pause takes effect once {stage} finishes; {resume}"
+                    "pause: phase {phase} will stop after {stage} completes{endings}; its \
+                     question gate {gate_id} stays open and the pause takes effect once {stage} \
+                     finishes; {resume}"
                 ),
-                None => format!("pause: phase {phase} will stop after {stage} completes; {resume}"),
+                None => format!(
+                    "pause: phase {phase} will stop after {stage} completes{endings}; {resume}"
+                ),
             })
         }
         PauseOutcome::AlreadyPending { stage } => Ok(format!(
