@@ -1042,6 +1042,94 @@ fn stop_on_a_live_unit_records_stopped() {
     wait_for_unit_inactive(&guard.unit, STOPPED_UNIT_INACTIVE_WAIT);
 }
 
+/// `devflow start` `fixture`'s phase under the real user manager and wait until its
+/// agent runs.
+fn start_until_the_agent_runs(fixture: &StartFixture, unit: &str) {
+    let out = fixture.start(
+        common::host_service_devflow(&fixture.home),
+        &fixture.path(None),
+    );
+    fixture.assert_still_running(&out, unit);
+    let argv_log = fixture.logs.path().join(common::AGENT_ARGV_LOG);
+    wait_until(|| argv_log.is_file(), unit, "the agent never started");
+}
+
+/// The one `runner_stopped` event of `fixture`'s run.
+fn the_runner_stopped_event(fixture: &StartFixture, unit: &str) -> serde_json::Value {
+    let stopped = events_of(&fixture.root, "runner_stopped");
+    assert_eq!(
+        stopped.len(),
+        1,
+        "not one runner_stopped event: {stopped:?}\njournal:\n{}",
+        journal_of(unit)
+    );
+    stopped[0].clone()
+}
+
+/// #531 (D-41.1, pi S4/S5): the production `systemctl --user show -p LoadState,Result`
+/// read meets a real unit. An outside `systemctl --user stop` of a live run (no stop
+/// intent) records the no-cause unexpected reason and a `runner_stopped` whose
+/// `unit_result` is `success`, the value the read took from the loaded unit (a failed
+/// read leaves it out). `devflow stop` of a second live run records its stop intent, so
+/// the stop reads as the operator's.
+#[test]
+#[ignore = "needs a systemd user manager; run by scripts/check.sh service"]
+fn an_outside_unit_stop_reads_as_unexpected_and_devflow_stop_as_the_operators() {
+    assert_manager_answers();
+    let outside = StartFixture::new(PhaseId::new(91), "sleep 120");
+    let outside_guard = UnitGuard::named(outside.unit());
+    start_until_the_agent_runs(&outside, &outside_guard.unit);
+    let stopped = systemctl(&["stop", &outside_guard.unit]);
+    assert!(
+        stopped.status.success(),
+        "systemctl stop failed: {}",
+        text(&stopped)
+    );
+    let state = devflow_core::workflow::load_state(&outside.root, outside.phase).unwrap();
+    assert_eq!(
+        state.stop_reason.as_deref(),
+        Some("stopped by SIGTERM from outside DevFlow: no devflow stop was running"),
+        "an outside unit stop's reason: {state:?}\njournal:\n{}",
+        journal_of(&outside_guard.unit)
+    );
+    let event = the_runner_stopped_event(&outside, &outside_guard.unit);
+    assert_eq!(
+        (event["unexpected"].as_bool(), event["unit_result"].as_str()),
+        (Some(true), Some("success")),
+        "the outside stop's runner_stopped: {event}"
+    );
+
+    let operator = StartFixture::new(PhaseId::new(92), "sleep 120");
+    let operator_guard = UnitGuard::named(operator.unit());
+    start_until_the_agent_runs(&operator, &operator_guard.unit);
+    let number = operator.phase.to_string();
+    let root = operator.root.display().to_string();
+    let stopped = devflow_in(&operator, &["stop", "--phase", &number, &root]);
+    assert!(
+        stopped.status.success(),
+        "devflow stop failed:\n{}\njournal:\n{}",
+        text(&stopped),
+        journal_of(&operator_guard.unit)
+    );
+    let state = devflow_core::workflow::load_state(&operator.root, operator.phase).unwrap();
+    assert_eq!(
+        state.stop_reason.as_deref(),
+        Some("stopped by SIGTERM to the runner"),
+        "devflow stop's reason: {state:?}\njournal:\n{}",
+        journal_of(&operator_guard.unit)
+    );
+    let event = the_runner_stopped_event(&operator, &operator_guard.unit);
+    assert_eq!(
+        event["unexpected"].as_bool(),
+        Some(false),
+        "devflow stop's runner_stopped: {event}"
+    );
+    assert!(
+        !operator.root.join(".devflow/stop-intent-92.json").exists(),
+        "devflow stop left its stop intent behind"
+    );
+}
+
 /// systemd's "unit stopped" journal message: a stop job finished (`JOB_TYPE=stop`).
 const STOP_JOB_DONE_MESSAGE_ID: &str = "9d1aaa27d60140bd96365438aad20286";
 
