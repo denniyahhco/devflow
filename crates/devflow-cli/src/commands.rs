@@ -4933,21 +4933,24 @@ fn gate_respond_answered_by(
     Ok((report, confirmation))
 }
 
-/// Answer the question gate `gate_id` names with `choice`: an offered option or
-/// free text (D-10). #376 (D-09, D-04), #475 (D-13): prints nothing and returns its
-/// confirmation and the follow of the run's launch from a cursor taken before the
-/// answer, naming the question's gate.
+/// Answer the question gate `gate_id` names, or without one the gate open now (#512,
+/// D-17: the rule [`gate_respond`] uses), with `choice`: an offered option or free text
+/// (D-10). #376 (D-09, D-04), #475 (D-13): prints nothing and returns its confirmation
+/// and the follow of the run's launch from a cursor taken before the answer, naming the
+/// question's gate.
 pub(crate) fn gate_answer(
     project_root: &Path,
     phase: PhaseId,
     stage: Option<Stage>,
-    gate_id: &str,
+    gate_id: Option<&str>,
     choice: &QuestionChoice,
 ) -> Result<Option<(Confirmation, crate::wait::WaitFrom)>, CliError> {
-    let answered = GateId::parse(gate_id)?;
+    // A malformed id is refused before anything is read (T-50.1-42).
+    gate_id.map(GateId::parse).transpose()?;
     let (cursor, launch) = follow_start(project_root, phase);
     let (_, confirmation) =
         gate_answer_report_by(project_root, phase, stage, gate_id, choice, answerer())?;
+    let answered = confirmation.gate_id().clone();
     Ok(Some((
         confirmation,
         crate::wait::WaitFrom::After {
@@ -4984,25 +4987,38 @@ pub(crate) fn gate_answer_report(
     gate_id: &str,
     choice: &QuestionChoice,
 ) -> Result<String, CliError> {
-    gate_answer_report_by(project_root, phase, stage, gate_id, choice, answerer())
-        .map(|(report, _)| report)
+    gate_answer_report_by(
+        project_root,
+        phase,
+        stage,
+        Some(gate_id),
+        choice,
+        answerer(),
+    )
+    .map(|(report, _)| report)
 }
 
 /// [`gate_answer_report`] answering as `answerer`, the resolver's result: a
-/// refused answerer is returned before anything is written.
+/// refused answerer is returned before anything is written. Without `gate_id` it
+/// answers the stage's gate open in this command's one [`Gates::list_open`] read,
+/// as [`gate_respond`] does (#512, D-17).
 fn gate_answer_report_by(
     project_root: &Path,
     phase: PhaseId,
     stage: Option<Stage>,
-    gate_id: &str,
+    gate_id: Option<&str>,
     choice: &QuestionChoice,
     answerer: Result<String, CliError>,
 ) -> Result<(String, Confirmation), CliError> {
-    let observed = GateId::parse(gate_id)?;
+    let given_gate_id = gate_id.map(GateId::parse).transpose()?;
     let open = Gates::list_open(project_root);
     let stage = match stage {
         Some(stage) => stage,
         None => resolve_single_open_gate_stage(&open, phase)?,
+    };
+    let observed = match given_gate_id {
+        Some(gate_id) => gate_id,
+        None => open_gate_id_at_stage(&open, phase, stage)?,
     };
     require_gate_file_names(project_root, phase, stage, &observed)?;
     refuse_a_gate_with_no_waiter(project_root, phase, stage, &observed)?;
@@ -12015,7 +12031,7 @@ mod tests {
             root,
             phase,
             Some(stage),
-            opened.gate_id.as_str(),
+            Some(opened.gate_id.as_str()),
             &QuestionChoice::Option {
                 option_id: "budget-30".into(),
             },
@@ -12089,7 +12105,7 @@ mod tests {
             root,
             phase,
             Some(stage),
-            opened.gate_id.as_str(),
+            Some(opened.gate_id.as_str()),
             &QuestionChoice::Option {
                 option_id: "budget-30".into(),
             },
@@ -22561,8 +22577,16 @@ mod tests {
             panic!("not a gate answer: {command}");
         };
         let choice = crate::answer_choice(option, text).unwrap();
-        gate_answer_report(root, phase, stage, &gate_id, &choice)
-            .expect("the printed answer is accepted");
+        gate_answer_report(
+            root,
+            phase,
+            stage,
+            gate_id
+                .as_deref()
+                .expect("the printed command names the gate id"),
+            &choice,
+        )
+        .expect("the printed answer is accepted");
         assert!(
             matches!(
                 Gates::read_answer(root, phase, Stage::Code, &question.gate_id),

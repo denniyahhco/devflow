@@ -569,10 +569,10 @@ enum GateCmd {
         /// open gate).
         #[arg(long = "stage")]
         stage: Option<Stage>,
-        /// The gate id `gate list` showed: one answer decides only the gate
-        /// it names.
+        /// The gate id `gate list` showed. Without it the command answers the
+        /// gate open now; with it, a gate opened since is refused.
         #[arg(long = "gate-id")]
-        gate_id: String,
+        gate_id: Option<String>,
         /// The id of the chosen option, matched exactly.
         #[arg(long)]
         option: Option<String>,
@@ -889,7 +889,7 @@ fn run() -> Result<(), CliError> {
                     &root,
                     phase,
                     stage,
-                    &gate_id,
+                    gate_id.as_deref(),
                     &answer_choice(option, text)?,
                 )?;
                 verb_line::print_and_exit(&root, phase, answered)
