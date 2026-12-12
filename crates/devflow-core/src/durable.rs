@@ -397,8 +397,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let missing = dir.path().join("missing");
 
-        replace_durably(&missing.join("target.json"), b"one").unwrap_err();
+        let error = replace_durably(&missing.join("target.json"), b"one").unwrap_err();
 
+        assert!(
+            matches!(error, ReplaceError::NotWritten(_)),
+            "a temp that cannot be created is a write that never happened: {error:?}"
+        );
         assert!(!missing.exists(), "a failed replace creates nothing");
         assert!(entry_names(dir.path()).is_empty());
         let synced = take_synced();
@@ -414,8 +418,12 @@ mod tests {
         let occupied = dir.path().join("target.json");
         std::fs::create_dir(&occupied).unwrap();
 
-        replace_durably(&occupied, b"one").unwrap_err();
+        let error = replace_durably(&occupied, b"one").unwrap_err();
 
+        assert!(
+            matches!(error, ReplaceError::NotWritten(_)),
+            "a failed rename is a write that never happened: {error:?}"
+        );
         assert!(occupied.is_dir(), "the target is untouched");
         assert_eq!(entry_names(dir.path()), ["target.json"], "no temp remains");
         let synced = take_synced();
@@ -423,6 +431,26 @@ mod tests {
             !synced.iter().any(|entry| matches!(entry, Synced::Dir(_))),
             "no directory fsync for a rename that never happened: {synced:?}"
         );
+    }
+
+    /// #374 (D-12): a directory fsync that fails after the rename is `NotDurable`, and
+    /// the new bytes are in place. Controls: the two tests above, whose failures come
+    /// before or at the rename, are `NotWritten`.
+    #[test]
+    fn a_directory_fsync_failure_after_the_rename_is_not_durable() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("f");
+        std::fs::write(&target, "old").unwrap();
+
+        fail_next_dir_fsync_of(dir.path());
+        let error = replace_durably(&target, b"new").unwrap_err();
+
+        assert!(
+            matches!(error, ReplaceError::NotDurable(_)),
+            "a rename whose directory sync failed is not known durable: {error:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "new");
+        assert_eq!(entry_names(dir.path()), ["f"], "no temp remains");
     }
 
     #[test]
