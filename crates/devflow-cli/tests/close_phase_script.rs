@@ -1117,3 +1117,23 @@ fn pr_reports_a_cut_log_write_failure_as_such() {
     assert_succeeded(&out);
     assert_eq!(fixture.log_lines("push-count"), 1, "{}", describe(&out));
 }
+
+/// #486 item 5 (D-19): a cutter that exits non-zero after making the PR branch leaves
+/// no cut.made, so a plain re-run would refuse the branch; the refusal names deleting
+/// it first, and following that completes `pr`.
+#[test]
+fn pr_after_a_failed_cut_names_a_step_that_works() {
+    let fixture = Fixture::new("passed");
+    fixture.ctl("cutter-exit", "3");
+    let out = fixture.run("pr");
+    assert_refused(&out, "the cut exited 3");
+    assert_refused(
+        &out,
+        "(git branch -D feature/phase-7.1-pr), then re-run scripts/close-phase.sh pr 7.1",
+    );
+    std::fs::remove_file(fixture.ctl_dir().join("cutter-exit")).expect("the cut's cause goes away");
+    fixture.git(&["branch", "-D", PR_BRANCH]);
+    let out = fixture.run("pr");
+    assert_succeeded(&out);
+    assert_eq!(fixture.log_lines("push-count"), 1, "{}", describe(&out));
+}

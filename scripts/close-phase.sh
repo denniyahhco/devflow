@@ -86,20 +86,31 @@ state_get() {
     sed -n "/^$2=/{s/^$2=//p;q;}" "$STATE_DIR/$1"
 }
 
-# Runs a command with output shown and appended to the step log; returns its exit code.
+# Runs a command with output shown and appended to the step log; returns its exit code,
+# or 1 when only the log failed. It reports the two apart: LOGGED_STATUS is the command's
+# exit code (empty when the log could not be created, so the command never ran) and
+# LOG_WRITE_FAILED is 1 when the log could not be written.
 # PIPESTATUS is read in the `||` branch, the first command after the pipeline: anything
 # later (even `true`) replaces it, and the step would read as success. The log must be
 # writable: cut_step reads the cutter's warnings back from it, so a lost log fails the step.
 run_logged() {
     local log="$1" st=(0 0)
     shift
-    : >"$STATE_DIR/$log" || { echo "close-phase: error: could not write $STATE_DIR/$log" >&2; return 1; }
-    "$@" 2>&1 | tee -a "$STATE_DIR/$log" || st=("${PIPESTATUS[@]}")
-    [ "${st[0]}" -eq 0 ] || return "${st[0]}"
-    if [ "${st[1]}" -ne 0 ]; then
+    LOGGED_STATUS=""
+    LOG_WRITE_FAILED=0
+    if ! : >"$STATE_DIR/$log"; then
+        LOG_WRITE_FAILED=1
         echo "close-phase: error: could not write $STATE_DIR/$log" >&2
         return 1
     fi
+    "$@" 2>&1 | tee -a "$STATE_DIR/$log" || st=("${PIPESTATUS[@]}")
+    LOGGED_STATUS="${st[0]}"
+    if [ "${st[1]}" -ne 0 ]; then
+        LOG_WRITE_FAILED=1
+        echo "close-phase: error: could not write $STATE_DIR/$log" >&2
+    fi
+    [ "${st[0]}" -eq 0 ] || return "${st[0]}"
+    [ "$LOG_WRITE_FAILED" -eq 0 ] || return 1
 }
 
 # in_dir <dir> <command...>: runs the command with <dir> as its working directory.
@@ -196,10 +207,25 @@ phase_problems() {
     done
 }
 
+# Prints the step after which a re-run of pr goes on: a re-run cuts again over a local
+# PR branch whose tip cut.made records (reject_unapproved_pr_branch) and refuses any
+# other, so a PR branch the cutter left without a record must be deleted first.
+rerun_step() {
+    local tip rerun="re-run scripts/close-phase.sh pr $PHASE${INCLUDE_ARGS[*]+ ${INCLUDE_ARGS[*]}}"
+    tip="$(branch_tip "$PR_BRANCH")"
+    if [ -n "$tip" ] && ! { [ -f "$STATE_DIR/cut.made" ] && [ "$(state_get cut.made pr_branch)" = "$tip" ]; }; then
+        printf 'delete %s, which this script has no record of cutting (git branch -D %s), then %s' \
+            "$PR_BRANCH" "$PR_BRANCH" "$rerun"
+    else
+        printf 'then %s' "$rerun"
+    fi
+}
+
 # cut.made records every cut this script made (it lets a re-run cut again over the
 # PR branch); cut.ok records only a cut with no problems, and alone lets pr push.
+# cut.made needs only the cutter's exit status, so it is written even when the log failed.
 cut_step() {
-    local source worktree rc=0 problems="" lines grc=0 pr_tip
+    local source worktree rc=0 problems="" lines grc=0 pr_tip log="$STATE_DIR/cut.log" fix_log cutter_status
     source="$(git rev-parse "$PHASE_BRANCH")"
     if cut_approved "$source"; then
         say "Cut: skipped, $PR_BRANCH already cut from $source"
@@ -209,14 +235,20 @@ cut_step() {
     worktree="$(phase_worktree)"
     say "Cut: running $CUTTER --phase $PHASE${INCLUDE_ARGS[*]+ ${INCLUDE_ARGS[*]}} in $worktree"
     run_logged cut.log in_dir "$worktree" "$CUTTER" --phase "$PHASE" ${INCLUDE_ARGS[@]+"${INCLUDE_ARGS[@]}"} || rc=$?
-    [ "$rc" -eq 0 ] || die "the cut exited $rc; log: $STATE_DIR/cut.log"
     pr_tip="$(branch_tip "$PR_BRANCH")"
-    if [ -n "$pr_tip" ]; then
+    if [ "$LOGGED_STATUS" = 0 ] && [ -n "$pr_tip" ]; then
         printf 'source=%s\npr_branch=%s\n' "$source" "$pr_tip" >"$STATE_DIR/cut.made"
     fi
-    lines="$(grep -E '^ *skipped [0-9a-f]+ |warning: these paths do not match' "$STATE_DIR/cut.log")" || grc=$?
+    fix_log="make $log a file this script can write and read (remove it if it is not one)"
+    if [ "$LOG_WRITE_FAILED" -eq 1 ]; then
+        cutter_status="did not run"
+        [ -z "$LOGGED_STATUS" ] || cutter_status="exited $LOGGED_STATUS"
+        die "could not write the cut log $log (the cutter $cutter_status), so the cut is unchecked; $fix_log, $(rerun_step)"
+    fi
+    [ "$rc" -eq 0 ] || die "the cut exited $rc; log: $log; fix what it reports, $(rerun_step)"
+    lines="$(grep -E '^ *skipped [0-9a-f]+ |warning: these paths do not match' "$log")" || grc=$?
     # grep exits 1 on no match (a clean cut); anything above 1 means the log was not read.
-    [ "$grc" -le 1 ] || die "could not read the cut log $STATE_DIR/cut.log (grep exited $grc); the cut is unchecked, re-run close-phase.sh pr"
+    [ "$grc" -le 1 ] || die "could not read the cut log $log (grep exited $grc), so the cut is unchecked; $fix_log, $(rerun_step)"
     [ -z "$lines" ] || problems="$(phase_problems <<<"$lines" || true)"
     if [ -n "$problems" ]; then
         printf '%s\n' "$problems" >&2
