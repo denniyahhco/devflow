@@ -1373,6 +1373,22 @@ mod tests {
         );
     }
 
+    /// #420 item 3: a linked worktree under a non-UTF-8 directory name routes
+    /// to its checkout like a UTF-8 one.
+    #[cfg(unix)]
+    #[test]
+    fn project_root_follows_a_linked_worktree_at_a_non_utf8_path() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join(std::ffi::OsStr::from_bytes(b"wt-\xff"));
+        let (checkout, worktree) = checkout_with_linked_worktree(&base, false);
+        assert!(checkout.to_str().is_none(), "the fixture path is non-UTF-8");
+        assert_eq!(
+            project_root(worktree).unwrap(),
+            checkout.canonicalize().unwrap()
+        );
+    }
+
     /// The `fallback_agent` a `devflow start` command line parses to.
     fn start_fallback(args: &[&str]) -> Result<Option<AgentKind>, clap::Error> {
         let cli = Cli::try_parse_from(args)?;
