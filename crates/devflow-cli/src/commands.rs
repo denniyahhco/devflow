@@ -10577,6 +10577,76 @@ mod tests {
         );
     }
 
+    /// #498 (D-14), in a process of its own: a branch no run owns names what it was
+    /// compared with, so the label cannot read as describing the branch itself.
+    #[test]
+    fn open_branch_lines_names_the_comparison_target() {
+        const NAME: &str = "commands::tests::open_branch_lines_names_the_comparison_target";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            run_open_branches_child(NAME);
+            return;
+        }
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        let phase = repo_with_a_branch_off_workspace(root);
+
+        let lines = open_branch_lines(root, &[]);
+        let feature = format!("feature/phase-{}", phase.padded());
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.starts_with(&format!("  {feature} — "))
+                    && line.ends_with("behind develop (compared with the project's base)")),
+            "a branch with no run did not name its comparison target: {lines:?}"
+        );
+        assert!(
+            !lines
+                .iter()
+                .any(|line| line.contains("(the project's base)")),
+            "the old label is still printed: {lines:?}"
+        );
+    }
+
+    /// #498 (D-14) control, in a process of its own: a branch that was not compared,
+    /// because the project's base is not a local branch, keeps `(the project's base)`
+    /// and never reads as compared.
+    #[test]
+    fn open_branch_lines_keeps_the_not_compared_label() {
+        const NAME: &str = "commands::tests::open_branch_lines_keeps_the_not_compared_label";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            run_open_branches_child(NAME);
+            return;
+        }
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        let phase = repo_with_a_branch_off_workspace(root);
+        for args in [
+            ["checkout", "-q", "workspace"].as_slice(),
+            ["branch", "-q", "-D", "develop"].as_slice(),
+        ] {
+            let output = devflow_core::git::git_command(root)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "git {args:?}: {output:?}");
+        }
+
+        let lines = open_branch_lines(root, &[]);
+        let feature = format!("feature/phase-{}", phase.padded());
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.starts_with(&format!("  {feature} — "))
+                    && line.contains("not compared")
+                    && line.ends_with("(the project's base)")),
+            "a branch not compared lost its label: {lines:?}"
+        );
+        assert!(
+            !lines.iter().any(|line| line.contains("compared with")),
+            "a branch not compared reads as compared: {lines:?}"
+        );
+    }
+
     /// #498: only the cutter's default PR name, `feature/phase-<phase id>-pr`, matches.
     #[test]
     fn is_cut_pr_branch_matches_only_the_cutters_names() {
