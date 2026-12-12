@@ -7101,27 +7101,32 @@ pub(crate) fn history_cmd(
             CliError::Message("no active phase — pass a phase number to `devflow history`".into())
         })?,
     };
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| {
-            i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX)
-        });
-    let tz_offset_secs = local_utc_offset_secs(now)
-        .and_then(|offset| i32::try_from(offset).ok())
-        .unwrap_or(0);
     let lines = crate::history_view::render_history(
         &history::attempt_timeline(project_root, phase),
         &crate::history_view::retained_attempts(project_root, phase),
         verbose,
-        tz_offset_secs,
+        local_tz_offset_now(),
         crate::render::colour_for_stdout(),
     );
     println!("{}", lines.join("\n"));
     Ok(())
 }
 
+/// The local UTC offset in seconds east of UTC, read now; 0 when it cannot be read.
+fn local_tz_offset_now() -> i32 {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| {
+            i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX)
+        });
+    local_utc_offset_secs(now)
+        .and_then(|offset| i32::try_from(offset).ok())
+        .unwrap_or(0)
+}
+
 /// `devflow ledger <phase>`: the phase's decided and escalated questions,
-/// as text or, with `json`, as the [`history::Ledger`] JSON.
+/// as text (#501's readable view, at the local clock) or, with `json`, as the
+/// [`history::Ledger`] JSON.
 pub(crate) fn ledger_report(
     project_root: &Path,
     phase: PhaseId,
@@ -7129,7 +7134,15 @@ pub(crate) fn ledger_report(
 ) -> Result<String, CliError> {
     let ledger = history::ledger(project_root, phase);
     if !json {
-        return Ok(history::render_ledger(&ledger));
+        let answered_at =
+            crate::ledger_view::answer_times(&history::attempt_timeline(project_root, phase));
+        return Ok(crate::ledger_view::render_ledger(
+            &ledger,
+            &answered_at,
+            local_tz_offset_now(),
+            crate::render::colour_for_stdout(),
+        )
+        .join("\n"));
     }
     serde_json::to_string_pretty(&ledger)
         .map_err(|error| CliError::Message(format!("could not render the ledger as JSON: {error}")))
