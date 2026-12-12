@@ -12,6 +12,7 @@ use devflow_core::liveness;
 use devflow_core::phase_id::PhaseId;
 use devflow_core::state::State;
 use std::fs;
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -71,6 +72,34 @@ fn text(out: &Output) -> String {
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     )
+}
+
+/// Run `command` with its stdout the write end of a pipe whose read end is already
+/// dropped, so every write fails with EPIPE (#495, D-14); its stderr is piped.
+fn output_with_a_closed_stdout(mut command: Command) -> Output {
+    let (reader, writer) = std::io::pipe().expect("open a pipe");
+    drop(reader);
+    command
+        .stdout(writer)
+        .stderr(Stdio::piped())
+        .output()
+        .expect("run devflow with a closed stdout")
+}
+
+/// Asserts `out`, a run with a closed stdout, ended quietly: no signal and no
+/// `panicked` in its stderr.
+fn assert_ended_quietly(out: &Output) {
+    assert_eq!(
+        out.status.signal(),
+        None,
+        "died by a signal:\n{}",
+        text(out)
+    );
+    assert!(
+        !String::from_utf8_lossy(&out.stderr).contains("panicked"),
+        "panicked:\n{}",
+        text(out)
+    );
 }
 
 /// A repository, one phase in it, and the scratch home its devflow children use.
@@ -237,12 +266,24 @@ impl Case {
             .expect("run devflow cleanup")
     }
 
-    /// `devflow discard --phase N` plus `extra` on the repository.
-    fn discard(&self, extra: &[&str]) -> Output {
+    /// A `devflow discard --phase N` child, plus `extra`, on the repository.
+    fn discard_command(&self, extra: &[&str]) -> Command {
         let phase = self.phase.to_string();
         let mut args = vec!["discard", "--phase", phase.as_str()];
         args.extend_from_slice(extra);
-        self.devflow(&args).output().expect("run devflow discard")
+        self.devflow(&args)
+    }
+
+    /// `devflow discard --phase N` plus `extra` on the repository.
+    fn discard(&self, extra: &[&str]) -> Output {
+        self.discard_command(extra)
+            .output()
+            .expect("run devflow discard")
+    }
+
+    /// [`Self::discard`] with a closed stdout (#495).
+    fn discard_with_a_closed_stdout(&self, extra: &[&str]) -> Output {
+        output_with_a_closed_stdout(self.discard_command(extra))
     }
 
     /// `devflow cleanup` with no locatable user bus: both bus variables removed.
@@ -1255,6 +1296,63 @@ fn discard_with_a_wrong_branch_name_refuses() {
     assert!(
         String::from_utf8_lossy(&out.stderr).contains("names feature/phase-99"),
         "the refusal names the wrong branch:\n{}",
+        text(&out)
+    );
+}
+
+/// #495 (D-14, REVIEWS finding 3): discard prints its listing before it removes
+/// anything, and a closed stdout must not stop it part-way. With stdout closed it
+/// removes the whole phase and exits 0, as the stdout-open control does on the same
+/// fixture.
+#[test]
+fn discard_with_a_closed_stdout_removes_the_whole_phase() {
+    let control = Case::finished_unmerged(PhaseId::new(70));
+    let control_branch = control.branch();
+    let out = control.discard(&["--delete-unmerged-branch", &control_branch]);
+    assert!(
+        out.status.success(),
+        "control discard failed:\n{}",
+        text(&out)
+    );
+    assert!(
+        !control.worktree().exists() && !control.state_file().exists(),
+        "control discard kept part of the phase:\n{}",
+        text(&out)
+    );
+    assert_eq!(
+        control.tip_of(&control_branch),
+        None,
+        "control discard kept the branch:\n{}",
+        text(&out)
+    );
+
+    let case = Case::finished_unmerged(PhaseId::new(71));
+    let branch = case.branch();
+    let out = case.discard_with_a_closed_stdout(&["--delete-unmerged-branch", &branch]);
+    assert!(
+        !case.worktree().exists() && !case.state_file().exists(),
+        "discard with a closed stdout kept part of the phase (worktree {}, state {}):\n{}",
+        case.worktree().exists(),
+        case.state_file().exists(),
+        text(&out)
+    );
+    assert_eq!(
+        case.tip_of(&branch),
+        None,
+        "discard with a closed stdout kept the branch:\n{}",
+        text(&out)
+    );
+    assert_ended_quietly(&out);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "discard with a closed stdout did not exit 0:\n{}",
+        text(&out)
+    );
+    assert_eq!(
+        case.lock_files_remain(),
+        control.lock_files_remain(),
+        "the lock files differ from the control's:\n{}",
         text(&out)
     );
 }
