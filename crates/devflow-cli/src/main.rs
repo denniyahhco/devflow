@@ -367,8 +367,9 @@ enum Command {
         #[arg(default_value = ".")]
         project: PathBuf,
     },
-    /// Stop the phase's run (its DevFlow user service), ending the runner and the coding
-    /// agent, and say whether it was stopped, finished, stopped during launch, or crashed.
+    /// Stop the phase's run (its DevFlow user service),
+    /// ending the runner and the coding agent, and say whether it was stopped, finished,
+    /// stopped during launch, or crashed.
     ///
     /// Stops the phase's systemd user unit (`systemctl --user stop`), which ends its
     /// runner and the agent, then reports from the run state: stopped, finished, stopped
