@@ -4187,9 +4187,119 @@ fn file_names(dir: &Path) -> Result<Vec<String>, CliError> {
     Ok(names)
 }
 
-pub(crate) fn status(project_root: &Path) -> Result<(), CliError> {
-    print!("{}", status_report(project_root, false, false)?);
+/// `devflow status`: one headline per phase, or every line with `verbose` (#513, D-16).
+/// Colour follows [`crate::render::colour_for_stdout`].
+pub(crate) fn status(project_root: &Path, verbose: bool) -> Result<(), CliError> {
+    let colour = crate::render::colour_for_stdout();
+    print!("{}", status_report(project_root, verbose, colour)?);
     Ok(())
+}
+
+/// `stage` as a headline names it: `Plan`, `Code`, `Validate`.
+fn stage_title(stage: Stage) -> String {
+    let name = stage.to_string();
+    let mut chars = name.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => name,
+    }
+}
+
+/// How long `secs` is, in the two largest whole units the rate-limit lines use
+/// (`2 d 5 h`, `1 h 5 m`, `4 m`), or `under a minute`.
+fn status_span(secs: u64) -> String {
+    rate_limit_view::two_units(i64::try_from(secs).unwrap_or(i64::MAX))
+        .unwrap_or_else(|| "under a minute".to_string())
+}
+
+/// The look a phase's headline is painted with, from its row (#513, D-16).
+fn run_look(row: &RunStatus) -> crate::render::RunLook {
+    use crate::render::RunLook;
+    match row {
+        RunStatus::Live { gate: Some(_), .. }
+        | RunStatus::Live {
+            question: Some(_), ..
+        } => RunLook::WaitingForYou,
+        RunStatus::Live { .. } | RunStatus::Stopping { .. } => RunLook::Running,
+        RunStatus::Finished => RunLook::Finished,
+        RunStatus::Stopped { .. } | RunStatus::Idle { .. } => RunLook::Stopped,
+        RunStatus::Crashed { .. }
+        | RunStatus::Debris
+        | RunStatus::Unloadable(_)
+        | RunStatus::Error(_) => RunLook::Failed,
+    }
+}
+
+/// What a pending approval gate is, as a headline names what the run waits on.
+fn pending_gate_word(gate: &PendingGate) -> &'static str {
+    match gate {
+        PendingGate::Read {
+            kind: Some(GateKind::RateLimit),
+            ..
+        } => "rate limited",
+        PendingGate::Read {
+            kind: Some(GateKind::StageFailure),
+            ..
+        } => "stage failed",
+        PendingGate::Read {
+            kind: Some(GateKind::Question),
+            ..
+        } => "question",
+        PendingGate::Read { .. } | PendingGate::StageUnknown => "gate",
+        PendingGate::Unreadable => "unreadable gate",
+        PendingGate::NotWritten => "gate opening",
+    }
+}
+
+/// #513 (D-16): `phase`'s headline, `phase N · <Stage> · <what it is doing or waiting
+/// on> (<for how long>) · <mode> · <agent> · started <ago>`, and the look it is
+/// painted with. A row with no loaded state names its row line after `phase N · `.
+fn status_headline(
+    phase: PhaseId,
+    row: &RunStatus,
+    state: Option<&State>,
+    open: &[OpenGate],
+    stage_launched_ts: Option<u64>,
+    now: u64,
+) -> (String, crate::render::RunLook) {
+    let look = run_look(row);
+    let Some(state) = state else {
+        return (format!("phase {phase} · {}", row.line(phase)), look);
+    };
+    let waited = || {
+        open.iter()
+            .find(|gate| gate.phase == phase && gate.stage == state.stage)
+            .and_then(|gate| gate.timestamp.parse::<u64>().ok())
+            .map(|ts| format!(" ({})", status_span(now.saturating_sub(ts))))
+            .unwrap_or_default()
+    };
+    let doing = match row {
+        RunStatus::Live {
+            gate: Some(gate), ..
+        } => format!("waiting for you: {}{}", pending_gate_word(gate), waited()),
+        RunStatus::Live {
+            question: Some(_), ..
+        } => format!("waiting for you: question{}", waited()),
+        RunStatus::Live { .. } => format!(
+            "running{}",
+            stage_launched_ts
+                .map(|ts| format!(" ({})", status_span(now.saturating_sub(ts))))
+                .unwrap_or_default()
+        ),
+        RunStatus::Stopping { .. } => "stopping".to_string(),
+        other => other.word().to_string(),
+    };
+    let started = match state.started_at.parse::<u64>() {
+        Ok(ts) => format!("started {} ago", status_span(now.saturating_sub(ts))),
+        Err(_) => format!("started {}", state.started_at),
+    };
+    let headline = format!(
+        "phase {phase} · {} · {doing} · {} · {} · {started}",
+        stage_title(state.stage),
+        state.mode,
+        agents::driver_for(state.agent).name(),
+    );
+    (headline, look)
 }
 
 /// One line of `status`'s text: `line` and a newline.
@@ -4198,9 +4308,16 @@ fn push_line(out: &mut String, line: &str) {
     out.push('\n');
 }
 
-/// What `devflow status` prints for `project_root`.
-fn status_report(project_root: &Path, _verbose: bool, _colour: bool) -> Result<String, CliError> {
+/// What `devflow status` prints for `project_root`. `verbose` prints every line the
+/// view printed before #513, each phase's row line and the banner's rules included;
+/// otherwise each phase leads with one headline, painted by its state when `colour`
+/// is on (D-16).
+fn status_report(project_root: &Path, verbose: bool, colour: bool) -> Result<String, CliError> {
     let mut out = String::new();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
     // devflow.toml is read for its warnings before any phase row (D-10).
     let auto_answer = status_project_config_to(project_root, &mut std::io::stderr());
     // D-09: every phase found from its files, each with its liveness row. A phase found
@@ -4264,9 +4381,20 @@ fn status_report(project_root: &Path, _verbose: bool, _colour: bool) -> Result<S
             push_line(&mut out, line);
         }
         push_line(&mut out, &active_phases_line(&states));
+        let open = Gates::list_open(project_root);
         for (phase, _, row) in &rows {
-            push_line(&mut out, &format!("\nphase {phase}: {}", row.line(*phase)));
-            if let Some(state) = states.iter().find(|state| state.phase == *phase) {
+            let state = states.iter().find(|state| state.phase == *phase);
+            if verbose {
+                push_line(&mut out, &format!("\nphase {phase}: {}", row.line(*phase)));
+            } else {
+                let launched = last_events
+                    .get(phase)
+                    .and_then(|summary| summary.stage_launched_ts);
+                let (headline, look) = status_headline(*phase, row, state, &open, launched, now);
+                out.push('\n');
+                push_line(&mut out, &crate::render::paint(look, &headline, colour));
+            }
+            if let Some(state) = state {
                 // The live row already read the open question; read it once per phase.
                 let question = match row {
                     RunStatus::Live { question, .. } => question.clone(),
@@ -4287,13 +4415,14 @@ fn status_report(project_root: &Path, _verbose: bool, _colour: bool) -> Result<S
             }
         }
     }
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
     let open = Gates::list_open(project_root);
-    if let Some(banner) = render_pending_gate_banner(project_root, &open, now) {
-        push_line(&mut out, &format!("\n{banner}"));
+    let gates = if verbose {
+        render_pending_gate_banner(project_root, &open, now)
+    } else {
+        render_pending_gates(project_root, &open, now)
+    };
+    if let Some(block) = gates {
+        push_line(&mut out, &format!("\n{block}"));
     }
     if let Some(block) = render_set_aside_answers(&Gates::quarantined(project_root)) {
         push_line(&mut out, &format!("\n{block}"));
@@ -4422,12 +4551,22 @@ pub(crate) use devflow_core::gates::GATE_CONTEXT_DISPLAY_CHARS;
 /// `now` in place of the stored clause, and a line under the context says whether
 /// DevFlow relaunches the stage by itself ([`rate_limit_view`]).
 fn render_pending_gate_banner(project_root: &Path, open: &[OpenGate], now: u64) -> Option<String> {
+    let gates = render_pending_gates(project_root, open, now)?;
+    Some(format!(
+        "==================== PENDING GATE ====================\n{gates}\
+         ======================================================"
+    ))
+}
+
+/// [`render_pending_gate_banner`]'s gates without its rules and label: what `status`
+/// prints by default (#513, D-16). `None` when no gate is open.
+fn render_pending_gates(project_root: &Path, open: &[OpenGate], now: u64) -> Option<String> {
     if open.is_empty() {
         return None;
     }
 
     let read_at = i64::try_from(now).unwrap_or(i64::MAX);
-    let mut banner = String::from("==================== PENDING GATE ====================\n");
+    let mut banner = String::new();
     for gate in open {
         let timestamp = gate.timestamp.parse::<u64>().ok();
         let escalated = timestamp
@@ -4454,7 +4593,6 @@ fn render_pending_gate_banner(project_root: &Path, open: &[OpenGate], now: u64) 
             banner_answer_lines(project_root, gate),
         ));
     }
-    banner.push_str("======================================================");
     Some(banner)
 }
 
@@ -14045,8 +14183,8 @@ mod tests {
             .lines()
             .count();
 
-        status(root).unwrap();
-        status(root).unwrap();
+        status(root, false).unwrap();
+        status(root, true).unwrap();
 
         let after_len = std::fs::metadata(&state_path).unwrap().len();
         let after_modified = std::fs::metadata(&state_path).unwrap().modified().unwrap();
@@ -18651,7 +18789,7 @@ mod tests {
             TableVerb::Stop => stop_report(root, phase).map_err(|err| err.to_string()),
             TableVerb::Cleanup => text(cleanup(root)),
             TableVerb::Status => {
-                text(status(root))?;
+                text(status(root, false))?;
                 Ok(run_status(root, phase, &existing_state(root, phase))
                     .map_or("no row", |status| status.word())
                     .to_string())

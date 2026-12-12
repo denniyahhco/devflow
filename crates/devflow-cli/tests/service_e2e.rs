@@ -698,7 +698,7 @@ fn status_reads_live_for_a_service_run_after_start_returned() {
         &fixture.path(None),
     );
     fixture.assert_still_running(&out, &guard.unit);
-    let status = devflow_in(&fixture, &["status"]);
+    let status = devflow_in(&fixture, &["status", "--verbose"]);
     let row = format!("phase {}: live", fixture.phase);
     assert!(
         status.status.success() && String::from_utf8_lossy(&status.stdout).contains(&row),
@@ -710,7 +710,7 @@ fn status_reads_live_for_a_service_run_after_start_returned() {
     // Control: once the unit is stopped the same read no longer says live.
     let stopped = systemctl(&["stop", &guard.unit]);
     assert!(stopped.status.success(), "{}", text(&stopped));
-    let status = devflow_in(&fixture, &["status"]);
+    let status = devflow_in(&fixture, &["status", "--verbose"]);
     assert!(
         !String::from_utf8_lossy(&status.stdout).contains(&row),
         "control: status reads live after the unit stopped:\n{}",
