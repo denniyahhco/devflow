@@ -287,7 +287,9 @@ for HASH in "${COMMIT_LIST[@]}"; do
     # matched nothing once made git rm remove none of them, leaking
     # mixed-commit .planning files.) Names are read NUL-delimited: a plain list
     # quotes non-ASCII and special names, and a quoted name never matches the
-    # prefix rule (#473).
+    # prefix rule (#473). The removal reads each name literally: as a glob,
+    # a forbidden name holding `[`, `*` or `?` would also match, and remove,
+    # an allowed path the same commit stages (#486).
     STAGED_FORBIDDEN=()
     mapfile -d '' -t STAGED_NAMES < <(git diff --cached --name-only -z)
     for path in ${STAGED_NAMES[@]+"${STAGED_NAMES[@]}"}; do
@@ -296,7 +298,7 @@ for HASH in "${COMMIT_LIST[@]}"; do
         fi
     done
     if [ "${#STAGED_FORBIDDEN[@]}" -gt 0 ]; then
-        git rm -rf --ignore-unmatch -- "${STAGED_FORBIDDEN[@]}" >/dev/null 2>&1 || true
+        git --literal-pathspecs rm -rf --ignore-unmatch -- "${STAGED_FORBIDDEN[@]}" >/dev/null 2>&1 || true
     fi
 
     # Check for unmerged files left behind
