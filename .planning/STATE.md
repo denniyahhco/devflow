@@ -5,17 +5,18 @@ milestone_name: milestone (ACTIVE — Session Continuity)
 current_phase: "54.8"
 current_phase_name: Stop, state and recovery integrity
 status: executing
-stopped_at: Completed 54.8-42-PLAN.md
-last_updated: "2026-12-12T17:49:16.653Z"
-last_activity: 2026-12-11
+stopped_at: Completed 54.8-43-PLAN.md
+last_updated: "2026-12-12T21:00:31.641Z"
+last_activity: 2026-12-12
 last_activity_desc: Phase 54.8 execution started
-state_head: 252a1b5aaa43a7313f3352ff2115c4d981bd1524
+state_head: 83a1dec4218ebc7caf8ac0a6d48bb95d792047c4
 progress:
   total_phases: 17
   completed_phases: 1
   total_plans: 270
-  completed_plans: 264
+  completed_plans: 265
   percent: 6
+last_gate_trip: 54.8-43/1
 ---
 
 # DevFlow — Project State
@@ -178,10 +179,10 @@ change earns 2.0.
 
 ## Current Position
 
-Phase: 54.8 (Stop, state and recovery integrity) — READY TO EXECUTE
-Plan: 42 of 42
+Phase: 54.8 (Stop, state and recovery integrity) — EXECUTING
+Plan: 44 of 48
 Status: Ready to execute
-Last activity: 2026-12-11 — Phase 54.8 execution started
+Last activity: 2026-12-12 — Phase 54.8 execution started
 ## Recently Shipped
 
 - **Phase 21 — Operator Legibility & Observability (Complete + Verified +
@@ -1348,6 +1349,7 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 54.8]: 54.8-41: #269 was live in-process (branch a); settle_advance's Some(launch) arm now calls stop_record::honour_a_recorded_stop, dropping a launch while the state reads stopped and not finished (fix 189a622)
 - [Phase 54.8]: 54.8-38: an unreadable gate decision has its own CliError::GateDecisionUnreadable and recover_failed_advance passes it through like AbortNotRecorded, so the runner keeps the gate pending (#519 WR-01, #526 item 7)
 - [Phase 54.8]: 54.8-42: SC3 holds at 4e16d56; host check.sh all and pinned-image check-in-container.sh all both exit 0 (3342 passed each); the container run went through mac-run because the operator's bash-command-guard hook refuses it on this host
+- [Phase 54.8]: Operator denniyahh accepted signed, test-only inline Rust RED evidence for the GSD path-recognition miss through DevFlow question 18f295eac179d424.
 
 ## Roadmap Evolution
 
@@ -1721,11 +1723,12 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 54.8 P41 | 15min | 2 tasks | 4 files |
 | Phase 54.8 P38 | 11min | 2 tasks | 3 files |
 | Phase 54.8 P42 | 32 min | 2 tasks | 0 files |
+| Phase 54.8 P43 | 2h 16m wall including checkpoint | 2 tasks | 2 files |
 
 ## Session
 
-**Last session:** 2026-12-12T13:20:12.208Z
-**Stopped at:** Completed 54.8-42-PLAN.md
+**Last session:** 2026-12-12T21:00:22.947Z
+**Stopped at:** Completed 54.8-43-PLAN.md
 **Resume file:** None
 
 ## Operator Next Steps
