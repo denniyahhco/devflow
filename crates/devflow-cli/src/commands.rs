@@ -15185,6 +15185,20 @@ mod tests {
     }
 
     #[test]
+    fn logs_attempt_with_nothing_kept_refuses_naming_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let phase = PhaseId::new(5884);
+        let (mut out, mut notes) = (Vec::new(), Vec::new());
+        let refused = write_logs_attempt(dir.path(), phase, 1, false, &mut out, &mut notes)
+            .expect_err("no output was ever kept");
+        let CliError::Message(why) = refused else {
+            panic!("a message refusal expected: {refused:?}");
+        };
+        assert!(why.contains("phase 5884 has no retained attempt 1; it keeps none yet (a launch's output is kept when the next launch starts)"), "{why}");
+        assert!(out.is_empty());
+    }
+
+    #[test]
     fn default_logs_phase_prefers_single_active_state() {
         let dir = tempfile::tempdir().unwrap();
         let state = State::new(

@@ -1377,4 +1377,76 @@ mod tests {
             .collect();
         assert_eq!(hints, [None, Some(2), None, Some(4), None]);
     }
+
+    #[test]
+    fn logs_attempt_refuses_a_capture_pruned_after_its_lookup() {
+        let dir = tempfile::tempdir().unwrap();
+        let phase = PhaseId::new(5883);
+        let pruned = dir.path().join("1796774465000000000-1-stdout");
+        let remaining = dir.path().join("1796774525000000000-2-stdout");
+        std::fs::write(&remaining, b"output of launch 3\n").unwrap();
+        let kept = BTreeMap::from([(2, pruned), (3, remaining)]);
+        let (mut out, mut notes) = (Vec::new(), Vec::new());
+
+        let refused = write_kept_attempt(phase, 2, &kept, &mut out, &mut notes)
+            .expect_err("the capture disappeared after it was listed");
+        let CliError::Message(why) = refused else {
+            panic!("a message refusal expected: {refused:?}");
+        };
+        assert!(
+            why.contains("phase 5883 has no retained attempt 2; it keeps attempt 3"),
+            "{why}"
+        );
+        assert!(out.is_empty());
+        assert!(notes.is_empty());
+    }
+
+    #[test]
+    fn logs_attempt_refuses_a_capture_it_cannot_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let phase = PhaseId::new(5885);
+        let path = dir.path().join("1796774465000000000-1-stdout");
+        std::fs::create_dir(&path).unwrap();
+        let kept = BTreeMap::from([(2, path.clone())]);
+        let (mut out, mut notes) = (Vec::new(), Vec::new());
+
+        let refused = write_kept_attempt(phase, 2, &kept, &mut out, &mut notes)
+            .expect_err("a directory has no readable capture bytes");
+        let CliError::Message(why) = refused else {
+            panic!("a message refusal expected: {refused:?}");
+        };
+        let prefix = format!(
+            "could not read phase 5885 attempt 2's capture {}: ",
+            path.display()
+        );
+        assert!(why.starts_with(&prefix), "{why}");
+        assert!(out.is_empty());
+        assert!(notes.is_empty());
+    }
+
+    #[test]
+    fn kept_attempts_phrase_names_runs_of_kept_attempts() {
+        let cases: &[(&[usize], &str)] = &[
+            (
+                &[],
+                "it keeps none yet (a launch's output is kept when the next launch starts)",
+            ),
+            (&[4], "it keeps attempt 4"),
+            (&[1, 2], "it keeps attempts 1 and 2"),
+            (&[1, 2, 3, 4, 5, 6, 7, 8, 9], "it keeps attempts 1 to 9"),
+            (&[2, 5, 6, 7], "it keeps attempts 2 and 5 to 7"),
+            (&[2, 5, 6], "it keeps attempts 2, 5 and 6"),
+            (
+                &[5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
+                "it keeps attempts 5 to 16",
+            ),
+        ];
+        for (kept, phrase) in cases {
+            assert_eq!(
+                kept_attempts_phrase(kept),
+                *phrase,
+                "kept attempts {kept:?}"
+            );
+        }
+    }
 }
