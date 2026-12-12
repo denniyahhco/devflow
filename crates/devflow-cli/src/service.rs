@@ -1617,11 +1617,7 @@ mod tests {
             ("", None),
         ];
         for (text, expected) in rows {
-            assert_eq!(
-                unit_result_reading(text).as_deref(),
-                expected,
-                "{text:?}"
-            );
+            assert_eq!(unit_result_reading(text).as_deref(), expected, "{text:?}");
         }
     }
 
