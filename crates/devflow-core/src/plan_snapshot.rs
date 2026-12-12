@@ -745,6 +745,36 @@ mod tests {
         );
     }
 
+    /// A plan with a listed candidate SUMMARY that is not blocked is executed,
+    /// whatever another candidate says, as gsd-core 1.24.0's phase-plan-index
+    /// counts it summarized. GSD lists the blocked SUMMARY last here (#519 IN-a).
+    #[test]
+    fn a_plan_with_a_complete_and_a_blocked_summary_reads_as_executed() {
+        let dir = tempfile::tempdir().unwrap();
+        write_plan(
+            dir.path(),
+            "92-01-PLAN-SUMMARY.md",
+            "---\nstatus: complete\n---\n",
+        );
+        write_plan(
+            dir.path(),
+            "92-01-SUMMARY.md",
+            "---\nstatus: blocked\n---\n",
+        );
+        let reply = serde_json::json!({
+            "phase_found": true,
+            "phase_dir": ".planning/phases/92-probe",
+            "plans": ["92-01-PLAN.md"],
+            "summaries": ["92-01-PLAN-SUMMARY.md", "92-01-SUMMARY.md"],
+            "incomplete_plans": []
+        });
+
+        let read = read_progress_answering(dir.path(), &reply).expect("both SUMMARYs read");
+
+        assert!(read.is_executed("92-01-PLAN.md"), "{read:?}");
+        assert!(!read.any_unexecuted(), "{read:?}");
+    }
+
     /// A SUMMARY GSD lists that cannot be read is a reader failure, never
     /// "executed".
     #[test]
