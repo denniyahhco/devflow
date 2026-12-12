@@ -76,12 +76,13 @@ fn doctor_reports_antigravity_absent_without_agy() {
     // empty PATH puts `✗` on many lines (git, cargo, gh, ...), so an unscoped
     // `contains("✗")` passes even if the antigravity entry falsely reported
     // present. The present-case test carries the positive discrimination.
+    // The mark leads each line (#503), so the label is the second word.
     let antg_line = text
         .lines()
-        .find(|l| l.trim_start().starts_with("antigravity"))
+        .find(|l| l.split_whitespace().nth(1) == Some("antigravity"))
         .unwrap_or_else(|| panic!("antigravity entry missing from doctor output:\n{text}"));
     assert!(
-        antg_line.contains("✗") || antg_line.contains("missing"),
+        antg_line.trim_start().starts_with("✗ "),
         "absent agy must read missing/warn on the antigravity entry, never a false green: {antg_line}"
     );
 }
