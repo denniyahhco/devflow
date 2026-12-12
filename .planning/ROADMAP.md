@@ -1045,6 +1045,8 @@ Plans:
 
 **Cross-cutting constraints:** <!-- gsd:generated -->
 - D-16 (confirmed by the operator 2026-12-11): `54.8-D16-PREVIEW.md` is written, approved and committed by the orchestrating session before Code; no plan and no Code-stage checkpoint produces it; Task 1 halts without it
+- ROADMAP 54.8 SC3: `scripts/check-in-container.sh all`, the pinned devcontainer image CI uses, exits 0 at the same head
+- Each result is the exit status of the check command itself, read from an unpiped run whose full output is kept in a log; the SUMMARY quotes each log's last lines, its exit status and the commit hash it ran at
 
 ### Phase 55: Failover Generalized
 
