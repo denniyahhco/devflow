@@ -640,6 +640,56 @@ mod tests {
         );
     }
 
+    /// #269 (D-32): a recorded stop is honoured only when the state on disk reads
+    /// stopped and not finished. No state, a state not stopped, and a stopped and
+    /// finished state are `None` and append nothing; a stopped state with reason `R` is
+    /// STOPPED_EXIT_CODE, leaves the state file byte for byte unchanged, and appends one
+    /// `runner_stopped` whose reason is `R`.
+    #[test]
+    fn a_recorded_stop_is_honoured_only_when_the_state_reads_stopped() {
+        const R: &str = "hand-written stop (#269)";
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5872);
+        assert_eq!(honour_a_recorded_stop(root, phase), None, "no state");
+        let mut state = State::new(phase, AgentKind::Codex, Mode::Supervise, root.into());
+        state.launch_id = Some("L1".to_string());
+        workflow::save_state(&state).unwrap();
+        assert_eq!(honour_a_recorded_stop(root, phase), None, "not stopped");
+        state.stopped = true;
+        state.stop_reason = Some(R.to_string());
+        state.finished = true;
+        workflow::save_state(&state).unwrap();
+        assert_eq!(
+            honour_a_recorded_stop(root, phase),
+            None,
+            "stopped and finished"
+        );
+        assert!(
+            events_named(root, "runner_stopped").is_empty(),
+            "a state not honoured appended a runner_stopped"
+        );
+        state.finished = false;
+        workflow::save_state(&state).unwrap();
+        let path = workflow::state_path(root, phase);
+        let before = std::fs::read(&path).unwrap();
+        assert_eq!(
+            honour_a_recorded_stop(root, phase),
+            Some(STOPPED_EXIT_CODE),
+            "stopped"
+        );
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            before,
+            "the state file was rewritten"
+        );
+        let stopped = events_named(root, "runner_stopped");
+        assert_eq!(stopped.len(), 1, "{stopped:?}");
+        assert_eq!(stopped[0]["reason"], R, "{}", stopped[0]);
+        assert_eq!(stopped[0]["unexpected"], false, "{}", stopped[0]);
+        assert_eq!(stopped[0]["launch_id"], "L1", "{}", stopped[0]);
+    }
+
     /// No state file is `NoRun`, and no event is appended.
     #[test]
     fn a_missing_state_is_no_run() {
