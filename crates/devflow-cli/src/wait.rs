@@ -15,7 +15,7 @@
 
 use crate::commands::{self, LivenessError, PendingGate, RunnerLiveness};
 use crate::pipeline_gate::{
-    pause_fired, paused_after, read_gate_file, until_cap_fired, until_halt_reason,
+    parse_gate_file, pause_fired, paused_after, until_cap_fired, until_halt_reason,
 };
 use devflow_core::events;
 use devflow_core::gates::{GateId, GateKind, Gates, render_gate_context};
@@ -788,7 +788,9 @@ fn gate_outcome(stop: StopKind, phase: PhaseId, stage: Stage, gate: &PendingGate
 /// [`commands::question_answer_line`]'s, never one of `wait`'s own (R3-M5).
 fn open_question(project_root: &Path, state: &State, held: Option<&GateId>) -> Option<WaitOutcome> {
     let (phase, stage) = (state.phase, state.stage);
-    let gate = read_gate_file(project_root, phase, stage)?;
+    // One read gives the gate and the question it carries (#512).
+    let text = std::fs::read_to_string(Gates::gate_path(project_root, phase, stage)).ok()?;
+    let gate = parse_gate_file(&text)?;
     if gate.gate_kind != Some(GateKind::Question)
         || answered(project_root, phase, stage, &gate.gate_id)
         || is_held(held, &gate.gate_id)
@@ -798,9 +800,25 @@ fn open_question(project_root: &Path, state: &State, held: Option<&GateId>) -> O
     let gate_id = GateId::parse(&gate.gate_id).ok()?;
     Some(StopKind::QuestionOpen.outcome(format!(
         "phase {phase}: waiting at its {stage} question gate {gate_id} — answer it with \
-         `{answer}`; end it with `devflow stop --phase {phase}`",
+         `{answer}`{options}; end it with `devflow stop --phase {phase}`",
         answer = commands::question_answer_line(phase, stage, &gate_id),
+        options = question_options_clause(&text),
     )))
+}
+
+/// `; options: a) <id>: <label>, b) …` for the question the gate file `text`
+/// carries, on one line (54.7 D-13), or nothing when it carries none (#512, D-17,
+/// D-33). Each string is agent text, so it is sanitised as `gate show` does.
+fn question_options_clause(text: &str) -> String {
+    let Some(spec) = commands::gate_text_question(text) else {
+        return String::new();
+    };
+    let safe = |text: &str| render_gate_context(text, usize::MAX);
+    let options: Vec<String> = crate::question_letters::option_lines(&spec, &safe)
+        .iter()
+        .map(|line| line.trim_start().to_string())
+        .collect();
+    format!("; options: {}", options.join(", "))
 }
 
 /// Whether `gate_id` is the gate a following verb answered and the runner is not yet
