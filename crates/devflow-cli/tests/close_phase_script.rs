@@ -1053,3 +1053,67 @@ fn pr_stops_when_the_cut_log_cannot_be_read_back() {
         describe(&out)
     );
 }
+
+/// #486 item 5 (D-19): the cutter made the PR branch, then its log could not be read
+/// back. The refusal names a step, and following it (the log's cause gone, the log path
+/// made a writable file again, then the named re-run) completes `pr`.
+#[test]
+fn pr_after_an_unreadable_cut_log_names_a_step_that_works() {
+    let fixture = Fixture::new("passed");
+    fixture.ctl("cutter-out", "Cut: done\n");
+    let cut_log = fixture.cut_log_path();
+    fixture.ctl("cutter-log-to-dir", &cut_log.display().to_string());
+    let out = fixture.run("pr");
+    let step = format!(
+        "make {} a file this script can write and read (remove it if it is not one), then re-run scripts/close-phase.sh pr 7.1",
+        cut_log.display()
+    );
+    assert_refused(&out, &step);
+    assert!(
+        !fixture.git(&["branch", "--list", PR_BRANCH]).is_empty(),
+        "the cutter made the PR branch before the log was lost: {}",
+        describe(&out)
+    );
+    std::fs::remove_file(fixture.ctl_dir().join("cutter-log-to-dir"))
+        .expect("the log's cause goes away");
+    std::fs::remove_dir(&cut_log).expect("remove the log path, as the step says");
+    let out = fixture.run("pr");
+    assert_succeeded(&out);
+    assert_eq!(
+        fixture.log_lines("cutter.log"),
+        2,
+        "the re-run cut again over the script's own PR branch: {}",
+        describe(&out)
+    );
+    assert_eq!(fixture.log_lines("push-count"), 1, "{}", describe(&out));
+}
+
+/// #486 item 5 (D-19): when the cutter ran and exited 0 but its log could not be
+/// written, the refusal names the log write and the cutter's own status, not `the cut
+/// exited 1`; the named re-run then completes `pr` over the PR branch the cutter made.
+#[test]
+fn pr_reports_a_cut_log_write_failure_as_such() {
+    let fixture = Fixture::new("passed");
+    fixture.ctl("cutter-out", "Cut: done\n");
+    let cut_log = fixture.cut_log_path();
+    std::os::unix::fs::symlink("/dev/full", &cut_log).expect("link cut.log to /dev/full");
+    let out = fixture.run_within("pr", LOST_LOG_RUN_LIMIT);
+    assert_refused(
+        &out,
+        &format!(
+            "could not write the cut log {} (the cutter exited 0)",
+            cut_log.display()
+        ),
+    );
+    assert!(
+        !combined(&out).contains("the cut exited"),
+        "a log-write failure must not read as the cut's exit status: {}",
+        describe(&out)
+    );
+    assert_refused(&out, "then re-run scripts/close-phase.sh pr 7.1");
+    assert_eq!(fixture.log_lines("push-count"), 0, "{}", describe(&out));
+    std::fs::remove_file(&cut_log).expect("remove the log path, as the step says");
+    let out = fixture.run("pr");
+    assert_succeeded(&out);
+    assert_eq!(fixture.log_lines("push-count"), 1, "{}", describe(&out));
+}
