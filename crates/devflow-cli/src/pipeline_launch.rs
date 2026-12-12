@@ -1720,8 +1720,17 @@ fn recover_failed_advance(
 ) -> Result<Option<StageLaunch>, CliError> {
     // 54.3 R3-C4: an abort that could not be recorded left the run as it was; it ends the
     // runner with its own error, never an infra failure, so the run stays resumable.
-    if let CliError::AbortNotRecorded(text) = err {
-        return Err(CliError::AbortNotRecorded(text.clone()));
+    // #519 WR-01 (#526 item 7): an answer whose decision could not be read consumed
+    // nothing either (#507); the gate stays pending with its answer unclaimed, so it is
+    // passed through the same way and no infra failure replaces the gate.
+    match err {
+        CliError::AbortNotRecorded(text) => {
+            return Err(CliError::AbortNotRecorded(text.clone()));
+        }
+        CliError::GateDecisionUnreadable(text) => {
+            return Err(CliError::GateDecisionUnreadable(text.clone()));
+        }
+        _ => {}
     }
     let mut state = workflow::load_state(project_root, phase).map_err(|load_err| {
         CliError::Message(format!(
