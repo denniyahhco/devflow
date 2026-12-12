@@ -5,16 +5,16 @@ milestone_name: milestone (ACTIVE — Session Continuity)
 current_phase: "54.8"
 current_phase_name: Stop, state and recovery integrity
 status: executing
-stopped_at: Completed 54.8-39-PLAN.md
-last_updated: "2026-12-12T06:17:33.723Z"
+stopped_at: Completed 54.8-29-PLAN.md
+last_updated: "2026-12-12T06:48:30.986Z"
 last_activity: 2026-12-11
 last_activity_desc: Phase 54.8 execution started
-state_head: 4545aa9bb580c10a391a496d2c09298e9c689ca9
+state_head: 3bcaed81a9f6629b18977c0d31bf9c7643cc7614
 progress:
   total_phases: 17
   completed_phases: 1
   total_plans: 264
-  completed_plans: 257
+  completed_plans: 258
   percent: 6
 ---
 
@@ -179,7 +179,7 @@ change earns 2.0.
 ## Current Position
 
 Phase: 54.8 (Stop, state and recovery integrity) — EXECUTING
-Plan: 36 of 42
+Plan: 37 of 42
 Status: Ready to execute
 Last activity: 2026-12-11 — Phase 54.8 execution started
 ## Recently Shipped
@@ -1335,6 +1335,9 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 54.8]: 54.8-28: render::paint under render::colour_for_stdout is the one place an SGR escape is added (terminal and NO_COLOR rule)
 - [Phase 54.8]: 54.8-39: the_stop_clause matches the full confirmation shape (` taken at the <stage> gate <id>; `) and panics on zero or several valid matches (#526 item 1)
 - [Phase 54.8]: 54.8-39: #526 item-6 suspicions (a) unreadable capture = silence, (b) --for 600 no harness margin, (c) init.execute-phase pinned only by hand-written JSON, (d) exit/kill-decision race all confirmed; none fixed, operator decides (D-00d)
+- [Phase 54.8]: 54.8-29: history --verbose prints the pre-#500 timeline verbatim; the default view groups events by stage at the local clock with gate causes from gate_kind/context (D-33, no event field)
+- [Phase 54.8]: 54.8-29: a retained capture is hinted on the launch whose output it holds (the launch before its capture_archived), numbered from 1; a Plan launch after an --until plan halt with no transition is labelled a reviews replan
+- [Phase 54.8]: 54.8-29: logs --attempt K prints the K-th retained stdout; --attempt with --stderr is refused because an attempt keeps stdout only; 7 D-16 departures recorded in 54.8-29-SUMMARY.md for the post-31 batch
 
 ## Roadmap Evolution
 
@@ -1701,11 +1704,12 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 54.8 P27 | 13min | 2 tasks | 6 files |
 | Phase 54.8 P28 | 37 min | 3 tasks | 12 files |
 | Phase 54.8 P39 | 6min | 3 tasks | 4 files |
+| Phase 54.8 P29 | 27min | 3 tasks | 7 files |
 
 ## Session
 
-**Last session:** 2026-12-12T06:17:27.852Z
-**Stopped at:** Completed 54.8-39-PLAN.md
+**Last session:** 2026-12-12T06:48:25.201Z
+**Stopped at:** Completed 54.8-29-PLAN.md
 **Resume file:** None
 
 ## Operator Next Steps

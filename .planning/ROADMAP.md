@@ -956,7 +956,7 @@ removals. Recast 2026-12-05.
      on the operator's approval, and the first plan confirms that file before any fix plan is written.
   3. `scripts/check.sh all` and `scripts/check-in-container.sh` pass at the phase head.
 **Depends on:** Phase 54.7
-**Plans:** 35/42 plans executed
+**Plans:** 36/42 plans executed
 
 Plans:
 **Wave 1**
@@ -1023,7 +1023,7 @@ Plans:
 - [x] 54.8-39-PLAN.md — the stop clause parses its confirmation by full shape (#526)
 
 **Wave 15** *(blocked on Wave 14 completion)*
-- [ ] 54.8-29-PLAN.md — history grouped by stage with local times (#500)
+- [x] 54.8-29-PLAN.md — history grouped by stage with local times (#500)
 
 **Wave 16** *(blocked on Wave 15 completion)*
 - [ ] 54.8-30-PLAN.md — a summary line and outcome-first entries (#501)
@@ -1270,7 +1270,7 @@ exists to fix, only the (unused-by-HYGIENE-03) plans-total figure.
 | 54.5. Test isolation and flaky tests | 15/15 | Complete    | 2026-12-06 |
 | 54.6. Auto-answer correctness and close-out tooling | 26/26 | Complete    | 2026-12-08 |
 | 54.7. Unattended dead ends | 14/14 | Complete    | 2026-12-09 |
-| 54.8. Stop, state and recovery integrity | 35/42 | In Progress | - |
+| 54.8. Stop, state and recovery integrity | 36/42 | In Progress | - |
 | 56. devflow init and run chaining | 0/0 | Not started | - |
 
 ## v2.4.0 milestone (CLOSED 2026-08-06 — Resume Unattended Dogfooding)
