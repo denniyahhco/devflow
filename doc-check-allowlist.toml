@@ -52,6 +52,11 @@ reason = "Test-only: read under #[cfg(test)] by the CLI's stop_record fault seam
 
 [[exceptions]]
 kind = "source_to_docs"
+token = "DEVFLOW_TEST_UNIT_RESULT"
+reason = "Test-only: read under #[cfg(test)] by the CLI's service::unit_result_within in place of `systemctl --user show -p LoadState,Result`; it fakes the runner unit's systemd Result (oom-kill, success) so a test can show an unasked stop names its cause (#531); compiled out of release builds, so it is not an operator setting (Phase 54.8, plan 54.8-21)."
+
+[[exceptions]]
+kind = "source_to_docs"
 token = "DEVFLOW_TEST_SKIP_WRITE_LOCK"
 reason = "Test-only: under the devflow-core test-support feature, workflow::lock_for_write takes no lock while it is set, used only for the negative control that two launchers both reserve once the state write lock is skipped; compiled out of release builds, so it is not an operator setting (Phase 50.1, plan 50.1-04)."
 
