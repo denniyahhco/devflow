@@ -5,16 +5,16 @@ milestone_name: milestone (ACTIVE — Session Continuity)
 current_phase: "54.8"
 current_phase_name: Stop, state and recovery integrity
 status: executing
-stopped_at: Completed 54.8-14-PLAN.md
-last_updated: "2026-12-12T02:52:20.849Z"
+stopped_at: Completed 54.8-16-PLAN.md
+last_updated: "2026-12-12T03:06:17.414Z"
 last_activity: 2026-12-11
 last_activity_desc: Phase 54.8 execution started
-state_head: eb06241787a34399fd20d7537f2af4d6f7beae7a
+state_head: c687623390fcefb7de2a5c62dffeeddf0f49ac8b
 progress:
   total_phases: 17
   completed_phases: 1
   total_plans: 264
-  completed_plans: 245
+  completed_plans: 246
   percent: 6
 ---
 
@@ -179,7 +179,7 @@ change earns 2.0.
 ## Current Position
 
 Phase: 54.8 (Stop, state and recovery integrity) — EXECUTING
-Plan: 24 of 42
+Plan: 25 of 42
 Status: Ready to execute
 Last activity: 2026-12-11 — Phase 54.8 execution started
 ## Recently Shipped
@@ -1312,6 +1312,7 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 54.8]: #519 WR-02 closed by the #525 change, no code change (plan_snapshot.rs:371-382)
 - [Phase 54.8]: 54.8-14 (#374 D-12): replace_durably returns ReplaceError::{NotWritten, NotDurable}; a NotDurable state write runs after_write and returns WorkflowError::NotDurable; only pause accepts it (exit 0, caveat "durability is not confirmed"), gates map it to GateError::Io
 - [Phase 54.8]: 54.8-14 (#374): the auto-mode Validate pause line names an open question gate and says Validate passing (the run finishes) or ending at a gate clears the pause
+- [Phase 54.8]: 54.8-16: #269 is LIVE — an approve over a hand-written stopped flag at a parked Plan gate launches the Plan agent; ISSUE_269_LIVE = true in stop_notify_e2e.rs, 54.8-41 flips it to false as its RED step
 
 ## Roadmap Evolution
 
@@ -1666,11 +1667,12 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 54.8 P20 | 15min | 2 tasks | 1 files |
 | Phase 54.8 P36 | 20min | 3 tasks | 2 files |
 | Phase 54.8 P14 | 16 min | 3 tasks | 6 files |
+| Phase 54.8 P16 | 11min | 2 tasks | 2 files |
 
 ## Session
 
-**Last session:** 2026-12-12T02:52:08.550Z
-**Stopped at:** Completed 54.8-14-PLAN.md
+**Last session:** 2026-12-12T03:06:11.925Z
+**Stopped at:** Completed 54.8-16-PLAN.md
 **Resume file:** None
 
 ## Operator Next Steps
