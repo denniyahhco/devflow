@@ -11734,6 +11734,85 @@ mod tests {
         registration.finish();
     }
 
+    /// A question spec offering `ids` in order, each labelled `<id> label`, with
+    /// `context`.
+    fn lettered_spec(
+        ids: &[&str],
+        context: Option<String>,
+    ) -> devflow_core::question::QuestionSpec {
+        use devflow_core::question::{QuestionKind, QuestionOption, QuestionSpec};
+        QuestionSpec {
+            question_id: devflow_core::question::new_question_id(),
+            question: "What now?".to_string(),
+            options: ids
+                .iter()
+                .map(|id| QuestionOption {
+                    id: (*id).to_string(),
+                    label: format!("{id} label"),
+                    description: None,
+                })
+                .collect(),
+            context,
+            kind: QuestionKind::Decision,
+            recommended: None,
+        }
+    }
+
+    /// #512 (D-17): a letter answers the gate whose id the answer carries with the
+    /// option in that place, and the option id is what is published.
+    #[test]
+    fn gate_answer_accepts_a_letter_for_the_answered_gate() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (phase, stage) = (PhaseId::new(5361), Stage::Code);
+        let spec = lettered_spec(&["amend", "keep", "defer"], None);
+        let (opened, registration) =
+            Gates::open_question_registered(root, phase, stage, &spec).unwrap();
+
+        let report = gate_answer_report(
+            root,
+            phase,
+            Some(stage),
+            opened.gate_id.as_str(),
+            &option_choice("b"),
+        )
+        .expect("the letter `b` names the option `keep`");
+
+        assert_eq!(
+            Gates::read_question_choice(root, phase, stage, &opened.gate_id).unwrap(),
+            Some(option_choice("keep")),
+            "{report}"
+        );
+        assert!(report.contains("option `keep`"), "{report}");
+        registration.finish();
+    }
+
+    /// #512 (D-17, D-33): `gate show` lists each option with its letter, in full,
+    /// however long the context is.
+    #[test]
+    fn gate_show_lists_lettered_options_in_full() {
+        let long_label = "x".repeat(400);
+        let mut spec = lettered_spec(
+            &["amend", "keep", "defer"],
+            Some("c".repeat(GATE_CONTEXT_DISPLAY_CHARS * 4)),
+        );
+        spec.options[0].label = long_label.clone();
+        spec.recommended = Some("keep".to_string());
+
+        let block = render_question_block(&spec);
+
+        for line in [
+            format!("  a) amend: {long_label}"),
+            "  b) keep: keep label (recommended)".to_string(),
+            "  c) defer: defer label".to_string(),
+        ] {
+            assert!(
+                block.lines().any(|shown| shown == line),
+                "`{line}` missing from: {block}"
+            );
+        }
+    }
+
     /// D-10: approve and reject on a question gate are refused naming the
     /// `gate answer` line for this phase and gate id, and write nothing.
     #[test]
