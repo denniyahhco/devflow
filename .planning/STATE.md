@@ -5,16 +5,16 @@ milestone_name: milestone (ACTIVE — Session Continuity)
 current_phase: "54.8"
 current_phase_name: Stop, state and recovery integrity
 status: executing
-stopped_at: Completed 54.8-11-PLAN.md
-last_updated: "2026-12-12T00:52:54.041Z"
+stopped_at: Completed 54.8-13-PLAN.md
+last_updated: "2026-12-12T01:50:24.516Z"
 last_activity: 2026-12-11
 last_activity_desc: Phase 54.8 execution started
-state_head: 436642a81db46675cde753580874637cbfa48ef5
+state_head: 5136c4d8029442a94ecc32bec00072c25fbad591
 progress:
   total_phases: 17
   completed_phases: 1
   total_plans: 264
-  completed_plans: 241
+  completed_plans: 242
   percent: 6
 ---
 
@@ -179,7 +179,7 @@ change earns 2.0.
 ## Current Position
 
 Phase: 54.8 (Stop, state and recovery integrity) — EXECUTING
-Plan: 20 of 42
+Plan: 21 of 42
 Status: Ready to execute
 Last activity: 2026-12-11 — Phase 54.8 execution started
 ## Recently Shipped
@@ -1305,6 +1305,7 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 54.8]: 54.8-40: #254 recorded as an open operator decision (three workspace members), not settled
 - [Phase 54.8]: 54.8-40: D-24 recorded as done late, during Code
 - [Phase 54.8]: 54.8-11 (#303): auto_chain_flag_repaired is written only when something was repaired; a refused recording commit with nothing repaired is logged as auto_chain_record_refused {entry_point, commit_refused} (D-13, name D-42.4)
+- [Phase 54.8]: #270 (D-11): a gate answer is reported set aside only when a quarantined body for its gate id carries its own publication id (or cannot be read); otherwise its waiter consumed it and Gates::answer returns Ok
 
 ## Roadmap Evolution
 
@@ -1655,11 +1656,12 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 54.8 P37 | 3min | 1 tasks | 8 files |
 | Phase 54.8 P40 | 4min | 2 tasks | 1 files |
 | Phase 54.8 P11 | 9min | 2 tasks | 3 files |
+| Phase 54.8 P13 | 49min | 3 tasks | 5 files |
 
 ## Session
 
-**Last session:** 2026-12-12T00:52:32.086Z
-**Stopped at:** Completed 54.8-11-PLAN.md
+**Last session:** 2026-12-12T01:50:08.742Z
+**Stopped at:** Completed 54.8-13-PLAN.md
 **Resume file:** None
 
 ## Operator Next Steps
