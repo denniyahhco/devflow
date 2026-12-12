@@ -1469,8 +1469,11 @@ enum Settled {
 /// with [`crate::stop_record::exit_code`] of the record (#527: 143 only for a stop on
 /// disk), after an `Ok` or an `Err` alike, so a gate wait a stop ended never reaches the
 /// failed-advance route; then an `Err` is a failed advance ([`recover_failed_advance`]),
-/// whose result is read in the same order; otherwise `Some` runs the next stage and
-/// `None` ends the run with [`runner_exit_code`].
+/// whose result is read in the same order; otherwise `Some` runs the next stage, unless
+/// the state on disk reads stopped and not finished (#269:
+/// [`honour_a_recorded_stop`](crate::stop_record::honour_a_recorded_stop) ends the run
+/// with [`STOPPED_EXIT_CODE`] and drops the launch), and `None` ends the run with
+/// [`runner_exit_code`].
 fn settle_advance(
     project_root: &Path,
     phase: PhaseId,
@@ -1491,7 +1494,15 @@ fn settle_advance(
         }
     };
     Ok(match next {
-        Some(launch) => Settled::Next(Box::new(launch)),
+        Some(launch) => {
+            // #269 (D-32): a stop written into the state, not on the token, ends the run
+            // here too; the handed-back launch is dropped.
+            if let Some(code) = crate::stop_record::honour_a_recorded_stop(project_root, phase) {
+                notify_operator_stop(project_root, phase);
+                return Ok(Settled::Exit(code));
+            }
+            Settled::Next(Box::new(launch))
+        }
         None => Settled::Exit(runner_exit_code(
             workflow::load_state(project_root, phase).ok().as_ref(),
         )),
