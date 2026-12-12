@@ -565,8 +565,9 @@ stop` sends them through the unit's manager.
 it when it records the stop (#531). A stop no such intent names (systemd
 ending the unit, a hand `systemctl --user stop`, a raw `kill`) reads as
 unexpected: the reason names systemd's unit `Result` when it is not `success`
-(`stopped by systemd (oom-kill), not by devflow stop: …`), otherwise it reads
-`stopped by SIGTERM from outside DevFlow: no devflow stop was running`. The
+(`stopped by systemd (oom-kill), not by devflow stop: …`). Otherwise the reason
+names the signal that ended the run, as in `stopped by SIGTERM from outside DevFlow: no devflow stop was running`
+or the same message with `SIGINT`. The
 `runner_stopped` event carries `unexpected`, `cause` and `unit_result`, `wait`
 reports it as a failure, and the notify hook fires once with `unexpected` set.
 The runner unit sets `OOMPolicy=continue`, so the kernel OOM-killing one of
