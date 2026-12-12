@@ -1655,6 +1655,34 @@ mod tests {
         );
     }
 
+    /// #531 (D-41.2): the kernel OOM-killing one of the runner's children (an MCP
+    /// server) must not end the run, so the unit sets `OOMPolicy=continue` instead of
+    /// systemd's default `stop`.
+    #[test]
+    fn runner_unit_argv_keeps_the_run_when_a_child_is_oom_killed() {
+        let dir = tempfile::tempdir().expect("create a temp dir");
+        let argv = runner_unit_argv(
+            dir.path(),
+            PhaseId::new(3),
+            Path::new("/usr/bin/devflow"),
+            &[],
+        )
+        .expect("build the argv");
+        let options = argv
+            .iter()
+            .position(|arg| arg == "--")
+            .map_or(&argv[..], |end| &argv[..end]);
+        let properties: Vec<String> = options
+            .windows(2)
+            .filter(|pair| pair[0] == "-p")
+            .map(|pair| pair[1].to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            properties.contains(&"OOMPolicy=continue".to_string()),
+            "unit properties {properties:?}"
+        );
+    }
+
     /// D-04, T-52.2-01: the unit argv passes environment by name only, so no value is
     /// on a command line `/proc` shows every user.
     #[test]
