@@ -32,3 +32,9 @@ _Wing: devflow · Mode: augment · Transport: mcp_
 - Phase 54.7 needed a replan to 14 plans after review round 1 found 4 critical and 13 major issues; the checker passed on iteration 2 — kg fact "replanned", valid_from 2026-12-08.
 - A full-workspace run can surface a pre-existing `doc_check::doc_referenced_identifiers_exist_in_source` failure that no plan in the wave caused; confirm with a scoped `git diff --stat` before treating it as the plan's own — drawer_devflow_milestones_fb645848944169666e5290b3 (25-07-SUMMARY.md, 2026-08-04).
 - For the gap-closure plans. `gsd_run check tdd-red-evidence` cannot read nextest output here (no JUnit profile); 54.8-06 recorded the RED evidence as the target tests' own output with an assessment of each — drawer_devflow_milestones_8e38512c6a5e8d5340926faa (54.8-06-SUMMARY.md, 2026-12-12).
+
+## Follow-up for #500
+
+- Phase 16 used per-phase archive retention with names combining a timestamp and process sequence. Preserve that read and rotation compatibility when assigning launch identity. Source drawer `drawer_devflow_milestones_40b8ff15c29ec37fff165654`, `16-03-SUMMARY.md`.
+- Plan 54.8-29 introduced history's retained-output hints. The current operator contract and its counterexamples are recorded in 54.8-47-PLAN.md and the latest 54.8-VERIFICATION.md. Historical sources `drawer_devflow_milestones_d599efb2bf0d9781a95d1c14` and `drawer_devflow_milestones_8f276194f8354b64b92652ca`.
+- Plans 43–47 supplied actual nextest JUnit to GSD with an isolated reporter configuration. Their summaries supersede the earlier local reporter limitation noted above.
