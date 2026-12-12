@@ -989,12 +989,11 @@ fn project_root(project: PathBuf) -> Result<PathBuf, CliError> {
     }
 }
 
-/// If `worktree` is a git linked worktree (its `.git` file points to a gitdir
-/// containing a `commondir` file referencing `<main>/.git`), return the
-/// canonical `<main>` path. Returns `None` for submodules or malformed `.git`
-/// files.
-fn linked_worktree_main_root(worktree: &std::path::Path) -> Option<PathBuf> {
-    let dot_git = std::fs::read_to_string(worktree.join(".git")).ok()?;
+/// The gitdir a `<dir>/.git` file points at (`gitdir: <path>`), resolved
+/// against `dir` when relative. `None` when `.git` is not a readable pointer
+/// file.
+fn gitdir_pointer(dir: &std::path::Path) -> Option<PathBuf> {
+    let dot_git = std::fs::read_to_string(dir.join(".git")).ok()?;
     let raw_gitdir = dot_git
         .lines()
         .next()?
@@ -1005,11 +1004,22 @@ fn linked_worktree_main_root(worktree: &std::path::Path) -> Option<PathBuf> {
         return None;
     }
     let gitdir_path = std::path::Path::new(raw_gitdir);
-    let gitdir = if gitdir_path.is_absolute() {
+    Some(if gitdir_path.is_absolute() {
         gitdir_path.to_path_buf()
     } else {
-        worktree.join(gitdir_path)
-    };
+        dir.join(gitdir_path)
+    })
+}
+
+/// If `worktree` is a git linked worktree (its `.git` file points to a gitdir
+/// containing a `commondir` file), return the canonical path of the checkout
+/// that owns the common git dir: `<main>` for a common dir `<main>/.git`, or,
+/// for a checkout made with `git init --separate-git-dir` (a common dir not
+/// named `.git`), the nearest ancestor of `worktree` whose `.git` file points
+/// at that same common dir (#420). Returns `None` for submodules, malformed
+/// `.git` files, and a worktree no ancestor checkout owns.
+fn linked_worktree_main_root(worktree: &std::path::Path) -> Option<PathBuf> {
+    let gitdir = gitdir_pointer(worktree)?;
     let raw_commondir = std::fs::read_to_string(gitdir.join("commondir")).ok()?;
     let raw_commondir = raw_commondir.lines().next()?.trim();
     if raw_commondir.is_empty() {
@@ -1022,10 +1032,19 @@ fn linked_worktree_main_root(worktree: &std::path::Path) -> Option<PathBuf> {
         gitdir.join(commondir_path)
     };
     let common_git_dir = commondir.canonicalize().ok()?;
-    if common_git_dir.file_name() != Some(std::ffi::OsStr::new(".git")) {
-        return None;
+    if common_git_dir.file_name() == Some(std::ffi::OsStr::new(".git")) {
+        return common_git_dir.parent().map(std::path::Path::to_path_buf);
     }
-    common_git_dir.parent().map(std::path::Path::to_path_buf)
+    worktree
+        .ancestors()
+        .skip(1)
+        .find(|dir| {
+            dir.join(".git").is_file()
+                && gitdir_pointer(dir)
+                    .and_then(|pointed| pointed.canonicalize().ok())
+                    .is_some_and(|pointed| pointed == common_git_dir)
+        })
+        .map(std::path::Path::to_path_buf)
 }
 
 /// The choice `gate answer`'s `--option` / `--text` group names. The group
@@ -1314,6 +1333,25 @@ mod tests {
         assert_eq!(
             project_root(worktree).unwrap(),
             checkout.canonicalize().unwrap()
+        );
+
+        // Negative control: a linked worktree of another separate-git-dir
+        // repo (a different common git dir), nested inside the checkout, stops
+        // at its own root.
+        let (foreign_checkout, _) = checkout_with_linked_worktree(&dir.path().join("other"), true);
+        let foreign_wt = checkout.join("scratch/foreign-wt");
+        git_ok(
+            &foreign_checkout,
+            &[
+                std::ffi::OsStr::new("worktree"),
+                std::ffi::OsStr::new("add"),
+                std::ffi::OsStr::new("-q"),
+                foreign_wt.as_os_str(),
+            ],
+        );
+        assert_eq!(
+            project_root(foreign_wt.clone()).unwrap(),
+            foreign_wt.canonicalize().unwrap()
         );
     }
 
