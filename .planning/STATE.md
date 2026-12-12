@@ -5,16 +5,16 @@ milestone_name: milestone (ACTIVE — Session Continuity)
 current_phase: "54.8"
 current_phase_name: Stop, state and recovery integrity
 status: executing
-stopped_at: Completed 54.8-37-PLAN.md
-last_updated: "2026-12-12T00:30:18.673Z"
+stopped_at: Completed 54.8-40-PLAN.md
+last_updated: "2026-12-12T00:38:06.147Z"
 last_activity: 2026-12-11
 last_activity_desc: Phase 54.8 execution started
-state_head: 4f111789e91ce40b02ebf2c3119d6f57299aa37b
+state_head: fa35ea34719f0d6a587be455e51794950d6bde23
 progress:
   total_phases: 17
   completed_phases: 1
   total_plans: 264
-  completed_plans: 239
+  completed_plans: 240
   percent: 6
 ---
 
@@ -179,7 +179,7 @@ change earns 2.0.
 ## Current Position
 
 Phase: 54.8 (Stop, state and recovery integrity) — EXECUTING
-Plan: 18 of 42
+Plan: 19 of 42
 Status: Ready to execute
 Last activity: 2026-12-11 — Phase 54.8 execution started
 ## Recently Shipped
@@ -1301,6 +1301,9 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 54.8]: close-phase.sh cut refusals name the step that works; git branch -D <pr branch> appears only when the PR branch tip has no cut.made record (54.8-34, #486)
 - [Phase 54.8]: 54.8-35: D-40.3 semver break taken for exactly PhasePlans::with_uncommitted and PlanState::committed (semver-checks vs origin/develop: 2 major fails, nothing else); 54.7 records left as written, cross-referenced in 54.8-35-SUMMARY
 - [Phase 54.8]: 54.8-37: #519 WR-03 re-read at HEAD (D-19) still held; full-execute lead now names gsd query phase-plan-index and has_summary: false instead of init.execute-phase incomplete_plans
+- [Phase 54.8]: 54.8-40: #435 lead (agent-hooks 0ec275e) does not fix it; installed guard still refuses timeout-prefixed semver-checks with --baseline-rev (exit 2), so D-21 must-pass fails today
+- [Phase 54.8]: 54.8-40: #254 recorded as an open operator decision (three workspace members), not settled
+- [Phase 54.8]: 54.8-40: D-24 recorded as done late, during Code
 
 ## Roadmap Evolution
 
@@ -1649,11 +1652,12 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 54.8 P34 | 15min | 2 tasks | 4 files |
 | Phase 54.8 P35 | 4 min | 1 tasks | 1 files |
 | Phase 54.8 P37 | 3min | 1 tasks | 8 files |
+| Phase 54.8 P40 | 4min | 2 tasks | 1 files |
 
 ## Session
 
-**Last session:** 2026-12-12T00:30:07.941Z
-**Stopped at:** Completed 54.8-37-PLAN.md
+**Last session:** 2026-12-12T00:37:56.648Z
+**Stopped at:** Completed 54.8-40-PLAN.md
 **Resume file:** None
 
 ## Operator Next Steps
