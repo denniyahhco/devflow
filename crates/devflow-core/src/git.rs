@@ -96,6 +96,18 @@ pub fn hermetic_command(program: &str, dir: &Path) -> Command {
 pub(crate) fn hermetic_command_at(program: &Path, dir: &Path) -> Command {
     let mut cmd = Command::new(program);
     cmd.current_dir(dir);
+    scrub_git_redirects(&mut cmd);
+    cmd
+}
+
+/// Removes every inherited variable in [`REPO_LOCAL_GIT_VARS`] and
+/// [`ALSO_REDIRECTING_GIT_VARS`] from `cmd`: the one scrub list for every
+/// spawn that can reach git, whether DevFlow's own git calls or an
+/// operator-configured shell command (the gate notify hook, external
+/// verification) that may run git itself (D-39.3, #252).
+///
+/// It sets no working directory, so each caller keeps its own.
+pub(crate) fn scrub_git_redirects(cmd: &mut Command) -> &mut Command {
     for var in REPO_LOCAL_GIT_VARS.iter().chain(ALSO_REDIRECTING_GIT_VARS) {
         cmd.env_remove(var);
     }
