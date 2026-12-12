@@ -8,7 +8,7 @@
 //! |-------|--------|
 //! | `plan_file` | [`verify::phase_plan_files`] (file names only) |
 //! | `human_only_checkpoint` | [`verify::phase_checkpoint_declarations`], `blocking_human OR human_action` |
-//! | `executed` | GSD's `init.execute-phase`: not in `incomplete_plans` (which drops superseded plans and counts any SUMMARY as done), and the plan's SUMMARY in `summaries` is not `status: blocked` |
+//! | `executed` | GSD's `init.execute-phase`: not in `incomplete_plans` (which drops superseded plans and counts any SUMMARY as done), and the plan's SUMMARYs in `summaries` are not all `status: blocked` |
 //! | `commit_refs` | git subjects `{type}(<plan id>): …` on `base..HEAD` and `base..worktree-agent-*` |
 //!
 //! A fact not yet read is `None`, never `false`: a fresh [`PhasePlans::read`]
@@ -345,13 +345,17 @@ pub fn read_progress(
     Ok(progress)
 }
 
-/// The plans in the reply's `plans` whose SUMMARY in `summaries`, read under
-/// `phase_dir`, is `status: blocked`. A SUMMARY that cannot be read is a
-/// failure, never "executed"; a blocked one that pairs with no live plan (a
-/// superseded plan's) is not counted, as GSD does not count it (#525).
+/// The plans in the reply's `plans` with a SUMMARY in `summaries`, read under
+/// `phase_dir`, that is `status: blocked` and no listed candidate SUMMARY that
+/// is not blocked: gsd-core 1.24.0's phase-plan-index counts a plan with any
+/// non-blocked candidate SUMMARY as summarized, whatever order GSD lists them
+/// in (#519). A SUMMARY with no `status` is not blocked. A SUMMARY that cannot
+/// be read is a failure, never "executed"; one that pairs with no live plan (a
+/// superseded plan's) counts for neither side, as GSD does not count it (#525).
 fn blocked_plans(init: &Value, phase_dir: &Path) -> Result<BTreeSet<String>, ReaderFailure> {
     let plans = string_list(init, "plans")?;
     let mut blocked = BTreeSet::new();
+    let mut summarized = BTreeSet::new();
     for summary in string_list(init, "summaries")? {
         let status_unknown = |message: String| ReaderFailure::SummaryStatus {
             summary: summary.to_owned(),
@@ -359,22 +363,23 @@ fn blocked_plans(init: &Value, phase_dir: &Path) -> Result<BTreeSet<String>, Rea
         };
         let text = std::fs::read(phase_dir.join(summary))
             .map_err(|error| status_unknown(error.to_string()))?;
-        if !frontmatter_status(&String::from_utf8_lossy(&text))
-            .is_some_and(|status| status.eq_ignore_ascii_case("blocked"))
-        {
-            continue;
-        }
-        let paired: Vec<&str> = plans
+        let is_blocked = frontmatter_status(&String::from_utf8_lossy(&text))
+            .is_some_and(|status| status.eq_ignore_ascii_case("blocked"));
+        let paired = plans
             .iter()
             .copied()
             .filter(|plan| summary_candidates(plan).iter().any(|name| name == summary))
-            .collect();
+            .map(str::to_owned);
         // GSD keeps a superseded plan's SUMMARY in `summaries` but drops the
         // plan from `plans`; a SUMMARY that pairs with no live plan is counted
         // by neither GSD nor DevFlow (#525).
-        blocked.extend(paired.into_iter().map(str::to_owned));
+        if is_blocked {
+            blocked.extend(paired);
+        } else {
+            summarized.extend(paired);
+        }
     }
-    Ok(blocked)
+    Ok(blocked.difference(&summarized).cloned().collect())
 }
 
 /// The reply's `key`, which must be an array of strings.
