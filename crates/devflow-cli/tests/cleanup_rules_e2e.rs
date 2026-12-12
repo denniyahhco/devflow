@@ -415,6 +415,45 @@ fn cleanup_removes_a_finished_run_after_its_branch_is_merged() {
     );
 }
 
+/// #495 (D-14, REVIEWS finding 3): cleanup prints while it removes, and a closed stdout
+/// must not stop it part-way. With stdout closed it removes the merged run's worktree,
+/// state and branch and keeps the lock files, as
+/// `cleanup_removes_a_finished_run_after_its_branch_is_merged` does with stdout open.
+#[test]
+fn cleanup_with_a_closed_stdout_removes_the_merged_run_whole() {
+    let case = Case::finished_unmerged(PhaseId::new(72));
+    let sentinel = case.write_sentinel();
+    fs::remove_file(&sentinel).unwrap();
+    case.merge_into_develop();
+
+    let out = output_with_a_closed_stdout(case.devflow(&["cleanup"]));
+    assert!(
+        !case.worktree().exists() && !case.state_file().exists(),
+        "cleanup with a closed stdout kept part of the run (worktree {}, state {}):\n{}",
+        case.worktree().exists(),
+        case.state_file().exists(),
+        text(&out)
+    );
+    assert_eq!(
+        case.tip_of(&case.branch()),
+        None,
+        "cleanup with a closed stdout kept the merged branch:\n{}",
+        text(&out)
+    );
+    assert_ended_quietly(&out);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "cleanup with a closed stdout did not exit 0:\n{}",
+        text(&out)
+    );
+    assert!(
+        case.lock_files_remain(),
+        "a lock file was removed:\n{}",
+        text(&out)
+    );
+}
+
 /// D-09.5's clean rule: a merged, finished run whose worktree holds an untracked file
 /// is kept, naming the uncommitted change and `devflow discard`.
 #[test]
