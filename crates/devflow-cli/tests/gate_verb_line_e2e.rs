@@ -521,3 +521,33 @@ fn gate_answer_by_letter_without_a_gate_id_answers_the_open_question() {
     );
     registration.finish();
 }
+
+/// #512 (D-17): `gate signoff` without `--gate-id` signs off the one gate open now at
+/// its stage, as `gate approve` does; `--stage` stays required, and the one line names
+/// the gate id it answered (54.7 D-13).
+#[test]
+fn gate_signoff_without_a_gate_id_signs_off_the_one_open_gate() {
+    let home = common::HermeticHome::new();
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path().canonicalize().unwrap();
+    let phase = PhaseId::new(515);
+    let (gate_id, registration, _hold) = planted_validate_gate(&root, phase, GateKind::HumanNeeded);
+    std::fs::create_dir_all(
+        root.join(".planning/phases")
+            .join(format!("{}-fixture", phase.padded())),
+    )
+    .unwrap();
+    let gsd_logs = tempfile::tempdir().unwrap();
+    let human_needed = devflow_core::test_support::gsd_status_json(
+        devflow_core::gsd_reader::GsdStatus::HumanNeeded,
+    );
+    common::stub_gsd_run(&home, &[human_needed], gsd_logs.path());
+    let phase_arg = phase.to_string();
+    let output = gate_verb(
+        &home,
+        &root,
+        &["signoff", &phase_arg, "--stage", "validate", "--note", "x"],
+    );
+    assert_confirms_at_validate(&output, phase, "signoff", &gate_id);
+    registration.finish();
+}
