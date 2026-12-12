@@ -304,7 +304,8 @@ fn status_and_doctor_name_a_set_aside_answer_on_stdout() {
         .display()
         .to_string();
 
-    let status = run(&["status"]);
+    // The full-path block is the verbose view's since #513 (D-16).
+    let status = run(&["status", "--verbose"]);
     assert!(status.contains("set-aside gate answers:"), "{status}");
     assert!(status.contains(&full), "{status}");
     let doctor = run(&["doctor"]);

@@ -4311,9 +4311,8 @@ fn push_line(out: &mut String, line: &str) {
 /// What `devflow status` prints for `project_root`. `verbose` prints every line the
 /// view printed before #513, each phase's row line and the banner's rules included;
 /// otherwise each phase leads with one headline, painted by its state when `colour`
-/// is on (D-16).
+/// is on, and only what needs the operator follows it (D-16).
 fn status_report(project_root: &Path, verbose: bool, colour: bool) -> Result<String, CliError> {
-    let mut out = String::new();
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -4329,72 +4328,108 @@ fn status_report(project_root: &Path, verbose: bool, colour: bool) -> Result<Str
             run_status(project_root, phase, &existing).map(|row| (phase, existing, row))
         })
         .collect();
-    let mut current_worktree: Option<PathBuf> = None;
     // devflow.toml is read once per call, not per phase; the project-level
     // auto-answer line is printed once, right after `project_root:`.
     let base_url = std::env::var("TYPESAFE_BASE_URL").ok();
     let project_line = project_auto_answer_line(auto_answer.as_ref(), base_url.as_deref());
     // The calibration lines belong to the project: computed and printed once
     // per call, right after the project-level auto-answer line (R1-C8).
-    let calibration_lines = auto_answer
-        .as_ref()
-        .and_then(StatusAutoAnswer::config)
+    let auto_answer_config = auto_answer.as_ref().and_then(StatusAutoAnswer::config);
+    let calibration_lines = auto_answer_config
         .map(|config| calibration_status_lines(project_root, config))
         .unwrap_or_default();
+    let states: Vec<State> = rows
+        .iter()
+        .filter_map(|(_, existing, _)| match existing {
+            workflow::Existing::Loaded(state) => Some(state.clone()),
+            _ => None,
+        })
+        .collect();
+    // 14-CR-10: one pass over events.jsonl for every phase's last event,
+    // instead of a full-file scan per phase.
+    let mut last_events = if rows.is_empty() {
+        HashMap::new()
+    } else {
+        events::last_events_by_phase(project_root)
+    };
+    // The fallback tallies are read once per call, not per phase, and
+    // not at all for a project without an `[auto_answer]` table.
+    let fallbacks = match auto_answer_config {
+        Some(_) if !rows.is_empty() => auto_answer_fallback_tallies(project_root),
+        _ => HashMap::new(),
+    };
+    let open = Gates::list_open(project_root);
+    let set_aside = Gates::quarantined(project_root);
+    let mut out = String::new();
+    if !verbose {
+        if rows.is_empty() {
+            push_line(&mut out, "stage: idle");
+        }
+        for line in project_line.iter().chain(&calibration_lines) {
+            push_line(&mut out, line);
+        }
+        for (phase, _, row) in &rows {
+            let state = states.iter().find(|state| state.phase == *phase);
+            let summary = last_events.remove(phase);
+            let launched = summary.as_ref().and_then(|s| s.stage_launched_ts);
+            let (headline, look) = status_headline(*phase, row, state, &open, launched, now);
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            push_line(&mut out, &crate::render::paint(look, &headline, colour));
+            let run_auto_answer = state.and_then(|state| {
+                let tally = fallbacks.get(&(*phase, state.started_at.clone()));
+                auto_answer_line(state, auto_answer_config, tally, base_url.as_deref())
+            });
+            let view = BriefPhase {
+                phase: *phase,
+                row,
+                state,
+                summary,
+                run_auto_answer,
+            };
+            for line in brief_phase_lines(project_root, &view, &open, &set_aside, now) {
+                push_line(&mut out, &line);
+            }
+        }
+        // Set-aside answers of a phase with no row still show, in today's block.
+        let unlisted: Vec<QuarantinedAnswer> = set_aside
+            .into_iter()
+            .filter(|answer| !rows.iter().any(|(phase, _, _)| *phase == answer.phase))
+            .collect();
+        if let Some(block) = render_set_aside_answers(&unlisted) {
+            push_line(&mut out, &format!("\n{block}"));
+        }
+        let run_worktrees: Vec<PathBuf> = states
+            .iter()
+            .filter_map(|state| state.worktree_path.clone())
+            .collect();
+        out.push_str(&open_branches_block(project_root, &rows, false));
+        out.push_str(&worktrees_block(project_root, None, Some(&run_worktrees)));
+        return Ok(out);
+    }
+    let mut current_worktree: Option<PathBuf> = None;
     if rows.is_empty() {
         push_line(&mut out, "stage: idle");
         push_line(
             &mut out,
             &format!("project_root: {}", project_root.display()),
         );
-        if let Some(line) = &project_line {
-            push_line(&mut out, line);
-        }
-        for line in &calibration_lines {
+        for line in project_line.iter().chain(&calibration_lines) {
             push_line(&mut out, line);
         }
     } else {
-        let states: Vec<State> = rows
-            .iter()
-            .filter_map(|(_, existing, _)| match existing {
-                workflow::Existing::Loaded(state) => Some(state.clone()),
-                _ => None,
-            })
-            .collect();
-        // 14-CR-10: one pass over events.jsonl for every phase's last event,
-        // instead of a full-file scan per phase.
-        let mut last_events = events::last_events_by_phase(project_root);
-        // The fallback tallies are read once per call, not per phase, and
-        // not at all for a project without an `[auto_answer]` table.
-        let auto_answer_config = auto_answer.as_ref().and_then(StatusAutoAnswer::config);
-        let fallbacks = auto_answer_config
-            .map(|_| auto_answer_fallback_tallies(project_root))
-            .unwrap_or_default();
         push_line(
             &mut out,
             &format!("project_root: {}", project_root.display()),
         );
-        if let Some(line) = &project_line {
-            push_line(&mut out, line);
-        }
-        for line in &calibration_lines {
+        for line in project_line.iter().chain(&calibration_lines) {
             push_line(&mut out, line);
         }
         push_line(&mut out, &active_phases_line(&states));
-        let open = Gates::list_open(project_root);
         for (phase, _, row) in &rows {
-            let state = states.iter().find(|state| state.phase == *phase);
-            if verbose {
-                push_line(&mut out, &format!("\nphase {phase}: {}", row.line(*phase)));
-            } else {
-                let launched = last_events
-                    .get(phase)
-                    .and_then(|summary| summary.stage_launched_ts);
-                let (headline, look) = status_headline(*phase, row, state, &open, launched, now);
-                out.push('\n');
-                push_line(&mut out, &crate::render::paint(look, &headline, colour));
-            }
-            if let Some(state) = state {
+            push_line(&mut out, &format!("\nphase {phase}: {}", row.line(*phase)));
+            if let Some(state) = states.iter().find(|state| state.phase == *phase) {
                 // The live row already read the open question; read it once per phase.
                 let question = match row {
                     RunStatus::Live { question, .. } => question.clone(),
@@ -4415,21 +4450,225 @@ fn status_report(project_root: &Path, verbose: bool, colour: bool) -> Result<Str
             }
         }
     }
-    let open = Gates::list_open(project_root);
-    let gates = if verbose {
-        render_pending_gate_banner(project_root, &open, now)
-    } else {
-        render_pending_gates(project_root, &open, now)
-    };
-    if let Some(block) = gates {
+    if let Some(banner) = render_pending_gate_banner(project_root, &open, now) {
+        push_line(&mut out, &format!("\n{banner}"));
+    }
+    if let Some(block) = render_set_aside_answers(&set_aside) {
         push_line(&mut out, &format!("\n{block}"));
     }
-    if let Some(block) = render_set_aside_answers(&Gates::quarantined(project_root)) {
-        push_line(&mut out, &format!("\n{block}"));
-    }
-    out.push_str(&open_branches_block(project_root, &rows));
-    out.push_str(&worktrees_block(project_root, current_worktree.as_deref()));
+    out.push_str(&open_branches_block(project_root, &rows, true));
+    out.push_str(&worktrees_block(
+        project_root,
+        current_worktree.as_deref(),
+        None,
+    ));
     Ok(out)
+}
+
+/// One phase as the default `status` view reads it (#513, D-16).
+struct BriefPhase<'a> {
+    phase: PhaseId,
+    row: &'a RunStatus,
+    state: Option<&'a State>,
+    /// The phase's last event and its latest stage launch.
+    summary: Option<events::PhaseEventSummary>,
+    /// The run-level auto-answer line ([`auto_answer_line`]), when there is one.
+    run_auto_answer: Option<String>,
+}
+
+/// The width the default view wraps a question's text at, its indent included.
+const STATUS_WRAP_COLUMNS: usize = 80;
+
+/// `text` broken at spaces into lines of at most `width` characters; a word longer
+/// than `width` keeps a line of its own.
+fn wrap_words(text: &str, width: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    for word in text.split_whitespace() {
+        let needed = line.chars().count() + usize::from(!line.is_empty()) + word.chars().count();
+        if !line.is_empty() && needed > width {
+            lines.push(std::mem::take(&mut line));
+        }
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        line.push_str(word);
+    }
+    if !line.is_empty() {
+        lines.push(line);
+    }
+    lines
+}
+
+/// #513 (D-16): the lines under a phase's headline in the default view: each open gate
+/// of the phase, then what is left to know (the last action, the next step of a run
+/// that is not live, and only the run facts that need the operator: a stop reason, a
+/// worktree that is missing or not the standard one, an armed or spent fallback,
+/// validate failures, a held write lock, auto-answer fallbacks), then its set-aside
+/// answers.
+fn brief_phase_lines(
+    project_root: &Path,
+    view: &BriefPhase<'_>,
+    open: &[OpenGate],
+    set_aside: &[QuarantinedAnswer],
+    now: u64,
+) -> Vec<String> {
+    let phase = view.phase;
+    let gates: Vec<&OpenGate> = open.iter().filter(|gate| gate.phase == phase).collect();
+    let mut lines: Vec<String> = Vec::new();
+    for gate in &gates {
+        lines.extend(brief_gate_lines(project_root, gate, gates.len() > 1, now));
+    }
+    if let Some(state) = view.state {
+        let waiting = matches!(
+            view.row,
+            RunStatus::Live { gate: Some(_), .. }
+                | RunStatus::Live {
+                    question: Some(_),
+                    ..
+                }
+        );
+        let watch = (matches!(view.row, RunStatus::Live { .. }) && !waiting)
+            .then(|| format!("watch: devflow logs --phase {phase} -f"));
+        let last = view.summary.as_ref().map(|summary| {
+            let ago = summary
+                .event
+                .get("ts")
+                .and_then(serde_json::Value::as_u64)
+                .map(|ts| format!(" ({} ago)", status_span(now.saturating_sub(ts))))
+                .unwrap_or_default();
+            format!(
+                "last: {}{ago}",
+                events::describe(&summary.event).replace('_', " ")
+            )
+        });
+        let line: Vec<String> = last.into_iter().chain(watch).collect();
+        if !line.is_empty() {
+            lines.push(format!("  {}", line.join(" · ")));
+        }
+        if !matches!(view.row, RunStatus::Live { .. }) {
+            let row_line = view.row.line(phase);
+            if let Some((_, next)) = row_line.split_once(" \u{2014} ") {
+                lines.push(format!("  next: {next}"));
+            }
+        }
+        if state.stopped {
+            lines.push(format!(
+                "  stop reason: {}",
+                state.stop_reason.as_deref().unwrap_or("none recorded")
+            ));
+        }
+        if let Some(path) = &state.worktree_path {
+            if missing_worktree(state).is_some() {
+                lines.push(format!(
+                    "  worktree: {} is missing, so the run is not active",
+                    path.display()
+                ));
+            } else if !same_path(path, &worktree::phase_path(project_root, phase)) {
+                lines.push(format!("  worktree: {}", path.display()));
+            }
+        }
+        if state.fallback_agent.is_some() {
+            lines.push(fallback_line(state));
+        }
+        if state.consecutive_failures > 0 {
+            lines.push(format!(
+                "  validate failures: {}",
+                state.consecutive_failures
+            ));
+        }
+        lines.extend(status_write_lock_line(project_root, phase));
+        lines.extend(view.run_auto_answer.clone());
+    }
+    for answer in set_aside.iter().filter(|answer| answer.phase == phase) {
+        let path = answer
+            .path
+            .strip_prefix(project_root)
+            .unwrap_or(&answer.path);
+        lines.push(format!(
+            "  set-aside answer: {} gate {} ({})",
+            answer.stage,
+            answer.label,
+            path.display()
+        ));
+    }
+    lines
+}
+
+/// #513 (D-16): one open gate under its phase's headline. A question with a live
+/// waiter prints its text wrapped at [`STATUS_WRAP_COLUMNS`], its options lettered
+/// (`question_letters::option_lines`) and the one command that answers it; any other
+/// gate prints its context (through `rate_limit_view::live_context`, bounded and
+/// sanitised), its rate-limit lines and its answers. `several` names the stage in the
+/// answer command, since the phase has more than one open gate.
+fn brief_gate_lines(project_root: &Path, gate: &OpenGate, several: bool, now: u64) -> Vec<String> {
+    let (phase, stage) = (gate.phase, gate.stage);
+    let live_waiter = GateId::parse(&gate.gate_id)
+        .ok()
+        .and_then(|id| Gates::waiter_status(project_root, phase, stage, &id).ok())
+        .is_some_and(|waiter| waiter == WaiterStatus::Live);
+    if live_waiter && let Ok(Some(question)) = Gates::read_question(project_root, phase, stage) {
+        return question_lines(phase, stage, &question, several);
+    }
+    let read_at = i64::try_from(now).unwrap_or(i64::MAX);
+    let live = rate_limit_view::live_context(&gate.context, gate.not_before, read_at);
+    let context = render_gate_context(&live, GATE_CONTEXT_DISPLAY_CHARS);
+    let mut lines: Vec<String> = wrap_words(&context, STATUS_WRAP_COLUMNS - 2)
+        .into_iter()
+        .map(|line| format!("  {line}"))
+        .collect();
+    if let Some(rate_limit) =
+        rate_limit_view::gate_rate_limit_lines(project_root, phase, stage, read_at)
+    {
+        lines.extend(rate_limit.into_iter().map(|line| format!("  {line}")));
+    }
+    lines.extend(
+        banner_answer_lines(project_root, gate)
+            .lines()
+            .map(str::to_string),
+    );
+    lines
+}
+
+/// A question gate's text, lettered options and its one answer command, as the default
+/// view prints them (#513, D-16, D-17). The command names the recommended option's
+/// letter, else a placeholder; a question that offers no letters is answered by id.
+fn question_lines(
+    phase: PhaseId,
+    stage: Stage,
+    question: &devflow_core::question::QuestionSpec,
+    several: bool,
+) -> Vec<String> {
+    let safe = |text: &str| render_gate_context(text, usize::MAX);
+    let text = render_gate_context(&question.question, GATE_CONTEXT_DISPLAY_CHARS);
+    let mut lines: Vec<String> = wrap_words(&text, STATUS_WRAP_COLUMNS - 2)
+        .into_iter()
+        .map(|line| format!("  {line}"))
+        .collect();
+    lines.extend(
+        crate::question_letters::option_lines(question, &safe)
+            .into_iter()
+            .map(|line| format!("  {line}")),
+    );
+    let recommended = question
+        .recommended
+        .as_deref()
+        .and_then(|id| question.options.iter().position(|option| option.id == id));
+    let choice = match crate::question_letters::letters_for(question) {
+        Some(letters) => {
+            recommended.map_or_else(|| "<letter>".to_string(), |at| letters[at].to_string())
+        }
+        None => recommended.map_or_else(|| "<id>".to_string(), |at| safe(&question.options[at].id)),
+    };
+    let stage_arg = if several {
+        format!(" --stage {stage}")
+    } else {
+        String::new()
+    };
+    lines.push(format!(
+        "  answer: devflow gate answer {phase}{stage_arg} --option {choice}"
+    ));
+    lines
 }
 
 /// `status`'s lines about a loaded state under its row: what the run is recorded as,
@@ -7324,8 +7563,13 @@ impl LaunchVerb {
 }
 
 /// `status`'s block of active phase worktrees with branch and inferred phase/agent,
-/// empty when there are none.
-fn worktrees_block(project_root: &Path, current: Option<&Path>) -> String {
+/// empty when there are none. With `runs`, the worktrees a run records are left out,
+/// so only an orphaned one is listed (#513, D-16).
+fn worktrees_block(
+    project_root: &Path,
+    current: Option<&Path>,
+    runs: Option<&[PathBuf]>,
+) -> String {
     let worktrees_dir = worktree::worktrees_dir(project_root);
     let worktrees = match worktree::list(project_root) {
         Ok(w) => w,
@@ -7334,6 +7578,7 @@ fn worktrees_block(project_root: &Path, current: Option<&Path>) -> String {
     let active: Vec<_> = worktrees
         .iter()
         .filter(|w| w.path.starts_with(&worktrees_dir))
+        .filter(|w| runs.is_none_or(|runs| !runs.iter().any(|run| same_path(run, &w.path))))
         .collect();
     if active.is_empty() {
         return String::new();
@@ -7372,12 +7617,19 @@ fn describe_worktree_dir(name: &str) -> String {
     }
 }
 
-/// `status`'s "open branches:" block, empty when there are none.
+/// `status`'s "open branches:" block, empty when there are none. Without `verbose`
+/// only a branch that needs the operator is listed (#513, D-16): one that is behind its
+/// base, one no run owns, or one that could not be compared.
 fn open_branches_block(
     project_root: &Path,
     rows: &[(PhaseId, workflow::Existing, RunStatus)],
+    verbose: bool,
 ) -> String {
-    let lines = open_branch_lines(project_root, rows);
+    let lines: Vec<String> = open_branch_entries(project_root, rows)
+        .into_iter()
+        .filter(|(_, notable)| verbose || *notable)
+        .map(|(line, _)| line)
+        .collect();
     if lines.is_empty() {
         return String::new();
     }
@@ -7394,11 +7646,28 @@ fn open_branches_block(
 /// against and whose it is. A base that is not a local branch lists each of its branches
 /// as not compared (F20); a base whose branches cannot be listed gets one line saying they
 /// could not be compared.
+#[cfg(test)]
 fn open_branch_lines(
     project_root: &Path,
     rows: &[(PhaseId, workflow::Existing, RunStatus)],
 ) -> Vec<String> {
+    open_branch_entries(project_root, rows)
+        .into_iter()
+        .map(|(line, _)| line)
+        .collect()
+}
+
+/// [`open_branch_lines`], each with whether it needs the operator (#513, D-16): a
+/// branch behind its base, a branch no run owns, or one that was not compared.
+fn open_branch_entries(
+    project_root: &Path,
+    rows: &[(PhaseId, workflow::Existing, RunStatus)],
+) -> Vec<(String, bool)> {
     let flow = config::git_flow_for_project(project_root);
+    let run_branches: HashSet<String> = rows
+        .iter()
+        .map(|(phase, _, _)| format!("{}phase-{}", flow.feature_prefix, phase.padded()))
+        .collect();
     let run_bases: std::collections::BTreeMap<String, String> = rows
         .iter()
         .filter_map(|(phase, existing, _)| match existing {
@@ -7409,7 +7678,7 @@ fn open_branch_lines(
             workflow::Existing::Missing | workflow::Existing::Unloadable(_) => None,
         })
         .collect();
-    let mut compared: Vec<(String, String)> = Vec::new();
+    let mut compared: Vec<(String, String, bool)> = Vec::new();
     let mut not_compared: Vec<String> = Vec::new();
     // `source` names whose base it is; `label` closes a compared line, so it can say
     // what the branch was compared with (#498). A line that was not compared keeps
@@ -7445,7 +7714,7 @@ fn open_branch_lines(
             // not dropped from the list.
             for b in branches {
                 let line = format!("  {} — not compared: base {error} ({source})", b.name);
-                compared.push((b.name, line));
+                compared.push((b.name, line, true));
             }
             return;
         }
@@ -7455,7 +7724,8 @@ fn open_branch_lines(
                 "  {} — {} ahead, {} behind {base} ({label})",
                 b.name, b.ahead, b.behind
             );
-            compared.push((b.name, line));
+            let notable = b.behind > 0 || !run_branches.contains(&b.name);
+            compared.push((b.name, line, notable));
         }
     };
     // A PR branch the cutter made is not open work (#498); a run's branch is never
@@ -7475,8 +7745,8 @@ fn open_branch_lines(
     compared.sort();
     compared
         .into_iter()
-        .map(|(_, line)| line)
-        .chain(not_compared)
+        .map(|(_, line, notable)| (line, notable))
+        .chain(not_compared.into_iter().map(|line| (line, true)))
         .collect()
 }
 
