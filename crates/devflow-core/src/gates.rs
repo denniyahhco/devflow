@@ -4354,6 +4354,70 @@ mod tests {
         assert!(sentinel.exists());
     }
 
+    /// D-39.3 (#252): the notify hook is an operator command that may run
+    /// git, so a parent's `GIT_DIR`/`GIT_WORK_TREE`/`GIT_INDEX_FILE` must not
+    /// reach it. The variables are set on a child test process (never with
+    /// `set_var` here); the child fires the hook, which writes its `env`.
+    /// `DEVFLOW_GATE_PHASE=11` is the control that the hook ran with its own
+    /// variables still set.
+    #[test]
+    fn the_notify_hook_sees_no_git_redirect_variables() {
+        const NAME: &str = "gates::tests::the_notify_hook_sees_no_git_redirect_variables";
+        if crate::test_support::in_child_test(NAME) {
+            let dir = tempfile::tempdir().unwrap();
+            let env_file = dir.path().join("hook-env");
+            let cmd = format!("env > '{}'", env_file.display());
+            fire_gate_notify_from(
+                None,
+                PhaseId::new(11),
+                Stage::Validate,
+                "ctx",
+                false,
+                Some(&cmd),
+                &|| false,
+            );
+            crate::test_support::wait_until(
+                std::time::Duration::from_secs(10),
+                "the notify hook to write its environment",
+                || env_file.exists(),
+            );
+            let env = std::fs::read_to_string(&env_file).unwrap();
+            // Only these lines are shown on a failure: the rest of the
+            // environment can carry secrets.
+            let shown: Vec<&str> = env
+                .lines()
+                .filter(|line| line.starts_with("GIT_") || line.starts_with("DEVFLOW_GATE_"))
+                .collect();
+            for var in ["GIT_DIR=", "GIT_WORK_TREE=", "GIT_INDEX_FILE="] {
+                assert!(
+                    !env.lines().any(|line| line.starts_with(var)),
+                    "the notify hook inherited a `{var}` line: {shown:?}"
+                );
+            }
+            assert!(
+                env.lines().any(|line| line == "DEVFLOW_GATE_PHASE=11"),
+                "the notify hook lost DEVFLOW_GATE_PHASE: {shown:?}"
+            );
+            return;
+        }
+        let path_dir = tempfile::tempdir().unwrap();
+        let path = std::env::var_os("PATH").expect("PATH is set");
+        let output = crate::test_support::run_test_in_child(
+            NAME,
+            path_dir.path(),
+            &[
+                ("PATH", path.as_os_str()),
+                ("GIT_DIR", std::ffi::OsStr::new("/nonexistent-252/.git")),
+                ("GIT_WORK_TREE", std::ffi::OsStr::new("/nonexistent-252")),
+                (
+                    "GIT_INDEX_FILE",
+                    std::ffi::OsStr::new("/nonexistent-252/.git/index"),
+                ),
+            ],
+        );
+        crate::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
+    }
+
     /// R-2 (50-13): a cancel set during the wait ends it within a second,
     /// even once the backoff has grown past a second. The cancel is set
     /// 3.2 s in, where the wait's own read schedule (gaps of 1, 2, then
