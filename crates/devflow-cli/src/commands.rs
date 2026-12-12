@@ -17604,6 +17604,126 @@ mod tests {
         true
     }
 
+    /// What [`cleanup_with_only_a_state_temp`] saw: cleanup's result, what it printed,
+    /// and whether the planted temp was still there afterwards.
+    struct StateTempCleanup {
+        result: Result<(), String>,
+        output: String,
+        temp_survived: bool,
+    }
+
+    /// #291 R-7: run `cleanup` on a git project whose phase `phase` has only an orphaned
+    /// state write temp (`.state-NN.json.123.0.tmp`, no `state-NN.json`), with `hold`'s
+    /// lock (`"runner"` or `"holder"`) held in a child process as the lock-by-state
+    /// table's cells hold it. Runs in the child [`run_the_table_in_a_child`] starts.
+    fn cleanup_with_only_a_state_temp(
+        name: &str,
+        phase: PhaseId,
+        hold: Option<&str>,
+    ) -> StateTempCleanup {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        captured(|| crate::test_support::init_repo(root));
+        let temp =
+            workflow::devflow_dir(root).join(format!(".state-{}.json.123.0.tmp", phase.padded()));
+        std::fs::create_dir_all(temp.parent().unwrap()).unwrap();
+        std::fs::write(&temp, "orphan").unwrap();
+        let path_dir = PathBuf::from(std::env::var_os("PATH").expect("the child's PATH"));
+        let _holder = hold.map(|kind| hold_in_a_child(name, root, kind, &path_dir));
+        let (result, output) = captured(|| cleanup(root).map_err(|err| err.to_string()));
+        StateTempCleanup {
+            result,
+            output,
+            temp_survived: temp.exists(),
+        }
+    }
+
+    /// #291 R-7: a phase whose only state artifact is an orphaned write temp, with no run
+    /// live, has the temp removed and a line naming the phase and the temp; cleanup exits 0.
+    #[test]
+    fn cleanup_removes_an_orphaned_state_temp_of_a_dead_phase() {
+        const NAME: &str =
+            "commands::tests::cleanup_removes_an_orphaned_state_temp_of_a_dead_phase";
+        let phase = PhaseId::new(7);
+        if !devflow_core::test_support::in_child_test(NAME) {
+            run_the_table_in_a_child(NAME);
+            return;
+        }
+        let run = cleanup_with_only_a_state_temp(NAME, phase, None);
+        assert_eq!(run.result, Ok(()), "{}", run.output);
+        assert!(!run.temp_survived, "the temp survived: {}", run.output);
+        assert!(
+            run.output.contains("phase 7") && run.output.contains(".state-07.json.123.0.tmp"),
+            "the line must name the phase and the removed temp: {}",
+            run.output
+        );
+    }
+
+    /// #291 R-7 control, D-14: the same temp with phase 07's runner lock held is a run
+    /// confirmed live, so the temp is kept, the phase is named with `devflow stop`, and
+    /// cleanup exits 0.
+    #[test]
+    fn cleanup_keeps_the_state_temp_of_a_live_phase() {
+        const NAME: &str = "commands::tests::cleanup_keeps_the_state_temp_of_a_live_phase";
+        let phase = PhaseId::new(7);
+        if !devflow_core::test_support::in_child_test(NAME) {
+            run_the_table_in_a_child(NAME);
+            return;
+        }
+        if hold_if_a_table_holder(phase) {
+            return;
+        }
+        let run = cleanup_with_only_a_state_temp(NAME, phase, Some("runner"));
+        assert_eq!(
+            run.result,
+            Ok(()),
+            "a confirmed-live keep is not a failure: {}",
+            run.output
+        );
+        assert!(
+            run.temp_survived,
+            "a live run's temp was removed: {}",
+            run.output
+        );
+        assert!(
+            run.output.contains("keeping phase 7") && run.output.contains("devflow stop --phase 7"),
+            "the phase must be named as kept, with `devflow stop`: {}",
+            run.output
+        );
+    }
+
+    /// #291 R-7 control, 54.8-04's unsettled case: the same temp with phase 07's phase
+    /// holder held by another verb is kept and named, and cleanup exits non-zero.
+    #[test]
+    fn cleanup_keeps_the_state_temp_of_a_phase_another_verb_holds() {
+        const NAME: &str =
+            "commands::tests::cleanup_keeps_the_state_temp_of_a_phase_another_verb_holds";
+        let phase = PhaseId::new(7);
+        if !devflow_core::test_support::in_child_test(NAME) {
+            run_the_table_in_a_child(NAME);
+            return;
+        }
+        if hold_if_a_table_holder(phase) {
+            return;
+        }
+        let run = cleanup_with_only_a_state_temp(NAME, phase, Some("holder"));
+        assert!(
+            run.result.is_err(),
+            "an unsettled keep must exit non-zero: {}",
+            run.output
+        );
+        assert!(
+            run.temp_survived,
+            "a held phase's temp was removed: {}",
+            run.output
+        );
+        assert!(
+            run.output.contains("keeping phase 7"),
+            "the held phase must be named: {}",
+            run.output
+        );
+    }
+
     /// What a cell's fixture planted that lives for the cell: the gate it opened, the
     /// waiter registration the test holds for it, and the GSD stub a verification gate
     /// reads through.

@@ -678,6 +678,25 @@ pub fn state_file_phases(project_root: &Path) -> Vec<PhaseId> {
     phases
 }
 
+/// Every phase with an orphaned state write temp (`.state-NN.json.<pid>.<seq>.tmp`) and
+/// no `state-NN.json`, sorted and deduplicated: the phases [`state_file_phases`] cannot
+/// name, so a caller sweeping by state file still reaches their temps (#291). Named by
+/// file, so no content is read.
+pub fn state_temp_phases(_project_root: &Path) -> Vec<PhaseId> {
+    Vec::new()
+}
+
+/// Remove `phase`'s orphaned state write temps, and only them, under the phase's state
+/// write lock, waiting for it at most `wait` as [`clear_state_within`] does.
+pub fn clear_orphaned_state_temps(
+    project_root: &Path,
+    phase: PhaseId,
+    _wait: Duration,
+) -> Result<Option<Vec<PathBuf>>, WorkflowError> {
+    clear_state(project_root, phase)?;
+    Ok(None)
+}
+
 /// Remove a phase's persisted state if present, with its orphaned write temps.
 /// Returns whether this call removed any file, so a caller can report only what
 /// it cleaned.
@@ -1861,6 +1880,99 @@ mod tests {
 
         assert!(!orphan_48.exists());
         assert!(orphan_49.exists());
+    }
+
+    /// An orphaned state write temp of `phase`, named as [`create_unique_temp`] names one.
+    fn plant_state_temp(root: &Path, phase: PhaseId, pid: u32, sequence: u64) -> PathBuf {
+        let temp = unique_temp_path_with(&state_path(root, phase), pid, sequence);
+        std::fs::create_dir_all(temp.parent().unwrap()).unwrap();
+        std::fs::write(&temp, "orphan").unwrap();
+        temp
+    }
+
+    /// #291 R-7: a phase whose only state artifact is an orphaned write temp is named; a
+    /// phase with its state file beside a temp is not, nor is an empty `.devflow/`.
+    #[test]
+    fn state_temp_phases_names_a_phase_with_only_an_orphaned_temp() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(devflow_dir(root)).unwrap();
+        assert_eq!(state_temp_phases(root), Vec::<PhaseId>::new());
+
+        let (seven, eight) = (PhaseId::new(7), PhaseId::new(8));
+        let temp = plant_state_temp(root, seven, 123, 0);
+        assert!(
+            temp.ends_with(".state-07.json.123.0.tmp"),
+            "{}",
+            temp.display()
+        );
+        plant_state_temp(root, eight, 123, 1);
+        std::fs::write(state_path(root, eight), "{}").unwrap();
+
+        assert_eq!(state_temp_phases(root), vec![seven]);
+    }
+
+    /// codex S10: a state file a run wrote after the scan named the phase survives the
+    /// sweep, and so does that run's temp; the sweep removes temps only, under the lock.
+    #[test]
+    fn clearing_orphaned_temps_keeps_a_state_file_written_after_the_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(7);
+        let temp = plant_state_temp(root, phase, 123, 0);
+        let scanned = state_temp_phases(root);
+        // A run that started after the scan writes its state.
+        std::fs::write(state_path(root, phase), "{}").unwrap();
+
+        let cleared = clear_orphaned_state_temps(root, phase, WRITE_LOCK_REPAIR_WAIT);
+
+        assert!(
+            state_path(root, phase).exists(),
+            "the state file written after the scan was removed"
+        );
+        assert!(temp.exists(), "a temp beside a state file was removed");
+        assert_eq!(cleared.expect("clear"), None);
+        assert_eq!(scanned, vec![phase], "the scan named the stateless phase");
+    }
+
+    /// #291 R-7: only the named phase's temps go, and they are what the call reports; a
+    /// held write lock with no wait removes nothing and names the timeout.
+    #[test]
+    fn clearing_orphaned_temps_removes_only_the_temps_of_a_stateless_phase() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (seven, eight) = (PhaseId::new(7), PhaseId::new(8));
+        let first = plant_state_temp(root, seven, 123, 0);
+        let second = plant_state_temp(root, seven, 456, 3);
+        let other = plant_state_temp(root, eight, 123, 1);
+
+        let mut removed = clear_orphaned_state_temps(root, seven, WRITE_LOCK_REPAIR_WAIT)
+            .expect("clear")
+            .expect("phase 07 has no state file, so its temps are removed");
+        removed.sort();
+        let mut expected = vec![first.clone(), second.clone()];
+        expected.sort();
+        assert_eq!(removed, expected);
+        assert!(!first.exists() && !second.exists());
+        assert!(other.exists(), "another phase's temp was removed");
+
+        let (held_tx, held_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                let _lock = lock_for_write(root, eight, None).expect("hold the write lock");
+                held_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            });
+            held_rx.recv().unwrap();
+            let error = clear_orphaned_state_temps(root, eight, Duration::ZERO).unwrap_err();
+            release_tx.send(()).unwrap();
+            assert!(
+                matches!(error, WorkflowError::WriteLockTimeout { phase, .. } if phase == eight),
+                "got {error}"
+            );
+        });
+        assert!(other.exists(), "a timed-out sweep removed a temp");
     }
 
     #[test]
