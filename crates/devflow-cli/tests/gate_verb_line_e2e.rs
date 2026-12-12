@@ -177,6 +177,27 @@ fn the_stop_clause_drops_the_confirmation() {
     assert_eq!(common::the_stop_clause(wait, "7"), wait);
 }
 
+/// An answer echo that itself contains ` taken at the ` and `; ` does not mangle the
+/// stop clause (#526 item 1): the helper finds the confirmation by its full shape.
+#[test]
+fn the_stop_clause_reads_past_an_answer_that_echoes_the_marker() {
+    let verb = "phase 7: answer \"x taken at the y; z\" taken at the code gate g-1; still running \
+                in code — call `devflow wait --phase 7`";
+    assert_eq!(
+        common::the_stop_clause(verb, "7"),
+        "phase 7: still running in code — call `devflow wait --phase 7`"
+    );
+}
+
+/// A line whose answer echo carries a whole confirmation has two candidates; the helper
+/// refuses it rather than guess which one the verb wrote (#526 item 1).
+#[test]
+#[should_panic(expected = "ambiguous")]
+fn the_stop_clause_refuses_an_ambiguous_confirmation() {
+    let verb = "phase 7: answer \"a taken at the code gate g-0; b\" taken at the code gate g-1; c";
+    common::the_stop_clause(verb, "7");
+}
+
 /// A live run of `phase` waiting at a `kind` gate at Validate, whose waiter and runner
 /// lock the test holds and whose answer nobody consumes; the gate's id, the waiter's
 /// registration and the lock.
