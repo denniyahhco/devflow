@@ -940,13 +940,15 @@ const STOP_AT_VERDICT: &str = "Stop at the verdict; do not run `phase.complete`,
 `update_roadmap` or `transition`: DevFlow completes the phase.";
 
 /// The full-execute pass's lead (#167 IN-05, D-07), shared by both renderers:
-/// the pass runs because GSD still lists plans with no summary, so the phase
-/// continues; it is not a validation defect.
+/// the pass runs because GSD's `phase-plan-index` still lists plans with
+/// `has_summary: false` (no SUMMARY, or a `status: blocked` one: #519 WR-03),
+/// so the phase continues; it is not a validation defect.
 fn full_execute_lead(phase: PhaseId) -> String {
     format!(
-        "This phase still has unexecuted plans. Continue the phase: GSD still lists plans with \
-        no summary (`incomplete_plans` in `gsd query init.execute-phase {phase}`), and \
-        execute-phase runs them first and then verifies the phase. {STOP_AT_VERDICT}"
+        "This phase still has unexecuted plans. Continue the phase: `gsd query \
+        phase-plan-index {phase}` still lists plans with `has_summary: false` (no SUMMARY, or \
+        one with `status: blocked`), and execute-phase runs them first and then verifies the \
+        phase. {STOP_AT_VERDICT}"
     )
 }
 
