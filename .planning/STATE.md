@@ -5,16 +5,16 @@ milestone_name: milestone (ACTIVE — Session Continuity)
 current_phase: "54.8"
 current_phase_name: Stop, state and recovery integrity
 status: executing
-stopped_at: Completed 54.8-28-PLAN.md
-last_updated: "2026-12-12T06:08:20.279Z"
+stopped_at: Completed 54.8-39-PLAN.md
+last_updated: "2026-12-12T06:17:33.723Z"
 last_activity: 2026-12-11
 last_activity_desc: Phase 54.8 execution started
-state_head: 9e3ffbf1df4fb7a5d7b9ef4964be77074ee11b2c
+state_head: 4545aa9bb580c10a391a496d2c09298e9c689ca9
 progress:
   total_phases: 17
   completed_phases: 1
   total_plans: 264
-  completed_plans: 256
+  completed_plans: 257
   percent: 6
 ---
 
@@ -179,7 +179,7 @@ change earns 2.0.
 ## Current Position
 
 Phase: 54.8 (Stop, state and recovery integrity) — EXECUTING
-Plan: 35 of 42
+Plan: 36 of 42
 Status: Ready to execute
 Last activity: 2026-12-11 — Phase 54.8 execution started
 ## Recently Shipped
@@ -1333,6 +1333,8 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 54.8]: 54.8-28: status --verbose prints the pre-#513 view verbatim; the default view is a separate brief path built in status_report
 - [Phase 54.8]: 54.8-28: the calibration count says every question comes to you only while no option threshold is in force or Jev only scores
 - [Phase 54.8]: 54.8-28: render::paint under render::colour_for_stdout is the one place an SGR escape is added (terminal and NO_COLOR rule)
+- [Phase 54.8]: 54.8-39: the_stop_clause matches the full confirmation shape (` taken at the <stage> gate <id>; `) and panics on zero or several valid matches (#526 item 1)
+- [Phase 54.8]: 54.8-39: #526 item-6 suspicions (a) unreadable capture = silence, (b) --for 600 no harness margin, (c) init.execute-phase pinned only by hand-written JSON, (d) exit/kill-decision race all confirmed; none fixed, operator decides (D-00d)
 
 ## Roadmap Evolution
 
@@ -1698,11 +1700,12 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 54.8 P26 | 11min | 3 tasks | 4 files |
 | Phase 54.8 P27 | 13min | 2 tasks | 6 files |
 | Phase 54.8 P28 | 37 min | 3 tasks | 12 files |
+| Phase 54.8 P39 | 6min | 3 tasks | 4 files |
 
 ## Session
 
-**Last session:** 2026-12-12T06:08:14.524Z
-**Stopped at:** Completed 54.8-28-PLAN.md
+**Last session:** 2026-12-12T06:17:27.852Z
+**Stopped at:** Completed 54.8-39-PLAN.md
 **Resume file:** None
 
 ## Operator Next Steps
