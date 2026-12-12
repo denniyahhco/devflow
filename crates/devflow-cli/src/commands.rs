@@ -11858,6 +11858,47 @@ mod tests {
         registration.finish();
     }
 
+    /// #512 (D-17), in a process of its own: with an option id that is one letter,
+    /// the question offers no letters, so answering `a` takes the option `a`, and
+    /// status lists the options without letters.
+    #[test]
+    fn gate_answer_with_a_single_letter_option_id_takes_the_id() {
+        const NAME: &str =
+            "commands::tests::gate_answer_with_a_single_letter_option_id_takes_the_id";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            run_runner_liveness_child(NAME, &[]);
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (phase, stage) = (PhaseId::new(5362), Stage::Code);
+        let spec = lettered_spec(&["a", "b-plan"], None);
+        let (opened, registration) =
+            Gates::open_question_registered(root, phase, stage, &spec).unwrap();
+
+        let banner = render_pending_gate_banner(root, &Gates::list_open(root), 10_000).unwrap();
+        assert!(
+            banner.contains("    a: a label\n") && banner.contains("    b-plan: b-plan label\n"),
+            "the options are not listed without letters: {banner}"
+        );
+        assert!(!banner.contains("a) "), "letters are offered: {banner}");
+
+        let report = gate_answer_report(
+            root,
+            phase,
+            Some(stage),
+            opened.gate_id.as_str(),
+            &option_choice("a"),
+        )
+        .expect("`a` is an option id");
+        assert_eq!(
+            Gates::read_question_choice(root, phase, stage, &opened.gate_id).unwrap(),
+            Some(option_choice("a")),
+            "{report}"
+        );
+        registration.finish();
+    }
+
     /// #512 (D-17, D-33): `gate show` lists each option with its letter, in full,
     /// however long the context is.
     #[test]
