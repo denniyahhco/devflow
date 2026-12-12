@@ -4329,15 +4329,17 @@ fn status_report(project_root: &Path, verbose: bool, colour: bool) -> Result<Str
         })
         .collect();
     // devflow.toml is read once per call, not per phase; the project-level
-    // auto-answer line is printed once, right after `project_root:`.
+    // auto-answer line is printed once, right after `project_root:`. The calibration
+    // lines belong to the project: computed and printed once per call, right after the
+    // project-level auto-answer line (R1-C8).
     let base_url = std::env::var("TYPESAFE_BASE_URL").ok();
-    let project_line = project_auto_answer_line(auto_answer.as_ref(), base_url.as_deref());
-    // The calibration lines belong to the project: computed and printed once
-    // per call, right after the project-level auto-answer line (R1-C8).
+    let project_lines = project_status_lines(
+        project_root,
+        auto_answer.as_ref(),
+        base_url.as_deref(),
+        verbose,
+    );
     let auto_answer_config = auto_answer.as_ref().and_then(StatusAutoAnswer::config);
-    let calibration_lines = auto_answer_config
-        .map(|config| calibration_status_lines(project_root, config))
-        .unwrap_or_default();
     let states: Vec<State> = rows
         .iter()
         .filter_map(|(_, existing, _)| match existing {
@@ -4365,7 +4367,7 @@ fn status_report(project_root: &Path, verbose: bool, colour: bool) -> Result<Str
         if rows.is_empty() {
             push_line(&mut out, "stage: idle");
         }
-        for line in project_line.iter().chain(&calibration_lines) {
+        for line in &project_lines {
             push_line(&mut out, line);
         }
         for (phase, _, row) in &rows {
@@ -4415,7 +4417,7 @@ fn status_report(project_root: &Path, verbose: bool, colour: bool) -> Result<Str
             &mut out,
             &format!("project_root: {}", project_root.display()),
         );
-        for line in project_line.iter().chain(&calibration_lines) {
+        for line in &project_lines {
             push_line(&mut out, line);
         }
     } else {
@@ -4423,7 +4425,7 @@ fn status_report(project_root: &Path, verbose: bool, colour: bool) -> Result<Str
             &mut out,
             &format!("project_root: {}", project_root.display()),
         );
-        for line in project_line.iter().chain(&calibration_lines) {
+        for line in &project_lines {
             push_line(&mut out, line);
         }
         push_line(&mut out, &active_phases_line(&states));
@@ -4463,6 +4465,24 @@ fn status_report(project_root: &Path, verbose: bool, colour: bool) -> Result<Str
         None,
     ));
     Ok(out)
+}
+
+/// `status`'s project-level lines: the auto-answer line, then the thresholds and
+/// calibration lines when auto-answer is configured and on.
+fn project_status_lines(
+    project_root: &Path,
+    auto_answer: Option<&StatusAutoAnswer>,
+    base_url: Option<&str>,
+    _verbose: bool,
+) -> Vec<String> {
+    let calibration = auto_answer
+        .and_then(StatusAutoAnswer::config)
+        .map(|config| calibration_status_lines(project_root, config))
+        .unwrap_or_default();
+    project_auto_answer_line(auto_answer, base_url)
+        .into_iter()
+        .chain(calibration)
+        .collect()
 }
 
 /// One phase as the default `status` view reads it (#513, D-16).
@@ -25135,5 +25155,84 @@ mod tests {
         // Control: the run itself is still there.
         assert!(brief.contains(&format!("phase {phase} · ")), "{brief}");
         registration.finish();
+    }
+
+    /// `root`'s project-level status lines as the default view (or, with `verbose`,
+    /// the verbose view) prints them.
+    fn project_lines_of(root: &Path, verbose: bool) -> Vec<String> {
+        let config = config::auto_answer_config(root);
+        project_status_lines(
+            root,
+            Some(&StatusAutoAnswer::Configured(config)),
+            None,
+            verbose,
+        )
+    }
+
+    /// #513 (D-16, the issue's comment): the calibration line says what it counts and
+    /// that nothing is needed; a pending proposal prints its one action; the thresholds
+    /// line names the calibration's proposal id only under `verbose`.
+    #[test]
+    fn status_calibration_line_says_nothing_is_needed() {
+        // An approved escalate-all calibration at 20 labels, then 22: 2 since it.
+        let escalating = calibration_project("");
+        write_calibration_history(
+            escalating.path(),
+            &[
+                proposal_json(CALIBRATION_ID, 20, 20, None),
+                approval_json(CALIBRATION_ID),
+            ],
+        );
+        write_seeds(escalating.path(), &default_seeds(22));
+        let brief = project_lines_of(escalating.path(), false);
+        assert!(
+            brief.iter().any(|line| line
+                == "calibration: 2 of 20 of your answers collected; every question comes to \
+                    you as a gate until then; nothing to do until a new proposal appears"),
+            "{brief:#?}"
+        );
+        assert!(
+            !brief.iter().any(|line| line.contains(CALIBRATION_ID)),
+            "the default view names the proposal id: {brief:#?}"
+        );
+        let verbose = project_lines_of(escalating.path(), true);
+        assert!(
+            verbose
+                .iter()
+                .any(|line| line.contains("thresholds") && line.contains(CALIBRATION_ID)),
+            "--verbose keeps the thresholds line's proposal id: {verbose:#?}"
+        );
+
+        // With Jev answering at the default thresholds, not every question comes to
+        // you, and the line does not say it does.
+        let answering = calibration_project("");
+        write_seeds(answering.path(), &default_seeds(2));
+        let brief = project_lines_of(answering.path(), false);
+        assert!(
+            brief.iter().any(|line| line
+                == "calibration: 2 of 20 of your answers collected; nothing to do until a new \
+                    proposal appears"),
+            "{brief:#?}"
+        );
+
+        // A pending proposal prints its one action, once.
+        let pending = calibration_project("");
+        write_calibration_history(
+            pending.path(),
+            &[proposal_json(CALIBRATION_ID, 20, 20, None)],
+        );
+        let brief = project_lines_of(pending.path(), false);
+        let approve = format!("devflow calibration approve {CALIBRATION_ID}");
+        assert_eq!(
+            brief.iter().filter(|line| line.contains(&approve)).count(),
+            1,
+            "{brief:#?}"
+        );
+        assert!(
+            brief
+                .iter()
+                .any(|line| line.trim() == format!("approve: {approve}")),
+            "{brief:#?}"
+        );
     }
 }
