@@ -13,32 +13,64 @@ use devflow_core::question::QuestionSpec;
 /// The letters `spec`'s options carry, in option order, or `None` when it offers
 /// none.
 pub(crate) fn letters_for(spec: &QuestionSpec) -> Option<Vec<char>> {
-    let _ = spec;
-    None
+    let collides = spec
+        .options
+        .iter()
+        .any(|option| is_single_letter(&option.id));
+    if spec.options.len() > LETTERS.len() || collides {
+        return None;
+    }
+    Some(LETTERS.chars().take(spec.options.len()).collect())
+}
+
+/// The letters an option can carry, in order. A question with more options than
+/// this offers none.
+const LETTERS: &str = "abcdefghijklmnopqrstuvwxyz";
+
+/// Whether `id` is one ASCII letter, which an answer could not tell from a letter.
+fn is_single_letter(id: &str) -> bool {
+    let mut chars = id.chars();
+    matches!((chars.next(), chars.next()), (Some(c), None) if c.is_ascii_alphabetic())
 }
 
 /// The option id `given` names in `spec`: an exact option id first, then a letter.
 /// `None` when it names no option.
 pub(crate) fn resolve_choice(spec: &QuestionSpec, given: &str) -> Option<String> {
-    spec.options
-        .iter()
-        .find(|option| option.id == given)
-        .map(|option| option.id.clone())
+    if let Some(option) = spec.options.iter().find(|option| option.id == given) {
+        return Some(option.id.clone());
+    }
+    let letters = letters_for(spec)?;
+    let mut chars = given.chars();
+    let (Some(letter), None) = (chars.next(), chars.next()) else {
+        return None;
+    };
+    let place = letters.iter().position(|offered| *offered == letter)?;
+    Some(spec.options[place].id.clone())
 }
 
 /// One line per option of `spec`, in option order, each string passed through
 /// `safe`: `  a) <id>: <label> (recommended)` when letters are offered, and
 /// `  <id>: <label>` otherwise.
 pub(crate) fn option_lines(spec: &QuestionSpec, safe: &dyn Fn(&str) -> String) -> Vec<String> {
+    let letters = letters_for(spec);
     spec.options
         .iter()
-        .map(|option| {
+        .enumerate()
+        .map(|(place, option)| {
             let marker = if spec.recommended.as_deref() == Some(option.id.as_str()) {
                 " (recommended)"
             } else {
                 ""
             };
-            format!("  {}: {}{marker}", safe(&option.id), safe(&option.label))
+            let letter = letters
+                .as_ref()
+                .map(|letters| format!("{}) ", letters[place]))
+                .unwrap_or_default();
+            format!(
+                "  {letter}{}: {}{marker}",
+                safe(&option.id),
+                safe(&option.label)
+            )
         })
         .collect()
 }
