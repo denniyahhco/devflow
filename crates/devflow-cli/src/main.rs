@@ -328,10 +328,12 @@ enum Command {
         #[command(subcommand)]
         action: CalibrationCmd,
     },
-    /// Remove what is safe to remove: a finished run, a dead start's reservation, or
-    /// a worktree with no run state, once its branch is merged into the base, its
-    /// worktree is clean and no run is live. Says why it keeps the rest, and names
-    /// `devflow discard` (or `devflow resume` for an incomplete run).
+    /// Remove what a run record names once it is safe: a finished run's recorded
+    /// worktree and state when its branch is merged into the base and its worktree
+    /// is clean, a dead start's reservation, and a recorded phase's merged branch,
+    /// with no run live. Keeps every worktree no run record names and says why it
+    /// keeps the rest, naming `devflow discard` (or `git worktree remove`, or
+    /// `devflow resume` for an incomplete run).
     Cleanup {
         /// Project root.
         #[arg(default_value = ".")]

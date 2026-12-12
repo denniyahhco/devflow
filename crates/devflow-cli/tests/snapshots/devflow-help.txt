@@ -11,7 +11,7 @@ Commands:
   history      Show a phase's chronological events and retained attempt evidence
   ledger       List a phase's questions from the event log: those auto-answer decided, and those escalated to the operator with the reason, answered or not
   calibration  Approve a threshold proposal that auto-answer calibration wrote; nothing takes effect until the operator approves it
-  cleanup      Remove what is safe to remove: a finished run, a dead start's reservation, or a worktree with no run state, once its branch is merged into the base, its worktree is clean and no run is live. Says why it keeps the rest, and names `devflow discard` (or `devflow resume` for an incomplete run)
+  cleanup      Remove what a run record names once it is safe: a finished run's recorded worktree and state when its branch is merged into the base and its worktree is clean, a dead start's reservation, and a recorded phase's merged branch, with no run live. Keeps every worktree no run record names and says why it keeps the rest, naming `devflow discard` (or `git worktree remove`, or `devflow resume` for an incomplete run)
   discard      Remove a phase's worktree, its uncommitted changes, its run state, its feature branch, and the gate files and hold temps a killed run left, after listing them. Refuses a live run or a gate something still waits on; refuses an unmerged branch unless `--delete-unmerged-branch` names it
   status       Show each phase's run: whether it is live, its stage, open gate, fallback and stop reason
   doctor       Audit the environment and report what's installed, missing, or broken
