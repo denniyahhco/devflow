@@ -26,6 +26,12 @@ const RUN_GROUP: &str = "run";
 /// How many characters of a gate context's detail a gate line keeps.
 const DETAIL_CHARS: usize = 80;
 
+/// How many characters of a question's text its line keeps.
+const QUESTION_CHARS: usize = 72;
+
+/// How many characters of a chosen option's label (or a text answer) a line keeps.
+const LABEL_CHARS: usize = 48;
+
 /// DevFlow's internal events, which the default view leaves out and `--verbose` prints:
 /// the GSD runtime record, a confirmed delivery canary, the advance evaluation, the
 /// notify hook, a written gate response, a claimed answer's removal and an archived
@@ -264,9 +270,183 @@ fn rate_limit_cause(context: &str, fired: i64, tz: i64) -> String {
     }
 }
 
+/// How the plumbing footer names a hidden event: `canary` for a confirmed delivery
+/// canary of any agent, else its event name.
+fn plumbing_name(event: &str) -> &str {
+    if event.ends_with("_delivery_canary_confirmed") {
+        "canary"
+    } else {
+        event
+    }
+}
+
 impl View<'_> {
     fn gate_id(&self, index: usize) -> Option<&str> {
         field(self.events[index], "gate_id")
+    }
+
+    /// Whether some `gate_fired` event fired the gate `gate`.
+    fn gate_fired(&self, gate: &str) -> bool {
+        self.events
+            .iter()
+            .any(|event| name(event) == "gate_fired" && field(event, "gate_id") == Some(gate))
+    }
+
+    /// Whether the event at `index` prints as part of another event's line: a gate's
+    /// question (under its gate line), a question's answer or close (on its question's
+    /// line), and a gate's resolution or timer (on its gate line).
+    fn folded(&self, index: usize) -> bool {
+        let event = self.events[index];
+        match name(event) {
+            events::QUESTION_ASKED => {
+                field(event, "gate_id").is_some_and(|gate| self.gate_fired(gate))
+            }
+            events::QUESTION_ANSWERED | events::QUESTION_CLOSED => field(event, "question_id")
+                .is_some_and(|id| {
+                    self.events.iter().any(|asked| {
+                        name(asked) == events::QUESTION_ASKED
+                            && field(asked, "question_id") == Some(id)
+                    })
+                }),
+            "gate_resolved" | "rate_limit_timer_fired" => {
+                field(event, "gate_id").is_some_and(|gate| self.gate_fired(gate))
+            }
+            _ => false,
+        }
+    }
+
+    /// The index of the question asked through the gate fired at `index`.
+    fn gate_question(&self, index: usize) -> Option<usize> {
+        let gate = self.gate_id(index)?;
+        self.events.iter().position(|event| {
+            name(event) == events::QUESTION_ASKED && field(event, "gate_id") == Some(gate)
+        })
+    }
+
+    /// `question: <text> → <choice> (<who>)` for the question asked at `index`.
+    fn question_line(&self, index: usize) -> String {
+        let asked = self.events[index];
+        let text = safe(
+            field(asked, "question").unwrap_or("(no question text)"),
+            QUESTION_CHARS,
+        );
+        let Some(answer) = self.answer_of(index) else {
+            return format!("question: {text} → not answered yet");
+        };
+        if name(answer) == events::QUESTION_CLOSED {
+            let reason = safe(field(answer, "reason").unwrap_or("no reason recorded"), 40);
+            return format!("question: {text} → closed ({})", reason.replace('_', " "));
+        }
+        let choice = match answer.get("answer") {
+            Some(chosen) if chosen.get("option_id").is_some() => {
+                let id = field(chosen, "option_id").unwrap_or_default();
+                let label = asked
+                    .get("options")
+                    .and_then(Value::as_array)
+                    .and_then(|options| {
+                        options
+                            .iter()
+                            .find(|option| field(option, "id") == Some(id))
+                            .and_then(|option| field(option, "label"))
+                    })
+                    .unwrap_or(id);
+                safe(label, LABEL_CHARS)
+            }
+            Some(chosen) if chosen.get("text").is_some() => {
+                format!(
+                    "\"{}\"",
+                    safe(field(chosen, "text").unwrap_or_default(), LABEL_CHARS)
+                )
+            }
+            _ => "an answer DevFlow cannot read".to_string(),
+        };
+        format!("question: {text} → {choice} ({})", self.who(index, answer))
+    }
+
+    /// Who decided the question asked at `index`, in plain words: `you`, `Jev 96%, needs
+    /// 92%`, `standing rule <name>` or `agent <name>`.
+    fn who(&self, index: usize, answer: &Value) -> String {
+        let asked = self.events[index];
+        let by = field(answer, "answered_by").unwrap_or_default();
+        match self.asker(index) {
+            Asker::StandingRule => {
+                let rule = by.strip_prefix("rule:").map(str::to_string).or_else(|| {
+                    asked
+                        .get(events::STANDING_ANSWER_KEY)
+                        .and_then(|rule| field(rule, "name"))
+                        .map(str::to_string)
+                });
+                match rule {
+                    Some(rule) => format!("standing rule {}", safe(&rule, 40)),
+                    None => "standing rule".to_string(),
+                }
+            }
+            Asker::Jev => {
+                let scored = events::auto_answer_object(asked);
+                let percent = |key: &str| {
+                    scored
+                        .and_then(|scored| scored.get(key))
+                        .and_then(Value::as_f64)
+                        .map(|share| format!("{:.0}%", share * 100.0))
+                };
+                match (percent("top_probability"), percent("threshold")) {
+                    (Some(top), Some(needs)) => format!("Jev {top}, needs {needs}"),
+                    (Some(top), None) => format!("Jev {top}"),
+                    _ => "Jev".to_string(),
+                }
+            }
+            Asker::Agent => format!("agent {}", safe(by.trim_start_matches("agent:"), 40)),
+            Asker::You => "you".to_string(),
+        }
+    }
+
+    /// The label of the launch at `index`, read from the events since the launch
+    /// before it: a relaunch after a rate limit, a reviews replan (a Plan launch after
+    /// the run's `--until plan` halt, which only `resume --reviews` relaunches as Plan),
+    /// a send-back from Validate, a relaunch after a gate answer, or a relaunch of the
+    /// same stage; otherwise the stage alone.
+    fn launch_label(&self, index: usize) -> String {
+        let stage_key = field(self.events[index], "stage").unwrap_or(RUN_GROUP);
+        let stage = title(stage_key);
+        let previous = self.events[..index]
+            .iter()
+            .rposition(|event| name(event) == "stage_launched");
+        let between = &self.events[previous.map_or(0, |at| at + 1)..index];
+        let any = |test: &dyn Fn(&Value) -> bool| between.iter().any(|event| test(event));
+        let resolved_with = |event: &Value, action: &str| {
+            name(event) == "gate_resolved" && field(event, "action") == Some(action)
+        };
+        if any(&|event| {
+            name(event) == "rate_limit_timer_fired"
+                || (resolved_with(event, "relaunch")
+                    && field(event, "gate_kind") == Some("rate_limit"))
+        }) {
+            return format!("{stage}, relaunch after rate limit");
+        }
+        let moved = any(&|event| name(event) == "transition");
+        if stage_key == "plan"
+            && !moved
+            && any(&|event| {
+                name(event) == "workflow_finished"
+                    && field(event, "reason") == Some("stopped_at")
+                    && field(event, "stage") == Some("plan")
+            })
+        {
+            return format!("{stage}, reviews replan");
+        }
+        if let Some(back) = between.iter().find(|event| name(event) == "loop_back") {
+            let from = field(back, "from").map_or_else(|| "Validate".to_string(), title);
+            return format!("{stage}, sent back from {from}");
+        }
+        if any(&|event| resolved_with(event, "relaunch")) {
+            return format!("{stage}, relaunch after gate answer");
+        }
+        let same_stage =
+            previous.is_some_and(|at| field(self.events[at], "stage") == Some(stage_key));
+        if !moved && same_stage {
+            return format!("{stage}, relaunch");
+        }
+        stage
     }
 
     /// How the gate fired at `index` ended: the first later event that resolves it.
@@ -449,9 +629,23 @@ impl View<'_> {
         let mut groups: Vec<Group> = Vec::new();
         let mut open_launch: Option<(usize, Option<usize>)> = None;
         let mut launch_stage: Option<&str> = None;
+        let mut hidden: Vec<&str> = Vec::new();
+        let mut pending_questions: Vec<(String, Asker)> = Vec::new();
         for (index, event) in self.events.iter().enumerate() {
             if open_launch.is_some_and(|(_, end)| end.is_some_and(|end| end < index)) {
                 open_launch = None;
+            }
+            if PLUMBING_EVENTS.contains(&name(event)) {
+                hidden.push(plumbing_name(name(event)));
+                continue;
+            }
+            if self.folded(index) {
+                if name(event) == events::QUESTION_ASKED {
+                    // A gate's question prints under its gate line; it counts here.
+                    let key = field(event, "stage").unwrap_or(RUN_GROUP);
+                    pending_questions.push((key.to_string(), self.asker(index)));
+                }
+                continue;
             }
             let key = match name(event) {
                 "workflow_started" => continue,
@@ -488,7 +682,7 @@ impl View<'_> {
                     group.launch_secs += end_ts - ts(event);
                     open_launch = Some((index, end));
                     launch_stage = field(event, "stage");
-                    text.push(format!("launched: {}", title(&key)));
+                    text.push(format!("launched: {}", self.launch_label(index)));
                 }
                 "gate_fired" => {
                     text.push(format!(
@@ -496,6 +690,13 @@ impl View<'_> {
                         gate_cause(event, self.tz),
                         self.wait_text(index)
                     ));
+                    if let Some(asked) = self.gate_question(index) {
+                        text.push(self.question_line(asked));
+                    }
+                }
+                events::QUESTION_ASKED => {
+                    group.questions.push(self.asker(index));
+                    text.push(self.question_line(index));
                 }
                 "workflow_finished" => {
                     let suffix = match field(event, "reason") {
@@ -533,15 +734,15 @@ impl View<'_> {
                     title(&key),
                     safe(field(event, "fix").unwrap_or("no fix recorded"), 40)
                 )),
-                other => {
-                    if other == events::QUESTION_ASKED {
-                        group.questions.push(self.asker(index));
-                    }
-                    text.push(safe(&events::describe(event), DETAIL_CHARS));
-                }
+                _ => text.push(safe(&events::describe(event), DETAIL_CHARS)),
             }
             if !text.is_empty() {
                 group.entries.push((ts(event), text));
+            }
+        }
+        for (key, asker) in pending_questions {
+            if let Some(group) = groups.iter_mut().find(|group| group.key == key) {
+                group.questions.push(asker);
             }
         }
         // The `run` group, of events with no stage, prints after the stages.
@@ -551,6 +752,21 @@ impl View<'_> {
             lines.push(String::new());
             lines.push(header(group));
             lines.extend(self.group_lines(group, start_day));
+            if !group.questions.is_empty() {
+                lines.push(format!("  question details: devflow ledger {}", self.phase));
+            }
+        }
+        if !hidden.is_empty() {
+            let mut names: Vec<&str> = Vec::new();
+            for plumbing in PLUMBING_EVENTS.iter().map(|name| plumbing_name(name)) {
+                if hidden.contains(&plumbing) && !names.contains(&plumbing) {
+                    names.push(plumbing);
+                }
+            }
+            lines.push(format!(
+                "(plumbing hidden: {} — show with --verbose)",
+                names.join(", ")
+            ));
         }
         lines
     }
