@@ -19605,8 +19605,8 @@ mod tests {
         );
     }
 
-    /// WR-01 control: in auto mode a pause in Validate is accepted, and its line says a
-    /// passing Validate finishes the run and clears the pause.
+    /// WR-01 control: in auto mode a pause in Validate is accepted, and its line says
+    /// Validate passing (the run finishes) or ending at a gate clears the pause (#374).
     #[test]
     fn pause_in_validate_under_auto_mode_is_accepted() {
         let dir = tempfile::tempdir().unwrap();
@@ -19619,7 +19619,11 @@ mod tests {
         let Ok(line) = result else {
             panic!("a pause in auto-mode Validate was refused: {result:?}");
         };
-        for want in ["will stop after validate completes", "finishes the run"] {
+        for want in [
+            "will stop after validate completes",
+            "unless Validate passes (the run finishes) or ends at a gate",
+            "either clears the pause",
+        ] {
             assert!(line.contains(want), "{want:?} missing from {line:?}");
         }
         assert!(
@@ -19631,6 +19635,43 @@ mod tests {
             events.len() == 1 && events[0]["stage"] == "validate",
             "the accepted pause did not record one pause_requested at validate: {events:?}"
         );
+    }
+
+    /// #374 (D-12 wording gap 1): an auto-mode pause in Validate names an open question
+    /// gate as every other stage does, says it stays open, and touches no gate file.
+    #[test]
+    fn pause_in_validate_under_auto_mode_names_its_open_question() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (phase, stage) = (PhaseId::new(5844), Stage::Validate);
+        let _runner = live_run(root, phase, stage, |state| {
+            state.mode = Mode::Auto;
+        });
+        let (opened, registration) = open_budget_question(root, phase, stage);
+        let gate_file = Gates::gate_path(root, phase, stage);
+        let gate_before = std::fs::read(&gate_file).unwrap();
+        let result = pause_report(root, phase);
+        let line = result.expect("a pause in auto-mode Validate during a question is accepted");
+        for want in [
+            "will stop after validate completes",
+            opened.gate_id.as_str(),
+            "stays open",
+            "either clears the pause",
+        ] {
+            assert!(line.contains(want), "{want:?} missing from {line:?}");
+        }
+        assert_eq!(line.lines().count(), 1, "{line}");
+        assert!(workflow::load_state(root, phase).unwrap().pause_requested);
+        assert_eq!(
+            std::fs::read(&gate_file).unwrap(),
+            gate_before,
+            "the pause rewrote the question gate"
+        );
+        assert!(
+            gate_answer_files(root, phase, stage).is_empty(),
+            "the pause answered the question"
+        );
+        registration.finish();
     }
 
     /// Pause a live supervise run at Code; when `write_fails`, the state path is replaced
