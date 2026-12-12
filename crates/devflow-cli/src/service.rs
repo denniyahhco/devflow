@@ -930,6 +930,11 @@ pub(crate) fn runner_unit_argv(
         "NotifyAccess=main".into(),
         "-p".into(),
         "KillMode=control-group".into(),
+        // #531 (D-41.2): systemd's default `OOMPolicy=stop` ends the whole unit when the
+        // kernel OOM-kills one child (an MCP server); a child's OOM death must not end the
+        // run. The agent sees a dead tool instead.
+        "-p".into(),
+        "OOMPolicy=continue".into(),
         "-p".into(),
         format!("TimeoutStopSec={}s", TIMEOUT_STOP_SEC.as_secs()).into(),
         "-p".into(),

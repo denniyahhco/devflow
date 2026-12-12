@@ -232,6 +232,8 @@ impl RunnerFixture {
             "-p",
             "KillMode=control-group",
             "-p",
+            "OOMPolicy=continue",
+            "-p",
             "TimeoutStopSec=10s",
             "-p",
             "TimeoutStartSec=30s",
@@ -681,6 +683,12 @@ fn start_launches_a_unit_and_returns_with_the_run_live() {
         "lock not held after start returned:\n{}\njournal:\n{}",
         text(&out),
         journal_of(&guard.unit)
+    );
+    // #531 (D-41.2): a child's OOM kill does not stop the unit `start` launched.
+    assert_eq!(
+        unit_property(&guard.unit, "OOMPolicy"),
+        "continue",
+        "the unit's OOMPolicy"
     );
 }
 
