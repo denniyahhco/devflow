@@ -131,7 +131,7 @@ In Claude's stream, DevFlow checks the final turn's latest top-level `rate_limit
 | `devflow resume --phase N` | Continue a stopped or paused run from its saved stage, as a new unit |
 | `devflow stop --phase N [PROJECT]` | Stop the phase's run by stopping its user unit; `resume` continues it |
 | `devflow history [N] [--verbose]` | A phase's run grouped by stage at the local clock: each launch labelled (`Code, relaunch after rate limit`), each gate with why it fired and how long it waited, each question on one line (`devflow ledger N` has the detail), and a kept launch's output as `devflow logs --phase N --attempt K`. DevFlow's internal events are hidden; `--verbose` prints every event with its capture and review evidence |
-| `devflow cleanup` | Remove phase worktrees and their feature branches |
+| `devflow cleanup` | Remove what a run record names once it is safe (a finished run's recorded worktree and state, a dead start's reservation, a recorded phase's merged `feature/phase-NN`); keep every worktree and branch no run record names, naming the verb that removes it |
 
 ### Setup & Recovery
 
