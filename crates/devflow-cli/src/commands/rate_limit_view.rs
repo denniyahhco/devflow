@@ -146,7 +146,7 @@ pub(crate) fn since(reset: i64, now: i64) -> String {
 
 /// `secs` floored to the two largest whole units that fit (`2 d 5 h`,
 /// `1 h 5 m`, `4 m`), or `None` below a minute.
-fn two_units(secs: i64) -> Option<String> {
+pub(crate) fn two_units(secs: i64) -> Option<String> {
     const MINUTE: i64 = 60;
     const HOUR: i64 = 60 * MINUTE;
     const DAY: i64 = 24 * HOUR;

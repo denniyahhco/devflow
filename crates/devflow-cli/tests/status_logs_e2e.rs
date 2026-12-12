@@ -161,10 +161,11 @@ impl Rig {
     }
 }
 
-/// `devflow status ROOT` under `home`.
+/// `devflow status --verbose ROOT` under `home`: the row lines these tests read are
+/// the verbose view's since #513 (D-16).
 fn status_of(home: &common::HermeticHome, root: &Path) -> std::process::Output {
     common::hermetic_devflow(home)
-        .arg("status")
+        .args(["status", "--verbose"])
         .arg(root)
         .current_dir(root)
         .output()

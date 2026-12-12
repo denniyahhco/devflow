@@ -343,6 +343,10 @@ enum Command {
     /// Show each phase's run: whether it is live, its stage, open gate, fallback and stop
     /// reason.
     Status {
+        /// Print every detail: project root, runner pid, fallback, worktree, branches and
+        /// calibration ids.
+        #[arg(long)]
+        verbose: bool,
         /// Project root.
         #[arg(default_value = ".")]
         project: PathBuf,
@@ -974,7 +978,7 @@ fn run() -> Result<(), CliError> {
             phase,
             delete_unmerged_branch.as_deref(),
         ),
-        Command::Status { project } => status(&project_root(project)?),
+        Command::Status { verbose, project } => status(&project_root(project)?, verbose),
         Command::Doctor { json, project } => doctor(&project_root(project)?, json),
         Command::Pause {
             phase,

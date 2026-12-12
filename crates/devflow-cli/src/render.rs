@@ -1,11 +1,27 @@
 //! The shared colour rule and state painting for the CLI's text output (#513, #503,
 //! D-16, D-33).
+//!
+//! One colour rule serves every view: colour is on only when stdout is a terminal and
+//! `NO_COLOR` is unset or empty (no-color.org: a set, non-empty `NO_COLOR` turns colour
+//! off, whatever its value). Colour is raw SGR codes; no terminal crate is used. Only
+//! [`paint`] adds an escape, so agent text, which is sanitised before it reaches a
+//! view, never carries one. The option renderer stays `question_letters::option_lines`.
 
 use std::ffi::OsStr;
+use std::io::IsTerminal;
 
-/// Whether output to stdout may carry colour.
-pub(crate) fn colour_enabled(_stdout_is_terminal: bool, _no_color: Option<&OsStr>) -> bool {
-    true
+/// Whether output to stdout may carry colour: a terminal, with `NO_COLOR` unset or
+/// empty.
+pub(crate) fn colour_enabled(stdout_is_terminal: bool, no_color: Option<&OsStr>) -> bool {
+    stdout_is_terminal && no_color.is_none_or(OsStr::is_empty)
+}
+
+/// [`colour_enabled`] for this process's stdout and its `NO_COLOR`.
+pub(crate) fn colour_for_stdout() -> bool {
+    colour_enabled(
+        std::io::stdout().is_terminal(),
+        std::env::var_os("NO_COLOR").as_deref(),
+    )
 }
 
 /// How a run's state is painted.
@@ -23,9 +39,26 @@ pub(crate) enum RunLook {
     Failed,
 }
 
-/// `text` painted for `look` when `colour` is on.
-pub(crate) fn paint(_look: RunLook, text: &str, _colour: bool) -> String {
-    text.to_string()
+impl RunLook {
+    /// The SGR parameters for this look: bold yellow, green, cyan, blue and bold red.
+    fn sgr(self) -> &'static str {
+        match self {
+            RunLook::WaitingForYou => "1;33",
+            RunLook::Running => "32",
+            RunLook::Stopped => "36",
+            RunLook::Finished => "34",
+            RunLook::Failed => "1;31",
+        }
+    }
+}
+
+/// `text` painted for `look` when `colour` is on, else `text` unchanged.
+pub(crate) fn paint(look: RunLook, text: &str, colour: bool) -> String {
+    if colour {
+        format!("\u{1b}[{}m{text}\u{1b}[0m", look.sgr())
+    } else {
+        text.to_string()
+    }
 }
 
 #[cfg(test)]
