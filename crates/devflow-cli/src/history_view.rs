@@ -185,6 +185,8 @@ pub(crate) fn kept_attempts(
 
 /// Print the kept capture for the launch number shown in `history` (Q2).
 /// A number with no kept capture is refused, naming the attempts still kept.
+/// The same refusal applies when pruning removes the capture after lookup.
+/// Other read errors identify the phase, attempt, capture and underlying error.
 pub(crate) fn write_kept_attempt(
     phase: PhaseId,
     attempt: u32,
@@ -192,11 +194,9 @@ pub(crate) fn write_kept_attempt(
     out: &mut impl std::io::Write,
     notes: &mut impl std::io::Write,
 ) -> Result<(), CliError> {
-    use std::io::Read as _;
-
-    let Some(path) = usize::try_from(attempt)
+    let Some((number, path)) = usize::try_from(attempt)
         .ok()
-        .and_then(|number| kept.get(&number))
+        .and_then(|number| kept.get_key_value(&number))
     else {
         return Err(no_retained_attempt(
             phase,
@@ -204,11 +204,23 @@ pub(crate) fn write_kept_attempt(
             &kept.keys().copied().collect::<Vec<_>>(),
         ));
     };
-    let mut bytes = Vec::new();
-    if let Ok(mut file) = std::fs::File::open(path) {
-        file.read_to_end(&mut bytes)
-            .map_err(|err| CliError::Message(format!("could not read capture file: {err}")))?;
-    }
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let remaining = kept
+                .keys()
+                .copied()
+                .filter(|key| key != number)
+                .collect::<Vec<_>>();
+            return Err(no_retained_attempt(phase, attempt, &remaining));
+        }
+        Err(err) => {
+            return Err(CliError::Message(format!(
+                "could not read phase {phase} attempt {attempt}'s capture {}: {err}",
+                path.display()
+            )));
+        }
+    };
     let _ = writeln!(
         notes,
         "== phase {phase}, attempt {attempt}: {} ==",
