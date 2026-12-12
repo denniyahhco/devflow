@@ -1,26 +1,254 @@
 //! `devflow ledger`'s readable view (#501, D-16).
 //!
-//! Stand-in: the text is still the ledger's own rendering, ids first and no summary.
+//! The view opens with a summary line of who decided the phase's questions
+//! (`5 questions: 2 by Jev, 1 by standing rule, 2 by you (1 against the
+//! recommendation)`), and each question leads with its outcome by option label and
+//! who chose it (`→ Stay additive (new types only) · Jev 96%, needs 92%`).
+//!
+//! It renders only: every fact comes from the [`Ledger`] fold and the event log, and
+//! `ledger --json` is untouched. Agent-written text (a question, a label, a text
+//! answer) passes [`render_gate_context`] before it is printed.
 
-use devflow_core::history::{self, AttemptTimeline, Ledger};
+use crate::pipeline_outcomes::render_gate_context;
+use devflow_core::history::{self, AttemptTimeline, Ledger, LedgerEntry};
+use devflow_core::question::{AnswererKind, answerer_kind};
+use serde_json::Value;
 use std::collections::HashMap;
+
+/// How many characters of a text answer the outcome line keeps.
+const TEXT_ANSWER_CHARS: usize = 100;
+
+/// Who settled a question; the summary counts by it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Settled {
+    /// Auto-answer (Jev) decided it.
+    Jev,
+    /// An operator-written standing answer decided it.
+    StandingRule,
+    /// The operator answered it.
+    You,
+    /// An agent answered it for the operator.
+    Agent,
+    /// It was answered by a name DevFlow does not class as any of the above.
+    Other,
+    /// Nobody has answered it yet.
+    Waiting,
+    /// It ended without an answer.
+    Closed,
+}
+
+/// A ledger entry with who settled it.
+struct Item<'a> {
+    entry: &'a LedgerEntry,
+    settled: Settled,
+}
+
+/// Every entry of `ledger` in its order (decided, standing, audited, escalated), with
+/// who settled it.
+fn items(ledger: &Ledger) -> Vec<Item<'_>> {
+    let mut items = Vec::new();
+    items.extend(ledger.decided.iter().map(|entry| Item {
+        entry,
+        settled: Settled::Jev,
+    }));
+    items.extend(ledger.standing.iter().map(|entry| Item {
+        entry,
+        settled: Settled::StandingRule,
+    }));
+    for entry in ledger.audited.iter().chain(&ledger.escalated) {
+        items.push(Item {
+            entry,
+            settled: sent_to_you(entry),
+        });
+    }
+    items
+}
+
+/// Who settled a question auto-answer sent to the operator.
+fn sent_to_you(entry: &LedgerEntry) -> Settled {
+    match (&entry.answer, &entry.closed) {
+        (Some(_), _) => match answerer_kind(entry.answered_by.as_deref().unwrap_or_default()) {
+            AnswererKind::Operator => Settled::You,
+            AnswererKind::Agent => Settled::Agent,
+            _ => Settled::Other,
+        },
+        (None, Some(_)) => Settled::Closed,
+        (None, None) => Settled::Waiting,
+    }
+}
+
+/// `text` terminal-safe on one line, cut to `max` characters with `…`.
+fn safe(text: &str, max: usize) -> String {
+    let clean = render_gate_context(text.trim(), usize::MAX);
+    if clean.chars().count() <= max {
+        return clean;
+    }
+    let head: String = clean.chars().take(max.saturating_sub(1)).collect();
+    format!("{}…", head.trim_end())
+}
+
+/// The label of option `id` among the entry's recorded options; the id itself when
+/// the question does not list it.
+fn label(entry: &LedgerEntry, id: &str) -> String {
+    entry
+        .options
+        .as_ref()
+        .and_then(Value::as_array)
+        .and_then(|options| {
+            options
+                .iter()
+                .find(|option| option.get("id").and_then(Value::as_str) == Some(id))
+        })
+        .and_then(|option| option.get("label").and_then(Value::as_str))
+        .map_or_else(|| safe(id, usize::MAX), |text| safe(text, usize::MAX))
+}
+
+/// An answer value as shown: an option by its label, a text answer quoted.
+fn answer_shown(entry: &LedgerEntry, answer: &Value) -> String {
+    if let Some(id) = answer.get("option_id").and_then(Value::as_str) {
+        return label(entry, id);
+    }
+    if let Some(text) = answer.get("text").and_then(Value::as_str) {
+        return format!("\"{}\"", safe(text, TEXT_ANSWER_CHARS));
+    }
+    "an answer DevFlow cannot read".to_string()
+}
+
+/// A share as a whole percent: `0.96` → `96%`.
+fn percent(share: f64) -> String {
+    format!("{:.0}%", share * 100.0)
+}
+
+/// A number field of the entry's `auto_answer` object.
+fn scored(entry: &LedgerEntry, key: &str) -> Option<f64> {
+    entry.auto_answer.as_ref()?.get(key)?.as_f64()
+}
+
+/// Who settled the item, in plain words: `Jev 96%, needs 92%`, `standing rule
+/// research-first`, `you`, `agent claude`.
+fn who(item: &Item<'_>) -> String {
+    let entry = item.entry;
+    let by = entry.answered_by.as_deref().unwrap_or_default();
+    match item.settled {
+        Settled::Jev => match (scored(entry, "top_probability"), scored(entry, "threshold")) {
+            (Some(top), Some(needs)) => format!("Jev {}, needs {}", percent(top), percent(needs)),
+            (Some(top), None) => format!("Jev {}", percent(top)),
+            _ => "Jev".to_string(),
+        },
+        Settled::StandingRule => {
+            let rule = by.strip_prefix("rule:").map(str::to_string).or_else(|| {
+                entry
+                    .standing_answer
+                    .as_ref()
+                    .and_then(|rule| rule.get("name"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            });
+            rule.map_or_else(
+                || "standing rule".to_string(),
+                |rule| format!("standing rule {}", safe(&rule, 40)),
+            )
+        }
+        Settled::You => "you".to_string(),
+        Settled::Agent => format!("agent {}", safe(by.trim_start_matches("agent:"), 40)),
+        Settled::Other if answerer_kind(by) == AnswererKind::Unknown => {
+            "answerer not recorded".to_string()
+        }
+        Settled::Other => safe(by, 40),
+        Settled::Waiting | Settled::Closed => String::new(),
+    }
+}
+
+/// The item's outcome line, without indent or flags: `→ <label> · <who>`.
+fn outcome(item: &Item<'_>) -> String {
+    let entry = item.entry;
+    match (&entry.answer, &entry.closed) {
+        (Some(answer), _) => format!("→ {} · {}", answer_shown(entry, answer), who(item)),
+        (None, Some(reason)) => format!("→ no answer: closed ({})", safe(reason, 60)),
+        (None, None) => "→ not answered yet".to_string(),
+    }
+}
+
+/// Whether the operator's answer is an option other than the recommended one. A
+/// question with no recommendation, or a text answer, is never against it.
+fn against_recommendation(item: &Item<'_>) -> bool {
+    let entry = item.entry;
+    let chosen = entry
+        .answer
+        .as_ref()
+        .and_then(|answer| answer.get("option_id"))
+        .and_then(Value::as_str);
+    item.settled == Settled::You
+        && matches!((chosen, entry.recommended.as_deref()), (Some(chosen), Some(recommended)) if chosen != recommended)
+}
+
+/// `5 questions: 2 by Jev, 1 by standing rule, 2 by you (1 against the
+/// recommendation)`; a count of none is left out.
+fn summary(items: &[Item<'_>]) -> String {
+    let count = |settled: Settled| items.iter().filter(|item| item.settled == settled).count();
+    let against = items
+        .iter()
+        .filter(|item| against_recommendation(item))
+        .count();
+    let mut parts = Vec::new();
+    for (settled, words) in [
+        (Settled::Jev, "by Jev"),
+        (Settled::StandingRule, "by standing rule"),
+        (Settled::You, "by you"),
+        (Settled::Agent, "by an agent"),
+        (Settled::Other, "by another answerer"),
+        (Settled::Waiting, "waiting for you"),
+        (Settled::Closed, "closed without an answer"),
+    ] {
+        let n = count(settled);
+        if n == 0 {
+            continue;
+        }
+        let mut part = format!("{n} {words}");
+        if settled == Settled::You && against > 0 {
+            part.push_str(&format!(" ({against} against the recommendation)"));
+        }
+        parts.push(part);
+    }
+    let plural = if items.len() == 1 { "" } else { "s" };
+    format!("{} question{plural}: {}", items.len(), parts.join(", "))
+}
 
 /// The time each question was first answered or closed, by question id.
 pub(crate) fn answer_times(_timeline: &AttemptTimeline) -> HashMap<String, u64> {
     HashMap::new()
 }
 
-/// The ledger as printed lines.
+/// The ledger as printed lines: the title, the summary line, then the ledger's own
+/// sections with each entry's outcome line under its header. With no question the
+/// lines are the ledger's own rendering.
 pub(crate) fn render_ledger(
     ledger: &Ledger,
     _answered_at: &HashMap<String, u64>,
     _tz_offset_secs: i32,
     _colour: bool,
 ) -> Vec<String> {
-    history::render_ledger(ledger)
+    let today: Vec<String> = history::render_ledger(ledger)
         .lines()
         .map(String::from)
-        .collect()
+        .collect();
+    let items = items(ledger);
+    if items.is_empty() {
+        return today;
+    }
+    let mut lines = Vec::new();
+    let mut next = items.iter();
+    for (number, line) in today.into_iter().enumerate() {
+        let header = line.starts_with("  ") && !line.starts_with("   ") && line != "  none";
+        lines.push(line);
+        if number == 0 {
+            lines.push(summary(&items));
+        }
+        if header && let Some(item) = next.next() {
+            lines.push(format!("    {}", outcome(item)));
+        }
+    }
+    lines
 }
 
 #[cfg(test)]
