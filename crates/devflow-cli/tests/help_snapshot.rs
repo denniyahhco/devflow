@@ -74,6 +74,24 @@ fn stop_help_names_the_user_service_not_the_supervisor_socket() {
     assert!(names_the_user_service_stop(line), "{line}");
 }
 
+fn cleanup_line(help: &str) -> &str {
+    command_line(help, "cleanup")
+}
+
+fn states_the_run_record_rule(line: &str) -> bool {
+    line.contains("run record names") && !line.contains("a worktree with no run state")
+}
+
+#[test]
+fn cleanup_help_states_the_run_record_rule() {
+    const LINE_BEFORE_177_WORDING: &str = "  cleanup      Remove what is safe to remove: a finished run, a dead start's reservation, or a worktree with no run state, once its branch is merged into the base, its worktree is clean and no run is live. Says why it keeps the rest, and names `devflow discard` (or `devflow resume` for an incomplete run)";
+    assert!(!states_the_run_record_rule(LINE_BEFORE_177_WORDING));
+
+    let line = cleanup_line(include_str!("snapshots/devflow-help.txt"));
+    assert!(states_the_run_record_rule(line), "{line}");
+    assert!(line.is_ascii(), "{line}");
+}
+
 /// Help terms for surface v4.0 removed (D-01, D-03): the Ship and Define stages, the
 /// rate-limit cron arm cut in 52-09/52-10, and the `recover` verb (D-06). Matched
 /// case-insensitively as whole words or phrases, so `shipped`, `relationship`, `undefined`
