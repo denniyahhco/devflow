@@ -7221,8 +7221,10 @@ fn open_branch_lines(
 
 /// Whether `name` is a PR branch `scripts/cut-pr-branch.sh` makes by default:
 /// `feature/phase-<phase id>-pr`, exactly (#498). No run owns these.
-fn is_cut_pr_branch(_name: &str) -> bool {
-    false
+fn is_cut_pr_branch(name: &str) -> bool {
+    name.strip_prefix("feature/phase-")
+        .and_then(|rest| rest.strip_suffix("-pr"))
+        .is_some_and(|phase| phase.parse::<PhaseId>().is_ok())
 }
 
 /// The line for a base, `source`'s, whose branches could not be listed.
