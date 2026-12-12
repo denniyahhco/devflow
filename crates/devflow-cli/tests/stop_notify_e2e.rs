@@ -28,6 +28,25 @@ const STOP_WITHIN: Duration = Duration::from_secs(8);
 /// How long a run takes to reach the point a test stops it at.
 const REACH_WAIT: Duration = Duration::from_secs(60);
 
+/// Whether #269 is live on this code: whether a runner parked at its Plan gate
+/// launches the Plan agent after the gate is approved over a `stopped` flag written
+/// by hand during the wait (D-02, D-32). Pinned by
+/// `approve_after_a_hand_written_stop_at_a_gate_matches_the_269_verdict`, which fails
+/// when the observed launch differs in either direction; the verdict is recorded in
+/// 54.8-LIVENESS.md under `## #269 verdict (D-32, plan 54.8-16)`.
+///
+/// `true`: on this code the approve launches the Plan agent over the stop. 54.8-41's
+/// fix flips it to `false` as its RED step (the test then fails until the fix holds
+/// the launch).
+const ISSUE_269_LIVE: bool = true;
+
+/// A fake `codex` for the #269 cell: it answers a `--version` probe as `sleep 60`
+/// does, and on any other invocation (the Plan agent's launch) writes `launched`
+/// beside itself, then sleeps.
+const LAUNCH_MARKING_CODEX: &str = r#"if [ "$1" = "--version" ]; then sleep 60; exit 0; fi
+: > "$(dirname "$0")/launched"
+sleep 60"#;
+
 fn git(root: &Path, args: &[&str]) {
     let output = devflow_core::test_support::git_command(root)
         .args(args)
@@ -253,6 +272,20 @@ impl Run {
         took
     }
 
+    /// Whether a runner the fake `systemd-run` recorded for this run still runs the
+    /// runner verb.
+    fn a_runner_runs(&self) -> bool {
+        let Ok(entries) = std::fs::read_dir(self.home.service_bin()) else {
+            return false;
+        };
+        entries
+            .flatten()
+            .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "pid"))
+            .filter_map(|entry| std::fs::read_to_string(entry.path()).ok())
+            .filter_map(|text| text.trim().parse::<u32>().ok())
+            .any(common::runs_the_runner_verb)
+    }
+
     fn events(&self) -> Vec<Value> {
         std::fs::read_to_string(devflow_core::events::events_path(&self.root))
             .unwrap_or_default()
@@ -432,4 +465,81 @@ fn a_stop_at_an_open_gate_then_resume_refuses_the_old_gate_id() {
         Some(new.as_str()),
         "the new gate stays open: {shown}"
     );
+}
+
+/// D-32, D-02: #269's deciding cell. A runner parked at its Plan gate has `stopped`
+/// written to its state by hand (through `workflow::update_state`, as the issue's
+/// repro wrote it, not through `devflow stop`), the gate is approved, and the test
+/// observes whether the Plan agent launches: the fake agent's `launched` file or a
+/// Plan `stage_launched` after the approve is a launch; the runner ending with
+/// neither is none. Neither within [`REACH_WAIT`] is an undecided run and fails. The
+/// observation must equal [`ISSUE_269_LIVE`].
+#[test]
+fn approve_after_a_hand_written_stop_at_a_gate_matches_the_269_verdict() {
+    let run = Run::parked_at_plan_gate(147, LAUNCH_MARKING_CODEX, "");
+    let launched_file = run.fake_bin.path.join("launched");
+    assert!(
+        !launched_file.exists(),
+        "the agent launched while the run was parked at its gate"
+    );
+
+    devflow_core::workflow::update_state(&run.root, run.phase, |state| {
+        state.stopped = true;
+        state.stop_reason = Some("hand-written stop (D-32 #269 cell)".to_string());
+        Ok::<(), devflow_core::workflow::WorkflowError>(())
+    })
+    .expect("write the hand-written stop");
+    let events_before = run.events().len();
+
+    let approve = run.gate(&["approve", "147", "--stage", "plan"]);
+    let shown = format!(
+        "approve exit {:?}\nstdout: {}\nstderr: {}",
+        approve.status.code(),
+        String::from_utf8_lossy(&approve.stdout),
+        String::from_utf8_lossy(&approve.stderr)
+    );
+
+    let plan_launched_after = |events: &[Value]| {
+        events.iter().skip(events_before).any(|event| {
+            event["event"] == "stage_launched" && event["stage"] == Stage::Plan.to_string()
+        })
+    };
+    let started = Instant::now();
+    let launched = loop {
+        if launched_file.exists() || plan_launched_after(&run.events()) {
+            break true;
+        }
+        if !run.a_runner_runs() {
+            // The runner is gone: one last look for a launch it made on its way out.
+            break launched_file.exists() || plan_launched_after(&run.events());
+        }
+        assert!(
+            started.elapsed() < REACH_WAIT,
+            "#269 cell undecided after {REACH_WAIT:?}: no launch and the runner still runs; \
+             events after the approve: {:?}\n{shown}",
+            event_names(&run.events()[events_before..])
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    };
+
+    assert_eq!(
+        launched,
+        ISSUE_269_LIVE,
+        "#269 cell: the Plan agent {} after the approve over a hand-written stop \
+         (ISSUE_269_LIVE = {ISSUE_269_LIVE}); events after the approve: {:?}\n{shown}",
+        if launched {
+            "launched"
+        } else {
+            "did not launch"
+        },
+        event_names(&run.events()[events_before..])
+    );
+}
+
+/// The `event` names of `events`, in order.
+fn event_names(events: &[Value]) -> Vec<String> {
+    events
+        .iter()
+        .map(|event| event["event"].as_str().unwrap_or_default().to_string())
+        .collect()
 }
