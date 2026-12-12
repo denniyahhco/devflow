@@ -5,16 +5,16 @@ milestone_name: milestone (ACTIVE — Session Continuity)
 current_phase: "54.8"
 current_phase_name: Stop, state and recovery integrity
 status: executing
-stopped_at: Completed 54.8-30-PLAN.md
-last_updated: "2026-12-12T07:24:32.958Z"
+stopped_at: Completed 54.8-31-PLAN.md
+last_updated: "2026-12-12T07:46:23.048Z"
 last_activity: 2026-12-11
 last_activity_desc: Phase 54.8 execution started
-state_head: 52bc45a486a7fa6460259410c049bd255bb27e44
+state_head: 96f01edb2ac4456308be9b13f06f1c6cdb54c47a
 progress:
   total_phases: 17
   completed_phases: 1
   total_plans: 264
-  completed_plans: 259
+  completed_plans: 260
   percent: 6
 ---
 
@@ -179,7 +179,7 @@ change earns 2.0.
 ## Current Position
 
 Phase: 54.8 (Stop, state and recovery integrity) — EXECUTING
-Plan: 38 of 42
+Plan: 39 of 42
 Status: Ready to execute
 Last activity: 2026-12-11 — Phase 54.8 execution started
 ## Recently Shipped
@@ -1341,6 +1341,8 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 54.8]: #501 ledger: render_ledger takes the whole Ledger plus an answer-time map (override hint needs the phase; LedgerEntry has no answer time and --json must not change)
 - [Phase 54.8]: #501 ledger: near the threshold = 0 to 2 points above it inclusive; against the recommendation = an operator option answer differing from a recorded recommendation
 - [Phase 54.8]: #501 ledger: text drops model id and gate id, --json keeps both; 6 D-16 departures (stage tag, 100-char questions, all ids, --question-id, full labels, unshown states) batched for the operator after plan 31
+- [Phase 54.8]: #503: doctor relabels at render time only; Check names and finding details are unchanged so doctor --json is byte-identical
+- [Phase 54.8]: #503: Info/Warn findings earn the yellow ! mark, Problem the red ✗; an unparsable RUST_LOG stays a ! warning, unset/valid are plain notes
 
 ## Roadmap Evolution
 
@@ -1709,11 +1711,12 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 54.8 P39 | 6min | 3 tasks | 4 files |
 | Phase 54.8 P29 | 27min | 3 tasks | 7 files |
 | Phase 54.8 P30 | 31min | 2 tasks | 6 files |
+| Phase 54.8 P31 | 19 min | 2 tasks | 3 files |
 
 ## Session
 
-**Last session:** 2026-12-12T07:24:20.726Z
-**Stopped at:** Completed 54.8-30-PLAN.md
+**Last session:** 2026-12-12T07:46:16.671Z
+**Stopped at:** Completed 54.8-31-PLAN.md
 **Resume file:** None
 
 ## Operator Next Steps
