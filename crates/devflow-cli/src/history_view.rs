@@ -26,6 +26,21 @@ const RUN_GROUP: &str = "run";
 /// How many characters of a gate context's detail a gate line keeps.
 const DETAIL_CHARS: usize = 80;
 
+/// DevFlow's internal events, which the default view leaves out and `--verbose` prints:
+/// the GSD runtime record, a confirmed delivery canary, the advance evaluation, the
+/// notify hook, a written gate response, a claimed answer's removal and an archived
+/// capture.
+pub(crate) const PLUMBING_EVENTS: &[&str] = &[
+    "gsd_runtime",
+    "claude_delivery_canary_confirmed",
+    "antigravity_delivery_canary_confirmed",
+    "advance_evaluated",
+    "notify_fired",
+    "gate_response_written",
+    "gate_claimed_answer_removed",
+    "capture_archived",
+];
+
 const MONTHS: [&str; 12] = [
     "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
 ];
@@ -774,5 +789,122 @@ mod tests {
             "the gate line says how long it waited:\n{text}"
         );
         assert!(!text.contains("17967"), "no epoch seconds:\n{text}");
+    }
+
+    /// A question a standing rule answered at `ts`.
+    fn rule_question(ts: i64, stage: &str, question: &str) -> Vec<serde_json::Value> {
+        vec![
+            serde_json::json!({"ts": ts, "event": "question_asked", "stage": stage,
+                "question_id": question, "kind": "decision", "question": "Research first?",
+                "options": [{"id": "r", "label": "Research first"}, {"id": "s", "label": "Skip"}],
+                "recommended": "r",
+                "standing_answer": {"name": "research-first", "option_id": "r"}}),
+            serde_json::json!({"ts": ts, "event": "question_answered", "stage": stage,
+                "question_id": question, "answer": {"option_id": "r"},
+                "policy": "standing_answer", "answered_by": "rule:research-first"}),
+        ]
+    }
+
+    #[test]
+    fn a_question_is_one_line_pointing_to_the_ledger() {
+        let mut events = vec![started(DAY), launched(DAY + 10, "plan")];
+        events.extend(rule_question(DAY + 60, "plan", "q0"));
+        events.extend(jev_question(DAY + 120, "plan", "q1"));
+        events.extend(question_gate(DAY + 600, "plan", "g1", "q2", 1860));
+        events.push(finished(DAY + 3610, "plan"));
+        let lines = render(&events, 0);
+        let text = lines.join("\n");
+        for expected in [
+            "  00:01  question: Research first? → Research first (standing rule research-first)",
+            "  00:02  question: Stay additive? → Stay additive (Jev 96%, needs 92%)",
+            "  00:10  gate: question for you (waited 31 m)",
+            "         question: How should X be handled? → Narrow (you)",
+            "  question details: devflow ledger 7",
+        ] {
+            assert!(
+                lines.iter().any(|line| line == expected),
+                "missing {expected:?}:\n{text}"
+            );
+        }
+        assert!(
+            !text.contains("question_asked") && !text.contains("question_answered"),
+            "a question's events are its one line:\n{text}"
+        );
+    }
+
+    #[test]
+    fn a_relaunch_after_a_rate_limit_is_labelled() {
+        let gate_at = DAY + 3600;
+        let events = vec![
+            started(DAY),
+            launched(DAY + 10, "plan"),
+            finished(DAY + 600, "plan"),
+            launched(DAY + 1200, "plan"),
+            serde_json::json!({"ts": DAY + 1800, "event": "transition", "from": "plan",
+                "to": "code"}),
+            launched(DAY + 1800, "code"),
+            serde_json::json!({"ts": gate_at, "event": "gate_fired", "stage": "code",
+                "unexpected": true, "gate_kind": "rate_limit", "gate_id": "g9",
+                "context": "stage code failed: rate limited"}),
+            serde_json::json!({"ts": gate_at + 600, "event": "gate_resolved",
+                "stage": "code", "gate_id": "g9", "gate_kind": "rate_limit",
+                "approved": true, "action": "relaunch", "responded_by": "denniyahh",
+                "route": "relaunch_now"}),
+            launched(gate_at + 600, "code"),
+        ];
+        let lines = render(&events, 0);
+        let text = lines.join("\n");
+        for expected in [
+            "launched: Plan",
+            "launched: Plan, reviews replan",
+            "launched: Code",
+            "launched: Code, relaunch after rate limit",
+        ] {
+            assert!(
+                lines
+                    .iter()
+                    .any(|line| line.ends_with(&format!("  {expected}"))),
+                "missing {expected:?}:\n{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn plumbing_is_hidden_unless_verbose() {
+        let mut events = vec![started(DAY), launched(DAY + 10, "plan")];
+        for (offset, plumbing) in (20..).zip(PLUMBING_EVENTS) {
+            events.push(serde_json::json!({"ts": DAY + offset, "event": plumbing,
+                "stage": "plan"}));
+        }
+        events.push(finished(DAY + 600, "plan"));
+        let quiet = render(&events, 0);
+        let footer = "(plumbing hidden:";
+        for plumbing in PLUMBING_EVENTS {
+            assert!(
+                !quiet
+                    .iter()
+                    .filter(|line| !line.starts_with(footer))
+                    .any(|line| line.contains(plumbing)),
+                "{plumbing} shows by default:\n{}",
+                quiet.join("\n")
+            );
+        }
+        assert!(
+            quiet
+                .iter()
+                .any(|line| line.starts_with(footer) && line.ends_with("show with --verbose)")),
+            "the default view says what it hid:\n{}",
+            quiet.join("\n")
+        );
+        let verbose = render_history(&timeline(&events), &[], true, 0, false);
+        let text = verbose.join("\n");
+        for plumbing in PLUMBING_EVENTS {
+            assert!(
+                text.contains(plumbing),
+                "--verbose lost {plumbing}:\n{text}"
+            );
+        }
+        let event_lines = verbose.iter().filter(|line| line.starts_with('[')).count();
+        assert_eq!(event_lines, events.len(), "one line per event:\n{text}");
     }
 }
