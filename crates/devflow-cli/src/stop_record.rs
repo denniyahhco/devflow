@@ -190,6 +190,37 @@ pub(crate) fn record_runner_stop(
     StopRecord::Recorded
 }
 
+/// The reason [`honour_a_recorded_stop`] records for a stopped state with none.
+const NO_REASON_RECORDED: &str = "no reason recorded";
+
+/// Honour a stop written into the state by anyone (#269, D-32): a launch handed back to
+/// the runner is not run while the state on disk reads `stopped` and not `finished`.
+/// For such a state, one `runner_stopped` event with the stage, the persisted
+/// `stop_reason` unchanged (or [`NO_REASON_RECORDED`]), the launch id and the field
+/// values an operator stop carries (`unexpected: false`, a written flag is someone's
+/// deliberate stop), and [`STOPPED_EXIT_CODE`]. Any other state, or one that does not
+/// load, is `None`. The state is loaded once and never written.
+pub(crate) fn honour_a_recorded_stop(project_root: &Path, phase: PhaseId) -> Option<i32> {
+    let state = workflow::load_state(project_root, phase).ok()?;
+    if !state.stopped || state.finished {
+        return None;
+    }
+    let reason = state.stop_reason.as_deref().unwrap_or(NO_REASON_RECORDED);
+    events::emit(
+        project_root,
+        phase,
+        "runner_stopped",
+        serde_json::json!({
+            "stage": state.stage.to_string(),
+            "reason": reason,
+            "launch_id": state.launch_id,
+            "unexpected": false,
+        }),
+    );
+    eprintln!("phase {phase}: {reason}");
+    Some(STOPPED_EXIT_CODE)
+}
+
 /// A stop that is not on disk: a `runner_stop_unrecorded` event naming the stage (when
 /// the state loaded), the stop reason, the error and the launch id (when known), and a
 /// line on stderr. Never a `runner_stopped` event.
