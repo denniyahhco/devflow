@@ -265,6 +265,10 @@ enum Command {
         /// Show the agent's stderr capture instead of stdout.
         #[arg(long)]
         stderr: bool,
+        /// Print a finished attempt's retained output instead: 1 is the oldest attempt
+        /// `devflow history` lists.
+        #[arg(long, value_name = "K", value_parser = clap::value_parser!(u32).range(1..), conflicts_with = "follow")]
+        attempt: Option<u32>,
         /// Project root.
         #[arg(default_value = ".")]
         project: PathBuf,
@@ -924,8 +928,9 @@ fn run() -> Result<(), CliError> {
             phase,
             follow,
             stderr,
+            attempt,
             project,
-        } => logs(&project_root(project)?, phase, follow, stderr),
+        } => logs(&project_root(project)?, phase, follow, stderr, attempt),
         Command::Wait {
             phase,
             for_,
