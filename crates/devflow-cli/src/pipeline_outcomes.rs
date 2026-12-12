@@ -6997,6 +6997,36 @@ mod tests {
         );
     }
 
+    /// #505 (D-14): the gate context names the reset as a UTC time and bakes
+    /// no distance into it, since a distance computed when the gate fired is
+    /// stale by the time anyone reads it (`status` and `gate show` render it at
+    /// read time). The far/near decision is unchanged: a reset two days out
+    /// still leads with the way to another agent, one an hour out does not.
+    #[test]
+    fn a_rate_limit_gate_context_names_the_reset_time_without_a_distance() {
+        let phase = PhaseId::new(5505);
+        let state = State::new(
+            phase,
+            AgentKind::Claude,
+            Mode::Supervise,
+            PathBuf::from("/nonexistent"),
+        );
+        let now = 1_795_102_140;
+        let stop = format!("`devflow stop --phase {phase}`");
+        for (reset, far) in [(1_795_106_040, false), (1_795_294_800, true)] {
+            let reason = format!("rate limited until {reset}");
+            let context =
+                rate_limit_gate_context(&state, phase, Stage::Code, Some(reason), Some(now));
+            let clause = format!("the limit resets at {}", reset_time::format_utc(reset));
+            assert!(context.contains(&clause), "{context}");
+            assert!(
+                !context.contains(&format!("{clause}, in ")),
+                "a distance is baked: {context}"
+            );
+            assert_eq!(context.contains(&stop), far, "far/near routing: {context}");
+        }
+    }
+
     /// D-04: a reset two days out (the Phase 53 values) leads, right after the
     /// way-on sentence, with the way to another agent, and still names the
     /// reset as a UTC time and a distance inside the display cut; approve
