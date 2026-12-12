@@ -1242,4 +1242,39 @@ mod tests {
             "no capture path:\n{text}"
         );
     }
+
+    #[test]
+    fn an_attempt_number_is_its_launchs_place_among_the_launches() {
+        let (s1, s2, s4) = (
+            "1796774465000000000-0",
+            "1796774525000000000-1",
+            "1796774645000000000-2",
+        );
+        let archived = |ts, stamp| {
+            serde_json::json!({"ts": ts, "event": "capture_archived",
+                "stage": "code", "to_stage": "code", "stamp": stamp})
+        };
+        let events = [
+            started(DAY),
+            launched(DAY + 10, "code"),
+            archived(DAY + 70, s1),
+            launched(DAY + 70, "code"),
+            archived(DAY + 130, s2),
+            launched(DAY + 130, "code"),
+            launched(DAY + 190, "code"),
+            archived(DAY + 250, s4),
+            launched(DAY + 250, "code"),
+        ];
+        let attempts = [s2, s4]
+            .map(|stamp| PathBuf::from(format!("/root/.devflow/history/phase-07/{stamp}-stdout")));
+        let hints: Vec<_> = render_history(&timeline(&events), &attempts, false, 0, false)
+            .iter()
+            .filter(|line| line.contains("launched: "))
+            .map(|line| {
+                line.split_once(" --attempt ")
+                    .map(|(_, k)| k.parse::<u32>().unwrap())
+            })
+            .collect();
+        assert_eq!(hints, [None, Some(2), None, Some(4), None]);
+    }
 }

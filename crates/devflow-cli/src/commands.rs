@@ -15030,8 +15030,121 @@ mod tests {
         assert_eq!(describe_worktree_dir("reference"), "");
     }
 
-    /// #500: `logs --attempt K` prints the K-th retained capture, in the order history
-    /// lists attempts, and refuses an attempt past the last naming those that exist.
+    fn simulate_a_launch(root: &Path, phase: PhaseId, retain: usize, output: Option<&str>) {
+        if let Some(stamp) = agent_result::archive_phase_files(root, root, phase, retain).unwrap() {
+            events::emit(
+                root,
+                phase,
+                "capture_archived",
+                serde_json::json!({"stage": "code", "to_stage": "code", "stamp": stamp}),
+            );
+        }
+        events::emit(
+            root,
+            phase,
+            "stage_launched",
+            serde_json::json!({"stage": "code", "agent": "claude", "launch": "stream", "runner_pid": 1}),
+        );
+        if let Some(text) = output {
+            let path = agent_result::stdout_path(root, phase);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+    }
+
+    fn history_attempt_hints(root: &Path, phase: PhaseId) -> Vec<Option<u32>> {
+        crate::history_view::render_history(
+            &history::attempt_timeline(root, phase),
+            &crate::history_view::retained_attempts(root, phase),
+            false,
+            0,
+            false,
+        )
+        .iter()
+        .filter(|line| line.contains("launched: "))
+        .map(|line| {
+            line.split_once(" --attempt ")
+                .map(|(_, k)| k.parse().unwrap())
+        })
+        .collect()
+    }
+
+    #[test]
+    fn logs_attempt_k_from_history_prints_the_same_launch_after_a_prune() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5881);
+        let second_output = "output of launch 2\n";
+        simulate_a_launch(root, phase, 2, Some("output of launch 1\n"));
+        simulate_a_launch(root, phase, 2, Some(second_output));
+        simulate_a_launch(root, phase, 2, Some("output of launch 3\n"));
+        let hints = history_attempt_hints(root, phase);
+        assert_eq!(hints, [Some(1), Some(2), None]);
+        let k = hints[1].unwrap();
+
+        let (mut out, mut notes) = (Vec::new(), Vec::new());
+        write_logs_attempt(root, phase, k, false, &mut out, &mut notes).unwrap();
+        assert_eq!(out, second_output.as_bytes());
+
+        simulate_a_launch(root, phase, 2, None);
+        out.clear();
+        notes.clear();
+        write_logs_attempt(root, phase, k, false, &mut out, &mut notes).unwrap();
+        assert_eq!(out, second_output.as_bytes(), "K {k} after a prune");
+        assert_eq!(
+            history_attempt_hints(root, phase),
+            [None, Some(2), Some(3), None]
+        );
+
+        out.clear();
+        notes.clear();
+        let refused = write_logs_attempt(root, phase, 1, false, &mut out, &mut notes)
+            .expect_err("the oldest capture was pruned");
+        let CliError::Message(why) = refused else {
+            panic!("a message refusal expected: {refused:?}");
+        };
+        assert!(
+            why.contains("phase 5881 has no retained attempt 1; it keeps attempts 2 and 3"),
+            "{why}"
+        );
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn logs_attempt_refusal_names_the_kept_attempts_by_number() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5882);
+        let third_output = "output of launch 3\n";
+        simulate_a_launch(root, phase, 12, Some("output of launch 1\n"));
+        simulate_a_launch(root, phase, 12, None);
+        simulate_a_launch(root, phase, 12, Some(third_output));
+        simulate_a_launch(root, phase, 12, None);
+
+        let (mut out, mut notes) = (Vec::new(), Vec::new());
+        let result = write_logs_attempt(root, phase, 3, false, &mut out, &mut notes);
+        assert!(
+            result.is_ok(),
+            "launch 3's capture is still kept: {result:?}"
+        );
+        assert_eq!(out, third_output.as_bytes());
+
+        out.clear();
+        notes.clear();
+        let refused = write_logs_attempt(root, phase, 2, false, &mut out, &mut notes)
+            .expect_err("launch 2 left no capture");
+        let CliError::Message(why) = refused else {
+            panic!("a message refusal expected: {refused:?}");
+        };
+        assert!(
+            why.contains("phase 5882 has no retained attempt 2; it keeps attempts 1 and 3"),
+            "{why}"
+        );
+        assert!(out.is_empty());
+    }
+
+    /// #500: An available attempt prints its kept capture and an absent one names
+    /// the attempts that exist.
     #[test]
     fn logs_attempt_prints_that_attempts_capture() {
         let dir = tempfile::tempdir().unwrap();
@@ -15054,6 +15167,26 @@ mod tests {
             "current capture\n",
         )
         .unwrap();
+        for stamp in ["1796769502361918772-0", "1796774965983909503-1"] {
+            events::emit(
+                dir.path(),
+                phase,
+                "stage_launched",
+                serde_json::json!({"stage": "code"}),
+            );
+            events::emit(
+                dir.path(),
+                phase,
+                "capture_archived",
+                serde_json::json!({"stage": "code", "to_stage": "code", "stamp": stamp}),
+            );
+        }
+        events::emit(
+            dir.path(),
+            phase,
+            "stage_launched",
+            serde_json::json!({"stage": "code"}),
+        );
 
         let (mut out, mut notes) = (Vec::new(), Vec::new());
         write_logs_attempt(dir.path(), phase, 1, false, &mut out, &mut notes).unwrap();
