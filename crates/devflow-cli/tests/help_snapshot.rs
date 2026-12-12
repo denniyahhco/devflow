@@ -92,6 +92,27 @@ fn cleanup_help_states_the_run_record_rule() {
     assert!(line.is_ascii(), "{line}");
 }
 
+fn readme_cleanup_row(readme: &str) -> &str {
+    readme
+        .lines()
+        .find(|line| line.starts_with("| `devflow cleanup` |"))
+        .expect("README lists the `devflow cleanup` row")
+}
+
+#[test]
+fn readme_cleanup_row_states_the_run_record_rule() {
+    const ROW_BEFORE_177_WORDING: &str =
+        "| `devflow cleanup` | Remove phase worktrees and their feature branches |";
+    let states_rule = |row: &str| {
+        states_the_run_record_rule(row)
+            && !row.contains("Remove phase worktrees and their feature branches")
+    };
+    assert!(!states_rule(ROW_BEFORE_177_WORDING));
+
+    let row = readme_cleanup_row(include_str!("../../../README.md"));
+    assert!(states_rule(row), "{row}");
+}
+
 /// Help terms for surface v4.0 removed (D-01, D-03): the Ship and Define stages, the
 /// rate-limit cron arm cut in 52-09/52-10, and the `recover` verb (D-06). Matched
 /// case-insensitively as whole words or phrases, so `shipped`, `relationship`, `undefined`
