@@ -23,7 +23,8 @@ use std::path::Path;
 const TAKEN: &str = "signoff";
 
 /// Write the operator's sign-offs `note` to `phase`'s open Validate gate
-/// `gate_id`, and return the confirmation and the follow of the run from a
+/// `gate_id`, or without one the gate open now at `stage` (#512, D-17: the rule
+/// `gate approve` uses), and return the confirmation and the follow of the run from a
 /// cursor taken before the answer. Every check runs before anything is
 /// written: the stage, the note, the id, the open gate, its family, a live
 /// waiter, then a fresh GSD read that must return `human_needed`.
@@ -31,7 +32,7 @@ pub(crate) fn gate_signoff(
     project_root: &Path,
     phase: PhaseId,
     stage: Stage,
-    gate_id: &str,
+    gate_id: Option<&str>,
     note: &str,
 ) -> Result<Option<(Confirmation, WaitFrom)>, CliError> {
     let (cursor, launch) = commands::follow_start(project_root, phase);
@@ -83,13 +84,14 @@ fn refused(phase: PhaseId, why: &str, applies: &str) -> CliError {
     ))
 }
 
-/// The open verification gate at Validate that `gate_id` names, checked from
-/// the stage, the note and the gate file alone, before GSD is read.
+/// The open verification gate at Validate that `gate_id` names, or without one
+/// the gate open now at `stage`, checked from the stage, the note and the gate
+/// file alone, before GSD is read.
 fn require_open_verification_gate(
     project_root: &Path,
     phase: PhaseId,
     stage: Stage,
-    gate_id: &str,
+    gate_id: Option<&str>,
     note: &str,
 ) -> Result<GateId, CliError> {
     let applies = SIGNOFF_OUTSIDE_VERIFICATION.applies;
@@ -101,8 +103,10 @@ fn require_open_verification_gate(
         let why = "a sign-off must carry a note, the sign-off results `/gsd-verify-work` records";
         return Err(refused(phase, why, applies));
     }
-    let observed = GateId::parse(gate_id)?;
-    commands::open_gate_id_at_stage(&Gates::list_open(project_root), phase, stage)?;
+    // A malformed id is refused before anything is read (T-50.1-42).
+    let given = gate_id.map(GateId::parse).transpose()?;
+    let open_now = commands::open_gate_id_at_stage(&Gates::list_open(project_root), phase, stage)?;
+    let observed = given.unwrap_or(open_now);
     commands::require_gate_file_names(project_root, phase, stage, &observed)?;
     let gate =
         crate::pipeline_gate::read_gate_file(project_root, phase, stage).ok_or_else(|| {
@@ -188,7 +192,7 @@ mod tests {
     /// The refusal of a signoff `note` at `stage`'s gate `gate`, after which the
     /// answer slot is empty.
     fn refused(root: &Path, phase: PhaseId, stage: Stage, gate: &GateId, note: &str) -> String {
-        let result = gate_signoff(root, phase, stage, gate.as_str(), note);
+        let result = gate_signoff(root, phase, stage, Some(gate.as_str()), note);
         assert!(
             gate_answer_files(root, phase, stage).is_empty(),
             "the answer slot is empty after a refusal: {result:?}"
@@ -327,7 +331,7 @@ mod tests {
                 kind,
                 &[gsd_says(GsdStatus::HumanNeeded)],
             );
-            let result = gate_signoff(root, phase, Stage::Validate, gate.as_str(), NOTE);
+            let result = gate_signoff(root, phase, Stage::Validate, Some(gate.as_str()), NOTE);
             assert!(result.is_ok(), "{kind:?}: {result:?}");
             assert_eq!(
                 Gates::read_gate_decision(root, phase, Stage::Validate, &gate).unwrap(),
@@ -352,7 +356,7 @@ mod tests {
             GateKind::HumanNeeded,
             &[gsd_says(GsdStatus::HumanNeeded)],
         );
-        let result = gate_signoff(root, phase, Stage::Validate, gate.as_str(), NOTE);
+        let result = gate_signoff(root, phase, Stage::Validate, Some(gate.as_str()), NOTE);
         assert!(result.is_ok(), "{result:?}");
         let written: Vec<serde_json::Value> =
             std::fs::read_to_string(devflow_core::events::events_path(root))

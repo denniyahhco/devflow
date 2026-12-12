@@ -18654,7 +18654,7 @@ mod tests {
                 root,
                 phase,
                 Stage::Validate,
-                &table_gate_id(gate),
+                Some(&table_gate_id(gate)),
                 "matrix: signed off the UI checks",
             )
             .map(|written| {
