@@ -1448,6 +1448,50 @@ fn an_unasked_sigterm_reads_as_unexpected_in_status_and_wait() {
     );
 }
 
+/// #531: a raw SIGINT at the Validate gate keeps its signal in state and status,
+/// and wait reports the stop as a failure.
+#[test]
+fn an_unasked_sigint_reads_as_sigint_in_status_and_wait() {
+    let phase = PhaseId::new(101);
+    let fixture = RunnerFixture::new(phase, None, FULL_RUN_CODEX);
+    let mut runner = run_to_the_validate_gate(&fixture);
+
+    signal_runner(&runner, libc::SIGINT);
+    let output = wait_stopped(&mut runner, "an unasked SIGINT");
+
+    let state = fixture.state().expect("a stopped run keeps its state");
+    assert_eq!(
+        state.stop_reason.as_deref(),
+        Some("stopped by SIGINT from outside DevFlow: no devflow stop was running"),
+        "the Validate gate stop must name the caught signal\n{}",
+        shown(&output)
+    );
+    let status = fixture
+        .devflow()
+        .arg("status")
+        .output()
+        .expect("run devflow status");
+    assert!(
+        status.status.success()
+            && String::from_utf8_lossy(&status.stdout).lines().any(|line| {
+                line.contains("stop reason:")
+                    && line.contains("SIGINT")
+                    && line.contains("from outside DevFlow")
+            }),
+        "status must show the unasked SIGINT\n{}",
+        shown(&status)
+    );
+    let waited = fixture
+        .devflow()
+        .args(["wait", "--phase", &phase.to_string()])
+        .arg(&fixture.root)
+        .output()
+        .expect("run devflow wait");
+    let wait_text = shown(&waited);
+    assert_eq!(waited.status.code(), Some(1), "{wait_text}");
+    assert!(wait_text.contains("stopped by a failure"), "{wait_text}");
+}
+
 /// A `codex` stub for the preflight runs: appends `$PPID` to a `ppids` file beside
 /// itself and reports a passing Plan turn (the base already holds the phase's PLAN.md).
 const PREFLIGHT_CODEX: &str = r#"here=$(dirname "$0")
