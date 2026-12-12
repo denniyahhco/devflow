@@ -13,6 +13,9 @@ mod closed_stdout;
 // #513 (D-16, D-33): the colour rule and state painting every text view shares.
 mod render;
 
+// #500 (D-16, D-33): `devflow history`'s readable view, grouped by stage.
+mod history_view;
+
 #[cfg(test)]
 mod test_support;
 
