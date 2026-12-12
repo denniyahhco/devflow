@@ -32,7 +32,7 @@ static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Fsync a directory, making a create, rename or unlink inside it durable.
 pub(crate) fn fsync_dir(dir: &Path) -> std::io::Result<()> {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     if FAIL_DIR_FSYNC_OF.with(|fail| {
         let hit = fail.borrow().as_deref() == Some(dir);
         if hit {
@@ -296,14 +296,15 @@ thread_local! {
     static SYNCED: std::cell::RefCell<Vec<Synced>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 thread_local! {
     static FAIL_DIR_FSYNC_OF: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Make this thread's next [`fsync_dir`] of `dir` fail once, as a dying disk's `EIO`
-/// would. Other directories sync as usual.
-#[cfg(test)]
+/// would. Other directories sync as usual. Compiled only for tests, this crate's or
+/// another crate's through the `test-support` feature (D-34), never a normal build.
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) fn fail_next_dir_fsync_of(dir: &Path) {
     FAIL_DIR_FSYNC_OF.with(|fail| *fail.borrow_mut() = Some(dir.to_path_buf()));
 }

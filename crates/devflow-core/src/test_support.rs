@@ -295,6 +295,14 @@ pub fn gate_answer_files(
     files
 }
 
+/// Make this thread's next directory fsync of `dir` fail once, as a dying disk's `EIO`
+/// would; other directories sync as usual. Test-only: an injected fault for another
+/// crate's tests, such as a state write renamed into place whose directory sync fails
+/// (D-34, #374).
+pub fn fail_next_dir_fsync_of(dir: &std::path::Path) {
+    crate::durable::fail_next_dir_fsync_of(dir);
+}
+
 /// Answer a gate that has not opened yet: the next gate opened at this stage gets
 /// `response` as its answer. Only for tests whose subject is what an answer leads
 /// to, never for the binding itself.
