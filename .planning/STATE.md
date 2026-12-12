@@ -5,16 +5,16 @@ milestone_name: milestone (ACTIVE — Session Continuity)
 current_phase: "54.8"
 current_phase_name: Stop, state and recovery integrity
 status: executing
-stopped_at: Completed 54.8-19-PLAN.md
-last_updated: "2026-12-12T04:31:13.283Z"
+stopped_at: Completed 54.8-24-PLAN.md
+last_updated: "2026-12-12T04:40:44.506Z"
 last_activity: 2026-12-11
 last_activity_desc: Phase 54.8 execution started
-state_head: ad74ad367a69f58dd743c28ae5d867019e233171
+state_head: 75cfafe3af06c571fdeb16078ccd6a8fb5e074f7
 progress:
   total_phases: 17
   completed_phases: 1
   total_plans: 264
-  completed_plans: 251
+  completed_plans: 252
   percent: 6
 ---
 
@@ -179,7 +179,7 @@ change earns 2.0.
 ## Current Position
 
 Phase: 54.8 (Stop, state and recovery integrity) — EXECUTING
-Plan: 30 of 42
+Plan: 31 of 42
 Status: Ready to execute
 Last activity: 2026-12-11 — Phase 54.8 execution started
 ## Recently Shipped
@@ -1321,6 +1321,8 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 54.8]: 54.8-19: phases_on_disk's canonical names come from close's builders (gate_path, answer_path, claim_path, shared stage-temp rule) because Gates::cleanup was deleted under D-05
 - [Phase 54.8]: 54.8-19: phases_on_disk no longer names a phase by a waiter registration or quarantined answer alone; status no longer shows such a phase as Debris
 - [Phase 54.8]: 54.8-19: clear_orphaned_state_temps re-checks state-NN.json under the state write lock and reports an unremovable temp as an error, so cleanup exits non-zero for it
+- [Phase 54.8]: 54.8-24 (#498): open_branch_lines' compare takes a compared-line label apart from the source, so only a compared non-run line reads (compared with the project's base); not-compared lines keep (the project's base) and the run's-base line is unchanged
+- [Phase 54.8]: 54.8-24 (#498): is_cut_pr_branch matches the literal feature/phase-<PhaseId>-pr that scripts/cut-pr-branch.sh makes, not the configured feature prefix; it filters only branches no run owns
 
 ## Roadmap Evolution
 
@@ -1681,11 +1683,12 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 54.8 P18 | 5min | 2 tasks | 3 files |
 | Phase 54.8 P23 | 4 min | 2 tasks | 4 files |
 | Phase 54.8 P19 | 15 min | 2 tasks | 4 files |
+| Phase 54.8 P24 | 7min | 2 tasks | 1 files |
 
 ## Session
 
-**Last session:** 2026-12-12T04:31:07.655Z
-**Stopped at:** Completed 54.8-19-PLAN.md
+**Last session:** 2026-12-12T04:40:38.869Z
+**Stopped at:** Completed 54.8-24-PLAN.md
 **Resume file:** None
 
 ## Operator Next Steps
