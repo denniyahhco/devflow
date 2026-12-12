@@ -292,6 +292,9 @@ enum Command {
     History {
         /// Phase to show (defaults to the single active phase).
         phase: Option<PhaseId>,
+        /// Print every event, including DevFlow's internal ones, with its evidence.
+        #[arg(long)]
+        verbose: bool,
         /// Project root.
         #[arg(default_value = ".")]
         project: PathBuf,
@@ -933,7 +936,11 @@ fn run() -> Result<(), CliError> {
             Some(wait::WaitFrom::Now),
             for_.unwrap_or(wait::WAIT_BOUND),
         ),
-        Command::History { phase, project } => history_cmd(&project_root(project)?, phase),
+        Command::History {
+            phase,
+            verbose,
+            project,
+        } => history_cmd(&project_root(project)?, phase, verbose),
         Command::Ledger {
             action:
                 Some(LedgerCmd::Override {

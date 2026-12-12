@@ -1,24 +1,608 @@
 //! `devflow history`'s readable view (#500, D-16, D-33).
 //!
-//! Stand-in: prints today's timeline lines unchanged.
+//! The default view prints a title line for the run, then the phase's events grouped
+//! under one header per stage (`Plan — 2 launches, 3 h 33 m, 5 questions (…)`), each
+//! line at its local clock time, with a gate's line naming why it fired and how long it
+//! waited. `--verbose` prints the timeline as before: every event, with its evidence.
+//!
+//! It renders only (D-33): every fact comes from an event already in the log. A gate's
+//! cause is read from its `gate_fired` event's `gate_kind` and `context`; no `GateFile`
+//! field, `GateError` variant or event field is added for it. Agent-written text (a
+//! context, a question, a reason) passes [`render_gate_context`] before it is printed
+//! (T-54.8-49), and only [`paint`] adds a colour escape.
 
+use crate::commands::civil_from_days;
+use crate::commands::rate_limit_view::two_units;
+use crate::pipeline_outcomes::render_gate_context;
+use crate::render::{RunLook, paint};
+use devflow_core::events;
 use devflow_core::history::{self, AttemptTimeline};
+use serde_json::Value;
 use std::path::PathBuf;
 
-/// The history of `timeline` as printed lines.
+/// The group an event with no stage is printed under.
+const RUN_GROUP: &str = "run";
+
+/// How many characters of a gate context's detail a gate line keeps.
+const DETAIL_CHARS: usize = 80;
+
+const MONTHS: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+
+/// The history of `timeline` as printed lines. `attempts` are the phase's retained
+/// captures in attempt order; `tz_offset_secs` is the local UTC offset the clock times
+/// are shown at; `colour` paints the title line. With `verbose`, or with no event to
+/// group, the lines are the timeline's own rendering, every event and its evidence.
 pub(crate) fn render_history(
     timeline: &AttemptTimeline,
     _attempts: &[PathBuf],
-    _verbose: bool,
-    _tz_offset_secs: i32,
-    _colour: bool,
+    verbose: bool,
+    tz_offset_secs: i32,
+    colour: bool,
 ) -> Vec<String> {
-    history::render_timeline(timeline)
-        .lines()
-        .map(String::from)
-        .collect()
+    let events: Vec<&Value> = timeline
+        .entries
+        .iter()
+        .filter_map(|entry| entry.event.as_ref())
+        .collect();
+    if verbose || events.is_empty() {
+        return history::render_timeline(timeline)
+            .lines()
+            .map(String::from)
+            .collect();
+    }
+    View {
+        phase: timeline.phase.to_string(),
+        events,
+        tz: i64::from(tz_offset_secs),
+    }
+    .render(colour)
 }
 
+/// One phase's events, in log order, and how to show their times.
+struct View<'a> {
+    phase: String,
+    events: Vec<&'a Value>,
+    tz: i64,
+}
+
+/// The lines one stage's group prints, with what its header counts.
+struct Group {
+    key: String,
+    launches: usize,
+    launch_secs: i64,
+    questions: Vec<Asker>,
+    /// Each printed event's time and its lines.
+    entries: Vec<(i64, Vec<String>)>,
+}
+
+/// Who decided a question, as a stage header counts it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Asker {
+    StandingRule,
+    Jev,
+    You,
+    Agent,
+}
+
+/// How a gate ended: when, and the `gate_resolved` details when there is one.
+struct Resolution {
+    ts: i64,
+    by_timer: bool,
+    responded_by: Option<String>,
+    action: Option<String>,
+}
+
+fn name(event: &Value) -> &str {
+    event
+        .get("event")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown")
+}
+
+fn ts(event: &Value) -> i64 {
+    event.get("ts").and_then(Value::as_i64).unwrap_or_default()
+}
+
+fn field<'a>(event: &'a Value, key: &str) -> Option<&'a str> {
+    event.get(key).and_then(Value::as_str)
+}
+
+/// `text` terminal-safe, on one line, cut to `max` characters with `…`.
+fn safe(text: &str, max: usize) -> String {
+    let line = text.lines().next().unwrap_or_default().trim();
+    let clean = render_gate_context(line, usize::MAX);
+    if clean.chars().count() <= max {
+        return clean;
+    }
+    let head: String = clean.chars().take(max.saturating_sub(1)).collect();
+    format!("{}…", head.trim_end())
+}
+
+/// A stage name as a title: `plan` → `Plan`.
+fn title(stage: &str) -> String {
+    let clean = safe(stage, 40);
+    let mut chars = clean.chars();
+    chars.next().map_or_else(String::new, |first| {
+        first.to_uppercase().chain(chars).collect()
+    })
+}
+
+/// Seconds in whole units: `2 h 6 m`, `31 m`, `under a minute`.
+fn duration(secs: i64) -> String {
+    two_units(secs.max(0)).unwrap_or_else(|| "under a minute".to_string())
+}
+
+/// The local day number of unix `ts` at `tz` seconds east of UTC.
+fn local_day(ts: i64, tz: i64) -> i64 {
+    (ts + tz).div_euclid(86_400)
+}
+
+/// The local clock time `HH:MM` of unix `ts` at `tz_offset_secs` east of UTC.
+fn local_clock(ts: i64, tz_offset_secs: i64) -> String {
+    let secs = (ts + tz_offset_secs).rem_euclid(86_400);
+    format!("{:02}:{:02}", secs / 3600, secs % 3600 / 60)
+}
+
+/// The local date `Dec 8` of unix `ts`.
+fn local_date(ts: i64, tz: i64) -> String {
+    let (_, month, day) = civil_from_days(local_day(ts, tz));
+    let month = usize::try_from(month - 1).unwrap_or_default().min(11);
+    format!("{} {day}", MONTHS[month])
+}
+
+/// The unix time of a `YYYY-MM-DD HH:MM UTC` text, `None` when it does not parse.
+fn parse_utc(text: &str) -> Option<i64> {
+    let (date, rest) = text.split_once(' ')?;
+    let clock = rest.strip_suffix(" UTC")?;
+    let mut parts = date.splitn(3, '-').map(str::parse::<i64>);
+    let (year, month, day) = (
+        parts.next()?.ok()?,
+        parts.next()?.ok()?,
+        parts.next()?.ok()?,
+    );
+    let (hour, minute) = clock.split_once(':')?;
+    let (hour, minute) = (hour.parse::<i64>().ok()?, minute.parse::<i64>().ok()?);
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || minute > 59 {
+        return None;
+    }
+    // Howard Hinnant's days_from_civil, the inverse of civil_from_days.
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = year.div_euclid(400);
+    let year_of_era = year.rem_euclid(400);
+    let shifted_month = (month + 9) % 12;
+    let day_of_year = (153 * shifted_month + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    let days = era * 146_097 + day_of_era - 719_468;
+    Some(days * 86_400 + hour * 3600 + minute * 60)
+}
+
+/// The text after a gate context's `Answers — … abort: ends the run.` preamble, up to
+/// its first clause end: the part that says why the gate fired.
+fn context_detail(context: &str) -> String {
+    const PREAMBLE_END: &str = "abort: ends the run.";
+    let body = context
+        .find(PREAMBLE_END)
+        .map_or(context, |at| &context[at + PREAMBLE_END.len()..]);
+    let body = body.trim_start();
+    let end = body.find([';', '\n']).unwrap_or(body.len());
+    let end = body[..end].find(". ").map_or(end, |at| at + 1);
+    safe(body[..end].trim_end_matches('.'), DETAIL_CHARS)
+}
+
+/// Why a `gate_fired` event's gate fired: a fixed phrase for its `gate_kind`, with the
+/// reset for a rate limit and the context's detail where the kind alone says too
+/// little. An unknown or missing kind shows the context's detail.
+fn gate_cause(event: &Value, tz: i64) -> String {
+    let context = field(event, "context").unwrap_or_default();
+    let fixed = match field(event, "gate_kind") {
+        Some("question") => "question for you",
+        Some("rate_limit") => return rate_limit_cause(context, ts(event), tz),
+        Some("clean_pass") => "validation passed; your sign-off",
+        Some("gaps_found") => "verification found gaps",
+        Some("reverify_needed") => "verification needs a re-run",
+        Some("human_needed") => "verification needs a human check",
+        Some("disagreement_over_passed") => "agent failed but GSD says passed",
+        Some("disagreement_over_human_needed") => "agent failed but GSD needs a human check",
+        Some("reader_failure") => "GSD status could not be read",
+        Some("ambiguous_verdict") => "agent verdict unclear",
+        Some("failure_cap") => "validation failure limit hit",
+        Some("no_gap_closure_plan") => "no gap-closure plan",
+        Some("stage_failure") => "stage failed",
+        Some("preflight") => "preflight check failed",
+        other => {
+            let detail = context_detail(context);
+            return if detail.is_empty() {
+                safe(other.unwrap_or("gate"), 40)
+            } else {
+                detail
+            };
+        }
+    };
+    let detail = context_detail(context);
+    match field(event, "gate_kind") {
+        Some("stage_failure" | "preflight") if !detail.is_empty() => format!("{fixed}: {detail}"),
+        _ => fixed.to_string(),
+    }
+}
+
+/// `rate limited`, with the reset its context names at the local clock (and date,
+/// when it falls on another day than the gate).
+fn rate_limit_cause(context: &str, fired: i64, tz: i64) -> String {
+    const RESET_CLAUSE: &str = "the limit resets at ";
+    let reset = context.find(RESET_CLAUSE).and_then(|at| {
+        let rest = &context[at + RESET_CLAUSE.len()..];
+        let end = rest.find(" UTC")? + " UTC".len();
+        parse_utc(&rest[..end])
+    });
+    match reset {
+        Some(reset) if local_day(reset, tz) == local_day(fired, tz) => {
+            format!("rate limited, resets {}", local_clock(reset, tz))
+        }
+        Some(reset) => format!(
+            "rate limited, resets {} {}",
+            local_date(reset, tz),
+            local_clock(reset, tz)
+        ),
+        None => "rate limited".to_string(),
+    }
+}
+
+impl View<'_> {
+    fn gate_id(&self, index: usize) -> Option<&str> {
+        field(self.events[index], "gate_id")
+    }
+
+    /// How the gate fired at `index` ended: the first later event that resolves it.
+    fn resolution(&self, index: usize) -> Option<Resolution> {
+        let gate = self.gate_id(index)?;
+        let resolving = |event: &&Value| {
+            field(event, "gate_id") == Some(gate)
+                && matches!(
+                    name(event),
+                    "gate_resolved"
+                        | "rate_limit_timer_fired"
+                        | "gate_claimed_answer_removed"
+                        | events::QUESTION_ANSWERED
+                        | events::QUESTION_CLOSED
+                        | "gate_reaped"
+                        | "gate_timeout"
+                )
+        };
+        let later = &self.events[index + 1..];
+        let first = later.iter().copied().find(resolving)?;
+        let resolved = later
+            .iter()
+            .find(|event| name(event) == "gate_resolved" && field(event, "gate_id") == Some(gate));
+        let by_timer = later.iter().any(|event| {
+            field(event, "gate_id") == Some(gate)
+                && (name(event) == "rate_limit_timer_fired"
+                    || field(event, "responded_by") == Some("devflow-rate-limit-timer"))
+        });
+        Some(Resolution {
+            ts: ts(first),
+            by_timer,
+            responded_by: resolved
+                .and_then(|e| field(e, "responded_by"))
+                .map(String::from),
+            action: resolved.and_then(|e| field(e, "action")).map(String::from),
+        })
+    }
+
+    /// `(waited 31 m)`, with who answered a gate that is not a question and what they
+    /// chose.
+    fn wait_text(&self, index: usize) -> String {
+        let fired = ts(self.events[index]);
+        let Some(end) = self.resolution(index) else {
+            return "(not answered)".to_string();
+        };
+        let waited = format!("waited {}", duration(end.ts - fired));
+        if field(self.events[index], "gate_kind") == Some("question") {
+            return format!("({waited})");
+        }
+        if end.by_timer {
+            return format!(
+                "({waited}; relaunched by the rate-limit timer at {})",
+                local_clock(end.ts, self.tz)
+            );
+        }
+        match end.action.as_deref() {
+            Some(action) => {
+                let who = match end.responded_by.as_deref() {
+                    Some(by) if by.starts_with("agent:") => safe(by, 40),
+                    _ => "you".to_string(),
+                };
+                format!(
+                    "({waited}; {who} chose {})",
+                    safe(&action.replace('_', " "), 40)
+                )
+            }
+            None => format!("({waited})"),
+        }
+    }
+
+    /// The index of the event that ends the launch at `launch`: the next launch,
+    /// transition, finish, abort or loop back, or a gate that is not a question (the
+    /// agent has exited when one fires); `None` while it runs.
+    fn launch_end(&self, launch: usize) -> Option<usize> {
+        self.events
+            .iter()
+            .enumerate()
+            .skip(launch + 1)
+            .find(|(_, event)| {
+                matches!(
+                    name(event),
+                    "stage_launched"
+                        | "transition"
+                        | "workflow_finished"
+                        | "workflow_aborted"
+                        | "loop_back"
+                ) || (name(event) == "gate_fired" && field(event, "gate_kind") != Some("question"))
+            })
+            .map(|(index, _)| index)
+    }
+
+    fn last_ts(&self) -> i64 {
+        self.events.last().map_or(0, |event| ts(event))
+    }
+
+    /// Who decided the question asked at `index`.
+    fn asker(&self, index: usize) -> Asker {
+        let asked = self.events[index];
+        let answered = self.answer_of(index);
+        let policy = answered.and_then(|event| field(event, "policy"));
+        let by = answered
+            .and_then(|event| field(event, "answered_by"))
+            .unwrap_or_default();
+        match policy {
+            Some(events::ANSWERING_POLICY_STANDING_ANSWER) => Asker::StandingRule,
+            Some(events::ANSWERING_POLICY_AUTO_ANSWER | events::LEGACY_ANSWERING_POLICY) => {
+                Asker::Jev
+            }
+            _ if by.starts_with("agent:") => Asker::Agent,
+            _ if answered.is_none() && asked.get(events::STANDING_ANSWER_KEY).is_some() => {
+                Asker::StandingRule
+            }
+            _ => Asker::You,
+        }
+    }
+
+    /// The first `question_answered` or `question_closed` of the question asked at
+    /// `index`.
+    fn answer_of(&self, index: usize) -> Option<&Value> {
+        let id = field(self.events[index], "question_id")?;
+        self.events.iter().skip(index).copied().find(|event| {
+            matches!(
+                name(event),
+                events::QUESTION_ANSWERED | events::QUESTION_CLOSED
+            ) && field(event, "question_id") == Some(id)
+        })
+    }
+
+    /// The title line: when the run started, how it ended (or its last event) and how
+    /// long it took, painted by that end.
+    fn title_line(&self, colour: bool) -> (String, i64) {
+        let start = self
+            .events
+            .iter()
+            .find(|event| name(event) == "workflow_started")
+            .map_or_else(|| ts(self.events[0]), |event| ts(event));
+        let last_launch = self
+            .events
+            .iter()
+            .rposition(|event| name(event) == "stage_launched");
+        let end = self
+            .events
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, event)| matches!(name(event), "workflow_finished" | "workflow_aborted"))
+            .filter(|(index, _)| last_launch.is_none_or(|launch| *index > launch));
+        let (word, look, at) = match end {
+            Some((_, event)) if name(event) == "workflow_aborted" => {
+                ("aborted".to_string(), RunLook::Failed, ts(event))
+            }
+            Some((_, event)) => {
+                let stage = field(event, "stage").map(title).unwrap_or_default();
+                match field(event, "reason") {
+                    Some("stopped_at") => {
+                        (format!("halted after {stage}"), RunLook::Stopped, ts(event))
+                    }
+                    Some("paused") => {
+                        (format!("paused after {stage}"), RunLook::Stopped, ts(event))
+                    }
+                    _ => ("finished".to_string(), RunLook::Finished, ts(event)),
+                }
+            }
+            None => ("last event".to_string(), RunLook::Running, self.last_ts()),
+        };
+        let line = format!(
+            "phase {} — started {} {} · {word} {} {} ({})",
+            self.phase,
+            local_date(start, self.tz),
+            local_clock(start, self.tz),
+            local_date(at, self.tz),
+            local_clock(at, self.tz),
+            duration(at - start)
+        );
+        (paint(look, &line, colour), local_day(start, self.tz))
+    }
+
+    fn render(&self, colour: bool) -> Vec<String> {
+        let (title_line, start_day) = self.title_line(colour);
+        let mut groups: Vec<Group> = Vec::new();
+        let mut open_launch: Option<(usize, Option<usize>)> = None;
+        let mut launch_stage: Option<&str> = None;
+        for (index, event) in self.events.iter().enumerate() {
+            if open_launch.is_some_and(|(_, end)| end.is_some_and(|end| end < index)) {
+                open_launch = None;
+            }
+            let key = match name(event) {
+                "workflow_started" => continue,
+                "transition" | "loop_back" => field(event, "from").unwrap_or(RUN_GROUP),
+                _ => field(event, "stage")
+                    .or(match name(event) {
+                        "workflow_finished" | "workflow_aborted" => launch_stage,
+                        _ => None,
+                    })
+                    .unwrap_or(RUN_GROUP),
+            }
+            .to_string();
+            let closes =
+                open_launch.and_then(|(launch, end)| (end == Some(index)).then_some(launch));
+            let group = match groups.iter().position(|group| group.key == key) {
+                Some(at) => &mut groups[at],
+                None => {
+                    groups.push(Group {
+                        key: key.clone(),
+                        launches: 0,
+                        launch_secs: 0,
+                        questions: Vec::new(),
+                        entries: Vec::new(),
+                    });
+                    groups.last_mut().expect("just pushed")
+                }
+            };
+            let mut text: Vec<String> = Vec::new();
+            match name(event) {
+                "stage_launched" => {
+                    let end = self.launch_end(index);
+                    let end_ts = end.map_or_else(|| self.last_ts(), |end| ts(self.events[end]));
+                    group.launches += 1;
+                    group.launch_secs += end_ts - ts(event);
+                    open_launch = Some((index, end));
+                    launch_stage = field(event, "stage");
+                    text.push(format!("launched: {}", title(&key)));
+                }
+                "gate_fired" => {
+                    text.push(format!(
+                        "gate: {} {}",
+                        gate_cause(event, self.tz),
+                        self.wait_text(index)
+                    ));
+                }
+                "workflow_finished" => {
+                    let suffix = match field(event, "reason") {
+                        Some("finished") => " · run finished",
+                        Some("paused") => " · run paused",
+                        _ => "",
+                    };
+                    text.push(match closes {
+                        Some(launch) => format!(
+                            "{} finished ({}){suffix}",
+                            title(&key),
+                            duration(ts(event) - ts(self.events[launch]))
+                        ),
+                        None => format!("{} finished{suffix}", title(&key)),
+                    });
+                }
+                "transition" => {
+                    if let Some(launch) = closes {
+                        text.push(format!(
+                            "{} finished ({})",
+                            title(&key),
+                            duration(ts(event) - ts(self.events[launch]))
+                        ));
+                    }
+                }
+                "workflow_aborted" => text.push(format!(
+                    "run aborted: {}",
+                    safe(
+                        field(event, "reason").unwrap_or("no reason recorded"),
+                        DETAIL_CHARS
+                    )
+                )),
+                "loop_back" => text.push(format!(
+                    "sent back from {} ({})",
+                    title(&key),
+                    safe(field(event, "fix").unwrap_or("no fix recorded"), 40)
+                )),
+                other => {
+                    if other == events::QUESTION_ASKED {
+                        group.questions.push(self.asker(index));
+                    }
+                    text.push(safe(&events::describe(event), DETAIL_CHARS));
+                }
+            }
+            if !text.is_empty() {
+                group.entries.push((ts(event), text));
+            }
+        }
+        // The `run` group, of events with no stage, prints after the stages.
+        groups.sort_by_key(|group| group.key == RUN_GROUP);
+        let mut lines = vec![title_line];
+        for group in groups.iter().filter(|group| !group.entries.is_empty()) {
+            lines.push(String::new());
+            lines.push(header(group));
+            lines.extend(self.group_lines(group, start_day));
+        }
+        lines
+    }
+
+    /// A group's event lines at the local clock: a line gets its date when its day is
+    /// not the one before it in the group (the run's start day for the first), and a
+    /// second line of the same event is indented under the first's text.
+    fn group_lines(&self, group: &Group, start_day: i64) -> Vec<String> {
+        let mut lines = Vec::new();
+        let mut last_day = start_day;
+        for (at, text) in &group.entries {
+            let day = local_day(*at, self.tz);
+            let clock = if day == last_day {
+                local_clock(*at, self.tz)
+            } else {
+                format!("{} {}", local_date(*at, self.tz), local_clock(*at, self.tz))
+            };
+            last_day = day;
+            let pad = " ".repeat(clock.chars().count());
+            for (number, line) in text.iter().enumerate() {
+                let shown = if number == 0 { &clock } else { &pad };
+                lines.push(format!("  {shown}  {line}"));
+            }
+        }
+        lines
+    }
+}
+
+/// A stage group's header: `Plan — 2 launches, 3 h 33 m, 5 questions (1 standing rule,
+/// 2 Jev, 2 to you)`; the `run` group, with no launch, is its name alone.
+fn header(group: &Group) -> String {
+    let mut parts = Vec::new();
+    if group.launches > 0 {
+        let plural = if group.launches == 1 { "" } else { "es" };
+        parts.push(format!("{} launch{plural}", group.launches));
+        parts.push(duration(group.launch_secs));
+    }
+    if !group.questions.is_empty() {
+        let count = |asker: Asker| group.questions.iter().filter(|q| **q == asker).count();
+        let by: Vec<String> = [
+            (Asker::StandingRule, "standing rule"),
+            (Asker::Jev, "Jev"),
+            (Asker::You, "to you"),
+            (Asker::Agent, "by an agent"),
+        ]
+        .iter()
+        .filter(|(asker, _)| count(*asker) > 0)
+        .map(|(asker, words)| format!("{} {words}", count(*asker)))
+        .collect();
+        let plural = if group.questions.len() == 1 { "" } else { "s" };
+        parts.push(format!(
+            "{} question{plural} ({})",
+            group.questions.len(),
+            by.join(", ")
+        ));
+    }
+    let name = if group.key == RUN_GROUP {
+        RUN_GROUP.to_string()
+    } else {
+        title(&group.key)
+    };
+    if parts.is_empty() {
+        name
+    } else {
+        format!("{name} — {}", parts.join(", "))
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
