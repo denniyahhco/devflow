@@ -10,6 +10,9 @@ use std::path::PathBuf;
 #[macro_use]
 mod closed_stdout;
 
+// #513 (D-16, D-33): the colour rule and state painting every text view shares.
+mod render;
+
 #[cfg(test)]
 mod test_support;
 

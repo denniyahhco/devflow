@@ -4188,6 +4188,19 @@ fn file_names(dir: &Path) -> Result<Vec<String>, CliError> {
 }
 
 pub(crate) fn status(project_root: &Path) -> Result<(), CliError> {
+    print!("{}", status_report(project_root, false, false)?);
+    Ok(())
+}
+
+/// One line of `status`'s text: `line` and a newline.
+fn push_line(out: &mut String, line: &str) {
+    out.push_str(line);
+    out.push('\n');
+}
+
+/// What `devflow status` prints for `project_root`.
+fn status_report(project_root: &Path, _verbose: bool, _colour: bool) -> Result<String, CliError> {
+    let mut out = String::new();
     // devflow.toml is read for its warnings before any phase row (D-10).
     let auto_answer = status_project_config_to(project_root, &mut std::io::stderr());
     // D-09: every phase found from its files, each with its liveness row. A phase found
@@ -4212,13 +4225,16 @@ pub(crate) fn status(project_root: &Path) -> Result<(), CliError> {
         .map(|config| calibration_status_lines(project_root, config))
         .unwrap_or_default();
     if rows.is_empty() {
-        println!("stage: idle");
-        println!("project_root: {}", project_root.display());
+        push_line(&mut out, "stage: idle");
+        push_line(
+            &mut out,
+            &format!("project_root: {}", project_root.display()),
+        );
         if let Some(line) = &project_line {
-            println!("{line}");
+            push_line(&mut out, line);
         }
         for line in &calibration_lines {
-            println!("{line}");
+            push_line(&mut out, line);
         }
     } else {
         let states: Vec<State> = rows
@@ -4237,16 +4253,19 @@ pub(crate) fn status(project_root: &Path) -> Result<(), CliError> {
         let fallbacks = auto_answer_config
             .map(|_| auto_answer_fallback_tallies(project_root))
             .unwrap_or_default();
-        println!("project_root: {}", project_root.display());
+        push_line(
+            &mut out,
+            &format!("project_root: {}", project_root.display()),
+        );
         if let Some(line) = &project_line {
-            println!("{line}");
+            push_line(&mut out, line);
         }
         for line in &calibration_lines {
-            println!("{line}");
+            push_line(&mut out, line);
         }
-        println!("{}", active_phases_line(&states));
+        push_line(&mut out, &active_phases_line(&states));
         for (phase, _, row) in &rows {
-            println!("\nphase {phase}: {}", row.line(*phase));
+            push_line(&mut out, &format!("\nphase {phase}: {}", row.line(*phase)));
             if let Some(state) = states.iter().find(|state| state.phase == *phase) {
                 // The live row already read the open question; read it once per phase.
                 let question = match row {
@@ -4256,13 +4275,13 @@ pub(crate) fn status(project_root: &Path) -> Result<(), CliError> {
                 for line in
                     status_state_lines(project_root, state, question, last_events.remove(phase))
                 {
-                    println!("{line}");
+                    push_line(&mut out, &line);
                 }
                 let tally = fallbacks.get(&(*phase, state.started_at.clone()));
                 if let Some(line) =
                     auto_answer_line(state, auto_answer_config, tally, base_url.as_deref())
                 {
-                    println!("{line}");
+                    push_line(&mut out, &line);
                 }
                 current_worktree = current_worktree.or_else(|| state.worktree_path.clone());
             }
@@ -4274,14 +4293,14 @@ pub(crate) fn status(project_root: &Path) -> Result<(), CliError> {
         .as_secs();
     let open = Gates::list_open(project_root);
     if let Some(banner) = render_pending_gate_banner(project_root, &open, now) {
-        println!("\n{banner}");
+        push_line(&mut out, &format!("\n{banner}"));
     }
     if let Some(block) = render_set_aside_answers(&Gates::quarantined(project_root)) {
-        println!("\n{block}");
+        push_line(&mut out, &format!("\n{block}"));
     }
-    print_open_branches(project_root, &rows);
-    print_worktrees(project_root, current_worktree.as_deref());
-    Ok(())
+    out.push_str(&open_branches_block(project_root, &rows));
+    out.push_str(&worktrees_block(project_root, current_worktree.as_deref()));
+    Ok(out)
 }
 
 /// `status`'s lines about a loaded state under its row: what the run is recorded as,
@@ -7166,21 +7185,22 @@ impl LaunchVerb {
     }
 }
 
-/// Print active phase worktrees with branch and inferred phase/agent.
-fn print_worktrees(project_root: &Path, current: Option<&Path>) {
+/// `status`'s block of active phase worktrees with branch and inferred phase/agent,
+/// empty when there are none.
+fn worktrees_block(project_root: &Path, current: Option<&Path>) -> String {
     let worktrees_dir = worktree::worktrees_dir(project_root);
     let worktrees = match worktree::list(project_root) {
         Ok(w) => w,
-        Err(_) => return,
+        Err(_) => return String::new(),
     };
     let active: Vec<_> = worktrees
         .iter()
         .filter(|w| w.path.starts_with(&worktrees_dir))
         .collect();
     if active.is_empty() {
-        return;
+        return String::new();
     }
-    println!("\nactive worktrees:");
+    let mut out = String::from("\nactive worktrees:\n");
     for wt in active {
         let label = wt
             .path
@@ -7193,8 +7213,12 @@ fn print_worktrees(project_root: &Path, current: Option<&Path>) {
         } else {
             ""
         };
-        println!("  {} [{branch}]{label}{marker}", wt.path.display());
+        push_line(
+            &mut out,
+            &format!("  {} [{branch}]{label}{marker}", wt.path.display()),
+        );
     }
+    out
 }
 
 /// Turn a worktree dir name like `phase-07-claude` into ` — phase 7, agent claude`.
@@ -7210,15 +7234,20 @@ fn describe_worktree_dir(name: &str) -> String {
     }
 }
 
-fn print_open_branches(project_root: &Path, rows: &[(PhaseId, workflow::Existing, RunStatus)]) {
+/// `status`'s "open branches:" block, empty when there are none.
+fn open_branches_block(
+    project_root: &Path,
+    rows: &[(PhaseId, workflow::Existing, RunStatus)],
+) -> String {
     let lines = open_branch_lines(project_root, rows);
     if lines.is_empty() {
-        return;
+        return String::new();
     }
-    println!("\nopen branches:");
+    let mut out = String::from("\nopen branches:\n");
     for line in &lines {
-        println!("{line}");
+        push_line(&mut out, line);
     }
+    out
 }
 
 /// `status`'s lines under "open branches:", one per feature branch (D-07, #248). A
@@ -24525,5 +24554,54 @@ mod tests {
             show.contains(&format!("reset {utc}, 8 h 29 m ago")),
             "{show}"
         );
+    }
+
+    /// A live run of `phase` at Code in supervise mode, waiting at the budget question
+    /// gate (#513 fixture): its saved state, the held runner lock and the gate's waiter.
+    fn a_run_waiting_at_a_question(
+        root: &Path,
+        phase: PhaseId,
+    ) -> (liveness::Hold, WaiterRegistration) {
+        let mut state = State::new(phase, AgentKind::Claude, Mode::Supervise, root.into());
+        state.stage = Stage::Code;
+        state.verification_baseline_captured = true;
+        workflow::save_state(&state).unwrap();
+        let hold = liveness::claim_runner_lock(root, phase).expect("hold the runner lock");
+        let (_opened, registration) = open_budget_question(root, phase, Stage::Code);
+        (hold, registration)
+    }
+
+    /// #513 (D-16), in a process of its own (the runner lock is held here): a phase
+    /// waiting at a question prints one headline, `phase N · <Stage> · waiting for you…
+    /// · <mode> · <agent> · started …`, and no `=====` banner rule.
+    #[test]
+    fn status_prints_one_headline_per_phase() {
+        const NAME: &str = "commands::tests::status_prints_one_headline_per_phase";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            run_runner_liveness_child(NAME, &[]);
+            return;
+        }
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        let phase = PhaseId::new(5361);
+        let (_hold, registration) = a_run_waiting_at_a_question(root, phase);
+
+        let text = status_report(root, false, false).unwrap();
+
+        let head = format!("phase {phase} · ");
+        let headlines: Vec<&str> = text.lines().filter(|l| l.starts_with(&head)).collect();
+        assert_eq!(headlines.len(), 1, "one headline for the phase: {text}");
+        let headline = headlines[0];
+        for part in [
+            "· Code ·",
+            "· waiting for you",
+            "· supervise ·",
+            "· Claude Code ·",
+            "· started ",
+        ] {
+            assert!(headline.contains(part), "`{part}` missing: {headline}");
+        }
+        assert!(!text.contains("====="), "a banner rule is printed: {text}");
+        registration.finish();
     }
 }
