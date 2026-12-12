@@ -145,3 +145,55 @@ fn help_names_no_removed_surface() {
         );
     }
 }
+
+/// The line of a `devflow --help` output that lists subcommand `name`.
+fn command_line<'a>(help: &'a str, name: &str) -> &'a str {
+    let prefix = format!("{name} ");
+    help.lines()
+        .find(|line| line.trim_start().starts_with(&prefix))
+        .unwrap_or_else(|| panic!("the help lists {name}"))
+}
+
+/// #499 and #504 (D-15): `wait` says why to call it, `stop` says it ends the coding agent
+/// too and which outcomes it reports, and `gate` no longer calls gates "pause points",
+/// which collided with `devflow pause`. `wait --help` names the systemd user unit the run
+/// lives in, the reason a caller has to wait at all.
+#[test]
+fn help_says_why_to_wait_and_what_stop_and_gate_do() {
+    let home = common::HermeticHome::new();
+    let output = common::hermetic_devflow(&home)
+        .arg("--help")
+        .output()
+        .expect("run devflow --help");
+    assert!(output.status.success(), "devflow --help failed");
+    let help = String::from_utf8_lossy(&output.stdout);
+
+    let wait = command_line(&help, "wait");
+    assert!(wait.contains("so you know when to act"), "{wait}");
+    let stop = command_line(&help, "stop");
+    assert!(
+        stop.contains("ending the runner and the coding agent"),
+        "{stop}"
+    );
+    assert!(names_the_user_service_stop(stop), "{stop}");
+    let gate = command_line(&help, "gate");
+    assert!(
+        gate.contains("the points where a run stops for your answer"),
+        "{gate}"
+    );
+    assert!(
+        !gate
+            .to_lowercase()
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|w| w == "pause"),
+        "the gate line still says pause: {gate}"
+    );
+
+    let output = common::hermetic_devflow(&home)
+        .args(["wait", "--help"])
+        .output()
+        .expect("run devflow wait --help");
+    assert!(output.status.success(), "devflow wait --help failed");
+    let wait_help = String::from_utf8_lossy(&output.stdout);
+    assert!(wait_help.contains("systemd user unit"), "{wait_help}");
+}
