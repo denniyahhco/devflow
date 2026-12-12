@@ -1394,6 +1394,59 @@ fn a_stop_at_a_pending_gate_closes_it_and_keeps_the_run_resumable() {
     );
 }
 
+/// #531 (D-41.1): a raw SIGTERM no `devflow stop` sent (no stop intent) reads as
+/// unexpected through the built binary. The production `systemctl --user show -p
+/// LoadState,Result` read gets no loaded unit here (the fake service manager does not
+/// answer it), so no cause is named: the state's reason is the no-cause unexpected
+/// reason, `status` prints it on its `stop reason:` line, and `wait` exits 1 calling it a
+/// failure. The stop lands at the Validate gate wait, so it is `record_advance_stop`'s
+/// record.
+#[test]
+fn an_unasked_sigterm_reads_as_unexpected_in_status_and_wait() {
+    let phase = PhaseId::new(100);
+    let fixture = RunnerFixture::new(phase, None, FULL_RUN_CODEX);
+    let mut runner = run_to_the_validate_gate(&fixture);
+
+    signal_runner(&runner, libc::SIGTERM);
+    let output = wait_stopped(&mut runner, "an unasked SIGTERM");
+
+    let state = fixture.state().expect("a stopped run keeps its state");
+    let status = fixture
+        .devflow()
+        .arg("status")
+        .output()
+        .expect("run devflow status");
+    let waited = fixture
+        .devflow()
+        .args(["wait", "--phase", &phase.to_string()])
+        .arg(&fixture.root)
+        .output()
+        .expect("run devflow wait");
+    let status_shows = String::from_utf8_lossy(&status.stdout)
+        .lines()
+        .any(|line| line.contains("stop reason:") && line.contains("from outside DevFlow"));
+    let waited_text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&waited.stdout),
+        String::from_utf8_lossy(&waited.stderr)
+    );
+    let wait_shows = waited.status.code() == Some(1) && waited_text.contains("stopped by a failure");
+    assert!(
+        state.stop_reason.as_deref()
+            == Some("stopped by SIGTERM from outside DevFlow: no devflow stop was running")
+            && status_shows
+            && wait_shows,
+        "an unasked SIGTERM does not read as unexpected: reason {:?}; status shows it: \
+         {status_shows}; wait exit {:?} shows a failure: {wait_shows}\nwait: {}\nstatus: {}\n\
+         runner: {}",
+        state.stop_reason,
+        waited.status.code(),
+        shown(&waited),
+        shown(&status),
+        shown(&output)
+    );
+}
+
 /// A `codex` stub for the preflight runs: appends `$PPID` to a `ppids` file beside
 /// itself and reports a passing Plan turn (the base already holds the phase's PLAN.md).
 const PREFLIGHT_CODEX: &str = r#"here=$(dirname "$0")
