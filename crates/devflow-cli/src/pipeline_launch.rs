@@ -1159,7 +1159,10 @@ pub(crate) fn stop_requested_at_safe_point() -> bool {
 
 /// Persist a stop an advance honoured at `safe_point`: `stopped` with
 /// [`ADVANCE_STOP_REASON`] and `gate_pending` cleared in one write, and an
-/// `advance_stopped` event naming the point.
+/// `advance_stopped` event naming the point. #531 (D-41.1): a stop no `devflow stop`
+/// sent ([`classify_stop`](crate::stop_record::classify_stop) on the runner's stop
+/// token's source and the state's launch id) writes
+/// [`unasked_stop_reason`](crate::stop_record::unasked_stop_reason) instead.
 ///
 /// The write waits at most [`STOP_RECORD_WAIT`](crate::stop_record::STOP_RECORD_WAIT)
 /// for the state write lock (#397, D-07). On an error it emits nothing and returns the
@@ -1167,11 +1170,22 @@ pub(crate) fn stop_requested_at_safe_point() -> bool {
 /// [`record_runner_stop`](crate::stop_record::record_runner_stop), bounded the same
 /// way, then takes the stop.
 pub(crate) fn record_advance_stop(state: &mut State, safe_point: u8) -> Result<(), CliError> {
-    let reason = ADVANCE_STOP_REASON;
+    let cause = crate::stop_record::classify_stop(
+        &state.project_root,
+        state.phase,
+        with_stop_token(StopToken::stop_source).flatten(),
+        state.launch_id.as_deref(),
+    );
+    let reason = match cause {
+        crate::stop_record::StopCause::Operator => ADVANCE_STOP_REASON.to_string(),
+        crate::stop_record::StopCause::Unasked { cause, .. } => {
+            crate::stop_record::unasked_stop_reason(cause.as_deref())
+        }
+    };
     let source = "runner";
     commit_within(state, crate::stop_record::STOP_RECORD_WAIT, |s| {
         s.stopped = true;
-        s.stop_reason = Some(reason.to_string());
+        s.stop_reason = Some(reason.clone());
         s.gate_pending = false;
     })?;
     events::emit(
@@ -1508,35 +1522,42 @@ fn settled_by_finish_or_stop(
     None
 }
 
-/// The one Stopped notification (54.3 C4, D-10): once the stop is recorded, whether
+/// The one stop notification (54.3 C4, D-10): once the stop is recorded, whether
 /// the gate wait recorded it ([`record_advance_stop`]) or the runner did
 /// ([`record_runner_stop`](crate::stop_record::record_runner_stop), which notifies
 /// nothing itself), a state whose stop is the
 /// operator's runs the hook once with [`StopKind::Stopped`], bounded by
-/// [`STOP_NOTIFY_BOUND`]. A state that does not load, or another stop, sends nothing.
+/// [`STOP_NOTIFY_BOUND`]. #531 (D-41.1): a stop no `devflow stop` sent
+/// ([`unasked_stop_recorded`](crate::stop_record::unasked_stop_recorded)) runs it once
+/// with [`StopKind::Failed`] and `unexpected` set. A state that does not load, or another
+/// stop, sends nothing.
 fn notify_operator_stop(project_root: &Path, phase: PhaseId) {
     let Ok(state) = workflow::load_state(project_root, phase) else {
         return;
     };
-    if !operator_stop_recorded(&state) {
+    let unexpected = crate::stop_record::unasked_stop_recorded(&state);
+    if !unexpected && !operator_stop_recorded(&state) {
         return;
     }
-    let reason = state.stop_reason.as_deref().unwrap_or_default();
-    let context = format!(
-        "phase {phase} stopped at {}: {}",
-        state.stage,
-        devflow_core::gates::render_gate_context(
-            reason,
-            devflow_core::gates::GATE_CONTEXT_DISPLAY_CHARS
+    let reason = devflow_core::gates::render_gate_context(
+        state.stop_reason.as_deref().unwrap_or_default(),
+        devflow_core::gates::GATE_CONTEXT_DISPLAY_CHARS,
+    );
+    let (kind, context) = if unexpected {
+        (
+            StopKind::Failed,
+            format!(
+                "phase {phase} stopped unexpectedly at {}: {reason}",
+                state.stage
+            ),
         )
-    );
-    notify_within_stop_bound(
-        project_root,
-        phase,
-        state.stage,
-        StopKind::Stopped,
-        &context,
-    );
+    } else {
+        (
+            StopKind::Stopped,
+            format!("phase {phase} stopped at {}: {reason}", state.stage),
+        )
+    };
+    notify_stop_within_bound(project_root, phase, state.stage, kind, &context, unexpected);
 }
 
 /// Run the notify hook once for `kind` at `stage`, cancelled once [`STOP_NOTIFY_BOUND`]
@@ -1550,16 +1571,29 @@ pub(crate) fn notify_within_stop_bound(
     kind: StopKind,
     context: &str,
 ) {
+    notify_stop_within_bound(project_root, phase, stage, kind, context, false);
+}
+
+/// [`notify_within_stop_bound`] with the hook's and the event's `unexpected` flag
+/// (#531: a stop no `devflow stop` sent).
+fn notify_stop_within_bound(
+    project_root: &Path,
+    phase: PhaseId,
+    stage: Stage,
+    kind: StopKind,
+    context: &str,
+    unexpected: bool,
+) {
     let started = std::time::Instant::now();
     let cancel = || started.elapsed() >= STOP_NOTIFY_BOUND;
-    crate::gate_notify::fire(phase, stage, context, false, None, &cancel);
+    crate::gate_notify::fire(phase, stage, context, unexpected, None, &cancel);
     events::emit(
         project_root,
         phase,
         "notify_fired",
         serde_json::json!({
             "stage": stage.to_string(),
-            "unexpected": false,
+            "unexpected": unexpected,
             "stop": kind.name(),
         }),
     );
