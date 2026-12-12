@@ -8209,10 +8209,30 @@ fn severity_mark(severity: Severity) -> crate::render::Mark {
 }
 
 /// One environment check as `doctor` prints it (without the newline): the mark
-/// first (#503), the name, then the version or detail and the hint when the status
-/// carries one.
+/// first (#503), the label, then the version or detail and the hint when the status
+/// carries one. The label says what the line checks: devflow's own row names its
+/// version once, a subagent row says what typed subagents are for, and `RUST_LOG`
+/// is a note ([`rust_log_line`]). Only the text changes; `--json` keeps each
+/// [`Check`] as it is.
 fn check_line(c: &Check, colour: bool) -> String {
-    let mut detail = c.version.as_deref().unwrap_or("-").to_string();
+    if c.name == "RUST_LOG" {
+        return format!("  {}", rust_log_line(c, colour));
+    }
+    let version = c.version.as_deref().unwrap_or("-");
+    let (label, mut detail) = if let Some(agent) = c.name.strip_suffix(" subagent dispatch") {
+        (
+            format!("{agent}: typed subagents (optional, for GSD stages that dispatch subagents)"),
+            if c.status == "ok" {
+                String::new()
+            } else {
+                version.to_string()
+            },
+        )
+    } else if c.name == devflow_check().name {
+        ("devflow".to_string(), version.to_string())
+    } else {
+        (c.name.clone(), version.to_string())
+    };
     #[allow(clippy::collapsible_if)]
     if c.status == "missing" || c.status == "warn" || c.status == "info" {
         if let Some(hint) = &c.install_hint {
@@ -8223,12 +8243,35 @@ fn check_line(c: &Check, colour: bool) -> String {
         "  {}",
         crate::render::mark_line(
             check_mark(&c.status),
-            &c.name,
+            &label,
             &detail,
             CHECK_LABEL_WIDTH,
             colour
         )
     )
+}
+
+/// The `RUST_LOG` row as `doctor` prints it (#503): a plain note that says whether
+/// DevFlow's debug tracing is on and how to turn it on, not a check. A value that
+/// may not parse stays a warning.
+fn rust_log_line(c: &Check, colour: bool) -> String {
+    use crate::render::{Mark, mark_line};
+    let value = c.version.as_deref().unwrap_or_default();
+    let (mark, text) = match c.status.as_str() {
+        "info" => (
+            Mark::Note,
+            "debug tracing: off (set RUST_LOG=info to debug DevFlow)".to_string(),
+        ),
+        "ok" => (Mark::Note, format!("debug tracing: on (RUST_LOG={value})")),
+        _ => (
+            Mark::Warn,
+            format!(
+                "debug tracing: RUST_LOG={value} may be invalid \
+                 (expected error, warn, info, debug, or trace)"
+            ),
+        ),
+    };
+    mark_line(mark, &text, "", 0, colour)
 }
 
 /// Audit the environment and report what's installed, missing, or broken.
@@ -8928,15 +8971,18 @@ fn render_reconciliation_text(facts: &[PhaseFacts], colour: bool) -> String {
     }
     for phase_facts in facts {
         for finding in findings_for_display(phase_facts) {
+            // The agreeing case says what agrees (#503); `--json` keeps the detail.
+            let line = if finding.severity == Severity::Ok {
+                format!(
+                    "run records agree (state, gates, runner) — phase {}",
+                    finding.phase
+                )
+            } else {
+                finding.detail.clone()
+            };
             out.push_str(&format!(
                 "  {}\n",
-                mark_line(
-                    severity_mark(finding.severity),
-                    &finding.detail,
-                    "",
-                    0,
-                    colour
-                )
+                mark_line(severity_mark(finding.severity), &line, "", 0, colour)
             ));
             if let Some(repair) = &finding.repair {
                 out.push_str(&format!("    repair: {repair}\n"));
@@ -9274,15 +9320,21 @@ fn render_planning_doc_findings_json(findings: &[PlanningDocFinding]) -> serde_j
 /// reconciliation section. A pure string builder (not a direct
 /// `println!`), mirroring `render_reconciliation_text`'s shape so it's
 /// directly assertable in tests without capturing process stdout. No
-/// findings prints a single `"planning docs: consistent with git tags"`
-/// line, matching the action spec.
+/// findings prints a single `✓ release versions in ROADMAP/STATE all have git
+/// tags` line under the heading (#503).
 fn render_planning_doc_text(findings: &[PlanningDocFinding], colour: bool) -> String {
     use crate::render::{Mark, mark_line};
     let mut out = String::from("\nplanning docs:\n");
     if findings.is_empty() {
         out.push_str(&format!(
             "  {}\n",
-            mark_line(Mark::Ok, "consistent with git tags", "", 0, colour)
+            mark_line(
+                Mark::Ok,
+                "release versions in ROADMAP/STATE all have git tags",
+                "",
+                0,
+                colour
+            )
         ));
         return out;
     }
@@ -18536,7 +18588,7 @@ mod tests {
         fn render_planning_doc_text_reports_consistent_when_no_findings() {
             assert_eq!(
                 render_planning_doc_text(&[], false),
-                "\nplanning docs:\n  ✓ consistent with git tags\n"
+                "\nplanning docs:\n  ✓ release versions in ROADMAP/STATE all have git tags\n"
             );
         }
 
@@ -18889,8 +18941,8 @@ mod tests {
             "no red cross for an unset RUST_LOG: {line}"
         );
         assert!(
-            line.contains(hint),
-            "the printed row carries the hint: {line}"
+            line.contains("set RUST_LOG=info"),
+            "the printed note says how to turn tracing on: {line}"
         );
     }
 
