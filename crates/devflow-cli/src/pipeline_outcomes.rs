@@ -140,12 +140,14 @@ const RATE_LIMIT_FAR_RESET_SECS: i64 = 6 * 60 * 60;
 /// show only the start. A reset more than [`RATE_LIMIT_FAR_RESET_SECS`] away
 /// then names the way to another agent first (`devflow stop`, then `devflow
 /// resume --agent`; D-04), so no variable-length part precedes it inside the
-/// display cut, then the reset as a UTC time and a distance and the same-agent
-/// resume command. A near, past or unreadable reset names the same-agent resume
+/// display cut, then the reset as a UTC time and the same-agent resume
+/// command. A near, past or unreadable reset names the same-agent resume
 /// command (with `--agent` when the run is not on the default agent) first,
 /// then the reset. So does any reset when `now` is `None` (the system clock
 /// could not be read): its distance is unknown, so it is never taken as far. The
-/// cause comes last.
+/// cause comes last. No distance is baked into the text (#505, D-14): one
+/// computed now is stale when read, so `status` and `gate show` render it at
+/// read time from the gate file's `not_before` (`commands::rate_limit_view`).
 fn rate_limit_gate_context(
     state: &State,
     phase: PhaseId,
@@ -161,11 +163,7 @@ fn rate_limit_gate_context(
     let reset_at = reset_time::parse_reset_time(&retry_after_from_reason(reason.as_deref()));
     let reset = match reset_at {
         Some(at) => match now {
-            Some(now) => format!(
-                "the limit resets at {}, {}",
-                reset_time::format_utc(at),
-                reset_distance(at, now)
-            ),
+            Some(_) => format!("the limit resets at {}", reset_time::format_utc(at)),
             None => format!(
                 "the limit resets at {}; the system clock could not be read, so how far off \
                  that is is unknown",
@@ -210,27 +208,6 @@ fn other_agent_for_resume(state: &State) -> String {
             fallback.to_string()
         }
         _ => "<other>".to_string(),
-    }
-}
-
-/// How far `reset` lies past `now`, in the two largest whole units that fit
-/// (D-04): `in 2 d 5 h`, `in 1 h 5 m`, `in 4 m`, `in under a minute`, or
-/// `already passed` once `reset` is not after `now`.
-fn reset_distance(reset: i64, now: i64) -> String {
-    const MINUTE: i64 = 60;
-    const HOUR: i64 = 60 * MINUTE;
-    const DAY: i64 = 24 * HOUR;
-    let left = reset.saturating_sub(now);
-    if left <= 0 {
-        "already passed".to_string()
-    } else if left >= DAY {
-        format!("in {} d {} h", left / DAY, left % DAY / HOUR)
-    } else if left >= HOUR {
-        format!("in {} h {} m", left / HOUR, left % HOUR / MINUTE)
-    } else if left >= MINUTE {
-        format!("in {} m", left / MINUTE)
-    } else {
-        "in under a minute".to_string()
     }
 }
 
@@ -6956,9 +6933,10 @@ mod tests {
         assert!(resume < reset && reset < cause, "way on first: {context}");
     }
 
-    /// D-04: the rate-limit gate names its reset as a UTC time and how far
-    /// away it is, in epoch and RFC 3339 form alike, and keeps the raw reset
-    /// out of the text before the cause. Control: a reason with no readable
+    /// D-04: the rate-limit gate names its reset as a UTC time, in epoch and
+    /// RFC 3339 form alike, and keeps the raw reset out of the text before the
+    /// cause. Since #505 no distance follows the time (it is rendered when
+    /// printed). Control: a reason with no readable
     /// reset still says the denial carried none.
     #[test]
     fn a_rate_limit_gate_shows_its_reset_as_a_utc_time_and_a_distance() {
@@ -6970,7 +6948,7 @@ mod tests {
             PathBuf::from("/nonexistent"),
         );
         let now = 1_795_102_140;
-        let clause = "the limit resets at 2026-11-19 16:34 UTC, in 1 h 5 m";
+        let clause = "the limit resets at 2026-11-19 16:34 UTC. Cause: ";
         for reason in [
             "rate limited until 1795106040",
             "rate limited until 2026-11-19T16:34:00Z",
@@ -7029,7 +7007,8 @@ mod tests {
 
     /// D-04: a reset two days out (the Phase 53 values) leads, right after the
     /// way-on sentence, with the way to another agent, and still names the
-    /// reset as a UTC time and a distance inside the display cut; approve
+    /// reset as a UTC time inside the display cut (its distance is rendered
+    /// when printed, #505); approve
     /// says it relaunches into the same limit. Controls: a reset an hour out
     /// keeps the near layout; a spent fallback is named in place of
     /// `<other>`; an unused fallback, which `resume --agent` refuses, is not.
@@ -7056,7 +7035,7 @@ mod tests {
             &context,
             devflow_core::gates::GATE_CONTEXT_DISPLAY_CHARS,
         );
-        for wanted in ["2026-11-21 21:00 UTC", "in 2 d 5 h", &stop, &other] {
+        for wanted in ["2026-11-21 21:00 UTC", &stop, &other] {
             assert!(shown.contains(wanted), "`{wanted}` inside the cut: {shown}");
         }
         let lead = &context[..context.find(" Cause: ").expect("a cause")];
