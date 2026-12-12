@@ -1387,13 +1387,12 @@ impl Gates {
         phase: PhaseId,
         stage: Stage,
     ) -> Result<bool, GateError> {
-        let prefix = format!(".{}-{stage}.", phase.padded());
         let mut removed = false;
         for entry in std::fs::read_dir(Self::dir(project_root))? {
             let entry = entry?;
             let name = entry.file_name();
             let Some(name) = name.to_str() else { continue };
-            if name.starts_with(&prefix) && name.ends_with(".tmp") {
+            if is_stage_temp_name(phase, stage, name) {
                 removed |= crate::durable::remove_durably(&entry.path())?;
             }
         }
@@ -1738,6 +1737,10 @@ impl Gates {
     /// reach gate files that outlived their phase's state. A waiter's in-flight take
     /// temp is not one: it is never a gate write, and the sweep of orphaned hold temps
     /// removes one a dead creator left.
+    ///
+    /// #291 R-8: a phase is named only by a file whose whole name is one of those a
+    /// [`close`](Self::close) of one of its stages removes ([`Self::is_gate_artifact_name`]),
+    /// so a stray `NN-notes.txt` names no phase.
     pub fn phases_on_disk(project_root: &Path) -> std::collections::BTreeSet<PhaseId> {
         let mut phases = std::collections::BTreeSet::new();
         let Ok(entries) = std::fs::read_dir(Self::dir(project_root)) else {
@@ -1749,14 +1752,43 @@ impl Gates {
             if name.ends_with(liveness::HOLD_TEMP_SUFFIX) {
                 continue;
             }
-            let name = name.strip_prefix('.').unwrap_or(name);
-            if let Some((phase, _)) = name.split_once('-')
+            let bare = name.strip_prefix('.').unwrap_or(name);
+            if let Some((phase, _)) = bare.split_once('-')
                 && let Ok(phase) = phase.parse::<PhaseId>()
+                && Self::is_gate_artifact_name(project_root, phase, name)
             {
                 phases.insert(phase);
             }
         }
         phases
+    }
+
+    /// Whether `name` is the whole file name of a gate artifact of `phase` at some
+    /// stage in [`STAGES`]: its gate file ([`Self::gate_path`]), one gate's answer
+    /// ([`Self::answer_path`]) or claim ([`Self::claim_path`]), or an orphaned write
+    /// temp of the stage, as [`Self::remove_stage_temps`] matches one.
+    fn is_gate_artifact_name(project_root: &Path, phase: PhaseId, name: &str) -> bool {
+        let file_name = |path: PathBuf| path.file_name().is_some_and(|file| file == name);
+        STAGES.into_iter().any(|stage| {
+            if is_stage_temp_name(phase, stage, name)
+                || file_name(Self::gate_path(project_root, phase, stage))
+            {
+                return true;
+            }
+            // An answer or claim name carries its gate id between the stage and its
+            // suffix; the id is parsed, then the name is rebuilt by the path builder.
+            let Some(rest) = name.strip_prefix(&format!("{}-{stage}.", phase.padded())) else {
+                return false;
+            };
+            let id = rest
+                .strip_suffix(".response.json")
+                .or_else(|| rest.strip_suffix(".ack.json"))
+                .and_then(|id| GateId::parse(id).ok());
+            id.is_some_and(|id| {
+                file_name(Self::answer_path(project_root, phase, stage, &id))
+                    || file_name(Self::claim_path(project_root, phase, stage, &id))
+            })
+        })
     }
 
     /// The path-returning form of [`open_gate`](Self::open_gate), with the same
@@ -2518,6 +2550,13 @@ fn set_aside_unclaimed(
     };
     let label = body_label(&bytes);
     set_aside_if_present(project_root, phase, stage, &answer.path, &label, reason)
+}
+
+/// Whether `name` is an orphaned durable write temp of `phase`'s `stage`
+/// (`.NN-{stage}.….tmp`): a gate or answer write that never renamed into place. A
+/// waiter's `*.hold-tmp` never matches.
+fn is_stage_temp_name(phase: PhaseId, stage: Stage, name: &str) -> bool {
+    name.starts_with(&format!(".{}-{stage}.", phase.padded())) && name.ends_with(".tmp")
 }
 
 /// Parse `NN-{stage}.{label}.{secs}.{pid}.{seq}.quarantined.json`.
