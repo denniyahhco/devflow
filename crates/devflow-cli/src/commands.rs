@@ -1747,7 +1747,8 @@ enum CleanupOutcome {
 ///
 /// The pass is driven by `worktree::list`, so a worktree with no state is still seen and
 /// named, then by `workflow::state_file_phases` for each phase no recorded worktree
-/// resolved to. Each
+/// resolved to, then by `workflow::state_temp_phases` for a phase whose only state
+/// artifact is an orphaned write temp (#291; only its temps are removed). Each
 /// phase is handled under its foreground holder, after [`cleanup_liveness`] (D-07,
 /// D-07a). A phase whose run is live (its runner lock held) is kept and named on stderr
 /// with `devflow stop --phase N`, and is not a failure (#497, D-14). A phase whose
@@ -1794,6 +1795,14 @@ pub(crate) fn cleanup(project_root: &Path) -> Result<(), CliError> {
         if !seen.contains(&phase) {
             seen.push(phase);
             outcomes.push(cleanup_phase(project_root, phase, None));
+        }
+    }
+    // #291 R-7: a phase whose only state artifact is an orphaned write temp has no state
+    // file to name it, so it is reached by its temps' names.
+    for phase in workflow::state_temp_phases(project_root) {
+        if !seen.contains(&phase) {
+            seen.push(phase);
+            outcomes.push(cleanup_state_temps(project_root, phase));
         }
     }
     // D-07: a held runner lock is a live run whether or not a state names it, so its
@@ -1907,6 +1916,64 @@ fn cleanup_phase(
     match wt {
         Some(wt) => cleanup_phase_worktree(project_root, phase, wt, &existing),
         None => cleanup_state_only(project_root, phase, &existing),
+    }
+}
+
+/// #291 R-7: one phase of [`cleanup`] with orphaned state write temps and no state file,
+/// under its foreground holder and after [`cleanup_liveness`], as [`cleanup_phase`]: a run
+/// confirmed live is kept (#497, D-14), and a phase another verb holds or whose liveness
+/// does not read is kept and unsettled. The temps go through
+/// [`workflow::clear_orphaned_state_temps`], which removes nothing when a state file
+/// appeared after the scan (the next cleanup reads that state); never through
+/// `clear_state` or [`cleanup_phase`], both of which remove a state file.
+fn cleanup_state_temps(project_root: &Path, phase: PhaseId) -> CleanupOutcome {
+    let what = format!(
+        "orphaned state write temps of {}",
+        workflow::state_path(project_root, phase).display()
+    );
+    let unsettled = |why: String| {
+        eprintln!("keeping phase {phase} ({what}): {why}");
+        CleanupOutcome::Unsettled
+    };
+    let _holder = match claim_foreground_holder(project_root, phase) {
+        Ok(holder) => holder,
+        Err(err) => return unsettled(err.to_string()),
+    };
+    match cleanup_liveness(project_root, phase) {
+        Ok(()) => {}
+        Err(LivenessKeep::Live(why)) => {
+            eprintln!("keeping phase {phase} ({what}): {why}");
+            return CleanupOutcome::Kept;
+        }
+        Err(LivenessKeep::Unsettled(why)) => return unsettled(why),
+    }
+    match workflow::clear_orphaned_state_temps(
+        project_root,
+        phase,
+        workflow::WRITE_LOCK_REPAIR_WAIT,
+    ) {
+        Ok(Some(removed)) if !removed.is_empty() => {
+            let names: Vec<String> = removed
+                .iter()
+                .map(|temp| {
+                    temp.file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned()
+                })
+                .collect();
+            let noun = if names.len() == 1 { "temp" } else { "temps" };
+            println!(
+                "removed the orphaned state write {noun} of phase {phase} ({}): it has no state \
+                 file and no run is live",
+                names.join(", ")
+            );
+            CleanupOutcome::Removed
+        }
+        Ok(_) => CleanupOutcome::Untouched,
+        Err(err) => unsettled(format!(
+            "its orphaned state write temps were not removed ({err})"
+        )),
     }
 }
 
