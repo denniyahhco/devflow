@@ -9962,6 +9962,30 @@ mod tests {
         .to_string()
     }
 
+    /// [`orphan_init_reply`] with `5490-01-SUMMARY.md` listed in `summaries`, so the
+    /// orphan check reads that SUMMARY (written by [`write_orphan_summary`]).
+    fn orphan_init_reply_listing_summary(incomplete: &[&str]) -> String {
+        serde_json::json!({
+            "phase_found": true,
+            "phase_dir": ".planning/phases/5490-fixture",
+            "plans": [ORPHAN_PLAN],
+            "summaries": ["5490-01-SUMMARY.md"],
+            "incomplete_plans": incomplete,
+        })
+        .to_string()
+    }
+
+    /// Write `5490-01-SUMMARY.md` with frontmatter `status: <status>` next to
+    /// [`ORPHAN_PLAN`] in `root`'s phase dir (untracked, as [`orphan_repo`] writes the
+    /// plan).
+    fn write_orphan_summary(root: &Path, status: &str) {
+        std::fs::write(
+            crate::test_support::phase_dir_fixture(root, ORPHAN_PHASE).join("5490-01-SUMMARY.md"),
+            format!("---\nstatus: {status}\n---\n"),
+        )
+        .unwrap();
+    }
+
     /// A repo with [`ORPHAN_PLAN`] on disk and one commit with `subject` on
     /// [`ORPHAN_BRANCH`]. With `trunk`, `develop` is renamed to it first, so no
     /// `develop` exists.
@@ -10087,22 +10111,46 @@ mod tests {
         assert!(run.result.is_ok(), "{:?}", run.result.err());
     }
 
-    /// #215 control: the same commit with every plan summarized (GSD lists no
-    /// incomplete plan) moves to Validate with no gate.
+    /// #215 control, #526 item 5: the same commit with every plan summarized moves to
+    /// Validate with no gate. GSD lists no incomplete plan and lists the plan's SUMMARY
+    /// (`status: complete`) in `summaries`, so the orphan check reads a real SUMMARY;
+    /// [`a_code_success_whose_only_summary_is_blocked_opens_the_orphan_gate`] proves
+    /// that read runs.
     #[test]
     fn a_code_success_whose_plans_are_summarized_moves_to_validate() {
         const NAME: &str =
             "pipeline_launch::tests::a_code_success_whose_plans_are_summarized_moves_to_validate";
         enter_agent_free_child!(NAME, "claude");
-        let run = advance_code_success(
-            orphan_repo(None, "feat(5490-01): x"),
-            None,
-            &orphan_init_reply(&[]),
-        );
+        let repo = orphan_repo(None, "feat(5490-01): x");
+        write_orphan_summary(repo.path(), "complete");
+        let run = advance_code_success(repo, None, &orphan_init_reply_listing_summary(&[]));
 
         assert!(run.gates_at_code().is_empty(), "{:?}", run.gates_at_code());
         assert!(run.moved_to_validate(), "the run did not move to Validate");
         assert!(run.result.is_ok(), "{:?}", run.result.err());
+    }
+
+    /// #526 item 5: the control's pair. The same reply with the plan's only SUMMARY
+    /// `status: blocked` opens the orphan gate naming the plan; were the SUMMARY not
+    /// read, this run would move to Validate as the control does.
+    #[test]
+    fn a_code_success_whose_only_summary_is_blocked_opens_the_orphan_gate() {
+        const NAME: &str = "pipeline_launch::tests::a_code_success_whose_only_summary_is_blocked_opens_the_orphan_gate";
+        enter_agent_free_child!(NAME, "claude");
+        let repo = orphan_repo(None, "feat(5490-01): x");
+        write_orphan_summary(repo.path(), "blocked");
+        let run = advance_code_success(repo, None, &orphan_init_reply_listing_summary(&[]));
+
+        assert!(!run.gates_at_code().is_empty(), "no gate at Code");
+        let context = run.stage_failure_context();
+        assert!(
+            context.contains(ORPHAN_PLAN),
+            "the plan is named: {context}"
+        );
+        assert!(
+            !run.moved_to_validate(),
+            "the blocked plan moved to Validate"
+        );
     }
 
     /// #215 (CR-02): the orphan check reads commits against the run's persisted
