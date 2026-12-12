@@ -2126,9 +2126,12 @@ fn cleanup_worktree_holds(
     held
 }
 
-/// D-09.5 for a phase with a state file and no worktree, whose run is not live: a dead
-/// start's reservation ([`run_never_prepared`]) has only its state removed; every other
-/// state is kept, naming the verb that removes it.
+/// D-09.5 for a phase with a state file and no recorded worktree, whose run is not
+/// live. Its derived worktree may still be on disk (#177). A dead start's reservation
+/// has only its state removed. Every other state is kept, naming the verb that
+/// removes it. The [removal line](crate::run_ownership::dead_reservation_removed_line)
+/// and the [keep reason](crate::run_ownership::kept_state_keep_reason) for a finished
+/// or unloadable state describe a derived worktree when it is on disk (WR-01).
 fn cleanup_state_only(
     project_root: &Path,
     phase: PhaseId,
@@ -2162,12 +2165,14 @@ fn cleanup_state_only(
             };
         }
         workflow::Existing::Loaded(state) if incomplete_run(state) => incomplete_run_keep(state),
-        workflow::Existing::Loaded(_) | workflow::Existing::Unloadable(_) => format!(
-            "{}, with no worktree; run `devflow discard --phase {phase}` to remove the run's \
-             state and the branch (discard refuses a branch with commits not merged into the \
-             base unless you name it)",
-            run_description(existing)
-        ),
+        workflow::Existing::Loaded(_) | workflow::Existing::Unloadable(_) => {
+            crate::run_ownership::kept_state_keep_reason(
+                project_root,
+                phase,
+                worktrees,
+                &run_description(existing),
+            )
+        }
     };
     println!(
         "keeping run state {} for phase {phase}: {keep}",
