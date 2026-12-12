@@ -85,17 +85,43 @@ impl Mark {
             Mark::Note => "",
         }
     }
+
+    /// The SGR parameters for the mark: green, red and yellow; `None` for a note.
+    fn sgr(self) -> Option<&'static str> {
+        match self {
+            Mark::Ok => Some("32"),
+            Mark::Fail => Some("31"),
+            Mark::Warn => Some("33"),
+            Mark::Note => None,
+        }
+    }
 }
 
-/// RED stand-in: today's trailing-mark format.
+/// One `doctor` line (#503): the mark, then `label` padded to `label_width`
+/// characters, then `detail`. Width is counted in characters, not bytes, so a
+/// three-byte `✓` still takes one column and every detail starts at the same column.
+/// A label longer than `label_width` pushes its detail right; an empty detail adds no
+/// padding. A note has no mark. With `colour` on, only the mark is painted.
 pub(crate) fn mark_line(
     mark: Mark,
     label: &str,
     detail: &str,
     label_width: usize,
-    _colour: bool,
+    colour: bool,
 ) -> String {
-    format!("{label:<label_width$} {detail:<20} {}", mark.glyph())
+    let mut line = match mark.sgr() {
+        Some(sgr) if colour => format!("\u{1b}[{sgr}m{}\u{1b}[0m ", mark.glyph()),
+        Some(_) => format!("{} ", mark.glyph()),
+        None => String::new(),
+    };
+    line.push_str(label);
+    if !detail.is_empty() {
+        let pad = label_width.saturating_sub(label.chars().count());
+        line.extend(std::iter::repeat_n(' ', pad));
+        line.push(' ');
+        line.push_str(detail);
+    }
+    line
 }
 
 #[cfg(test)]

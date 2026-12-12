@@ -8178,25 +8178,53 @@ fn rust_log_check(value: Option<&str>) -> Check {
     }
 }
 
-/// One environment check as `doctor` prints it (without the newline): name,
-/// version or detail, status icon, and the hint when the status carries one.
-fn check_line(c: &Check) -> String {
-    let icon = match c.status.as_str() {
-        "ok" => "✓",
-        "missing" => "✗",
-        "warn" => "⚠",
-        "info" => "ℹ",
-        _ => "?",
-    };
-    let version_str = c.version.as_deref().unwrap_or("-");
-    let mut line = format!("  {:<20} {:<20} {}", c.name, version_str, icon);
+/// The width `doctor` pads a check's label to, in characters (#503).
+const CHECK_LABEL_WIDTH: usize = 20;
+
+/// The mark a check's status earns (#503): `ok` passes, `missing` fails, `info` is a
+/// note, and anything else is a warning.
+fn check_mark(status: &str) -> crate::render::Mark {
+    use crate::render::Mark;
+    match status {
+        "ok" => Mark::Ok,
+        "missing" => Mark::Fail,
+        "info" => Mark::Note,
+        _ => Mark::Warn,
+    }
+}
+
+/// The mark a reconciliation, set-aside or planning-docs finding earns (#503): a
+/// problem fails, an `info` or `warn` finding deserves a look.
+fn severity_mark(severity: Severity) -> crate::render::Mark {
+    use crate::render::Mark;
+    match severity {
+        Severity::Ok => Mark::Ok,
+        Severity::Info | Severity::Warn => Mark::Warn,
+        Severity::Problem => Mark::Fail,
+    }
+}
+
+/// One environment check as `doctor` prints it (without the newline): the mark
+/// first (#503), the name, then the version or detail and the hint when the status
+/// carries one.
+fn check_line(c: &Check, colour: bool) -> String {
+    let mut detail = c.version.as_deref().unwrap_or("-").to_string();
     #[allow(clippy::collapsible_if)]
     if c.status == "missing" || c.status == "warn" || c.status == "info" {
         if let Some(hint) = &c.install_hint {
-            line.push_str(&format!(" — {}", hint));
+            detail.push_str(&format!(" — {}", hint));
         }
     }
-    line
+    format!(
+        "  {}",
+        crate::render::mark_line(
+            check_mark(&c.status),
+            &c.name,
+            &detail,
+            CHECK_LABEL_WIDTH,
+            colour
+        )
+    )
 }
 
 /// Audit the environment and report what's installed, missing, or broken.
@@ -8255,16 +8283,16 @@ fn doctor_text(
     set_aside: &[PhaseFinding],
     doc_findings: &[PlanningDocFinding],
     stray_findings: &[StrayProcessFinding],
-    _colour: bool,
+    colour: bool,
 ) -> String {
     let mut out = String::new();
     for c in checks {
-        out.push_str(&check_line(c));
+        out.push_str(&check_line(c, colour));
         out.push('\n');
     }
-    out.push_str(&render_reconciliation_text(facts));
-    out.push_str(&render_set_aside_findings_text(set_aside));
-    out.push_str(&render_planning_doc_text(doc_findings));
+    out.push_str(&render_reconciliation_text(facts, colour));
+    out.push_str(&render_set_aside_findings_text(set_aside, colour));
+    out.push_str(&render_planning_doc_text(doc_findings, colour));
     out.push_str(&render_stray_process_text(stray_findings));
     out
 }
@@ -8808,14 +8836,24 @@ fn set_aside_answer_findings(
         .collect()
 }
 
-/// `doctor`'s set-aside section: nothing when there are none.
-fn render_set_aside_findings_text(findings: &[PhaseFinding]) -> String {
+/// `doctor`'s set-aside section: nothing when there are none. Each finding leads with
+/// its mark (#503).
+fn render_set_aside_findings_text(findings: &[PhaseFinding], colour: bool) -> String {
     if findings.is_empty() {
         return String::new();
     }
     let mut out = format!("\n{SET_ASIDE_ANSWERS_HEADING}\n");
     for finding in findings {
-        out.push_str(&format!("  {}\n", finding.detail));
+        out.push_str(&format!(
+            "  {}\n",
+            crate::render::mark_line(
+                severity_mark(finding.severity),
+                &finding.detail,
+                "",
+                0,
+                colour
+            )
+        ));
         if let Some(repair) = &finding.repair {
             out.push_str(&format!("    repair: {repair}\n"));
         }
@@ -8866,16 +8904,36 @@ fn render_set_aside_answers(answers: &[QuarantinedAnswer]) -> Option<String> {
 /// tool/env checks), read-only: it never writes state or calls
 /// `events::emit`, `Gates::close`/`Gates::open_gate`, or any `recover::clean*`
 /// function (T-18-02). A pure string builder (not a direct `println!`) so
-/// it's directly assertable in tests without capturing process stdout.
-fn render_reconciliation_text(facts: &[PhaseFacts]) -> String {
+/// it's directly assertable in tests without capturing process stdout. Each
+/// finding leads with its mark (#503).
+fn render_reconciliation_text(facts: &[PhaseFacts], colour: bool) -> String {
+    use crate::render::{Mark, mark_line};
     let mut out = String::from("\nreconciliation:\n");
     if facts.is_empty() {
-        out.push_str("  no active phases — nothing to reconcile\n");
+        out.push_str(&format!(
+            "  {}\n",
+            mark_line(
+                Mark::Note,
+                "no active phases — nothing to reconcile",
+                "",
+                0,
+                colour
+            )
+        ));
         return out;
     }
     for phase_facts in facts {
         for finding in findings_for_display(phase_facts) {
-            out.push_str(&format!("  {}\n", finding.detail));
+            out.push_str(&format!(
+                "  {}\n",
+                mark_line(
+                    severity_mark(finding.severity),
+                    &finding.detail,
+                    "",
+                    0,
+                    colour
+                )
+            ));
             if let Some(repair) = &finding.repair {
                 out.push_str(&format!("    repair: {repair}\n"));
             }
@@ -9214,16 +9272,26 @@ fn render_planning_doc_findings_json(findings: &[PlanningDocFinding]) -> serde_j
 /// directly assertable in tests without capturing process stdout. No
 /// findings prints a single `"planning docs: consistent with git tags"`
 /// line, matching the action spec.
-fn render_planning_doc_text(findings: &[PlanningDocFinding]) -> String {
-    if findings.is_empty() {
-        return "\nplanning docs: consistent with git tags\n".to_string();
-    }
+fn render_planning_doc_text(findings: &[PlanningDocFinding], colour: bool) -> String {
+    use crate::render::{Mark, mark_line};
     let mut out = String::from("\nplanning docs:\n");
+    if findings.is_empty() {
+        out.push_str(&format!(
+            "  {}\n",
+            mark_line(Mark::Ok, "consistent with git tags", "", 0, colour)
+        ));
+        return out;
+    }
     for finding in findings {
         out.push_str(&format!(
-            "  [{}] {}\n",
-            finding.severity.label(),
-            finding.detail
+            "  {}\n",
+            mark_line(
+                severity_mark(finding.severity),
+                &finding.detail,
+                "",
+                0,
+                colour
+            )
         ));
     }
     out
@@ -14351,7 +14419,7 @@ mod tests {
         assert_eq!(render_set_aside_answers(&none), None);
         let no_findings = set_aside_answer_findings(root, &none);
         assert!(no_findings.is_empty());
-        assert_eq!(render_set_aside_findings_text(&no_findings), "");
+        assert_eq!(render_set_aside_findings_text(&no_findings, false), "");
         assert_eq!(doctor_json(&no_findings), Vec::<serde_json::Value>::new());
 
         let opened = Gates::open_gate(
@@ -14397,7 +14465,7 @@ mod tests {
         let findings = set_aside_answer_findings(root, &answers);
         assert_eq!(findings.len(), 2);
         let root_text = root.display().to_string();
-        let text = render_set_aside_findings_text(&findings);
+        let text = render_set_aside_findings_text(&findings, false);
         assert!(text.contains("set-aside gate answers:"), "{text}");
         let json = doctor_json(&findings);
         assert_eq!(json.len(), 2, "{json:?}");
@@ -17447,7 +17515,7 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let facts = collect_phase_facts(dir.path());
             assert!(facts.is_empty());
-            assert!(render_reconciliation_text(&facts).contains("no active phases"));
+            assert!(render_reconciliation_text(&facts, false).contains("no active phases"));
         }
 
         #[test]
@@ -17497,7 +17565,7 @@ mod tests {
 
             let facts = collect_phase_facts(root);
             assert_eq!(facts.len(), 1);
-            let text = render_reconciliation_text(&facts);
+            let text = render_reconciliation_text(&facts, false);
             assert!(text.contains(&format!("phase {phase}: gate_pending is true")));
             assert!(text.contains(&format!("repair: devflow resume --phase {phase}")));
         }
@@ -18463,8 +18531,8 @@ mod tests {
         #[test]
         fn render_planning_doc_text_reports_consistent_when_no_findings() {
             assert_eq!(
-                render_planning_doc_text(&[]),
-                "\nplanning docs: consistent with git tags\n"
+                render_planning_doc_text(&[], false),
+                "\nplanning docs:\n  ✓ consistent with git tags\n"
             );
         }
 
@@ -18478,8 +18546,8 @@ mod tests {
                     .to_string(),
                 repair: None,
             }];
-            let text = render_planning_doc_text(&findings);
-            assert!(text.contains("[problem]"));
+            let text = render_planning_doc_text(&findings, false);
+            assert!(text.contains("  ✗ ROADMAP.md phase 20"), "{text}");
             assert!(text.contains("ROADMAP.md phase 20 claims v1.7.0"));
         }
 
@@ -18760,7 +18828,7 @@ mod tests {
             hint.contains("RUST_LOG=info"),
             "the row must say how to turn tracing on: {hint:?}"
         );
-        let line = check_line(&row);
+        let line = check_line(&row, false);
         assert!(
             !line.contains('✗'),
             "no red cross for an unset RUST_LOG: {line}"
