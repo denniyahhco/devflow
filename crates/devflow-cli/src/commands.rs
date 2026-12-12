@@ -8,7 +8,9 @@
 //! per-subcommand directory buys zero measured wave reduction — and it
 //! tends to re-centralise the shared display helpers this file already
 //! keeps flat into a `common.rs`, recreating exactly the contention the
-//! split is meant to remove.
+//! split is meant to remove. New self-contained logic may still live in a
+//! child module (54.8 D-00f, like `pipeline_launch/orphan_check.rs`):
+//! `rate_limit_view` renders a rate-limit gate's reset when printed (#505).
 
 use crate::CliError;
 use crate::config_parse;
@@ -54,6 +56,8 @@ use devflow_core::worktree;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+mod rate_limit_view;
 
 // ---------------------------------------------------------------------------
 // start / pipeline driving
@@ -6115,7 +6119,12 @@ fn gate_show_report(
             })?,
     };
     let question = Gates::read_question(project_root, phase, stage)?;
-    let mut report = render_gate_show(&gate, question.as_ref());
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|elapsed| i64::try_from(elapsed.as_secs()).ok())
+        .unwrap_or(i64::MAX);
+    let mut report = render_gate_show(&gate, question.as_ref(), now);
     if let Some(by) = answered_by {
         report.push_str(&format!(
             "\nanswered by {} (waiting to be claimed)",
@@ -6162,6 +6171,7 @@ fn answered_unclaimed_gates(project_root: &Path, phase: PhaseId) -> Vec<(OpenGat
 fn render_gate_show(
     gate: &OpenGate,
     question: Option<&devflow_core::question::QuestionSpec>,
+    _now: i64,
 ) -> String {
     let header = format!(
         "phase {} {} ({})\ngate id: {}",
@@ -11932,7 +11942,7 @@ mod tests {
         let open = Gates::list_open(root);
         let question = Gates::read_question(root, phase, stage).unwrap();
 
-        let show = render_gate_show(&open[0], question.as_ref());
+        let show = render_gate_show(&open[0], question.as_ref(), 10_000);
 
         let at = |needle: &str| {
             show.find(needle)
@@ -11960,7 +11970,7 @@ mod tests {
         )
         .unwrap();
         let open = Gates::list_open(control.path());
-        let show = render_gate_show(&open[0], None);
+        let show = render_gate_show(&open[0], None, 10_000);
         assert!(show.contains("the stage failed"), "{show}");
         assert!(!show.contains("options:"), "{show}");
     }
@@ -12389,7 +12399,7 @@ mod tests {
         let open = Gates::list_open(root);
 
         let list = render_gate_list(&open);
-        let show = render_gate_show(&open[0], None);
+        let show = render_gate_show(&open[0], None, 10_000);
 
         assert!(list.contains(opened.gate_id.as_str()), "{list}");
         assert!(
@@ -13575,7 +13585,7 @@ mod tests {
             .find(|g| g.phase == PhaseId::new(15))
             .unwrap();
 
-        let rendered = render_gate_show(&gate, None);
+        let rendered = render_gate_show(&gate, None, 10_000);
 
         assert!(rendered.contains(&"x".repeat(150)));
         assert!(!rendered.contains("[truncated"));
@@ -13620,7 +13630,7 @@ mod tests {
             .find(|g| g.phase == phase)
             .unwrap();
 
-        let rendered = render_gate_show(&gate, None);
+        let rendered = render_gate_show(&gate, None, 10_000);
 
         let tail: String = cause.chars().skip(950).collect();
         assert!(rendered.contains(&tail), "the cause's last 50: {rendered}");
@@ -24188,6 +24198,88 @@ mod tests {
         assert_eq!(
             calibration_line_of(one_epoch.path()),
             format!("  calibration: 10 of 20 new labels since proposal {CALIBRATION_ID}")
+        );
+    }
+
+    /// #505 (D-14): a rate-limit gate on disk whose context carries the old
+    /// distance baked in at fire time, written with the way-on sentence first
+    /// as the writer leads it, for the reset `reset`.
+    fn write_a_baked_rate_limit_gate(root: &Path, phase: PhaseId, reset: i64) {
+        let baked = format!(
+            "{} rate limited with no usable fallback; once this waiting runner has ended, \
+             `devflow resume --phase {phase}` relaunches the stage; the limit resets at {}, \
+             in 2 h 8 m. Cause: rate limited until {reset}",
+            crate::pipeline_outcomes::way_on_sentence(
+                GateKind::RateLimit,
+                phase,
+                Stage::Code,
+                None
+            ),
+            devflow_core::reset_time::format_utc(reset),
+        );
+        Gates::write_gate(
+            root,
+            phase,
+            Stage::Code,
+            devflow_core::gates::GateLabel::rate_limit(Some(reset)),
+            &baked,
+        )
+        .unwrap();
+    }
+
+    /// #505 (D-14, review finding 9): `status`'s banner renders a rate-limit
+    /// gate's reset at read time in place of the distance baked into its
+    /// stored context, leads with the cause, and says the run's one automatic
+    /// relaunch is spent. The reset time prints once, so an appended line
+    /// next to the stale clause fails too.
+    #[test]
+    fn status_renders_a_rate_limit_countdown_at_read_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5505);
+        let reset: i64 = 1_795_106_040;
+        let now = reset + 8 * 3600 + 29 * 60;
+        let mut state = State::new(phase, AgentKind::Claude, Mode::Supervise, root.into());
+        state.rate_limit_auto_relaunch_used = true;
+        workflow::save_state(&state).unwrap();
+        write_a_baked_rate_limit_gate(root, phase, reset);
+        let open = Gates::list_open(root);
+
+        let banner = render_pending_gate_banner(root, &open, u64::try_from(now).unwrap()).unwrap();
+        let utc = devflow_core::reset_time::format_utc(reset);
+        assert!(!banner.contains("in 2 h 8 m"), "a stale distance: {banner}");
+        let gate_line = banner.lines().nth(1).unwrap_or_default();
+        assert!(
+            gate_line.contains(": rate limited \u{2014} waiting for you"),
+            "the banner leads with the cause: {banner}"
+        );
+        assert_eq!(banner.matches(&utc).count(), 1, "{banner}");
+        assert!(banner.contains("8 h 29 m ago"), "{banner}");
+        assert!(
+            banner.contains("no automatic relaunch will come"),
+            "{banner}"
+        );
+    }
+
+    /// #505 (review finding 9): `gate show` prints a stored countdown's reset
+    /// time once, at read time, never the stale distance.
+    #[test]
+    fn gate_show_prints_a_stored_countdown_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5506);
+        let reset: i64 = 1_795_106_040;
+        let now = reset + 8 * 3600 + 29 * 60;
+        write_a_baked_rate_limit_gate(root, phase, reset);
+        let open = Gates::list_open(root);
+
+        let show = render_gate_show(&open[0], None, now);
+        let utc = devflow_core::reset_time::format_utc(reset);
+        assert!(!show.contains("in 2 h 8 m"), "a stale distance: {show}");
+        assert_eq!(show.matches(&utc).count(), 1, "{show}");
+        assert!(
+            show.contains(&format!("reset {utc}, 8 h 29 m ago")),
+            "{show}"
         );
     }
 }
