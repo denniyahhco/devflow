@@ -4,17 +4,17 @@ milestone: v4.0
 milestone_name: milestone (ACTIVE — Session Continuity)
 current_phase: "54.8"
 current_phase_name: Stop, state and recovery integrity
-status: executing
-stopped_at: Completed 54.8-47-PLAN.md
-last_updated: "2026-12-12T22:07:56.156Z"
+status: verifying
+stopped_at: Completed 54.8-48-PLAN.md
+last_updated: "2026-12-12T22:48:55.594Z"
 last_activity: 2026-12-12
 last_activity_desc: Phase 54.8 execution started
-state_head: fda82f198e6b35399078ea7af41d3f0496173ea8
+state_head: efdd7fd30f08c9e8ad7038cc5259c4aff2922f9d
 progress:
   total_phases: 17
   completed_phases: 1
   total_plans: 270
-  completed_plans: 269
+  completed_plans: 270
   percent: 6
 last_gate_trip: 54.8-43/1
 ---
@@ -181,7 +181,7 @@ change earns 2.0.
 
 Phase: 54.8 (Stop, state and recovery integrity) — EXECUTING
 Plan: 48 of 48
-Status: Ready to execute
+Status: Phase complete — ready for verification
 Last activity: 2026-12-12 — Phase 54.8 execution started
 ## Recently Shipped
 
@@ -1350,6 +1350,8 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 54.8]: 54.8-38: an unreadable gate decision has its own CliError::GateDecisionUnreadable and recover_failed_advance passes it through like AbortNotRecorded, so the runner keeps the gate pending (#519 WR-01, #526 item 7)
 - [Phase 54.8]: 54.8-42: SC3 holds at 4e16d56; host check.sh all and pinned-image check-in-container.sh all both exit 0 (3342 passed each); the container run went through mac-run because the operator's bash-command-guard hook refuses it on this host
 - [Phase 54.8]: Operator denniyahh accepted signed, test-only inline Rust RED evidence for the GSD path-recognition miss through DevFlow question 18f295eac179d424.
+- [Phase 54.8]: Ran the post-gap pinned-image gate through the configured Mac runner after the command hook blocked local Docker.
+- [Phase 54.8]: Used the successful host gate invocation for its identical automated tracer verification.
 
 ## Roadmap Evolution
 
@@ -1728,11 +1730,12 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 54.8 P46 | 7 min | 2 tasks | 3 files |
 | Phase 54.8 P44 | 12 min | 2 tasks | 4 files |
 | Phase 54.8 P47 | 23 min | 3 tasks | 5 files |
+| Phase 54.8 P48 | 36min | 2 tasks | 0 files |
 
 ## Session
 
-**Last session:** 2026-12-12T22:07:39.159Z
-**Stopped at:** Completed 54.8-47-PLAN.md
+**Last session:** 2026-12-12T22:48:48.334Z
+**Stopped at:** Completed 54.8-48-PLAN.md
 **Resume file:** None
 
 ## Operator Next Steps
