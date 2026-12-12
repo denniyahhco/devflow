@@ -3727,16 +3727,15 @@ mod tests {
         }
     }
 
-    /// Every `auto_chain_flag_repaired` line in a project's event log.
+    /// Every `auto_chain_flag_repaired` line in a project's event log
+    /// (`events_named` is the module's shared reader).
     fn repair_events(root: &Path) -> Vec<serde_json::Value> {
-        let path = devflow_core::events::events_path(root);
-        let Ok(raw) = std::fs::read_to_string(path) else {
-            return Vec::new();
-        };
-        raw.lines()
-            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-            .filter(|line| line["event"] == "auto_chain_flag_repaired")
-            .collect()
+        events_named(root, "auto_chain_flag_repaired")
+    }
+
+    /// Every `auto_chain_record_refused` line in a project's event log.
+    fn record_refused_events(root: &Path) -> Vec<serde_json::Value> {
+        events_named(root, "auto_chain_record_refused")
     }
 
     /// D-03: a genuine repair announces itself in `.devflow/events.jsonl`, and
@@ -3764,6 +3763,11 @@ mod tests {
             !gsd_config::auto_chain_active(root).unwrap(),
             "the repair must actually clear the flag, not merely report it"
         );
+        assert!(
+            record_refused_events(root).is_empty(),
+            "a repair is not a refused recording commit: {:?}",
+            record_refused_events(root)
+        );
     }
 
     /// THE CONTROL. Without it, an implementation that emitted on every launch
@@ -3786,6 +3790,11 @@ mod tests {
             repair_events(root).is_empty(),
             "a launch that found nothing to repair must write no event: {:?}",
             repair_events(root)
+        );
+        assert!(
+            record_refused_events(root).is_empty(),
+            "a launch that refused nothing must write no refusal event: {:?}",
+            record_refused_events(root)
         );
     }
 
@@ -3851,6 +3860,55 @@ mod tests {
         assert!(
             !note.contains("was killed before it could clear it"),
             "the note must not name a killed run: {note}"
+        );
+    }
+
+    /// #303 (54.8 D-13, D-42.4): a recording commit that git refuses, with
+    /// nothing repaired, is logged as `auto_chain_record_refused` carrying the
+    /// entry point and the reason, never as `auto_chain_flag_repaired`.
+    ///
+    /// Fixture: the one above (a committed config without the key, GSD's
+    /// `false` in the working tree), plus a `pre-commit` hook that exits 1,
+    /// set through `core.hooksPath` (`init_repo` points it at `/dev/null`).
+    #[test]
+    fn a_refused_recording_commit_is_logged_as_auto_chain_record_refused() {
+        let committed = gsd_config_text(None);
+        let working = gsd_config_text(Some(false));
+        let dir = repo_with_gsd_config(&committed, &working);
+        let root = dir.path();
+        let hooks = root.join(".git/test-hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        devflow_core::test_support::write_executable(
+            &hooks.join("pre-commit"),
+            "#!/bin/sh\necho 'the hook says no' >&2\nexit 1\n",
+        );
+        git_stdout(root, &["config", "core.hooksPath", hooks.to_str().unwrap()]);
+        let head_before = git_stdout(root, &["rev-parse", "HEAD"]);
+
+        repair_leaked_auto_chain_flag(root, root, PhaseId::new(5833), "resume");
+
+        assert_eq!(
+            git_stdout(root, &["rev-parse", "HEAD"]),
+            head_before,
+            "premise: the hook refused the recording commit, so HEAD did not move"
+        );
+        assert!(
+            repair_events(root).is_empty(),
+            "nothing was repaired, so no auto_chain_flag_repaired event may be written: {:?}",
+            repair_events(root)
+        );
+        let refused = record_refused_events(root);
+        assert_eq!(
+            refused.len(),
+            1,
+            "exactly one auto_chain_record_refused event: {refused:?}"
+        );
+        assert_eq!(refused[0]["entry_point"], "resume");
+        assert!(
+            refused[0]["commit_refused"]
+                .as_str()
+                .is_some_and(|reason| !reason.is_empty()),
+            "the event must carry the refusal's reason: {refused:?}"
         );
     }
 
