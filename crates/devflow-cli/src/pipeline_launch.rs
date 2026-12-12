@@ -1086,39 +1086,6 @@ pub(crate) fn commit(state: &mut State, apply: impl FnOnce(&mut State)) -> Resul
     Ok(())
 }
 
-/// [`commit`] that waits at most `wait` for the phase's state write lock (#397, D-07),
-/// for a stop record the unit's SIGKILL must not catch waiting on a holder. The same
-/// contract as [`commit`]: `apply` sets only the fields it changes, under the lock, and
-/// the caller's copy is replaced with the state written. A missing state is
-/// [`workflow::WorkflowError::MissingState`] and an unloadable one is its load error, as
-/// in `workflow::update_state`; a lock still held after `wait` is
-/// [`workflow::WorkflowError::WriteLockTimeout`]. On any error nothing is written.
-pub(crate) fn commit_within(
-    state: &mut State,
-    wait: Duration,
-    apply: impl FnOnce(&mut State),
-) -> Result<(), CliError> {
-    let project_root = state.project_root.clone();
-    let phase = state.phase;
-    let committed = workflow::update_state_with_within(&project_root, phase, wait, |existing| {
-        let mut on_disk = match existing {
-            workflow::Existing::Loaded(on_disk) => on_disk,
-            workflow::Existing::Missing => {
-                return Err(workflow::WorkflowError::MissingState(workflow::state_path(
-                    &project_root,
-                    phase,
-                ))
-                .into());
-            }
-            workflow::Existing::Unloadable(error) => return Err(error.into()),
-        };
-        apply(&mut on_disk);
-        Ok::<_, CliError>((Some(on_disk.clone()), on_disk))
-    })?;
-    *state = committed;
-    Ok(())
-}
-
 /// Commit a rejected gate's `note` as the run's relaunch note
 /// ([`State::relaunch_note`], GATE-01 / D-39), for the relaunch of the stage the
 /// gate stopped at. A rejection with a note replaces an earlier one; a rejection
@@ -1164,9 +1131,9 @@ pub(crate) fn stop_requested_at_safe_point() -> bool {
 /// token's source and the state's launch id) writes
 /// [`unasked_stop_reason`](crate::stop_record::unasked_stop_reason) instead.
 ///
-/// The write waits at most [`STOP_RECORD_WAIT`](crate::stop_record::STOP_RECORD_WAIT)
-/// for the state write lock (#397, D-07). On an error it emits nothing and returns the
-/// error; its callers propagate it, and the runner's own
+/// [`write_advance_stop`](crate::stop_record::write_advance_stop) bounds the lock wait
+/// (#397, D-07). A stop that lands with a failed directory sync keeps its event.
+/// If the write never lands, its callers propagate the error, and the runner's own
 /// [`record_runner_stop`](crate::stop_record::record_runner_stop), bounded the same
 /// way, then takes the stop.
 pub(crate) fn record_advance_stop(state: &mut State, safe_point: u8) -> Result<(), CliError> {
@@ -1182,25 +1149,7 @@ pub(crate) fn record_advance_stop(state: &mut State, safe_point: u8) -> Result<(
             crate::stop_record::unasked_stop_reason(cause.as_deref())
         }
     };
-    let source = "runner";
-    commit_within(state, crate::stop_record::STOP_RECORD_WAIT, |s| {
-        s.stopped = true;
-        s.stop_reason = Some(reason.clone());
-        s.gate_pending = false;
-    })?;
-    events::emit(
-        &state.project_root,
-        state.phase,
-        "advance_stopped",
-        serde_json::json!({
-            "stage": state.stage.to_string(),
-            "safe_point": safe_point,
-            "source": source,
-            "launch_id": state.launch_id,
-        }),
-    );
-    info!("phase {}: {reason} (safe point {safe_point})", state.phase);
-    Ok(())
+    crate::stop_record::write_advance_stop(state, &reason, safe_point)
 }
 
 /// How a gate wait ended (safe point 4).

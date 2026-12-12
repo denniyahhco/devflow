@@ -41,6 +41,7 @@
 
 use crate::CliError;
 use devflow_core::phase_id::PhaseId;
+use devflow_core::state::State;
 use devflow_core::stop::{STOPPED_EXIT_CODE, StopSource};
 use devflow_core::{events, workflow};
 use std::path::{Path, PathBuf};
@@ -213,6 +214,75 @@ pub(crate) fn record_runner_stop(
         eprintln!("phase {phase}: {reason}");
     }
     StopRecord::Recorded
+}
+
+/// Write an advance's safe-point stop and append its event while holding the state
+/// write lock. A write that lands with a failed directory sync keeps its event and
+/// updates the caller's state, with a caveat on stderr (#374, WR-04). If the write
+/// never lands, the error leaves both untouched and [`record_runner_stop`] takes
+/// the stop.
+pub(crate) fn write_advance_stop(
+    state: &mut State,
+    reason: &str,
+    safe_point: u8,
+) -> Result<(), CliError> {
+    let project_root = &state.project_root;
+    let phase = state.phase;
+    let mut landed = None;
+    let result = workflow::update_state_with_within_after_write(
+        project_root,
+        phase,
+        STOP_RECORD_WAIT,
+        |existing| {
+            let mut on_disk = match existing {
+                workflow::Existing::Loaded(on_disk) => on_disk,
+                workflow::Existing::Missing => {
+                    return Err(workflow::WorkflowError::MissingState(workflow::state_path(
+                        project_root,
+                        phase,
+                    ))
+                    .into());
+                }
+                workflow::Existing::Unloadable(error) => return Err(error.into()),
+            };
+            on_disk.stopped = true;
+            on_disk.stop_reason = Some(reason.to_owned());
+            on_disk.gate_pending = false;
+            Ok::<_, CliError>((Some(on_disk.clone()), on_disk))
+        },
+        |written| {
+            landed = Some(written.clone());
+            events::emit(
+                &written.project_root,
+                phase,
+                "advance_stopped",
+                serde_json::json!({
+                    "stage": written.stage.to_string(),
+                    "safe_point": safe_point,
+                    "source": "runner",
+                    "launch_id": written.launch_id,
+                }),
+            );
+        },
+    );
+    match (result, landed) {
+        (Ok(committed), _) => {
+            *state = committed;
+            info!("phase {phase}: {reason} (safe point {safe_point})");
+        }
+        (
+            Err(CliError::Workflow(workflow::WorkflowError::NotDurable { source, .. })),
+            Some(written),
+        ) => {
+            *state = written;
+            eprintln!(
+                "phase {phase}: {reason} (safe point {safe_point}); the stop is on disk, but \
+                 its directory sync failed ({source}), so its durability is not confirmed"
+            );
+        }
+        (Err(error), _) => return Err(error),
+    }
+    Ok(())
 }
 
 /// The reason [`honour_a_recorded_stop`] records for a stopped state with none.
