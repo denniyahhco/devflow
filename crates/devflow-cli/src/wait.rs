@@ -1356,6 +1356,27 @@ mod tests {
         registration.finish();
     }
 
+    /// #512 (D-17, D-33): the question stop-point line lists each option with its
+    /// letter, and stays one line (54.7 D-13).
+    #[test]
+    fn the_question_stop_point_lists_lettered_options() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, phase) = (dir.path(), PhaseId::new(7603));
+        let _hold = live_run(root, phase, Stage::Code, |_| {});
+        let (_question, registration) = open_question(root, phase, Stage::Code);
+        let outcome = wait_short(root, phase);
+        assert_eq!(outcome.code, 0, "{}", outcome.line);
+        for option in ["a) budget-30: budget-30", "b) budget-120: budget-120"] {
+            assert!(
+                outcome.line.contains(option),
+                "`{option}` missing from: {}",
+                outcome.line
+            );
+        }
+        assert!(!outcome.line.contains('\n'), "{}", outcome.line);
+        registration.finish();
+    }
+
     #[test]
     fn the_question_answer_wait_prints_runs_verbatim_with_an_old_gate_at_another_stage() {
         use clap::Parser as _;
