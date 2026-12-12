@@ -18,7 +18,9 @@
 //! survives whatever its merge state. A worktree is removed only at the exact path a
 //! loaded run state recorded ([`recorded_worktree_phase`]): no directory-name parse and
 //! no branch match joins a worktree to a record. Every other worktree is kept and named
-//! ([`unrecorded_worktree_keep_line`]).
+//! ([`unrecorded_worktree_keep_line`]). Cleanup's state-only removal line names the
+//! phase's derived worktree only when Git lists it and its directory exists
+//! ([`dead_reservation_removed_line`], WR-01).
 
 use devflow_core::config::GitFlowConfig;
 use devflow_core::git::GitFlow;
@@ -180,6 +182,39 @@ pub(crate) fn unrecorded_worktree_keep_line(path: &Path, phase: Option<PhaseId>)
         None => format!("remove it with git worktree remove {path} when it is no longer needed"),
     };
     format!("keeping worktree {path}: no DevFlow run record names it, so cleanup leaves it; {verb}")
+}
+
+/// Describe the phase's derived worktree when cleanup's Git listing includes it
+/// and its directory is on disk (#177, WR-01).
+fn kept_worktree_note(
+    project_root: &Path,
+    phase: PhaseId,
+    worktrees: &[worktree::WorktreeInfo],
+) -> Option<String> {
+    let path = worktree::phase_path(project_root, phase);
+    (path.is_dir() && worktrees.iter().any(|entry| same_path(&entry.path, &path))).then(|| {
+        format!(
+            "its worktree {} is kept (no run record names it)",
+            path.display()
+        )
+    })
+}
+
+/// The line cleanup prints after clearing a dead start's reservation (#177, WR-01).
+pub(crate) fn dead_reservation_removed_line(
+    project_root: &Path,
+    phase: PhaseId,
+    worktrees: &[worktree::WorktreeInfo],
+) -> String {
+    let path = workflow::state_path(project_root, phase);
+    let suffix = match kept_worktree_note(project_root, phase, worktrees) {
+        Some(note) => format!("; {note}"),
+        None => ", and it has no worktree".to_string(),
+    };
+    format!(
+        "removed run state {} for phase {phase}: the start that reserved it never prepared its run{suffix}",
+        path.display()
+    )
 }
 
 /// The primary checkout's current branch name, or its HEAD commit when HEAD is
