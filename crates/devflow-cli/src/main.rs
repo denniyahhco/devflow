@@ -971,7 +971,9 @@ fn project_root(project: PathBuf) -> Result<PathBuf, CliError> {
             return Ok(probe.to_path_buf());
         }
         let git_entry = probe.join(".git");
-        if git_entry.is_dir() {
+        // A `.git/` with no `HEAD` is not a repository (an empty stray
+        // directory), so the walk goes past it (#420).
+        if git_entry.is_dir() && git_entry.join("HEAD").is_file() {
             return Ok(probe.to_path_buf());
         }
         if git_entry.is_file() {
@@ -1191,6 +1193,8 @@ mod tests {
         let inner = outer.join("scratch/fresh");
         let inner_sub = inner.join("src");
         std::fs::create_dir_all(inner.join(".git")).unwrap();
+        // A repository's `.git/` holds `HEAD`; an empty one is walked past (#420).
+        std::fs::write(inner.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
         std::fs::create_dir_all(&inner_sub).unwrap();
 
         let inner_canon = inner.canonicalize().unwrap();
