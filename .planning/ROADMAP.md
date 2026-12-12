@@ -956,7 +956,7 @@ removals. Recast 2026-12-05.
      on the operator's approval, and the first plan confirms that file before any fix plan is written.
   3. `scripts/check.sh all` and `scripts/check-in-container.sh` pass at the phase head.
 **Depends on:** Phase 54.7
-**Plans:** 18/42 plans executed
+**Plans:** 19/42 plans executed
 
 Plans:
 **Wave 1**
@@ -988,7 +988,7 @@ Plans:
 - [x] 54.8-40-PLAN.md — closure record for out-of-scope and out-of-repo issues
 
 **Wave 6** *(blocked on Wave 5 completion)*
-- [ ] 54.8-11-PLAN.md — a refused auto-chain recording commit is logged as refused (#303)
+- [x] 54.8-11-PLAN.md — a refused auto-chain recording commit is logged as refused (#303)
 - [ ] 54.8-13-PLAN.md — an answer its waiter consumed is reported applied (#270)
 - [ ] 54.8-20-PLAN.md — a separate-git-dir worktree resolves to its checkout (#420)
 - [ ] 54.8-36-PLAN.md — a complete and a blocked SUMMARY count as executed (#519)
@@ -1270,7 +1270,7 @@ exists to fix, only the (unused-by-HYGIENE-03) plans-total figure.
 | 54.5. Test isolation and flaky tests | 15/15 | Complete    | 2026-12-06 |
 | 54.6. Auto-answer correctness and close-out tooling | 26/26 | Complete    | 2026-12-08 |
 | 54.7. Unattended dead ends | 14/14 | Complete    | 2026-12-09 |
-| 54.8. Stop, state and recovery integrity | 18/42 | In Progress | - |
+| 54.8. Stop, state and recovery integrity | 19/42 | In Progress | - |
 | 56. devflow init and run chaining | 0/0 | Not started | - |
 
 ## v2.4.0 milestone (CLOSED 2026-08-06 — Resume Unattended Dogfooding)
