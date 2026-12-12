@@ -19664,6 +19664,45 @@ mod tests {
         assert_eq!(events.len(), 1, "{events:?}");
     }
 
+    /// #374 (D-12): a pause whose state write was renamed into place but whose directory
+    /// sync failed is on disk, and the runner will halt on it, so it is accepted, records
+    /// its one `pause_requested` event and says its durability is not confirmed.
+    /// Controls: `a_pause_whose_state_write_fails_records_no_pause_requested` (a write
+    /// that fails before the rename) and `a_pause_whose_state_write_lands_records_one_pause_requested`.
+    #[test]
+    fn a_pause_whose_write_is_not_known_durable_is_accepted_with_its_event() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5843);
+        let _runner = live_run(root, phase, Stage::Code, |_| {});
+        let state_dir = workflow::state_path(root, phase)
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        set_pause_before_write(move || {
+            devflow_core::test_support::fail_next_dir_fsync_of(&state_dir);
+        });
+        let result = pause_report(root, phase);
+        let Ok(line) = result else {
+            panic!("a pause renamed into place was refused: {result:?}");
+        };
+        for want in [
+            "will stop after code completes",
+            "durability is not confirmed",
+        ] {
+            assert!(line.contains(want), "{want:?} missing from {line:?}");
+        }
+        assert!(
+            workflow::load_state(root, phase).unwrap().pause_requested,
+            "the request is not on disk"
+        );
+        let events = pause_requested_events(root, phase);
+        assert!(
+            events.len() == 1 && events[0]["stage"] == "code",
+            "the pause did not record one pause_requested at code: {events:?}"
+        );
+    }
+
     /// D-08: a pause on a finished run is refused naming `devflow discard`.
     #[test]
     fn pause_on_a_finished_run_is_refused() {
