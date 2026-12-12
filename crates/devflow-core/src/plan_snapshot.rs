@@ -150,7 +150,7 @@ impl PhasePlans {
             )
         });
         Some(format!(
-            "{} plan(s) have executor commits and no SUMMARY: {}",
+            "{} plan(s) have executor commits and no complete SUMMARY: {}",
             orphaned.len(),
             bounded_list(named, "; ")
         ))
@@ -316,7 +316,11 @@ impl PlanProgress {
     }
 
     /// Whether `plan_file` is executed: GSD does not list it as incomplete
-    /// and its SUMMARY is not `status: blocked` (#215, #424).
+    /// and its listed SUMMARYs are not all `status: blocked` (#215, #424, #519).
+    ///
+    /// A progress built by [`PlanProgress::from_init_json`] alone has read no
+    /// SUMMARY, so it reads a plan with a blocked SUMMARY as executed;
+    /// [`read_progress`] reads them.
     #[must_use]
     pub fn is_executed(&self, plan_file: &str) -> bool {
         !self.is_incomplete(plan_file) && !self.blocked.contains(plan_file)
@@ -361,8 +365,7 @@ fn blocked_plans(init: &Value, phase_dir: &Path) -> Result<BTreeSet<String>, Rea
             summary: summary.to_owned(),
             message,
         };
-        let text = std::fs::read(phase_dir.join(summary))
-            .map_err(|error| status_unknown(error.to_string()))?;
+        let text = read_summary(&phase_dir.join(summary)).map_err(status_unknown)?;
         let is_blocked = frontmatter_status(&String::from_utf8_lossy(&text))
             .is_some_and(|status| status.eq_ignore_ascii_case("blocked"));
         let paired = plans
@@ -380,6 +383,29 @@ fn blocked_plans(init: &Value, phase_dir: &Path) -> Result<BTreeSet<String>, Rea
         }
     }
     Ok(blocked.difference(&summarized).cloned().collect())
+}
+
+/// The most bytes [`blocked_plans`] reads of one SUMMARY; a SUMMARY is tens of
+/// KiB, so a larger one is refused rather than read without bound (#519).
+const SUMMARY_READ_CAP: u64 = 1_048_576;
+
+/// The bytes of the SUMMARY at `path`, which must be a regular file (a symlink
+/// to one counts) of at most [`SUMMARY_READ_CAP`] bytes, so a FIFO, a directory
+/// or a huge file is a failure, never a hang or an unbounded read (#519).
+fn read_summary(path: &Path) -> Result<Vec<u8>, String> {
+    use std::io::Read as _;
+    let metadata = std::fs::metadata(path).map_err(|error| error.to_string())?;
+    if !metadata.is_file() {
+        return Err("not a regular file".to_owned());
+    }
+    let mut text = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|file| file.take(SUMMARY_READ_CAP + 1).read_to_end(&mut text))
+        .map_err(|error| error.to_string())?;
+    if text.len() as u64 > SUMMARY_READ_CAP {
+        return Err(format!("larger than {SUMMARY_READ_CAP} bytes"));
+    }
+    Ok(text)
 }
 
 /// The reply's `key`, which must be an array of strings.
