@@ -13953,8 +13953,7 @@ mod tests {
     /// `unit_result`. The runner still exits 143 (the child asserts it).
     #[test]
     fn an_unasked_unit_stop_is_recorded_as_unexpected_naming_oom_kill() {
-        const NAME: &str =
-            "pipeline_launch::tests::an_unasked_unit_stop_is_recorded_as_unexpected_naming_oom_kill";
+        const NAME: &str = "pipeline_launch::tests::an_unasked_unit_stop_is_recorded_as_unexpected_naming_oom_kill";
         let phase = PhaseId::new(5813);
         if devflow_core::test_support::in_child_test(NAME) {
             run_unasked_stop_child(phase);
@@ -14065,7 +14064,9 @@ mod tests {
         );
         assert!(
             waited.code == StopKind::Stopped.exit_code()
-                && waited.line.contains("stopped (stopped by SIGTERM to the runner)"),
+                && waited
+                    .line
+                    .contains("stopped (stopped by SIGTERM to the runner)"),
             "wait does not show the operator's stop: {waited:?}"
         );
     }
@@ -14164,7 +14165,10 @@ mod tests {
                 ..StopChildExtras::default()
             },
         );
-        assert!(holder.borrow().is_some(), "the hold never claimed the phase");
+        assert!(
+            holder.borrow().is_some(),
+            "the hold never claimed the phase"
+        );
         let state = workflow::load_state(&root, phase).expect("a stopped run keeps its state");
         drop(holder.take());
         let reason = state.stop_reason.clone().unwrap_or_default();

@@ -1430,7 +1430,8 @@ fn an_unasked_sigterm_reads_as_unexpected_in_status_and_wait() {
         String::from_utf8_lossy(&waited.stdout),
         String::from_utf8_lossy(&waited.stderr)
     );
-    let wait_shows = waited.status.code() == Some(1) && waited_text.contains("stopped by a failure");
+    let wait_shows =
+        waited.status.code() == Some(1) && waited_text.contains("stopped by a failure");
     assert!(
         state.stop_reason.as_deref()
             == Some("stopped by SIGTERM from outside DevFlow: no devflow stop was running")
