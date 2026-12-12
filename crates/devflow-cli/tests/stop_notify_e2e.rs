@@ -35,10 +35,11 @@ const REACH_WAIT: Duration = Duration::from_secs(60);
 /// when the observed launch differs in either direction; the verdict is recorded in
 /// 54.8-LIVENESS.md under `## #269 verdict (D-32, plan 54.8-16)`.
 ///
-/// `true`: on this code the approve launches the Plan agent over the stop. 54.8-41's
-/// fix flips it to `false` as its RED step (the test then fails until the fix holds
-/// the launch).
-const ISSUE_269_LIVE: bool = true;
+/// `false`: 54.8-41's fix made it so. 54.8-16 recorded `true` (the approve launched the
+/// Plan agent over the stop); 54.8-41 flipped it as its RED step, and its fix
+/// (`stop_record::honour_a_recorded_stop` in `settle_advance`) drops a launch handed back
+/// while the state on disk reads stopped.
+const ISSUE_269_LIVE: bool = false;
 
 /// A fake `codex` for the #269 cell: it answers a `--version` probe as `sleep 60`
 /// does, and on any other invocation (the Plan agent's launch) writes `launched`
