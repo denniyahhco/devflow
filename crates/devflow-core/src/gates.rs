@@ -2191,7 +2191,8 @@ fn run_notify_command_to(
     err: &mut dyn std::io::Write,
 ) {
     use std::os::unix::process::CommandExt;
-    let spawned = Command::new("sh")
+    let mut command = Command::new("sh");
+    command
         .arg("-c")
         .arg(cmd)
         .env("DEVFLOW_GATE_PHASE", phase.to_string())
@@ -2203,7 +2204,11 @@ fn run_notify_command_to(
         .env(
             "DEVFLOW_NON_SILENT_GATE",
             if unexpected { "1" } else { "0" },
-        )
+        );
+    // D-39.3 (#252): the hook may run git, so no inherited `GIT_*` redirect
+    // may reach it. No working directory is set; the hook keeps DevFlow's.
+    crate::git::scrub_git_redirects(&mut command);
+    let spawned = command
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
