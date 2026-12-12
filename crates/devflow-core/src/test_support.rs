@@ -349,6 +349,26 @@ pub fn with_answer_before_publish<R>(hook: impl FnOnce() + 'static, body: impl F
     body()
 }
 
+/// Run `body` with `hook` installed for this thread, to run once inside the first
+/// answer `body` publishes, after its publish and before its re-check of the gate.
+/// That is the point at which a gate's waiter can claim and consume the answer and
+/// close its gate before the writer looks again, so a test of how a writer reports a
+/// consumed answer installs it here. No gate lock is held when it runs, so it may
+/// claim, close and open gates. A hook `body` never reached is dropped unrun.
+pub fn with_answer_after_publish<R>(hook: impl FnOnce() + 'static, body: impl FnOnce() -> R) -> R {
+    /// Clears the slot however `body` ends, so a later answer on this thread runs
+    /// no hook.
+    struct ClearOnDrop;
+    impl Drop for ClearOnDrop {
+        fn drop(&mut self) {
+            crate::gates::set_answer_after_publish_hook(None);
+        }
+    }
+    crate::gates::set_answer_after_publish_hook(Some(Box::new(hook)));
+    let _clear = ClearOnDrop;
+    body()
+}
+
 /// The file under a GSD stub's `logs` dir that holds one line per call: the
 /// call's physical working directory, a tab, then its arguments joined by
 /// spaces.
@@ -1136,6 +1156,67 @@ mod tests {
         );
 
         assert_eq!(runs.get(), 1);
+    }
+
+    /// The after-publish hook runs once the answer is on disk, before the writer's
+    /// re-check, and only for the first answer its body publishes (#270).
+    #[test]
+    fn with_answer_after_publish_runs_between_the_publish_and_the_recheck() {
+        let dir = tempfile::tempdir().unwrap();
+        let gate = Gates::open_gate(
+            dir.path(),
+            PHASE,
+            STAGE,
+            crate::gates::GateKind::StageFailure,
+            "ctx",
+        )
+        .unwrap()
+        .gate_id;
+        let next = Gates::open_gate(
+            dir.path(),
+            PHASE,
+            Stage::Validate,
+            crate::gates::GateKind::StageFailure,
+            "ctx",
+        )
+        .unwrap()
+        .gate_id;
+        let answer = Gates::answer_path(dir.path(), PHASE, STAGE, &gate);
+        let runs = Rc::new(Cell::new(0));
+        let seen_published = Rc::new(Cell::new(false));
+        let (hook_runs, hook_seen) = (runs.clone(), seen_published.clone());
+        let hook_answer = answer.clone();
+
+        with_answer_after_publish(
+            move || {
+                hook_runs.set(hook_runs.get() + 1);
+                hook_seen.set(hook_answer.exists());
+            },
+            || {
+                Gates::answer(dir.path(), PHASE, STAGE, &gate, &approved()).unwrap();
+                Gates::answer(dir.path(), PHASE, Stage::Validate, &next, &approved()).unwrap();
+            },
+        );
+
+        assert_eq!(runs.get(), 1, "the hook runs once");
+        assert!(
+            seen_published.get(),
+            "the hook ran after the answer was published"
+        );
+        assert!(answer.exists(), "an open gate keeps its answer");
+
+        // A later answer on this thread, after the body, runs no hook.
+        let third = Gates::open_gate(
+            dir.path(),
+            PHASE,
+            Stage::Plan,
+            crate::gates::GateKind::StageFailure,
+            "ctx",
+        )
+        .unwrap()
+        .gate_id;
+        Gates::answer(dir.path(), PHASE, Stage::Plan, &third, &approved()).unwrap();
+        assert_eq!(runs.get(), 1, "an answer after the body runs no hook");
     }
 
     #[test]

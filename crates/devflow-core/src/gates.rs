@@ -1515,6 +1515,7 @@ impl Gates {
             "gate answer written for phase {phase} {stage} gate {observed}: approved={}",
             response.approved
         );
+        run_answer_after_publish_hook();
 
         // The answer is published: "nothing was changed" is no longer true, and
         // without the lock this writer cannot tell an open gate from a closed one,
@@ -1863,6 +1864,35 @@ fn run_answer_publish_hook() {
 /// A release build runs no closure inside an answer (T-50.1-104).
 #[cfg(not(any(test, feature = "test-support")))]
 fn run_answer_publish_hook() {}
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    /// What the next answer this thread publishes runs, after its publish and before
+    /// its re-check. See [`crate::test_support::with_answer_after_publish`].
+    static ANSWER_AFTER_PUBLISH_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Install `hook` for the after-publish point, replacing any earlier one, or clear
+/// the slot with `None`.
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) fn set_answer_after_publish_hook(hook: Option<Box<dyn FnOnce()>>) {
+    ANSWER_AFTER_PUBLISH_HOOK.with(|slot| *slot.borrow_mut() = hook);
+}
+
+/// Take the installed after-publish hook out of its slot and run it, so it runs
+/// once, and with the slot free in case it answers a gate itself.
+#[cfg(any(test, feature = "test-support"))]
+fn run_answer_after_publish_hook() {
+    let hook = ANSWER_AFTER_PUBLISH_HOOK.with(|slot| slot.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+/// A release build runs no closure after an answer's publish (T-50.1-104).
+#[cfg(not(any(test, feature = "test-support")))]
+fn run_answer_after_publish_hook() {}
 
 #[cfg(test)]
 thread_local! {
@@ -4703,6 +4733,140 @@ mod tests {
             Gates::read_answer(dir.path(), phase, stage, &next.unwrap()),
             AnswerRead::None
         );
+    }
+
+    /// The quarantined answers labelled `gate`.
+    fn quarantined_for(root: &Path, gate: &GateId) -> Vec<QuarantinedAnswer> {
+        Gates::quarantined(root)
+            .into_iter()
+            .filter(|entry| entry.label == gate.as_str())
+            .collect()
+    }
+
+    /// #270 (D-11): a waiter that claims the answer and closes its gate between the
+    /// writer's publish and its re-check consumed the answer, so the writer reports
+    /// it applied.
+    #[test]
+    fn an_answer_its_waiter_consumed_before_the_recheck_is_applied() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let (phase, stage) = (PhaseId::new(7), Stage::Code);
+        let (opened, _registration) =
+            Gates::open_registered(&root, phase, stage, GateKind::StageFailure, "ctx").unwrap();
+        let gate = opened.gate_id;
+        let (hook_root, hook_gate) = (root.clone(), gate.clone());
+
+        let applied = crate::test_support::with_answer_after_publish(
+            move || {
+                assert_eq!(
+                    Gates::claim(&hook_root, phase, stage, &hook_gate).unwrap(),
+                    Claim::Claimed
+                );
+                let report = Gates::close(&hook_root, phase, stage).unwrap();
+                assert!(report.quarantined.is_empty(), "{report:?}");
+            },
+            || Gates::answer(&root, phase, stage, &gate, &approved()),
+        );
+
+        assert!(applied.is_ok(), "{applied:?}");
+        assert!(quarantined_for(&root, &gate).is_empty());
+    }
+
+    /// #270 control: a gate that closes unconsumed between the publish and the
+    /// re-check sets the answer aside, and the writer reports that.
+    #[test]
+    fn an_answer_whose_gate_closed_unconsumed_is_set_aside() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let (phase, stage) = (PhaseId::new(7), Stage::Code);
+        let (opened, _registration) =
+            Gates::open_registered(&root, phase, stage, GateKind::StageFailure, "ctx").unwrap();
+        let gate = opened.gate_id;
+        let hook_root = root.clone();
+
+        let refused = crate::test_support::with_answer_after_publish(
+            move || {
+                Gates::close(&hook_root, phase, stage).unwrap();
+            },
+            || Gates::answer(&root, phase, stage, &gate, &approved()),
+        );
+
+        assert!(
+            matches!(&refused, Err(GateError::GateClosedAfterPublish { observed, .. })
+                if observed == gate.as_str()),
+            "{refused:?}"
+        );
+        assert_eq!(quarantined_for(&root, &gate).len(), 1);
+        assert!(!Gates::answer_path(&root, phase, stage, &gate).exists());
+    }
+
+    /// #270, REVIEWS finding 8: A's answer is consumed; B, past its check, then
+    /// publishes into the vacated slot and is set aside. A reports applied and B
+    /// reports set aside: a second publisher's quarantine cannot flip A's outcome.
+    #[test]
+    fn a_second_publishers_set_aside_answer_does_not_fail_the_consumed_first() {
+        use std::sync::mpsc;
+        const WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let (phase, stage) = (PhaseId::new(7), Stage::Code);
+        let (opened, _registration) =
+            Gates::open_registered(&root, phase, stage, GateKind::StageFailure, "ctx").unwrap();
+        let gate = opened.gate_id;
+
+        let (b_past_check_tx, b_past_check_rx) = mpsc::channel::<()>();
+        let (go_b_tx, go_b_rx) = mpsc::channel::<()>();
+        let (b_done_tx, b_done_rx) = mpsc::channel::<()>();
+
+        // B: past its check, it waits until A's answer was consumed, then publishes
+        // into the vacated slot, re-checks, and signals that it is done.
+        let b = {
+            let (root, gate) = (root.clone(), gate.clone());
+            std::thread::spawn(move || {
+                let b = crate::test_support::with_answer_before_publish(
+                    move || {
+                        b_past_check_tx.send(()).unwrap();
+                        go_b_rx.recv_timeout(WAIT).expect("go B never came");
+                    },
+                    || Gates::answer(&root, phase, stage, &gate, &approved()),
+                );
+                b_done_tx.send(()).unwrap();
+                b
+            })
+        };
+        b_past_check_rx
+            .recv_timeout(WAIT)
+            .expect("B never passed its check");
+
+        // A: publishes, its waiter consumes it, then B runs to the end before A's
+        // re-check.
+        let (hook_root, hook_gate) = (root.clone(), gate.clone());
+        let a = crate::test_support::with_answer_after_publish(
+            move || {
+                assert_eq!(
+                    Gates::claim(&hook_root, phase, stage, &hook_gate).unwrap(),
+                    Claim::Claimed
+                );
+                Gates::close(&hook_root, phase, stage).unwrap();
+                go_b_tx.send(()).unwrap();
+                b_done_rx.recv_timeout(WAIT).expect("B never finished");
+            },
+            || Gates::answer(&root, phase, stage, &gate, &approved()),
+        );
+        let b = b.join().unwrap();
+
+        assert!(a.is_ok(), "A's consumed answer reads as applied: {a:?}");
+        assert!(
+            matches!(&b, Err(GateError::GateClosedAfterPublish { observed, .. })
+                if observed == gate.as_str()),
+            "B's late answer reads as set aside: {b:?}"
+        );
+        let quarantined = quarantined_for(&root, &gate);
+        assert_eq!(quarantined.len(), 1, "{quarantined:?}");
+        let body: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&quarantined[0].path).unwrap()).unwrap();
+        assert!(body.get("publication").is_some(), "{body}");
+        assert!(!Gates::answer_path(&root, phase, stage, &gate).exists());
     }
 
     /// T-50.1-20: an id in a body is untrusted, so no path is built from one that
