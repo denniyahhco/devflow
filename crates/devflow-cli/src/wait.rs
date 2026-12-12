@@ -1437,14 +1437,30 @@ mod tests {
         };
         // Failing direction: the same command without its stage is refused.
         let (p, stage, gate_id, choice) = parsed(&command.replace(" --stage code", ""));
-        let refused = crate::commands::gate_answer_report(root, p, stage, &gate_id, &choice)
-            .expect_err("an answer without its stage is refused")
-            .to_string();
+        let refused = crate::commands::gate_answer_report(
+            root,
+            p,
+            stage,
+            gate_id
+                .as_deref()
+                .expect("the printed command names the gate id"),
+            &choice,
+        )
+        .expect_err("an answer without its stage is refused")
+        .to_string();
         assert!(refused.contains("has several open gates"), "{refused}");
 
         let (p, stage, gate_id, choice) = parsed(&command);
-        crate::commands::gate_answer_report(root, p, stage, &gate_id, &choice)
-            .expect("the printed answer is accepted");
+        crate::commands::gate_answer_report(
+            root,
+            p,
+            stage,
+            gate_id
+                .as_deref()
+                .expect("the printed command names the gate id"),
+            &choice,
+        )
+        .expect("the printed answer is accepted");
         assert!(
             matches!(
                 Gates::read_answer(root, phase, Stage::Code, &question.gate_id),
