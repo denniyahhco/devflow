@@ -800,6 +800,58 @@ mod tests {
         );
     }
 
+    /// A listed SUMMARY that is not a regular file (here a directory) is a
+    /// reader failure, never read as executed (#519 IN-01).
+    #[test]
+    fn a_summary_that_is_a_directory_is_a_reader_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(
+            dir.path()
+                .join(".planning/phases/92-probe/92-01-SUMMARY.md"),
+        )
+        .unwrap();
+        write_plan(
+            dir.path(),
+            "92-02-SUMMARY.md",
+            "---\nstatus: complete\n---\n",
+        );
+
+        let read = read_progress_answering(dir.path(), &both_plans_summarized());
+
+        assert!(
+            matches!(read, Err(ReaderFailure::SummaryStatus { ref summary, ref message })
+                if summary == "92-01-SUMMARY.md" && message.contains("not a regular file")),
+            "{read:?}"
+        );
+    }
+
+    /// A listed SUMMARY larger than `SUMMARY_READ_CAP` is a reader failure,
+    /// never read without bound (#519 IN-01).
+    #[test]
+    fn a_summary_over_the_read_cap_is_a_reader_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut oversized = "---\nstatus: complete\n---\n".to_owned().into_bytes();
+        oversized.resize(1_048_577, b'x');
+        write_plan(
+            dir.path(),
+            "92-01-SUMMARY.md",
+            std::str::from_utf8(&oversized).unwrap(),
+        );
+        write_plan(
+            dir.path(),
+            "92-02-SUMMARY.md",
+            "---\nstatus: complete\n---\n",
+        );
+
+        let read = read_progress_answering(dir.path(), &both_plans_summarized());
+
+        assert!(
+            matches!(read, Err(ReaderFailure::SummaryStatus { ref summary, ref message })
+                if summary == "92-01-SUMMARY.md" && message.contains("larger than 1048576 bytes")),
+            "{read:?}"
+        );
+    }
+
     /// GSD lists a nested plan as `plans/<file>` and accepts a bare `PLAN.md`
     /// (gsd-core 1.24.0 plan-scan); both are plan names, not a reader failure (#525).
     #[test]
@@ -1095,6 +1147,19 @@ mod tests {
         none.plans[0].executed = Some(true);
         none.plans[1].commit_refs = Some(Vec::new());
         assert_eq!(none.orphan_reason(), None, "no plan is orphaned");
+    }
+
+    /// A plan with commits and a blocked SUMMARY is orphaned too, so the
+    /// reason says "no complete SUMMARY", not "no SUMMARY" (#519 WR-04).
+    #[test]
+    fn the_orphan_reason_says_no_complete_summary() {
+        let reason = orphaned_plans(1)
+            .orphan_reason()
+            .expect("one orphaned plan");
+        assert!(
+            reason.contains("have executor commits and no complete SUMMARY"),
+            "{reason}"
+        );
     }
 
     #[test]
