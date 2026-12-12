@@ -201,23 +201,23 @@ fn title(stage: &str) -> String {
 }
 
 /// Seconds in whole units: `2 h 6 m`, `31 m`, `under a minute`.
-fn duration(secs: i64) -> String {
+pub(crate) fn duration(secs: i64) -> String {
     two_units(secs.max(0)).unwrap_or_else(|| "under a minute".to_string())
 }
 
 /// The local day number of unix `ts` at `tz` seconds east of UTC.
-fn local_day(ts: i64, tz: i64) -> i64 {
+pub(crate) fn local_day(ts: i64, tz: i64) -> i64 {
     (ts + tz).div_euclid(86_400)
 }
 
 /// The local clock time `HH:MM` of unix `ts` at `tz_offset_secs` east of UTC.
-fn local_clock(ts: i64, tz_offset_secs: i64) -> String {
+pub(crate) fn local_clock(ts: i64, tz_offset_secs: i64) -> String {
     let secs = (ts + tz_offset_secs).rem_euclid(86_400);
     format!("{:02}:{:02}", secs / 3600, secs % 3600 / 60)
 }
 
 /// The local date `Dec 8` of unix `ts`.
-fn local_date(ts: i64, tz: i64) -> String {
+pub(crate) fn local_date(ts: i64, tz: i64) -> String {
     let (_, month, day) = civil_from_days(local_day(ts, tz));
     let month = usize::try_from(month - 1).unwrap_or_default().min(11);
     format!("{} {day}", MONTHS[month])
