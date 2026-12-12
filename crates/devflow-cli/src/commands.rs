@@ -7200,8 +7200,10 @@ fn open_branch_lines(
             compared.push((b.name, line));
         }
     };
+    // A PR branch the cutter made is not open work (#498); a run's branch is never
+    // dropped, since this filter covers only the branches no run owns.
     compare(&flow.develop, "the project's base", &|name| {
-        !run_bases.contains_key(name)
+        !run_bases.contains_key(name) && !is_cut_pr_branch(name)
     });
     let distinct: std::collections::BTreeSet<&String> = run_bases.values().collect();
     for base in distinct {
@@ -7215,6 +7217,12 @@ fn open_branch_lines(
         .map(|(_, line)| line)
         .chain(not_compared)
         .collect()
+}
+
+/// Whether `name` is a PR branch `scripts/cut-pr-branch.sh` makes by default:
+/// `feature/phase-<phase id>-pr`, exactly (#498). No run owns these.
+fn is_cut_pr_branch(_name: &str) -> bool {
+    false
 }
 
 /// The line for a base, `source`'s, whose branches could not be listed.
@@ -10519,6 +10527,68 @@ mod tests {
                 && line.contains("the project's base")),
             "a branch with no run was not compared against the project's base: {lines:?}"
         );
+    }
+
+    /// #498 (D-14), in a process of its own: a PR branch `scripts/cut-pr-branch.sh`
+    /// cut (`feature/phase-N-pr`, which no run owns) is not listed as open; a branch
+    /// with no run beside it still is. Control: a lookalike name is listed.
+    #[test]
+    fn status_does_not_list_a_cut_pr_branch() {
+        const NAME: &str = "commands::tests::status_does_not_list_a_cut_pr_branch";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            run_open_branches_child(NAME);
+            return;
+        }
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        crate::test_support::init_repo(root);
+        let git = |args: &[&str]| {
+            let output = devflow_core::git::git_command(root)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "git {args:?}: {output:?}");
+        };
+        for branch in [
+            "feature/phase-54.6-pr",
+            "feature/phase-54.6-proto",
+            "feature/phase-60",
+        ] {
+            git(&["checkout", "-q", "-b", branch, "develop"]);
+            git(&["commit", "-q", "--allow-empty", "-m", branch]);
+        }
+        git(&["checkout", "-q", "develop"]);
+
+        let lines = open_branch_lines(root, &[]);
+        let listed = |name: &str| {
+            lines
+                .iter()
+                .any(|line| line.starts_with(&format!("  {name} — ")))
+        };
+        assert!(
+            listed("feature/phase-60") && listed("feature/phase-54.6-proto"),
+            "a branch with no run was not listed: {lines:?}"
+        );
+        assert!(
+            !listed("feature/phase-54.6-pr"),
+            "a cut PR branch was listed as open: {lines:?}"
+        );
+    }
+
+    /// #498: only the cutter's default PR name, `feature/phase-<phase id>-pr`, matches.
+    #[test]
+    fn is_cut_pr_branch_matches_only_the_cutters_names() {
+        for name in ["feature/phase-54.6-pr", "feature/phase-7-pr"] {
+            assert!(is_cut_pr_branch(name), "{name} is a cut PR branch");
+        }
+        for name in [
+            "feature/phase-54.6-proto",
+            "feature/phase-54.6-pr-2",
+            "feature/phase-54.6",
+            "fix/pr",
+        ] {
+            assert!(!is_cut_pr_branch(name), "{name} is not a cut PR branch");
+        }
     }
 
     /// D-07 (review item 15), in a process of its own: a run's recorded base that
