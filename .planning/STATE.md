@@ -5,16 +5,16 @@ milestone_name: milestone (ACTIVE — Session Continuity)
 current_phase: "54.8"
 current_phase_name: Stop, state and recovery integrity
 status: executing
-stopped_at: Completed 54.8-29-PLAN.md
-last_updated: "2026-12-12T06:48:30.986Z"
+stopped_at: Completed 54.8-30-PLAN.md
+last_updated: "2026-12-12T07:24:32.958Z"
 last_activity: 2026-12-11
 last_activity_desc: Phase 54.8 execution started
-state_head: 3bcaed81a9f6629b18977c0d31bf9c7643cc7614
+state_head: 52bc45a486a7fa6460259410c049bd255bb27e44
 progress:
   total_phases: 17
   completed_phases: 1
   total_plans: 264
-  completed_plans: 258
+  completed_plans: 259
   percent: 6
 ---
 
@@ -179,7 +179,7 @@ change earns 2.0.
 ## Current Position
 
 Phase: 54.8 (Stop, state and recovery integrity) — EXECUTING
-Plan: 37 of 42
+Plan: 38 of 42
 Status: Ready to execute
 Last activity: 2026-12-11 — Phase 54.8 execution started
 ## Recently Shipped
@@ -1338,6 +1338,9 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 54.8]: 54.8-29: history --verbose prints the pre-#500 timeline verbatim; the default view groups events by stage at the local clock with gate causes from gate_kind/context (D-33, no event field)
 - [Phase 54.8]: 54.8-29: a retained capture is hinted on the launch whose output it holds (the launch before its capture_archived), numbered from 1; a Plan launch after an --until plan halt with no transition is labelled a reviews replan
 - [Phase 54.8]: 54.8-29: logs --attempt K prints the K-th retained stdout; --attempt with --stderr is refused because an attempt keeps stdout only; 7 D-16 departures recorded in 54.8-29-SUMMARY.md for the post-31 batch
+- [Phase 54.8]: #501 ledger: render_ledger takes the whole Ledger plus an answer-time map (override hint needs the phase; LedgerEntry has no answer time and --json must not change)
+- [Phase 54.8]: #501 ledger: near the threshold = 0 to 2 points above it inclusive; against the recommendation = an operator option answer differing from a recorded recommendation
+- [Phase 54.8]: #501 ledger: text drops model id and gate id, --json keeps both; 6 D-16 departures (stage tag, 100-char questions, all ids, --question-id, full labels, unshown states) batched for the operator after plan 31
 
 ## Roadmap Evolution
 
@@ -1705,11 +1708,12 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 54.8 P28 | 37 min | 3 tasks | 12 files |
 | Phase 54.8 P39 | 6min | 3 tasks | 4 files |
 | Phase 54.8 P29 | 27min | 3 tasks | 7 files |
+| Phase 54.8 P30 | 31min | 2 tasks | 6 files |
 
 ## Session
 
-**Last session:** 2026-12-12T06:48:25.201Z
-**Stopped at:** Completed 54.8-29-PLAN.md
+**Last session:** 2026-12-12T07:24:20.726Z
+**Stopped at:** Completed 54.8-30-PLAN.md
 **Resume file:** None
 
 ## Operator Next Steps
