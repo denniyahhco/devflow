@@ -11,7 +11,7 @@
 mod common;
 
 use common::HermeticPath;
-use devflow_core::gates::{GATE_NOTIFY_CMD_ENV, Gates};
+use devflow_core::gates::{GATE_NOTIFY_CMD_ENV, GateFile, GateId, Gates};
 use devflow_core::phase_id::PhaseId;
 use devflow_core::stage::Stage;
 use serde_json::Value;
@@ -91,6 +91,8 @@ struct Run {
     root: PathBuf,
     phase: PhaseId,
     marker: PathBuf,
+    /// The shell `start` appended to the notify hook, which `resume` repeats.
+    tail: String,
 }
 
 impl Run {
@@ -98,7 +100,13 @@ impl Run {
     /// context to the marker and then runs `tail`. Returns once the gate's file is
     /// there.
     fn at_its_plan_gate(phase: u32, tail: &str) -> Self {
-        let run = Self::new(phase, "codex", "sleep 60", true);
+        Self::parked_at_plan_gate(phase, "sleep 60", tail)
+    }
+
+    /// [`Run::at_its_plan_gate`] whose fake `codex` runs `body`.
+    fn parked_at_plan_gate(phase: u32, body: &str, tail: &str) -> Self {
+        let mut run = Self::new(phase, "codex", body, true);
+        run.tail = tail.to_string();
         let output = run.start(&["--agent", "codex", "--mode", "auto"], tail);
         let (code, line) =
             common::follow_to_a_stop(&run.home, &run.root, &phase.to_string(), output, None);
@@ -154,34 +162,71 @@ impl Run {
             _scratch: scratch,
             root,
             phase,
+            tail: String::new(),
         }
     }
 
     /// `devflow start` for the run's phase with `args`, `--no-worktree` and the
     /// appending hook followed by `tail` in its environment.
     fn start(&self, args: &[&str], tail: &str) -> Output {
+        self.launching_verb(tail)
+            .args(["start", "--phase", &self.phase.to_string()])
+            .args(args)
+            .arg("--no-worktree")
+            .arg(&self.root)
+            .output()
+            .expect("run devflow start")
+    }
+
+    /// `devflow resume --phase N <root>`, with the run's PATH and the notify hook
+    /// `start` had.
+    fn resume(&self) -> Output {
+        self.launching_verb(&self.tail)
+            .args(["resume", "--phase", &self.phase.to_string()])
+            .arg(&self.root)
+            .output()
+            .expect("run devflow resume")
+    }
+
+    /// A `devflow` command in the run's root with the fake agent first on PATH and the
+    /// appending notify hook followed by `tail`, for a verb that launches a runner.
+    fn launching_verb(&self, tail: &str) -> std::process::Command {
         let existing = std::env::var_os("PATH").unwrap_or_default();
         let path = format!(
             "{}:{}",
             self.fake_bin.path.display(),
             existing.to_string_lossy()
         );
+        let mut command = common::hermetic_devflow(&self.home);
+        command.current_dir(&self.root).hermetic_path(path).env(
+            GATE_NOTIFY_CMD_ENV,
+            format!(
+                "printf '%s\\n' \"$DEVFLOW_GATE_CONTEXT\" >> '{}'{tail}",
+                self.marker.display()
+            ),
+        );
+        command
+    }
+
+    /// `devflow gate <args> --project <root>`.
+    fn gate(&self, args: &[&str]) -> Output {
         common::hermetic_devflow(&self.home)
-            .args(["start", "--phase", &self.phase.to_string()])
+            .arg("gate")
             .args(args)
-            .arg("--no-worktree")
+            .arg("--project")
             .arg(&self.root)
             .current_dir(&self.root)
-            .hermetic_path(path)
-            .env(
-                GATE_NOTIFY_CMD_ENV,
-                format!(
-                    "printf '%s\\n' \"$DEVFLOW_GATE_CONTEXT\" >> '{}'{tail}",
-                    self.marker.display()
-                ),
-            )
             .output()
-            .expect("run devflow start")
+            .expect("run devflow gate")
+    }
+
+    /// The `gate_id` `stage`'s gate file names, `None` while there is no readable one.
+    fn gate_id(&self, stage: Stage) -> Option<String> {
+        let contents =
+            std::fs::read_to_string(Gates::gate_path(&self.root, self.phase, stage)).ok()?;
+        serde_json::from_str::<GateFile>(&contents)
+            .ok()
+            .map(|gate| gate.gate_id)
     }
 
     /// `devflow stop --phase N` and how long it took; asserts it reported the unit
@@ -308,4 +353,83 @@ fn a_runner_stopped_while_its_agent_works_notifies_once() {
     run.stop();
 
     run.assert_one_stop_notification("runner_stopped");
+}
+
+/// D-32: a run stopped with `devflow stop` while it waits at its Plan gate, then
+/// resumed with `devflow resume`, parks at a new gate, and `devflow gate approve` with
+/// the old gate's id is refused with the gate-changed message. Nothing is published
+/// for the old id anywhere an answer can land: no answer file at the old id's or the
+/// new id's path, and no set-aside answer labelled with the old id (an answer
+/// published and then set aside by the writer's re-check would leave one). The new
+/// gate stays open.
+#[test]
+fn a_stop_at_an_open_gate_then_resume_refuses_the_old_gate_id() {
+    let run = Run::at_its_plan_gate(146, "");
+    let old = run
+        .gate_id(Stage::Plan)
+        .expect("the parked run's Plan gate id");
+
+    run.stop();
+    let output = run.resume();
+    let (code, line) = common::follow_to_a_stop(&run.home, &run.root, "146", output, None);
+    assert_eq!(code, 0, "{line}");
+    assert!(
+        line.starts_with("phase 146: waiting at its plan gate — "),
+        "{line}"
+    );
+    common::wait_for(
+        || run.gate_id(Stage::Plan).is_some_and(|id| id != old),
+        REACH_WAIT,
+        "the resumed run's new Plan gate",
+    );
+    let new = run
+        .gate_id(Stage::Plan)
+        .expect("the resumed run's Plan gate id");
+
+    let approve = run.gate(&["approve", "146", "--stage", "plan", "--gate-id", &old]);
+    let shown = format!(
+        "exit {:?}\nstdout: {}\nstderr: {}",
+        approve.status.code(),
+        String::from_utf8_lossy(&approve.stdout),
+        String::from_utf8_lossy(&approve.stderr)
+    );
+
+    // No publication first, so a break that reaches the publication fails here and
+    // not only on the message below.
+    for id in [&old, &new] {
+        let path = Gates::answer_path(
+            &run.root,
+            run.phase,
+            Stage::Plan,
+            &GateId::parse(id).expect("a gate id the runner wrote"),
+        );
+        assert!(
+            !path.exists(),
+            "an answer was published at {}: {shown}",
+            path.display()
+        );
+    }
+    let set_aside: Vec<_> = Gates::quarantined(&run.root)
+        .into_iter()
+        .filter(|answer| answer.label == old)
+        .collect();
+    assert!(
+        set_aside.is_empty(),
+        "an answer for the old gate {old} was published and set aside: {set_aside:?}\n{shown}"
+    );
+
+    let stderr = String::from_utf8_lossy(&approve.stderr);
+    assert!(
+        !approve.status.success(),
+        "the old gate id answered: {shown}"
+    );
+    assert!(
+        stderr.contains(&format!("not gate {old}")) && stderr.contains("nothing was written"),
+        "not the gate-changed refusal: {shown}"
+    );
+    assert_eq!(
+        run.gate_id(Stage::Plan).as_deref(),
+        Some(new.as_str()),
+        "the new gate stays open: {shown}"
+    );
 }
