@@ -6828,18 +6828,29 @@ const POST_EXIT_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 /// How often `logs -f` polls the capture and, at its end, the run.
 const FOLLOW_POLL: std::time::Duration = std::time::Duration::from_millis(500);
 
-/// Print (or follow) a phase's captured agent output.
+/// Print (or follow) a phase's captured agent output, or with `attempt` a finished
+/// attempt's retained output ([`write_logs_attempt`]).
 pub(crate) fn logs(
     project_root: &Path,
     phase: Option<PhaseId>,
     follow: bool,
     stderr: bool,
-    _attempt: Option<u32>,
+    attempt: Option<u32>,
 ) -> Result<(), CliError> {
     let phase = match phase {
         Some(p) => p,
         None => default_logs_phase(project_root)?,
     };
+    if let Some(attempt) = attempt {
+        return write_logs_attempt(
+            project_root,
+            phase,
+            attempt,
+            stderr,
+            &mut std::io::stdout().lock(),
+            &mut std::io::stderr().lock(),
+        );
+    }
     let path = if stderr {
         agent_result::stderr_path(project_root, phase)
     } else {
@@ -6862,17 +6873,49 @@ pub(crate) fn logs(
     follow_capture(project_root, phase, &path, cursor, &mut collapse)
 }
 
-/// Write a retained attempt's capture to `out` (stand-in: the current capture).
+/// `devflow logs --attempt K` (#500): write the K-th retained attempt's capture, in the
+/// order `devflow history` numbers attempts, to `out` through the heartbeat collapse,
+/// with its header line on `notes`. An attempt keeps its stdout only, so `stderr` is
+/// refused, and an attempt past the last is refused naming those that exist.
 fn write_logs_attempt(
     project_root: &Path,
     phase: PhaseId,
-    _attempt: u32,
-    _stderr: bool,
+    attempt: u32,
+    stderr: bool,
     out: &mut impl std::io::Write,
     notes: &mut impl std::io::Write,
 ) -> Result<(), CliError> {
-    let path = agent_result::stdout_path(project_root, phase);
-    let read = read_capture_from(&path, &mut CaptureCursor::default())?;
+    if stderr {
+        return Err(CliError::Message(format!(
+            "phase {phase} attempt {attempt}: a finished attempt keeps its stdout only, so \
+             there is no stderr to show; `devflow logs --phase {phase} --stderr` shows the \
+             current stage's stderr"
+        )));
+    }
+    let attempts = crate::history_view::retained_attempts(project_root, phase);
+    let Some(path) = usize::try_from(attempt)
+        .ok()
+        .and_then(|number| number.checked_sub(1))
+        .and_then(|index| attempts.get(index))
+    else {
+        let kept = match attempts.len() {
+            0 => "it keeps none yet (a launch's output is kept when the next launch starts)"
+                .to_string(),
+            1 => "it keeps attempt 1".to_string(),
+            2 => "it keeps attempts 1 and 2".to_string(),
+            count => format!("it keeps attempts 1 to {count}"),
+        };
+        return Err(CliError::Message(format!(
+            "phase {phase} has no retained attempt {attempt}; {kept}. `devflow history \
+             {phase}` shows which launch each attempt is"
+        )));
+    };
+    let read = read_capture_from(path, &mut CaptureCursor::default())?;
+    let _ = writeln!(
+        notes,
+        "== phase {phase}, attempt {attempt}: {} ==",
+        path.display()
+    );
     let mut collapse = HeartbeatCollapse::default();
     let _ = collapse.feed(&read.bytes, &mut *out, &mut *notes);
     let _ = collapse.finish(WaitEnd::OutputEnded, out, notes);
@@ -7068,7 +7111,7 @@ pub(crate) fn history_cmd(
         .unwrap_or(0);
     let lines = crate::history_view::render_history(
         &history::attempt_timeline(project_root, phase),
-        &[],
+        &crate::history_view::retained_attempts(project_root, phase),
         verbose,
         tz_offset_secs,
         crate::render::colour_for_stdout(),
