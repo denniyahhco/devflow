@@ -9630,21 +9630,28 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         write_triaged_and_escalated_questions(dir.path());
 
+        // #501: sections by who settled the question, outcome first by label, the
+        // reason in plain words, the ids at the end.
         let text = ledger_report(dir.path(), PhaseId::new(54), false).unwrap();
         let (decided, escalated) = text
-            .split_once("Escalated (1)")
-            .unwrap_or_else(|| panic!("no `Escalated (1)` section in {text}"));
-        assert!(decided.contains("Decided (1)"), "{text}");
-        assert!(decided.contains("q-decided"), "{text}");
-        assert!(decided.contains("option keep"), "{text}");
-        assert!(decided.contains("auto:jev"), "{text}");
-        assert!(!decided.contains("q-escalated"), "{text}");
-        assert!(escalated.contains("q-escalated"), "{text}");
+            .split_once("Waiting for you (1)")
+            .unwrap_or_else(|| panic!("no `Waiting for you (1)` section in {text}"));
+        assert!(decided.contains("Decided by Jev (1)"), "{text}");
         assert!(
-            escalated.contains("top_probability_below_threshold"),
+            decided.contains("→ Keep the cache · Jev 91%, needs 85%"),
             "{text}"
         );
-        assert!(escalated.contains("no answer yet"), "{text}");
+        assert!(!decided.contains("Drop the index?"), "{text}");
+        assert!(escalated.contains("Drop the index?"), "{text}");
+        assert!(
+            escalated.contains("Jev was unsure: 91% for Keep the cache, needs 85%"),
+            "{text}"
+        );
+        assert!(escalated.contains("→ not answered yet"), "{text}");
+        assert!(
+            escalated.contains("ids and overrides: q-decided (Jev); q-escalated (waiting)"),
+            "{text}"
+        );
 
         let json: serde_json::Value =
             serde_json::from_str(&ledger_report(dir.path(), PhaseId::new(54), true).unwrap())
