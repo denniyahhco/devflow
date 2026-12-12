@@ -17320,6 +17320,18 @@ mod tests {
         GateReject,
         /// `devflow gate abort <phase> --gate-id <id>`.
         GateAbort,
+        /// `devflow pause --phase N`.
+        Pause,
+        /// `devflow ledger override <phase> --question-id <id> --option budget-120`, with
+        /// an id the phase's ledger does not hold.
+        Override,
+        /// `devflow gate answer <phase> --gate-id <id> --option budget-120`.
+        GateAnswer,
+        /// `devflow gate signoff <phase> --stage validate --gate-id <id> --note <text>`.
+        GateSignoff,
+        /// `devflow gate sweep --root <root>`, at a time past every planted gate's
+        /// unattended age.
+        GateSweep,
     }
 
     /// Which lock a cell holds, each in a child process of its own.
@@ -17447,6 +17459,17 @@ mod tests {
             absent: Vec<String>,
             stop_calls: usize,
         },
+        /// D-32: the verb returns Ok, touched nothing, and what it printed carries every
+        /// `needles` text.
+        KeepsSaying(Vec<String>),
+        /// D-32: `pause` returns Ok with a line naming this stage, having set
+        /// `pause_requested` in the state; nothing but the state and the events log
+        /// changed.
+        Pauses(Stage),
+        /// D-32: `gate sweep` returns Ok having reaped the planted gate: one abort answer
+        /// written to its slot and one `gate_reaped` recorded; nothing but the gate files
+        /// and the events log changed.
+        Sweeps,
         /// D-32: a gate verb returns Ok having written one answer to the planted gate's
         /// id, which stays in the slot for the live waiter, and recorded one
         /// `gate_response_written` for it; nothing but the gate files and the events
@@ -17462,9 +17485,17 @@ mod tests {
         /// Whether the expectation says the verb writes nothing at all.
         fn writes_nothing(&self) -> bool {
             match self {
-                Expect::Refuse { .. } | Expect::Keeps | Expect::Word(_) => true,
+                Expect::Refuse { .. }
+                | Expect::Keeps
+                | Expect::Word(_)
+                | Expect::KeepsSaying(_) => true,
                 Expect::Stop { stop_calls, .. } => *stop_calls == 0,
-                Expect::Launch | Expect::Removes | Expect::Answers | Expect::AnswerApplied => false,
+                Expect::Launch
+                | Expect::Removes
+                | Expect::Answers
+                | Expect::AnswerApplied
+                | Expect::Pauses(_)
+                | Expect::Sweeps => false,
             }
         }
 
@@ -17475,7 +17506,10 @@ mod tests {
                 // `stop` answers no gate and writes no state; the runner records its own
                 // stop (OPERATIONS.md, `devflow stop`).
                 Expect::Stop { .. } => Some(&["events"]),
-                Expect::Answers | Expect::AnswerApplied => Some(&["gates", "events"]),
+                Expect::Answers | Expect::AnswerApplied | Expect::Sweeps => {
+                    Some(&["gates", "events"])
+                }
+                Expect::Pauses(_) => Some(&["state", "events"]),
                 _ => None,
             }
         }
@@ -17622,7 +17656,9 @@ mod tests {
             TableState::RunningAtGate(family) | TableState::StoppedAtGate(family) => {
                 planted.verification_baseline_captured = true;
                 planted.stage = family.stage();
-                planted.gate_pending = true;
+                // The `__ask` server opens a question gate mid-stage, so `gate_pending`
+                // stays false for it; a stage-end gate sets it.
+                planted.gate_pending = family != GateFamily::Question;
                 if matches!(state, TableState::StoppedAtGate(_)) {
                     planted.stopped = true;
                     planted.stop_reason = Some("operator stop".to_string());
@@ -17714,9 +17750,14 @@ mod tests {
     ) -> Expect {
         use TableState as S;
         if !RUN_STATES.contains(&state)
-            || matches!(
+            || !matches!(
                 verb,
-                TableVerb::GateApprove | TableVerb::GateReject | TableVerb::GateAbort
+                TableVerb::Start
+                    | TableVerb::Resume
+                    | TableVerb::Discard
+                    | TableVerb::Stop
+                    | TableVerb::Cleanup
+                    | TableVerb::Status
             )
         {
             return d32_expectation(verb, lock, state, phase);
@@ -17806,21 +17847,44 @@ mod tests {
     ///
     /// The gate verbs: no open gate refuses with `no open gate`; a gate whose waiter is
     /// not live refuses with `no registered waiter`; `gate approve` and `gate reject`
-    /// on a question gate are refused naming `devflow gate answer`; every other answer
-    /// to a gate with a live waiter is written, and under
-    /// [`TableLock::RunnerHeldConsuming`] reported applied (#270). The gate verbs do not
-    /// read `stopped`, so a gate parked with `stopped` set is answered as a running one
-    /// (#269's verb side; what the runner then does is 54.8-16's).
+    /// on a question gate are refused naming `devflow gate answer`, and `gate answer` on
+    /// any other gate naming `devflow gate approve`; `gate signoff` answers only the
+    /// open Validate verification gate; every other answer to a gate with a live waiter
+    /// is written, and under [`TableLock::RunnerHeldConsuming`] reported applied (#270).
+    /// The gate verbs do not read `stopped`, so a gate parked with `stopped` set is
+    /// answered as a running one (#269's verb side; what the runner then does is
+    /// 54.8-16's). `gate sweep` reaps (aborts) an aged gate only with a live waiter and
+    /// never a question gate. `pause` records a request only on a live run that is not
+    /// at a gate, and `ledger override` refuses a question id the ledger does not hold.
     fn d32_expectation(
         verb: TableVerb,
         lock: TableLock,
         state: TableState,
         phase: PhaseId,
     ) -> Expect {
+        use TableState as S;
+        let stop = format!("devflow stop --phase {phase}");
+        let resume = format!("devflow resume --phase {phase}");
+        let discard = format!("devflow discard --phase {phase}");
+        let start = format!("devflow start --phase {phase}");
         let refuse = |needles: &[&str]| Expect::Refuse {
             needles: needles.iter().map(|n| (*n).to_string()).collect(),
             absent: Vec::new(),
         };
+        let refuse_without = |needles: &[&str], absent: &[&str]| Expect::Refuse {
+            needles: needles.iter().map(|n| (*n).to_string()).collect(),
+            absent: absent.iter().map(|n| (*n).to_string()).collect(),
+        };
+        let keeps_saying = |needles: &[&str]| {
+            Expect::KeepsSaying(needles.iter().map(|n| (*n).to_string()).collect())
+        };
+        let stopped =
+            |ok: bool, needles: &[&str], absent: &[&str], stop_calls: usize| Expect::Stop {
+                ok,
+                needles: needles.iter().map(|n| (*n).to_string()).collect(),
+                absent: absent.iter().map(|n| (*n).to_string()).collect(),
+                stop_calls,
+            };
         let held = matches!(lock, TableLock::RunnerHeld | TableLock::RunnerHeldConsuming);
         let answered = || {
             if lock == TableLock::RunnerHeldConsuming {
@@ -17829,21 +17893,116 @@ mod tests {
                 Expect::Answers
             }
         };
-        let _ = phase;
+        let family = state.gate_family();
         match verb {
-            TableVerb::GateApprove | TableVerb::GateReject | TableVerb::GateAbort => {
-                match state.gate_family() {
-                    None => refuse(&["no open gate"]),
-                    Some(_) if !held => refuse(&["no registered waiter"]),
-                    Some(GateFamily::Question) if verb != TableVerb::GateAbort => {
-                        refuse(&["devflow gate answer"])
-                    }
-                    Some(_) => answered(),
+            // `start` refuses, in order, a live run, a finished run, an incomplete run,
+            // and a leftover phase worktree or branch naming `devflow discard`.
+            TableVerb::Start if held => refuse(&[&stop, "refusing to start"]),
+            TableVerb::Start => match state {
+                S::AbortedLeftovers => refuse(&[&discard]),
+                _ => refuse(&["incomplete run", &resume, &discard]),
+            },
+            // `resume` refuses a live run, and loads a state: with none there is
+            // nothing to resume. It reruns the stage, so a pending gate is asked again.
+            TableVerb::Resume if held => refuse(&[&stop, "refusing to resume"]),
+            TableVerb::Resume => match state {
+                S::AbortedLeftovers => refuse(&["nothing to resume"]),
+                _ => Expect::Launch,
+            },
+            // `discard` refuses a live run (and a gate whose waiter is held), and a
+            // branch with commits not merged into the base unless
+            // `--delete-unmerged-branch` names it.
+            TableVerb::Discard if held => refuse(&[&stop]),
+            TableVerb::Discard => match state {
+                S::AbortedLeftovers => refuse(&[&format!("feature/phase-{phase}")]),
+                _ => Expect::Removes,
+            },
+            // `stop` reports how the run ended from the state; with no live run there is
+            // nothing to stop.
+            TableVerb::Stop if !held => stopped(true, &["has no live run"], &[], 0),
+            TableVerb::Stop => match state {
+                S::AbortedLeftovers => stopped(true, &["stopped during launch"], &["crashed"], 1),
+                S::StoppedAtGate(_) => stopped(true, &["stopped (operator stop)"], &[], 1),
+                _ => stopped(false, &["crashed", &resume, &discard], &[], 1),
+            },
+            // `cleanup` keeps a live run naming `devflow stop`, a run that did not
+            // complete, and a worktree no run record names (the derived one naming
+            // `devflow discard`).
+            TableVerb::Cleanup if held => keeps_saying(&[&stop]),
+            TableVerb::Cleanup => keeps_saying(&[&discard]),
+            TableVerb::Status => Expect::Word(match state {
+                _ if held => Some("live"),
+                S::RunningAtGate(_) => Some("crashed"),
+                S::StoppedAtGate(_) => Some("stopped"),
+                _ => None,
+            }),
+            // `pause` records a request only on a live run, not at a gate; a run that is
+            // not live is refused naming the verb `devflow status` names for it, and a
+            // run at a gate naming only the answers that gate's kind accepts,
+            // `devflow gate abort` and `devflow stop` (a supervise Validate names
+            // approve, reject and stop).
+            TableVerb::Pause if !held => match state {
+                S::ReservationOnly => refuse(&[&start]),
+                S::Running | S::Stopped | S::RunningAtGate(_) | S::StoppedAtGate(_) => {
+                    refuse(&[&resume])
                 }
-            }
-            _ => unreachable!("{verb:?} has no D-32 cells yet"),
+                S::Finished | S::Unloadable => refuse(&[&discard]),
+                S::None | S::AbortedLeftovers => refuse(&[]),
+            },
+            TableVerb::Pause => match state {
+                S::ReservationOnly => Expect::Pauses(Stage::Plan),
+                S::Running => Expect::Pauses(Stage::Code),
+                S::RunningAtGate(GateFamily::Approval) => refuse_without(
+                    &[
+                        "devflow gate approve",
+                        "devflow gate reject",
+                        "devflow gate abort",
+                        &stop,
+                    ],
+                    &["devflow gate answer", "devflow gate signoff"],
+                ),
+                // A stage waiting on a `devflow_ask` question accepts the pause; the
+                // question stays open and the pause takes effect when the stage ends.
+                S::RunningAtGate(GateFamily::Question) => Expect::Pauses(Stage::Code),
+                S::RunningAtGate(GateFamily::Verification) => {
+                    refuse(&["devflow gate approve", "devflow gate reject", &stop])
+                }
+                _ => refuse(&[]),
+            },
+            TableVerb::Override => refuse(&[ABSENT_QUESTION_ID.as_str()]),
+            TableVerb::GateApprove | TableVerb::GateReject | TableVerb::GateAbort => match family {
+                None => refuse(&["no open gate"]),
+                Some(_) if !held => refuse(&["no registered waiter"]),
+                Some(GateFamily::Question) if verb != TableVerb::GateAbort => {
+                    refuse(&["devflow gate answer"])
+                }
+                Some(_) => answered(),
+            },
+            TableVerb::GateAnswer => match family {
+                None => refuse(&["no open gate"]),
+                Some(_) if !held => refuse(&["no registered waiter"]),
+                Some(GateFamily::Question) => answered(),
+                Some(_) => refuse(&["devflow gate approve"]),
+            },
+            // `gate signoff --stage validate`: a stale id (no Validate gate) is refused;
+            // so is a gate with no registered waiter; at a live verification gate with
+            // GSD reading `human_needed` the sign-off is written.
+            TableVerb::GateSignoff => match family {
+                Some(GateFamily::Verification) if !held => refuse(&["no registered waiter"]),
+                Some(GateFamily::Verification) => answered(),
+                _ => refuse(&[]),
+            },
+            TableVerb::GateSweep => match family {
+                Some(GateFamily::Approval | GateFamily::Verification) if held => Expect::Sweeps,
+                _ => keeps_saying(&["0 reaped"]),
+            },
         }
     }
+
+    /// The question id `ledger override` cells name: well formed, and never in a cell's
+    /// ledger.
+    static ABSENT_QUESTION_ID: std::sync::LazyLock<String> =
+        std::sync::LazyLock::new(devflow_core::question::new_question_id);
 
     /// The id a gate verb answers: the planted gate's, or a fresh one with no gate.
     fn table_gate_id(gate: Option<&(Stage, GateId)>) -> String {
@@ -17890,6 +18049,52 @@ mod tests {
             TableVerb::GateApprove => respond(GateAnswerKind::Approve, None),
             TableVerb::GateReject => respond(GateAnswerKind::Reject, Some("matrix: fix it")),
             TableVerb::GateAbort => respond(GateAnswerKind::Abort, None),
+            TableVerb::Pause => pause_report(root, phase).map_err(|err| err.to_string()),
+            TableVerb::Override => ledger_override_report(
+                root,
+                phase,
+                ABSENT_QUESTION_ID.as_str(),
+                &QuestionChoice::Option {
+                    option_id: "budget-120".to_string(),
+                },
+            )
+            .map_err(|err| err.to_string()),
+            TableVerb::GateAnswer => gate_answer_report(
+                root,
+                phase,
+                None,
+                &table_gate_id(gate),
+                &QuestionChoice::Option {
+                    option_id: "budget-120".to_string(),
+                },
+            )
+            .map_err(|err| err.to_string()),
+            TableVerb::GateSignoff => crate::gate_signoff::gate_signoff(
+                root,
+                phase,
+                Stage::Validate,
+                &table_gate_id(gate),
+                "matrix: signed off the UI checks",
+            )
+            .map(|written| {
+                written.map_or_else(String::new, |(confirmation, _)| {
+                    crate::verb_line::line(phase, &confirmation, "")
+                })
+            })
+            .map_err(|err| err.to_string()),
+            TableVerb::GateSweep => {
+                let year_on = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs()
+                    + 365 * 24 * 3600;
+                text(gate_sweep_at(
+                    None,
+                    false,
+                    Some(root.to_path_buf()),
+                    year_on,
+                ))
+            }
         }
     }
 
@@ -18168,6 +18373,16 @@ mod tests {
                         && observed.state_after.is_none()
                 }
                 Expect::Keeps => unchanged && observed.result.is_ok(),
+                Expect::KeepsSaying(needles) => {
+                    unchanged && observed.result.is_ok() && carries(&observed.said(), needles, &[])
+                }
+                Expect::Pauses(stage) => observed
+                    .result
+                    .as_ref()
+                    .is_ok_and(|line| line.contains(&stage.to_string())),
+                Expect::Sweeps => {
+                    unchanged && observed.result.is_ok() && observed.output.contains("1 reaped")
+                }
                 Expect::Answers | Expect::AnswerApplied => unchanged && observed.result.is_ok(),
                 Expect::Word(word) => {
                     unchanged && observed.result.as_deref() == Ok(word.unwrap_or("no row"))
@@ -18239,12 +18454,42 @@ mod tests {
                     ));
                 }
             }
+            if said.contains("reaped phase") {
+                let reaped = run
+                    .after
+                    .events_named("gate_reaped", None)
+                    .saturating_sub(run.before.events_named("gate_reaped", None));
+                if reaped != 1 || !changed.contains(&"gates") {
+                    broken.push(format!(
+                        "the sweep says it reaped a gate, but the snapshot shows {reaped} \
+                         gate_reaped record(s) and changed {changed:?}"
+                    ));
+                }
+            }
+            if matches!(expect, Expect::Pauses(_)) {
+                let requested = run
+                    .after
+                    .state
+                    .as_deref()
+                    .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(bytes).ok())
+                    .is_some_and(|state| state["pause_requested"] == true);
+                let recorded = run
+                    .after
+                    .events_named("pause_requested", None)
+                    .saturating_sub(run.before.events_named("pause_requested", None));
+                if !requested || recorded != 1 {
+                    broken.push(format!(
+                        "the pause was accepted, but the state's pause_requested is \
+                         {requested} and {recorded} pause_requested record(s) were added"
+                    ));
+                }
+            }
             if said.contains("removed") && !said.contains("removed nothing") && changed.is_empty() {
                 broken.push("the verb says it removed something, but nothing changed".to_string());
             }
         }
         match (expect, &run.gate) {
-            (Expect::Answers, Some((stage, id))) => {
+            (Expect::Answers | Expect::Sweeps, Some((stage, id))) => {
                 let slot = Gates::answer_path(Path::new(""), phase, *stage, id);
                 let slot = slot.strip_prefix(Gates::dir(Path::new(""))).unwrap();
                 if !run.after.gates.contains_key(&slot.display().to_string()) {
@@ -18265,7 +18510,7 @@ mod tests {
                     broken.push("the consuming waiter's gate is still open".to_string());
                 }
             }
-            (Expect::Answers | Expect::AnswerApplied, None) => {
+            (Expect::Answers | Expect::AnswerApplied | Expect::Sweeps, None) => {
                 broken.push("an answer is expected but no gate was planted".to_string());
             }
             _ => {}
@@ -18431,6 +18676,114 @@ mod tests {
             ));
         }
         assert_eq!(cells.len(), 81, "the approval gate verbs' cells");
+        walk_the_table(NAME, phase, &cells);
+    }
+
+    /// D-32: `start`, `resume`, `discard`, `stop`, `cleanup` and `status` x lock (held,
+    /// free) x the gate axis (an open gate of each answer family, with the run running
+    /// and with `stopped` set) and the aborted run's leftovers: 84 cells. The aborted
+    /// run's free cleanup keeps its worktree and branch and names `devflow discard`
+    /// (54.8-06, D-05, D-42.3). Every cell runs [`cell_invariants`], and the failing
+    /// cells must be exactly the ledger's.
+    #[test]
+    fn every_verb_follows_the_gate_state_table() {
+        const NAME: &str = "commands::tests::every_verb_follows_the_gate_state_table";
+        let phase = PhaseId::new(5851);
+        if !devflow_core::test_support::in_child_test(NAME) {
+            run_the_table_in_a_child(NAME);
+            return;
+        }
+        if hold_if_a_table_holder(phase) {
+            return;
+        }
+        let _runners = crate::service::double::LaunchedRunners;
+        let mut cells = Vec::new();
+        for verb in [
+            TableVerb::Start,
+            TableVerb::Resume,
+            TableVerb::Discard,
+            TableVerb::Stop,
+            TableVerb::Cleanup,
+            TableVerb::Status,
+        ] {
+            for lock in [TableLock::RunnerHeld, TableLock::Free] {
+                for state in GATE_AXIS_STATES {
+                    cells.push((verb, lock, state));
+                }
+            }
+        }
+        assert_eq!(cells.len(), 84, "the gate state table's cells");
+        walk_the_table(NAME, phase, &cells);
+    }
+
+    /// D-32: `pause` and `ledger override` x lock (held, free) x the 13 states: 52 cells.
+    /// Every override names a question id the ledger does not hold, so every override
+    /// cell refuses and writes nothing.
+    #[test]
+    fn pause_and_override_follow_the_lock_and_state_table() {
+        const NAME: &str = "commands::tests::pause_and_override_follow_the_lock_and_state_table";
+        let phase = PhaseId::new(5852);
+        if !devflow_core::test_support::in_child_test(NAME) {
+            run_the_table_in_a_child(NAME);
+            return;
+        }
+        if hold_if_a_table_holder(phase) {
+            return;
+        }
+        let _runners = crate::service::double::LaunchedRunners;
+        let mut cells = Vec::new();
+        for verb in [TableVerb::Pause, TableVerb::Override] {
+            for lock in [TableLock::RunnerHeld, TableLock::Free] {
+                for state in every_table_state() {
+                    cells.push((verb, lock, state));
+                }
+            }
+        }
+        assert_eq!(cells.len(), 52, "the pause and override cells");
+        walk_the_table(NAME, phase, &cells);
+    }
+
+    /// D-32: `gate answer`, `gate signoff` and `gate sweep` x lock (held, free) x the 13
+    /// states, plus `gate answer` at a question gate and `gate signoff` at a
+    /// verification gate under a live waiter that consumes the answer before the
+    /// writer's re-check (#270): 80 cells. The sweep runs for this root at a time past
+    /// every planted gate's unattended age.
+    #[test]
+    fn the_answer_signoff_and_sweep_verbs_follow_the_lock_and_state_table() {
+        const NAME: &str =
+            "commands::tests::the_answer_signoff_and_sweep_verbs_follow_the_lock_and_state_table";
+        let phase = PhaseId::new(5854);
+        if !devflow_core::test_support::in_child_test(NAME) {
+            run_the_table_in_a_child(NAME);
+            return;
+        }
+        if hold_if_a_table_holder(phase) {
+            return;
+        }
+        let _runners = crate::service::double::LaunchedRunners;
+        let mut cells = Vec::new();
+        for verb in [
+            TableVerb::GateAnswer,
+            TableVerb::GateSignoff,
+            TableVerb::GateSweep,
+        ] {
+            for lock in [TableLock::RunnerHeld, TableLock::Free] {
+                for state in every_table_state() {
+                    cells.push((verb, lock, state));
+                }
+            }
+        }
+        cells.push((
+            TableVerb::GateAnswer,
+            TableLock::RunnerHeldConsuming,
+            TableState::RunningAtGate(GateFamily::Question),
+        ));
+        cells.push((
+            TableVerb::GateSignoff,
+            TableLock::RunnerHeldConsuming,
+            TableState::RunningAtGate(GateFamily::Verification),
+        ));
+        assert_eq!(cells.len(), 80, "the answer, signoff and sweep cells");
         walk_the_table(NAME, phase, &cells);
     }
 
