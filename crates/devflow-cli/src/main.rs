@@ -1488,4 +1488,111 @@ mod tests {
             "omitting the flag leaves no fallback"
         );
     }
+
+    /// #495 (D-14): every command tolerates a closed stdout but the runner and the ask
+    /// server, which keep std's print behaviour.
+    #[test]
+    fn a_closed_stdout_is_tolerated_by_every_command_but_the_runner_and_the_ask_server() {
+        let tolerates = |args: &[&str]| {
+            let cli = Cli::try_parse_from(args).unwrap_or_else(|error| panic!("{args:?}: {error}"));
+            tolerates_closed_stdout(&cli.command)
+        };
+        assert!(
+            !tolerates(&["devflow", "__runner", "--project", ".", "--phase", "54"]),
+            "the runner keeps std's print behaviour"
+        );
+        assert!(
+            !tolerates(&[
+                "devflow",
+                "__ask",
+                "--project",
+                ".",
+                "--phase",
+                "54",
+                "--stage",
+                "code",
+                "--timeout-secs",
+                "60",
+                "--run-started-at",
+                "2026-12-11T00:00:00Z",
+            ]),
+            "the ask server keeps std's print behaviour"
+        );
+        let tolerant: [&[&str]; 5] = [
+            &["devflow", "status"],
+            &[
+                "devflow",
+                "gate",
+                "approve",
+                "54",
+                "--gate-id",
+                "0123456789abcdef",
+            ],
+            &["devflow", "discard", "--phase", "54"],
+            &["devflow", "cleanup"],
+            &["devflow", "history"],
+        ];
+        for args in tolerant {
+            assert!(tolerates(args), "{args:?} tolerates a closed stdout");
+        }
+    }
+
+    /// Every `.rs` file under `dir`, recursively.
+    fn rust_sources(dir: &std::path::Path, found: &mut Vec<PathBuf>) {
+        for entry in std::fs::read_dir(dir).expect("read a source directory") {
+            let path = entry.expect("read a source entry").path();
+            if path.is_dir() {
+                rust_sources(&path, found);
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                found.push(path);
+            }
+        }
+    }
+
+    /// #495 (D-14): `mod closed_stdout;` is main.rs's first module, under `#[macro_use]`,
+    /// so its `println!`/`print!` shadow std's in every module of the binary; and no
+    /// source of the binary touches the SIGPIPE disposition, so spawned agents, the
+    /// runner and the ask server keep today's.
+    #[test]
+    fn the_closed_stdout_shadow_reaches_every_module_and_sigpipe_is_untouched() {
+        let main: Vec<&str> = include_str!("main.rs").lines().collect();
+        let first = main
+            .iter()
+            .position(|line| line.trim().starts_with("mod "))
+            .expect("main.rs declares a module");
+        assert_eq!(
+            main[first].trim(),
+            "mod closed_stdout;",
+            "the first module main.rs declares is closed_stdout"
+        );
+        assert_eq!(
+            first.checked_sub(1).map(|above| main[above].trim()),
+            Some("#[macro_use]"),
+            "closed_stdout is declared under #[macro_use]"
+        );
+
+        let token = ["SIG", "PIPE"].concat();
+        let mut sources = Vec::new();
+        rust_sources(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+            &mut sources,
+        );
+        assert!(
+            sources.iter().any(|path| path.ends_with("main.rs")),
+            "premise: the walk finds main.rs: {sources:?}"
+        );
+        let mut offenders = Vec::new();
+        for path in &sources {
+            let text = std::fs::read_to_string(path).expect("read a source file");
+            for (index, line) in text.lines().enumerate() {
+                if !line.trim_start().starts_with("//") && line.contains(&token) {
+                    offenders.push(format!("{}:{}: {}", path.display(), index + 1, line.trim()));
+                }
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "a source names the {token} disposition: {offenders:#?}"
+        );
+    }
 }
