@@ -24742,4 +24742,128 @@ mod tests {
         assert!(!text.contains("====="), "a banner rule is printed: {text}");
         registration.finish();
     }
+
+    /// #513 (D-16), in a process of its own: a phase at a question gate prints the
+    /// answer command once, as `devflow gate answer <phase> --option <letter>`, after the
+    /// question and its lettered options.
+    #[test]
+    fn status_prints_the_answer_command_once() {
+        const NAME: &str = "commands::tests::status_prints_the_answer_command_once";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            run_runner_liveness_child(NAME, &[]);
+            return;
+        }
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        let phase = PhaseId::new(5362);
+        let (_hold, registration) = a_run_waiting_at_a_question(root, phase);
+
+        let text = status_report(root, false, false).unwrap();
+
+        assert_eq!(
+            text.matches("devflow gate answer").count(),
+            1,
+            "the answer command is printed once: {text}"
+        );
+        // budget-120, the recommended option, is the second: `b`.
+        assert!(
+            text.contains(&format!("devflow gate answer {phase} --option b")),
+            "{text}"
+        );
+        let lines: Vec<&str> = text.lines().collect();
+        let asked = lines
+            .iter()
+            .position(|line| line.trim() == "Pick a budget")
+            .unwrap_or_else(|| panic!("the question is not on a line of its own: {text}"));
+        for (offset, option) in ["a) budget-30", "b) budget-120", "c) budget-300"]
+            .iter()
+            .enumerate()
+        {
+            let line = lines.get(asked + 1 + offset).copied().unwrap_or_default();
+            assert!(
+                line.trim_start().starts_with(option),
+                "`{option}` does not follow the question: {text}"
+            );
+        }
+        registration.finish();
+    }
+
+    /// The labels of the lines `status` printed before #513, each a fact `--verbose`
+    /// keeps, for [`status_hides_plumbing_unless_verbose`]'s fixture.
+    const STATUS_LINE_LABELS: &[&str] = &[
+        "project_root: ",
+        "active phases: ",
+        "(runner pid ",
+        "  stage: code | mode: supervise | gate: question ",
+        "  answer: devflow gate answer ",
+        "  agent: Claude Code",
+        "  started: ",
+        "  worktree: ",
+        "  run: active",
+        "  fallback: none",
+        "  in stage code",
+        "PENDING GATE",
+        "open branches:",
+        "active worktrees:",
+    ];
+
+    /// #513 (D-16), in a process of its own with git on `PATH`: by default `status`
+    /// prints no project root, runner pid, `fallback: none`, standard worktree path, or
+    /// open-branch and worktree sections holding only the run's own; `verbose` prints
+    /// every line `status` printed before.
+    #[test]
+    fn status_hides_plumbing_unless_verbose() {
+        const NAME: &str = "commands::tests::status_hides_plumbing_unless_verbose";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            run_open_branches_child(NAME);
+            return;
+        }
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path().canonicalize().unwrap();
+        crate::test_support::init_repo(&root);
+        let phase = PhaseId::new(5363);
+        let worktree = worktree::phase_path(&root, phase);
+        let added = devflow_core::git::git_command(&root)
+            .args(["worktree", "add", "-q", "-b"])
+            .arg(format!("feature/phase-{}", phase.padded()))
+            .arg(&worktree)
+            .output()
+            .unwrap();
+        assert!(added.status.success(), "git worktree add: {added:?}");
+        let mut state = State::new(phase, AgentKind::Claude, Mode::Supervise, root.clone());
+        state.stage = Stage::Code;
+        state.verification_baseline_captured = true;
+        state.base_branch = Some("develop".to_string());
+        state.worktree_path = Some(worktree.clone());
+        workflow::save_state(&state).unwrap();
+        let _hold = liveness::claim_runner_lock(&root, phase).expect("hold the runner lock");
+        let (_opened, registration) = open_budget_question(&root, phase, Stage::Code);
+
+        let verbose = status_report(&root, true, false).unwrap();
+        for label in STATUS_LINE_LABELS {
+            assert!(
+                verbose.contains(label),
+                "--verbose lost `{label}`: {verbose}"
+            );
+        }
+
+        let brief = status_report(&root, false, false).unwrap();
+        let path = worktree.display().to_string();
+        for plumbing in [
+            "project_root",
+            "runner pid",
+            "fallback: none",
+            path.as_str(),
+            "open branches:",
+            "active worktrees:",
+        ] {
+            assert!(
+                !brief.contains(plumbing),
+                "`{plumbing}` is printed by default: {brief}"
+            );
+        }
+        // Control: the run itself is still there.
+        assert!(brief.contains(&format!("phase {phase} · ")), "{brief}");
+        registration.finish();
+    }
 }
