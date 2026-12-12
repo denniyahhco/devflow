@@ -1771,7 +1771,8 @@ pub(crate) fn cleanup(project_root: &Path) -> Result<(), CliError> {
 
     let mut outcomes = Vec::new();
     let mut seen = Vec::new();
-    for wt in worktree::list(project_root)?
+    let worktrees = worktree::list(project_root)?;
+    for wt in worktrees
         .iter()
         .filter(|wt| wt.path.starts_with(&worktrees_dir))
     {
@@ -1781,7 +1782,7 @@ pub(crate) fn cleanup(project_root: &Path) -> Result<(), CliError> {
         match crate::run_ownership::recorded_worktree_phase(&states, &wt.path) {
             Some(phase) => {
                 seen.push(phase);
-                outcomes.push(cleanup_phase(project_root, phase, Some(wt)));
+                outcomes.push(cleanup_phase(project_root, phase, Some(wt), &worktrees));
             }
             None => {
                 println!(
@@ -1798,7 +1799,7 @@ pub(crate) fn cleanup(project_root: &Path) -> Result<(), CliError> {
     for phase in workflow::state_file_phases(project_root) {
         if !seen.contains(&phase) {
             seen.push(phase);
-            outcomes.push(cleanup_phase(project_root, phase, None));
+            outcomes.push(cleanup_phase(project_root, phase, None, &worktrees));
         }
     }
     // #291 R-7: a phase whose only state artifact is an orphaned write temp has no state
@@ -1814,7 +1815,7 @@ pub(crate) fn cleanup(project_root: &Path) -> Result<(), CliError> {
     // probe fails is kept too and makes the exit non-zero.
     for phase in runner_lock_phases_not_free(project_root) {
         if !seen.contains(&phase) {
-            outcomes.push(cleanup_phase(project_root, phase, None));
+            outcomes.push(cleanup_phase(project_root, phase, None, &worktrees));
         }
     }
 
@@ -1877,6 +1878,7 @@ fn cleanup_phase(
     project_root: &Path,
     phase: PhaseId,
     wt: Option<&worktree::WorktreeInfo>,
+    worktrees: &[worktree::WorktreeInfo],
 ) -> CleanupOutcome {
     let state_file = workflow::state_path(project_root, phase);
     let what = match wt {
@@ -1919,7 +1921,7 @@ fn cleanup_phase(
     }
     match wt {
         Some(wt) => cleanup_phase_worktree(project_root, phase, wt, &existing),
-        None => cleanup_state_only(project_root, phase, &existing),
+        None => cleanup_state_only(project_root, phase, &existing, worktrees),
     }
 }
 
@@ -2131,6 +2133,7 @@ fn cleanup_state_only(
     project_root: &Path,
     phase: PhaseId,
     existing: &workflow::Existing,
+    worktrees: &[worktree::WorktreeInfo],
 ) -> CleanupOutcome {
     let path = workflow::state_path(project_root, phase);
     let keep = match existing {
@@ -2139,9 +2142,12 @@ fn cleanup_state_only(
             return match workflow::clear_state(project_root, phase) {
                 Ok(true) => {
                     println!(
-                        "removed run state {} for phase {phase}: the start that reserved it never \
-                         prepared its run, and it has no worktree",
-                        path.display()
+                        "{}",
+                        crate::run_ownership::dead_reservation_removed_line(
+                            project_root,
+                            phase,
+                            worktrees
+                        )
                     );
                     CleanupOutcome::Removed
                 }
