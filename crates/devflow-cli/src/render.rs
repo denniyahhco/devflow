@@ -61,9 +61,74 @@ pub(crate) fn paint(look: RunLook, text: &str, colour: bool) -> String {
     }
 }
 
+/// The status mark that leads a `doctor` line (#503): a passed check, a failed one, a
+/// warning, or a note that carries no mark.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Mark {
+    /// A check that passed: a green `✓`.
+    Ok,
+    /// A check that failed: a red `✗`.
+    Fail,
+    /// A warning: a yellow `!`.
+    Warn,
+    /// Information, not a check: no mark.
+    Note,
+}
+
+impl Mark {
+    /// The mark's character; empty for a note.
+    fn glyph(self) -> &'static str {
+        match self {
+            Mark::Ok => "✓",
+            Mark::Fail => "✗",
+            Mark::Warn => "!",
+            Mark::Note => "",
+        }
+    }
+}
+
+/// RED stand-in: today's trailing-mark format.
+pub(crate) fn mark_line(
+    mark: Mark,
+    label: &str,
+    detail: &str,
+    label_width: usize,
+    _colour: bool,
+) -> String {
+    format!("{label:<label_width$} {detail:<20} {}", mark.glyph())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_mark_line_aligns_by_characters_not_bytes() {
+        let ok = mark_line(Mark::Ok, "cargo", "1.97.1", 10, false);
+        let fail = mark_line(Mark::Fail, "gh", "missing", 10, false);
+        assert!(ok.starts_with("✓ "), "the mark leads: {ok:?}");
+        assert!(fail.starts_with("✗ "), "the mark leads: {fail:?}");
+        // `✓` and `✗` are three bytes each in UTF-8 but one column on screen.
+        let column = |line: &str, detail: &str| {
+            let at = line.find(detail).expect("the detail is on the line");
+            line[..at].chars().count()
+        };
+        assert_eq!(
+            column(&ok, "1.97.1"),
+            column(&fail, "missing"),
+            "details start at one column:\n{ok}\n{fail}"
+        );
+        assert_eq!(column(&ok, "1.97.1"), 2 + 10 + 1, "{ok:?}");
+        // Control: with colour on, only the mark is wrapped in an escape.
+        let painted = mark_line(Mark::Ok, "cargo", "1.97.1", 10, true);
+        assert!(painted.starts_with('\u{1b}'), "{painted:?}");
+        assert!(painted.ends_with("cargo      1.97.1"), "{painted:?}");
+        assert_eq!(
+            mark_line(Mark::Note, "a note", "", 10, true),
+            "a note",
+            "a note carries no mark and no escape"
+        );
+    }
 
     #[test]
     fn colour_is_off_without_a_terminal() {
