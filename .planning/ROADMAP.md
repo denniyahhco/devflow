@@ -956,7 +956,7 @@ removals. Recast 2026-12-05.
      on the operator's approval, and the first plan confirms that file before any fix plan is written.
   3. `scripts/check.sh all` and `scripts/check-in-container.sh` pass at the phase head.
 **Depends on:** Phase 54.7
-**Plans:** 22/42 plans executed
+**Plans:** 23/42 plans executed
 
 Plans:
 **Wave 1**
@@ -994,7 +994,7 @@ Plans:
 - [x] 54.8-36-PLAN.md — a complete and a blocked SUMMARY count as executed (#519)
 
 **Wave 7** *(blocked on Wave 6 completion)*
-- [ ] 54.8-14-PLAN.md — a pause not known durable is reported as such (#374)
+- [x] 54.8-14-PLAN.md — a pause not known durable is reported as such (#374)
 - [ ] 54.8-16-PLAN.md — stop at a gate and resume; #269 verdict (D-32)
 - [ ] 54.8-22-PLAN.md — a closed stdout ends by SIGPIPE and keeps the answer (#495)
 
@@ -1270,7 +1270,7 @@ exists to fix, only the (unused-by-HYGIENE-03) plans-total figure.
 | 54.5. Test isolation and flaky tests | 15/15 | Complete    | 2026-12-06 |
 | 54.6. Auto-answer correctness and close-out tooling | 26/26 | Complete    | 2026-12-08 |
 | 54.7. Unattended dead ends | 14/14 | Complete    | 2026-12-09 |
-| 54.8. Stop, state and recovery integrity | 22/42 | In Progress | - |
+| 54.8. Stop, state and recovery integrity | 23/42 | In Progress | - |
 | 56. devflow init and run chaining | 0/0 | Not started | - |
 
 ## v2.4.0 milestone (CLOSED 2026-08-06 — Resume Unattended Dogfooding)
