@@ -2103,6 +2103,15 @@ fn cleanup_phase_worktree(
         );
         return CleanupOutcome::Kept;
     }
+    // #552: whether the loaded state records this worktree is judged while the worktree
+    // exists, so a recorded path that reaches it through a symlink still matches.
+    let state_owns_worktree = match existing {
+        workflow::Existing::Loaded(state) => state
+            .worktree_path
+            .as_deref()
+            .is_none_or(|recorded| crate::run_ownership::same_path(recorded, &wt.path)),
+        workflow::Existing::Unloadable(_) | workflow::Existing::Missing => true,
+    };
     if let Err(err) = remove_worktree_with_retry(project_root, &wt.path, false) {
         eprintln!(
             "warning: could not remove worktree {} after retrying: {err}",
@@ -2137,11 +2146,21 @@ fn cleanup_phase_worktree(
             true
         }
     };
+    // #552: a kept branch keeps the run state too, so a later cleanup or discard still
+    // reads the run's recorded base for it. A state that records another worktree still
+    // owns that one and is kept (OPS-02, 999.213).
     let state_removed = match existing {
-        workflow::Existing::Loaded(state) => {
-            remove_run_state_with_worktree(project_root, state, &wt.path)
+        _ if !branch_removed => {
+            eprintln!(
+                "keeping run state {} for phase {phase}: its branch was not deleted",
+                workflow::state_path(project_root, phase).display()
+            );
+            false
         }
-        workflow::Existing::Unloadable(_) => clear_run_state(project_root, phase),
+        workflow::Existing::Loaded(_) if !state_owns_worktree => true,
+        workflow::Existing::Loaded(_) | workflow::Existing::Unloadable(_) => {
+            clear_run_state(project_root, phase)
+        }
         workflow::Existing::Missing => true,
     };
     if branch_removed && state_removed {
@@ -2286,23 +2305,6 @@ fn run_description(existing: &workflow::Existing) -> String {
         workflow::Existing::Unloadable(err) => format!("its run state does not load: {err}"),
         workflow::Existing::Missing => "no run state".to_string(),
     }
-}
-
-/// Remove the run's state file once its worktree is gone (OPS-02, 999.213), so nothing
-/// of the run is left behind. Only a state that records this worktree, or none, is
-/// removed: a state joined by name whose recorded worktree is another path still owns
-/// that one.
-/// True when the state is gone or deliberately kept; false when its removal failed.
-fn remove_run_state_with_worktree(project_root: &Path, state: &State, removed: &Path) -> bool {
-    if state
-        .worktree_path
-        .as_deref()
-        // #552: the worktree was matched by canonical path, so the state is too.
-        .is_some_and(|recorded| !crate::run_ownership::same_path(recorded, removed))
-    {
-        return true;
-    }
-    clear_run_state(project_root, state.phase)
 }
 
 /// Remove `phase`'s state file, printing what happened; false when the removal failed

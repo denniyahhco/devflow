@@ -106,8 +106,8 @@ pub(crate) fn no_waiter_line(phase: PhaseId, confirmation: &Confirmation) -> Str
 /// The runner claims an answer and finishes its waiter registration before it records
 /// `gate_resolved`, so the waiter probe alone reads "no waiter" for an answer that was
 /// taken. Live when the waiter is live, or the gate's claim file exists, or the
-/// phase's last `gate_resolved` or `question_answered` names `gate`; NoWaiter only
-/// when none holds. A waiter
+/// phase's log has a `gate_resolved` or `question_answered` naming `gate`; NoWaiter
+/// only when none holds. A waiter
 /// probe error is printed to stderr and counts as not live.
 pub(crate) fn pickup_after_write(
     project_root: &Path,
@@ -125,15 +125,23 @@ pub(crate) fn pickup_after_write(
     }
 }
 
-/// Whether `phase`'s last `gate_resolved` event, or its last `question_answered`
-/// event (a question's server records that one, never `gate_resolved`, #554), names
-/// `gate`.
+/// Whether any `gate_resolved` or `question_answered` event of `phase` names `gate` (a
+/// question's server records `question_answered`, never `gate_resolved`, and a later
+/// rule or auto-answer `question_answered` carries no `gate_id`, #554). An unreadable
+/// log or line reads as no such event.
 fn resolved(project_root: &Path, phase: PhaseId, gate: &GateId) -> bool {
-    ["gate_resolved", events::QUESTION_ANSWERED]
-        .iter()
-        .any(|kind| {
-            events::last_event_of_kind_for_phase(project_root, phase, kind)
-                .is_some_and(|event| event["gate_id"] == gate.as_str())
+    let Ok(log) = std::fs::read_to_string(events::events_path(project_root)) else {
+        return false;
+    };
+    log.lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .any(|event| {
+            phase.matches_json(event.get("phase"))
+                && matches!(
+                    event["event"].as_str(),
+                    Some("gate_resolved" | events::QUESTION_ANSWERED)
+                )
+                && event["gate_id"] == gate.as_str()
         })
 }
 
