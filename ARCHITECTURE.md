@@ -212,6 +212,12 @@ written durably):
 - `.devflow/gates/{phase:02}-{stage}.{gate_id}.ack.json` — the consumption claim
   (`GateAck`, `Gates::claim()`): the first process to publish it consumes the
   answer.
+- `.devflow/gates/{phase:02}-{stage}.{gate_id}.taken.json` — a question server's
+  pickup receipt (`ask_server::pickup_receipt_path`): it spans the server's close of a
+  question whose answer it took, from before the claim is removed until
+  `question_answered` (or `question_closed`, for an abort) is appended, and stays when
+  that append fails, so `gate answer`'s post-write check never reads a taken answer
+  as "no registered waiter".
 - `.devflow/gates/{phase:02}-{stage}.{gate_id}.waiter` — the waiter's registration
   (`Gates::register_waiter()`).
 - `.devflow/gates/{phase:02}-{stage}.{gate_id|noid}.{secs}.{pid}.{seq}.quarantined.json`

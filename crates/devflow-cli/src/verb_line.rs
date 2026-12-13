@@ -106,8 +106,11 @@ pub(crate) fn no_waiter_line(phase: PhaseId, confirmation: &Confirmation) -> Str
 /// The runner claims an answer and finishes its waiter registration before it records
 /// `gate_resolved`, so the waiter probe alone reads "no waiter" for an answer that was
 /// taken. Live when the waiter is live, or the gate's claim file exists, or the
-/// phase's log has a `gate_resolved` or `question_answered` naming `gate`; NoWaiter
-/// only when none holds for [`PICKUP_RECHECK_BOUND`] (#554). A waiter
+/// question server's pickup receipt for `gate` exists (#557: it spans the server's
+/// close, from before the claim is removed until the record is appended, and stays
+/// when that append fails), or the phase's log has a `gate_resolved` or
+/// `question_answered` naming `gate`; NoWaiter only when none holds for
+/// [`PICKUP_RECHECK_BOUND`] (#554). A waiter
 /// probe error is printed to stderr and counts as not live.
 pub(crate) fn pickup_after_write(
     project_root: &Path,
@@ -118,6 +121,7 @@ pub(crate) fn pickup_after_write(
     let taken = || {
         crate::commands::waiter_is_live(project_root, phase, stage, gate)
             || Gates::claim_path(project_root, phase, stage, gate).exists()
+            || crate::ask_server::pickup_receipt_path(project_root, phase, stage, gate).exists()
             || resolved(project_root, phase, gate)
     };
     // #554: a question's server removes its claim before it records

@@ -1210,6 +1210,26 @@ fn close_gate(
     gate: OpenGate,
     result: &Result<AskAnswer, Unanswered>,
 ) -> bool {
+    close_gate_recording(args, spec, gate, result, &mut |event, fields| {
+        events::try_emit(&args.project, args.phase, event, fields)
+    })
+}
+
+/// [`close_gate`], recording how the question ended through `append`.
+///
+/// #557: between the finished registration and the appended record, an answer this
+/// server took has no live waiter, no claim (the close removes it) and no event yet.
+/// A pickup receipt ([`pickup_receipt_path`]) written before the close covers that
+/// window: it is removed once the record is appended, and kept when the append
+/// fails, which is reported on stderr. The record stays after the close, so
+/// `devflow wait` never reads an answered question as still open.
+fn close_gate_recording(
+    args: &AskArgs,
+    spec: &QuestionSpec,
+    gate: OpenGate,
+    result: &Result<AskAnswer, Unanswered>,
+    append: &mut Append<'_>,
+) -> bool {
     let (root, phase, stage) = (args.project.as_path(), args.phase, args.stage);
     let OpenGate {
         gate_id,
@@ -1217,26 +1237,96 @@ fn close_gate(
         ask_lock,
     } = gate;
     registration.finish();
+    let receipt = took_gate_answer(result).then(|| write_pickup_receipt(args, &gate_id));
     if !keeps_gate_open(result)
         && let Err(error) = Gates::close_if_current(root, phase, stage, &gate_id)
     {
         eprintln!("devflow __ask: could not close phase {phase} {stage}'s gate {gate_id}: {error}");
     }
-    let answered = match result {
-        Ok(answer) => {
-            emit_question_answered(args, &gate_id, answer);
-            true
-        }
+    let recorded = match result {
+        Ok(answer) => Some((
+            events::QUESTION_ANSWERED,
+            emit_question_answered(args, &gate_id, answer, append),
+        )),
         Err(Unanswered::Closed {
             ending, closed_by, ..
-        }) => {
-            emit_question_closed(args, spec, &gate_id, *ending, closed_by.as_deref());
-            false
-        }
-        Err(Unanswered::NotAsked(_) | Unanswered::Failed(_) | Unanswered::AbortUnsaved(_)) => false,
+        }) => Some((
+            events::QUESTION_CLOSED,
+            emit_question_closed(args, spec, &gate_id, *ending, closed_by.as_deref(), append),
+        )),
+        Err(Unanswered::NotAsked(_) | Unanswered::Failed(_) | Unanswered::AbortUnsaved(_)) => None,
     };
+    match recorded {
+        Some((event, Err(error))) => {
+            let kept = if receipt.is_some() {
+                "; its pickup receipt is kept, so the answer still reads as taken"
+            } else {
+                ""
+            };
+            eprintln!(
+                "devflow __ask: could not record the `{event}` event for phase {phase} {stage}'s \
+                 gate {gate_id}: {error}{kept}"
+            );
+        }
+        Some((_, Ok(()))) => {
+            if let Some(receipt) = &receipt
+                && let Err(error) = std::fs::remove_file(receipt)
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                eprintln!(
+                    "devflow __ask: could not remove the pickup receipt {}: {error}",
+                    receipt.display()
+                );
+            }
+        }
+        None => {}
+    }
     drop(ask_lock);
-    answered
+    result.is_ok()
+}
+
+/// Path to the pickup receipt of one question gate (#557): the question's server
+/// writes it once it has taken the gate's answer (an operator's choice or abort),
+/// before it closes the gate, and removes it once the record of how the question
+/// ended is on the event log. [`crate::verb_line::pickup_after_write`] reads its
+/// existence as the answer taken. `devflow discard` removes one left behind.
+pub(crate) fn pickup_receipt_path(
+    project_root: &std::path::Path,
+    phase: PhaseId,
+    stage: Stage,
+    gate: &GateId,
+) -> PathBuf {
+    Gates::dir(project_root).join(format!(
+        "{padded}-{stage}.{gate}.taken.json",
+        padded = phase.padded()
+    ))
+}
+
+/// Whether a question ended because its server took an answer written to its gate:
+/// the operator's choice, or the operator's saved abort. Every other ending took no
+/// answer, so it leaves no pickup receipt.
+fn took_gate_answer(result: &Result<AskAnswer, Unanswered>) -> bool {
+    matches!(
+        result,
+        Ok(_)
+            | Err(Unanswered::Closed {
+                ending: Ending::AbortedByOperator,
+                ..
+            })
+    )
+}
+
+/// Write `gate`'s pickup receipt; a failure is one stderr line, and the close goes on.
+fn write_pickup_receipt(args: &AskArgs, gate: &GateId) -> PathBuf {
+    let path = pickup_receipt_path(&args.project, args.phase, args.stage, gate);
+    let body = json!({ "gate_id": gate.as_str(), "taken_at": unix_now() });
+    if let Err(error) = std::fs::write(&path, format!("{body}\n")) {
+        eprintln!(
+            "devflow __ask: could not write the pickup receipt {}: {error}",
+            path.display()
+        );
+    }
+    path
 }
 
 /// Whether a question's end leaves its gate open: only an abort that could not
@@ -1619,11 +1709,14 @@ fn transport_fallback(failure: &TransportFailure) -> AutoAnswerOutcome {
     }
 }
 
-/// Record `question_answered` for `answer` (D-15).
-fn emit_question_answered(args: &AskArgs, gate_id: &GateId, answer: &AskAnswer) {
-    events::emit(
-        &args.project,
-        args.phase,
+/// Record `question_answered` for `answer` (D-15); a failed append is returned.
+fn emit_question_answered(
+    args: &AskArgs,
+    gate_id: &GateId,
+    answer: &AskAnswer,
+    append: &mut Append<'_>,
+) -> std::io::Result<()> {
+    append(
         events::QUESTION_ANSWERED,
         json!({
             "stage": args.stage.to_string(),
@@ -1633,7 +1726,7 @@ fn emit_question_answered(args: &AskArgs, gate_id: &GateId, answer: &AskAnswer) 
             "policy": events::ANSWERING_POLICY_OPERATOR_VIA_GATE,
             "answered_by": answer.answered_by,
         }),
-    );
+    )
 }
 
 /// Append a calibration proposal when the operator's gate answer just
@@ -1658,17 +1751,17 @@ fn record_calibration(args: &AskArgs) {
     }
 }
 
-/// Record `question_closed` for a question that ended without an answer (D-15).
+/// Record `question_closed` for a question that ended without an answer (D-15); a
+/// failed append is returned.
 fn emit_question_closed(
     args: &AskArgs,
     spec: &QuestionSpec,
     gate_id: &GateId,
     ending: Ending,
     closed_by: Option<&str>,
-) {
-    events::emit(
-        &args.project,
-        args.phase,
+    append: &mut Append<'_>,
+) -> std::io::Result<()> {
+    append(
         events::QUESTION_CLOSED,
         json!({
             "stage": args.stage.to_string(),
@@ -1677,7 +1770,7 @@ fn emit_question_closed(
             "reason": ending.reason(),
             "closed_by": closed_by,
         }),
-    );
+    )
 }
 
 /// [`Gates::await_answer`] with the time left before the call's deadline, setting aside each file in the
@@ -2175,6 +2268,157 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A question its server has taken the operator's answer to, short of the close:
+    /// the gate open, registered, answered and claimed, with the stage's ask lock held.
+    fn taken_question(
+        root: &std::path::Path,
+        phase: PhaseId,
+    ) -> (
+        AskArgs,
+        QuestionSpec,
+        OpenGate,
+        Result<AskAnswer, Unanswered>,
+    ) {
+        let stage = Stage::Plan;
+        let spec = QuestionSpec::from_arguments(&json!({
+            "question": "Pick a budget",
+            "options": [{ "id": "a", "label": "A" }, { "id": "b", "label": "B" }],
+            "kind": "decision",
+        }))
+        .unwrap();
+        let args = AskArgs {
+            project: root.to_path_buf(),
+            phase,
+            stage,
+            timeout_secs: 60,
+            run_started_at: String::new(),
+            hold_cap_secs: None,
+        };
+        let ask_lock = liveness::claim_ask_lock(root, phase, stage)
+            .expect("probe the ask lock")
+            .expect("take the ask lock");
+        let (opened, registration) =
+            Gates::open_question_registered(root, phase, stage, &spec).unwrap();
+        let choice = QuestionChoice::Option {
+            option_id: "a".into(),
+        };
+        Gates::answer_question(root, phase, stage, &opened.gate_id, &choice, "operator").unwrap();
+        let AwaitOutcome::Answered(answer) =
+            Gates::await_answer(root, phase, stage, &opened.gate_id, 1, || false)
+        else {
+            panic!("the written answer was not read back");
+        };
+        let result = consume(&args, &opened.gate_id, &spec, &answer);
+        assert!(result.is_ok(), "the server takes the answer: {result:?}");
+        let gate = OpenGate {
+            gate_id: opened.gate_id,
+            registration,
+            ask_lock,
+        };
+        (args, spec, gate, result)
+    }
+
+    /// #557: when the server reaches its `question_answered` append, its waiter is
+    /// finished and the close has removed the claim; a `gate answer` whose post-write
+    /// check runs right then (the append point is the latest moment of that window)
+    /// must still read the answer as taken, and the gate is already closed, so the
+    /// record never precedes the close. The append then fails: the answer stays
+    /// taken afterwards, where no event will ever say so.
+    #[test]
+    fn an_answer_the_server_took_reads_as_taken_at_and_after_a_failed_append() {
+        use crate::verb_line::{Pickup, pickup_after_write};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(1557);
+        let (args, spec, gate, result) = taken_question(root, phase);
+        let (stage, gate_id) = (args.stage, gate.gate_id.clone());
+        let mut at_append = Vec::new();
+
+        let answered = close_gate_recording(&args, &spec, gate, &result, &mut |event, _fields| {
+            at_append.push((
+                event.to_string(),
+                Gates::gate_path(root, phase, stage).exists(),
+                Gates::claim_path(root, phase, stage, &gate_id).exists(),
+                Gates::waiter_status(root, phase, stage, &gate_id).unwrap(),
+                pickup_after_write(root, phase, stage, &gate_id),
+            ));
+            Err(std::io::Error::other("the event log is unwritable"))
+        });
+
+        assert!(answered, "an operator's answer was taken");
+        assert_eq!(
+            at_append,
+            [(
+                events::QUESTION_ANSWERED.to_string(),
+                false,
+                false,
+                devflow_core::gates::WaiterStatus::Absent,
+                Pickup::Live,
+            )],
+            "(event, gate file exists, claim exists, waiter, pickup) at the append: the gate is \
+             closed, its claim and waiter are gone, and the answer must read as taken"
+        );
+        assert_eq!(
+            pickup_after_write(root, phase, stage, &gate_id),
+            Pickup::Live,
+            "an answer the server took read as no waiter after its record failed to append"
+        );
+        assert!(
+            pickup_receipt_path(root, phase, stage, &gate_id).exists(),
+            "the receipt is the only sign the answer was taken, so a failed append keeps it"
+        );
+    }
+
+    /// #557: once `question_answered` is appended the event is the durable sign, so
+    /// the receipt is removed and the gates directory is left empty of the gate.
+    /// Control for the receipt's scope: a question that timed out took no answer,
+    /// leaves no receipt, and an answer written to it reads as no waiter.
+    #[test]
+    fn a_recorded_close_removes_the_receipt_and_a_timed_out_question_never_has_one() {
+        use crate::verb_line::{Pickup, pickup_after_write};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(1558);
+        let (args, spec, gate, result) = taken_question(root, phase);
+        let (stage, gate_id) = (args.stage, gate.gate_id.clone());
+        let mut receipt_at_append = None;
+        close_gate_recording(&args, &spec, gate, &result, &mut |event, fields| {
+            receipt_at_append = Some(pickup_receipt_path(root, phase, stage, &gate_id).exists());
+            events::try_emit(root, phase, event, fields)
+        });
+        assert_eq!(
+            receipt_at_append,
+            Some(true),
+            "the receipt spans the close up to the append"
+        );
+        assert!(
+            !pickup_receipt_path(root, phase, stage, &gate_id).exists(),
+            "a recorded answer leaves no receipt behind"
+        );
+        assert_eq!(
+            pickup_after_write(root, phase, stage, &gate_id),
+            Pickup::Live,
+            "the recorded question_answered is the answer's pickup"
+        );
+
+        let timed_out = PhaseId::new(1559);
+        let (args, spec, gate, _taken) = taken_question(root, timed_out);
+        let gate_id = gate.gate_id.clone();
+        let result = Err(Unanswered::closed(Ending::TimedOut));
+        close_gate_recording(&args, &spec, gate, &result, &mut |_event, _fields| {
+            Err(std::io::Error::other("the event log is unwritable"))
+        });
+        assert!(
+            !pickup_receipt_path(root, timed_out, stage, &gate_id).exists(),
+            "a question that took no answer wrote a receipt"
+        );
+        assert_eq!(
+            pickup_after_write(root, timed_out, stage, &gate_id),
+            Pickup::NoWaiter,
+            "a timed-out question read as having taken an answer"
+        );
     }
 
     /// A skip is appended only after its question's `question_asked` append

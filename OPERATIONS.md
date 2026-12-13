@@ -1248,6 +1248,7 @@ tracked in #492.
 | `gates/NN-<stage>.json` | Gate request, naming its `gate_id` |
 | `gates/NN-{stage}.{gate_id}.response.json` | The answer to that one gate |
 | `gates/NN-{stage}.{gate_id}.ack.json` | The claim: the first process to publish it consumes the answer |
+| `gates/NN-{stage}.{gate_id}.taken.json` | A question server's pickup receipt (#557): written once the server has taken the operator's answer or abort, before it closes the gate, and removed once `question_answered` or `question_closed` is on the event log. While it exists `devflow gate answer` reads the answer as taken. One is left behind only when that event could not be appended (the server says so on stderr); `devflow discard --phase N` removes it |
 | `gates/NN-{stage}.{gate_id}.waiter` | The waiter's registration: its held lock says something waits on that gate. An abandoned one is removed by the stage's next gate close, and so by `devflow discard --phase N` |
 | `gates/NN-{stage}.{gate_id\|noid}.{secs}.{pid}.{seq}.quarantined.json` | An answer set aside. It persists until removed by hand |
 | `events.jsonl` | Append-only event log (schema v1, one JSON object per line, phase id on every line) — tail it from any tool |
