@@ -1353,11 +1353,15 @@ fn write_pickup_receipt(args: &AskArgs, gate: &GateId) -> Option<PathBuf> {
         );
         // A write that failed part-way may have created the file; only its existence
         // is read, so it must not stay.
-        // A failed unlink is reported only when a file is still there: a write that
-        // created nothing (a read-only filesystem) fails the unlink the same way.
+        // A failed unlink is reported unless nothing is there (or a directory is): a
+        // write that created nothing (a read-only filesystem) fails the unlink the
+        // same way.
         if let Err(error) = std::fs::remove_file(&path)
             && error.kind() != std::io::ErrorKind::NotFound
-            && path.symlink_metadata().is_ok_and(|found| !found.is_dir())
+            && match path.symlink_metadata() {
+                Ok(found) => !found.is_dir(),
+                Err(absent) => absent.kind() != std::io::ErrorKind::NotFound,
+            }
         {
             eprintln!(
                 "devflow __ask: a part-written pickup receipt {} could not be removed \

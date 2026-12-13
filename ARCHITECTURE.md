@@ -219,7 +219,8 @@ written durably):
   `question_answered` (or `question_closed`, for an abort) is appended, and stays when
   that append fails. While it exists, the post-write check of `gate answer` and
   `gate abort` reads the answer as taken instead of "no registered waiter"; a receipt
-  that could not be written leaves that window open. It is a plain `std::fs::write`,
+  that could not be written leaves that window open (a part-written one that could
+  not be removed is left behind and still reads as taken). It is a plain `std::fs::write`,
   neither fsynced nor renamed into place; `devflow discard` removes one left behind,
   and refuses while the stage's ask lock is held or cannot be probed (its question server
   may still be closing).
