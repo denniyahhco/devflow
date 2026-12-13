@@ -162,6 +162,43 @@ fn discard_removes_the_orphan_gate_files_of_a_gate_only_phase() {
     case.assert_lock_files_remain(&out);
 }
 
+/// #557: a question server's pickup receipt (`NN-{stage}.{gate_id}.taken.json`), left
+/// behind when its event could not be appended, is a gate file `start` refuses over and
+/// points at discard for. No gate close removes it (core does not own it), so discard
+/// removes it itself: a phase with nothing else is discarded, exit 0, the file gone and
+/// named as removed.
+#[test]
+fn discard_removes_a_pickup_receipt_left_behind() {
+    let case = Case::new(PhaseId::new(72));
+    let gates = Gates::dir(&case.root);
+    fs::create_dir_all(&gates).unwrap();
+    let name = format!("{}-code.00000000000000a1.taken.json", case.phase.padded());
+    let receipt = gates.join(&name);
+    fs::write(&receipt, "{}\n").unwrap();
+    assert_eq!(case.gate_files(), [name], "fixture: only the receipt");
+
+    let out = case.discard();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        !stdout.contains("is still there"),
+        "discard left the receipt it listed:\n{}",
+        text(&out)
+    );
+    assert!(out.status.success(), "discard failed:\n{}", text(&out));
+    assert!(
+        stdout.contains(&format!("removed gate file {}", receipt.display())),
+        "the removed receipt is not named:\n{}",
+        text(&out)
+    );
+    assert!(
+        case.gate_files().is_empty(),
+        "gate file left: {:?}\n{}",
+        case.gate_files(),
+        text(&out)
+    );
+    case.assert_lock_files_remain(&out);
+}
+
 /// D-06: discard removes the phase's hold temps whose creator died, in `.devflow/` and
 /// in the gates directory, on a phase with nothing else. Control: a temp of the same
 /// phase whose creator is this live test process is kept.

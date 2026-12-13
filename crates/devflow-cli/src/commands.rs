@@ -2597,6 +2597,22 @@ fn remove_discarded_debris(
             }
         }
     }
+    // #557: a question server's pickup receipt is the CLI's own file, which no gate
+    // close removes; one its server left behind goes here.
+    for path in debris
+        .gate_files
+        .iter()
+        .filter(|path| crate::ask_server::is_pickup_receipt(path))
+    {
+        if let Err(err) = std::fs::remove_file(path)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            println!(
+                "warning: could not remove the pickup receipt {}: {err}",
+                path.display()
+            );
+        }
+    }
     for path in &debris.gate_files {
         if path.exists() {
             failed = true;
@@ -14375,6 +14391,56 @@ mod tests {
         check(PhaseId::new(5010), &|root| {
             gate_sweep(Some(0), false, Some(root.to_path_buf()))
         });
+    }
+
+    /// #557: a pickup receipt left behind (its event could not be appended) is one of
+    /// the phase's gate files, so `start`'s guard refuses over it and names discard.
+    /// Discard's debris pass must then remove it, after which the guard has nothing
+    /// to name. The receipt's path is the question server's own
+    /// ([`crate::ask_server::pickup_receipt_path`]), so the two cannot drift apart.
+    #[test]
+    fn discard_removes_a_left_behind_pickup_receipt_and_clears_starts_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (phase, stage) = (PhaseId::new(5571), Stage::Plan);
+        let gate = GateId::parse("00000000000000a1").unwrap();
+        let receipt = crate::ask_server::pickup_receipt_path(root, phase, stage, &gate);
+        std::fs::create_dir_all(receipt.parent().unwrap()).unwrap();
+        std::fs::write(&receipt, "{}\n").unwrap();
+        let guard = |root: &Path| {
+            launch_guards(
+                phase,
+                &GuardFacts {
+                    orphan_gate_files: phase_gate_files(root, phase).unwrap(),
+                    ..GuardFacts::default()
+                },
+            )
+        };
+        let refusal = guard(root).expect_err("premise: start refuses over the receipt");
+        assert!(
+            refusal.to_string().contains(&receipt.display().to_string()),
+            "premise: the refusal names the receipt: {refusal}"
+        );
+
+        let debris = discard_debris(root, phase).unwrap();
+        assert_eq!(
+            debris.gate_files,
+            std::slice::from_ref(&receipt),
+            "discard lists it"
+        );
+        let removed = remove_discarded_debris(root, phase, &debris);
+
+        assert!(
+            removed.is_ok(),
+            "discard could not remove the receipt it listed: {:?}",
+            removed.err().map(|err| err.to_string())
+        );
+        assert!(!receipt.exists(), "the receipt is still there");
+        assert!(
+            guard(root).is_ok(),
+            "start's guard still refuses after the discard: {:?}",
+            guard(root).err().map(|err| err.to_string())
+        );
     }
 
     /// D-04: only the registration counts. A live lock record alone reads not live.

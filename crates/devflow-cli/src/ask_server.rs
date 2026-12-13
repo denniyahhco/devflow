@@ -1294,7 +1294,8 @@ fn close_gate_recording(
 /// writes it once it has taken the gate's answer (an operator's choice or abort),
 /// before it closes the gate, and removes it once the record of how the question
 /// ended is on the event log. [`crate::verb_line::pickup_after_write`] reads its
-/// existence as the answer taken. `devflow discard` removes one left behind.
+/// existence as the answer taken. `devflow discard` removes one left behind
+/// ([`is_pickup_receipt`]).
 pub(crate) fn pickup_receipt_path(
     project_root: &std::path::Path,
     phase: PhaseId,
@@ -1302,9 +1303,21 @@ pub(crate) fn pickup_receipt_path(
     gate: &GateId,
 ) -> PathBuf {
     Gates::dir(project_root).join(format!(
-        "{padded}-{stage}.{gate}.taken.json",
+        "{padded}-{stage}.{gate}{PICKUP_RECEIPT_SUFFIX}",
         padded = phase.padded()
     ))
+}
+
+/// What every pickup receipt's file name ends with.
+const PICKUP_RECEIPT_SUFFIX: &str = ".taken.json";
+
+/// Whether `path` is named as a pickup receipt ([`pickup_receipt_path`]). No gate
+/// close removes one (`devflow_core::gates` does not own the file), so
+/// `devflow discard` removes it by this name.
+pub(crate) fn is_pickup_receipt(path: &std::path::Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.ends_with(PICKUP_RECEIPT_SUFFIX))
 }
 
 /// Whether a question ended because its server took an answer written to its gate:
