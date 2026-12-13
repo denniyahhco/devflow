@@ -125,16 +125,19 @@ pub(crate) fn pickup_after_write(
         since,
         PICKUP_RECHECK_BOUND,
         &mut std::io::stderr(),
+        &mut || {},
     )
 }
 
-/// [`pickup_after_write`] of `at`'s gate, re-checking for `bound` and writing the
-/// waiter-probe warning to `err`.
+/// [`pickup_after_write`] of `at`'s gate, re-checking for `bound`, writing the
+/// waiter-probe warning to `err` and calling `after_miss` after each check that
+/// found nothing (a test's seam: what it does there lands between two checks).
 fn pickup_within(
     at: (&Path, PhaseId, Stage, &GateId),
     since: &LogCursor,
     bound: std::time::Duration,
     err: &mut dyn std::io::Write,
+    after_miss: &mut dyn FnMut(),
 ) -> Pickup {
     let (project_root, phase, stage, gate) = at;
     // #559: the cursor is checked once; every re-check reads only what follows it.
@@ -165,6 +168,7 @@ fn pickup_within(
         {
             return Pickup::Live;
         }
+        after_miss();
         let left = deadline.saturating_duration_since(std::time::Instant::now());
         if left.is_zero() {
             return Pickup::NoWaiter;
@@ -361,30 +365,56 @@ mod tests {
         );
     }
 
-    /// #554: the question's server finishes its waiter and removes the claim before it
-    /// records `question_answered`; an event that lands within the post-write check's
-    /// bound is still this answer's pickup.
+    /// #554, #560: the question's server finishes its waiter and removes the claim
+    /// before it records `question_answered`; an event that lands after a check missed
+    /// it is still this answer's pickup. The writer appends only once the reader's
+    /// first check has missed (the reader releases it through a channel and waits for
+    /// its append), so no timing decides the order; the bound is far longer than the
+    /// test, and the pickup is found on the second check. Control: with a zero bound
+    /// (a one-shot check) the same sequence reads as no waiter.
     #[test]
-    fn a_question_answered_just_after_the_post_write_check_starts_reads_as_taken() {
-        let (dir, phase, gate, since) = answered_gate_with_no_waiter();
-        let root = dir.path().to_path_buf();
-        let late = gate.clone();
-        let writer = std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(200));
-            events::emit(
-                &root,
-                phase,
-                events::QUESTION_ANSWERED,
-                serde_json::json!({ "stage": "code", "gate_id": late.as_str() }),
+    fn a_question_answered_after_the_first_missed_check_reads_as_taken() {
+        for (bound, expected) in [
+            (std::time::Duration::ZERO, Pickup::NoWaiter),
+            (std::time::Duration::from_secs(120), Pickup::Live),
+        ] {
+            let (dir, phase, gate, since) = answered_gate_with_no_waiter();
+            let root = dir.path().to_path_buf();
+            let late = gate.clone();
+            let (release, released) = std::sync::mpsc::channel::<()>();
+            let (appended, wait_appended) = std::sync::mpsc::channel::<()>();
+            let writer = std::thread::spawn(move || {
+                released.recv().expect("the reader's first miss");
+                events::emit(
+                    &root,
+                    phase,
+                    events::QUESTION_ANSWERED,
+                    serde_json::json!({ "stage": "code", "gate_id": late.as_str() }),
+                );
+                appended.send(()).expect("tell the reader");
+            });
+            let mut misses = 0;
+            let pickup = pickup_within(
+                (dir.path(), phase, Stage::Code, &gate),
+                &since,
+                bound,
+                &mut Vec::new(),
+                &mut || {
+                    misses += 1;
+                    if misses == 1 {
+                        release.send(()).expect("release the writer");
+                        wait_appended.recv().expect("the writer's append");
+                    }
+                },
             );
-        });
-        let pickup = pickup_after_write(dir.path(), phase, Stage::Code, &gate, &since);
-        writer.join().expect("the event writer");
-        assert_eq!(
-            pickup,
-            Pickup::Live,
-            "a question_answered that landed 200 ms into the check was read as no waiter"
-        );
+            writer.join().expect("the event writer");
+            assert_eq!(
+                (pickup, misses),
+                (expected, 1),
+                "bound {bound:?}: (pickup, checks that missed) for a question_answered \
+                 appended after the first miss"
+            );
+        }
     }
 
     /// #554: a line of the event log that is not UTF-8 does not hide the event that
@@ -450,7 +480,8 @@ mod tests {
                     (dir.path(), phase, Stage::Code, &gate),
                     &since,
                     at_once,
-                    &mut Vec::new()
+                    &mut Vec::new(),
+                    &mut || {}
                 ),
                 expected,
                 "question_closed naming this gate: {names_this_gate}"
@@ -470,13 +501,13 @@ mod tests {
         let since = LogCursor::at_end(dir.path());
         let at = (dir.path(), phase, Stage::Code, &gate);
         assert_eq!(
-            pickup_within(at, &since, at_once, &mut Vec::new()),
+            pickup_within(at, &since, at_once, &mut Vec::new(), &mut || {}),
             Pickup::NoWaiter,
             "a record before the pre-answer cursor was read as this answer's pickup"
         );
         events::emit(dir.path(), phase, "gate_resolved", resolved);
         assert_eq!(
-            pickup_within(at, &since, at_once, &mut Vec::new()),
+            pickup_within(at, &since, at_once, &mut Vec::new(), &mut || {}),
             Pickup::Live,
             "a record after the pre-answer cursor was not read"
         );
@@ -495,7 +526,7 @@ mod tests {
             "a cursor whose prefix changed must restart at byte 0"
         );
         assert_eq!(
-            pickup_within(at, &stale, at_once, &mut Vec::new()),
+            pickup_within(at, &stale, at_once, &mut Vec::new(), &mut || {}),
             Pickup::Live,
             "a log changed before the cursor was not read whole"
         );
@@ -520,6 +551,7 @@ mod tests {
             &since,
             std::time::Duration::from_millis(300),
             &mut err,
+            &mut || {},
         );
         assert!(
             started.elapsed() >= std::time::Duration::from_millis(300),

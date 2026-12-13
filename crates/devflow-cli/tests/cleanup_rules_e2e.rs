@@ -775,15 +775,30 @@ fn hold_ref_lock(case: &Case, branch: &str) -> PathBuf {
     lock
 }
 
-/// #552: a merged run whose worktree is removed but whose branch cannot be deleted is
-/// not removed whole, so cleanup names it and exits non-zero (OPERATIONS.md cleanup row).
+/// #552, #560: a merged run whose worktree is removed but whose branch cannot be deleted
+/// is not removed whole, so cleanup names it and exits non-zero (OPERATIONS.md cleanup
+/// row). The run is merged only into the base it recorded ([`OTHER_BASE`], which has a
+/// commit `develop` lacks), so the kept run state is what lets `devflow discard` count
+/// the branch as merged afterwards: against `develop` it would be refused.
 #[test]
 fn cleanup_exits_non_zero_when_a_merged_runs_branch_cannot_be_deleted() {
-    let case = Case::finished_merged(PhaseId::new(103));
+    let case = Case::new(PhaseId::new(103));
+    git(&case.root, &["checkout", "-q", "-b", OTHER_BASE]);
+    fs::write(case.root.join("planning.txt"), "only on the other base\n").unwrap();
+    git(&case.root, &["add", "."]);
+    git(&case.root, &["commit", "-q", "-m", "planning"]);
+    git(&case.root, &["checkout", "-q", "develop"]);
+    phase_on_other_base(&case, case.phase, Some(OTHER_BASE));
     let tip = case.tip();
+    assert_ne!(
+        case.tip_of("develop"),
+        Some(tip.clone()),
+        "premise: the branch has a commit develop lacks"
+    );
     hold_ref_lock(&case, &case.branch());
 
     let out = case.cleanup();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
     assert_eq!(
         case.tip_of(&case.branch()),
         Some(tip),
@@ -796,7 +811,7 @@ fn cleanup_exits_non_zero_when_a_merged_runs_branch_cannot_be_deleted() {
         text(&out)
     );
     assert!(
-        String::from_utf8_lossy(&out.stderr).contains("cleanup kept 1 item(s)"),
+        stderr.contains("cleanup kept 1 item(s)"),
         "the failed removal is not counted:\n{}",
         text(&out)
     );
@@ -806,8 +821,7 @@ fn cleanup_exits_non_zero_when_a_merged_runs_branch_cannot_be_deleted() {
         text(&out)
     );
     assert!(
-        String::from_utf8_lossy(&out.stderr)
-            .contains(&format!("keeping phase 103's branch {}", case.branch())),
+        stderr.contains(&format!("keeping phase 103's branch {}", case.branch())),
         "the kept branch is not named on stderr:\n{}",
         text(&out)
     );
@@ -816,14 +830,30 @@ fn cleanup_exits_non_zero_when_a_merged_runs_branch_cannot_be_deleted() {
         "the run state went although its branch was kept, so a retry loses the run's base:\n{}",
         text(&out)
     );
+    // The kept-state line names discard, the one verb that recovers the phase. A
+    // `devflow cleanup` retry cannot: it removes a branch only with its worktree, which
+    // is gone, and its sweep only once the state is gone.
+    let kept_state: Vec<&str> = stderr
+        .lines()
+        .filter(|line| line.starts_with("keeping run state "))
+        .collect();
+    let [kept_state] = kept_state[..] else {
+        panic!(
+            "expected one kept-run-state line, found {kept_state:?}:\n{}",
+            text(&out)
+        );
+    };
     assert!(
-        String::from_utf8_lossy(&out.stderr).contains("devflow discard --phase 103"),
-        "the kept run state does not name its recovery verb:\n{}",
-        text(&out)
+        kept_state.contains("`devflow discard --phase 103`"),
+        "the kept run state does not name its recovery verb: {kept_state}"
+    );
+    assert!(
+        !kept_state.contains("devflow cleanup"),
+        "the kept run state names a cleanup retry, which cannot recover it: {kept_state}"
     );
 
     // The recovery the line names: once the branch can be deleted, discard removes the
-    // kept branch and run state.
+    // kept branch and run state, counting the branch against the recorded base.
     fs::remove_file(
         case.root
             .join(".git/refs/heads")
@@ -834,6 +864,14 @@ fn cleanup_exits_non_zero_when_a_merged_runs_branch_cannot_be_deleted() {
     assert!(
         recovered.status.success(),
         "discard did not recover the part-removed phase:\n{}",
+        text(&recovered)
+    );
+    assert!(
+        String::from_utf8_lossy(&recovered.stdout).contains(&format!(
+            "branch {} (merged into `{OTHER_BASE}`)",
+            case.branch()
+        )),
+        "discard did not count the branch against the run's recorded base:\n{}",
         text(&recovered)
     );
     assert!(

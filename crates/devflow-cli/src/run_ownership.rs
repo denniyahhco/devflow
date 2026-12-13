@@ -483,4 +483,47 @@ mod tests {
             "{lines:?}"
         );
     }
+
+    /// #560: the sweep reads the checkouts once before a phase's guard and again under
+    /// it. A branch another checkout takes in between (here, while the guard runs) is
+    /// passed over: not deleted, and not a failure, since nothing was attempted.
+    /// Control: with nothing changed in between, the same branch is deleted.
+    #[test]
+    fn the_sweep_passes_over_a_branch_checked_out_between_its_two_reads() {
+        for checked_out_under_the_guard in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let elsewhere = tempfile::tempdir().unwrap();
+            let (root, phase) = (dir.path(), PhaseId::new(5806));
+            crate::test_support::init_repo(root);
+            let branch = phase_branch(phase);
+            git_out(root, &["branch", &branch, "develop"]);
+            let late_checkout = elsewhere.path().join("late");
+            let guards = std::cell::Cell::new(0);
+
+            let failed = sweep_recorded_merged_branches(
+                root,
+                &GitFlow::new(root),
+                &BTreeSet::from([phase]),
+                &BTreeSet::new(),
+                |_| {
+                    guards.set(guards.get() + 1);
+                    if checked_out_under_the_guard {
+                        let late = late_checkout.to_str().unwrap();
+                        git_out(root, &["worktree", "add", "-q", late, &branch]);
+                    }
+                    Ok::<(), LivenessKeep>(())
+                },
+            )
+            .unwrap();
+
+            let exists = GitFlow::new(root).branch_exists(&branch);
+            assert_eq!(
+                (guards.get(), failed, exists),
+                (1, 0, checked_out_under_the_guard),
+                "checked out under the guard: {checked_out_under_the_guard}: (guards taken, \
+                 failures, branch exists); the first read must find the branch eligible, and \
+                 the re-read alone decides"
+            );
+        }
+    }
 }
