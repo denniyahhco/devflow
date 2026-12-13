@@ -123,15 +123,15 @@ In Claude's stream, DevFlow checks the final turn's latest top-level `rate_limit
 | Command | Description |
 |---|---|
 | `devflow start --phase N --agent X [--mode auto\|supervise] [--no-worktree]` | Begin a phase: branch/worktree → launch the run as a user unit → wait up to 8 s for its next stop (the bound covers the wait, not the launch) and exit 0, 1 or 75 like `devflow wait`, printing that one line |
-| `devflow status` | Show current stage, phase, agent, PID, age |
+| `devflow status [--verbose]` | One headline per phase: its stage, what it is doing or waiting on and for how long, its mode, agent and age; a waiting question with its lettered options and the one command that answers it; and only the facts that need you. `--verbose` prints the full detail: project root, runner pid, fallback, worktree path, every open branch and worktree, and calibration ids. Colour is on only when stdout is a terminal and `NO_COLOR` is unset or empty |
 | `devflow gate list` | List gates awaiting a response |
-| `devflow gate approve\|reject <phase> [--stage STAGE] [--note "..."] [--gate-id ID]` | Answer a human gate — the pause points where the workflow waits for approval |
-| `devflow logs [--phase N] [--follow] [--stderr]` | Print or follow (`-f`) an agent's captured output for a phase; a `devflow_ask` call waiting for an answer prints one waiting line and one closing line on stderr instead of a heartbeat every 30 s |
-| `devflow wait --phase N [--for <seconds>] [PROJECT]` | Wait up to 8 s, or `--for` 1-600 s (0 or more than 600 is refused), for the run's next stop point and print it in one line: exit 0 at a stop that expects an answer or a resume, 1 at a failure, 75 while it is still running (call it again); it only reads, so an agent can loop on it. The wait inside `start`, `resume` and the gate answers stays 8 s |
+| `devflow gate approve\|reject <phase> [--stage STAGE] [--note "..."] [--gate-id ID]` | Answer a gate: a point where a run stops for your answer |
+| `devflow logs [--phase N] [--follow] [--stderr] [--attempt K]` | Print or follow (`-f`) an agent's captured output for a phase; a `devflow_ask` call waiting for an answer prints one waiting line and one closing line on stderr instead of a heartbeat every 30 s. `--attempt K` prints a finished launch's kept stdout. `devflow history` shows K as the launch's number among the phase's launches, and pruning old output never changes it. If the attempt was pruned, the error names the attempts still kept. |
+| `devflow wait --phase N [--for <seconds>] [PROJECT]` | Wait for the run's next stop point, so you know when to act: the run lives in a systemd user unit and keeps going after `start`, `resume` and `gate answer` return. Each call is bounded, 8 s by default or `--for` 1-600 s (0 or more than 600 is refused), under the 10 s after which Codex and Antigravity move a tool call to the background, and prints the stop in one line: exit 0 at a stop that expects an answer or a resume, 1 at a failure, 75 while it is still running. It only reads, so on 75 call it again. The wait inside `start`, `resume` and the gate answers stays 8 s |
 | `devflow resume --phase N` | Continue a stopped or paused run from its saved stage, as a new unit |
 | `devflow stop --phase N [PROJECT]` | Stop the phase's run by stopping its user unit; `resume` continues it |
-| `devflow history [N]` | Correlate a phase's events with retained capture and review evidence |
-| `devflow cleanup` | Remove phase worktrees and their feature branches |
+| `devflow history [N] [--verbose]` | A phase's run grouped by stage at the local clock: each launch labelled (`Code, relaunch after rate limit`), each gate with why it fired and how long it waited, each question on one line (`devflow ledger N` has the detail), and a kept launch's output as `devflow logs --phase N --attempt K`. DevFlow's internal events are hidden; `--verbose` prints every event with its capture and review evidence |
+| `devflow cleanup` | Remove what a run record names once it is safe (a finished run's recorded worktree and state, a dead start's reservation, a recorded phase's merged `feature/phase-NN`); keep every worktree and branch no run record names, naming the verb that removes it |
 
 ### Setup & Recovery
 

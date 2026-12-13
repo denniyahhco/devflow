@@ -8,6 +8,8 @@
   `devflow_core::auto_answer`, and `TriageConfig`, `TriageOutcome`, `AnswererKind::Triage`, `config::triage_config(_to)`,
   `TRIAGE_ANSWERER`, `events::ANSWERING_POLICY_TRIAGE`, `events::TRIAGE_FALLBACK`, `LedgerEntry.triage` and
   `State.triage_off` take auto-answer names; no aliases (#380, accepted for the 4.0 alpha)
+- Codex, pi, OpenCode and Hermes no longer read `DEVFLOW_CLAUDE_IDLE_TIMEOUT_SECS`; their idle window is the fixed
+  1800 s capture budget (`CAPTURE_IDLE_TIMEOUT_SECS`) where it was 900 s (#378)
 
 ## 4.0.0-alpha.3 — 2026-11-29
 

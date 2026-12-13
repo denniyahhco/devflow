@@ -1343,7 +1343,7 @@ fn open_and_await(
                         Ok(decision) => decision,
                         Err(error) => {
                             registration.finish();
-                            return Err(CliError::Message(format!(
+                            return Err(CliError::GateDecisionUnreadable(format!(
                                 "phase {}: the decision of the answer to {stage} gate {gate_id} \
                                  could not be read, so nothing was consumed: {error}",
                                 state.phase
@@ -2027,6 +2027,10 @@ mod tests {
         let err = run_gate(root, &mut state, Stage::Code, GateKind::StageFailure, "c")
             .expect_err("an answer whose decision cannot be read is not routed");
 
+        assert!(
+            matches!(err, CliError::GateDecisionUnreadable(_)),
+            "{err:?}"
+        );
         let text = err.to_string();
         assert!(text.contains("could not be read"), "{text}");
         let gate_id = read_gate_file(root, phase, Stage::Code)

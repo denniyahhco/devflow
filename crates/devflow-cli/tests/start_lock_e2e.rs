@@ -304,7 +304,8 @@ fn status_and_doctor_name_a_set_aside_answer_on_stdout() {
         .display()
         .to_string();
 
-    let status = run(&["status"]);
+    // The full-path block is the verbose view's since #513 (D-16).
+    let status = run(&["status", "--verbose"]);
     assert!(status.contains("set-aside gate answers:"), "{status}");
     assert!(status.contains(&full), "{status}");
     let doctor = run(&["doctor"]);
@@ -572,6 +573,137 @@ fn resume_refuses_a_phase_whose_recorded_monitor_is_alive() {
         fs::read(&state_file).expect("read the state after the refusal"),
         state_before,
         "a refused resume must leave the state byte-identical"
+    );
+    assert_eq!(
+        stage_launched_count(root),
+        launched_before,
+        "a refused resume must not emit stage_launched"
+    );
+    assert_eq!(
+        recorded_runner_pid(&home, root, phase),
+        Some(run.runner_pid),
+        "a refused resume must launch no second runner"
+    );
+    assert!(
+        run.alive(),
+        "a refused resume must leave the live runner running"
+    );
+}
+
+/// A fake `claude` for a `resume --agent claude` handoff: it answers `--version`, so a
+/// handoff that gets past the live-run guard is not refused for a missing agent first.
+const SLEEPING_CLAUDE: &str =
+    "if [ \"$1\" = \"--version\" ]; then echo \"claude 0.0.0-fake\"; exit 0; fi\nexec sleep 60";
+
+/// Write `root`'s `.planning/config.json` with the GSD auto-chain flag set and leave it
+/// uncommitted, as a run killed mid-chain leaves it: `resume`'s
+/// `repair_leaked_auto_chain_flag` rewrites (and, where the branch tip carries the file,
+/// commits) exactly this.
+fn plant_leaked_auto_chain_flag(root: &Path) {
+    fs::write(
+        devflow_core::gsd_config::config_path(root),
+        "{\"workflow\":{\"_auto_chain_active\":true}}\n",
+    )
+    .expect("plant the leaked auto-chain flag");
+}
+
+/// `git rev-parse HEAD` in `root`.
+fn head_sha(root: &Path) -> String {
+    let output = devflow_core::test_support::git_command(root)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .expect("spawn git rev-parse");
+    assert!(output.status.success(), "git rev-parse HEAD failed");
+    String::from_utf8_lossy(&output.stdout).trim().to_owned()
+}
+
+/// `git status --porcelain` in `root`.
+fn porcelain(root: &Path) -> String {
+    let output = devflow_core::test_support::git_command(root)
+        .args(["status", "--porcelain", "--untracked-files=all"])
+        .output()
+        .expect("spawn git status");
+    assert!(output.status.success(), "git status --porcelain failed");
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+/// D-13 (#293): `resume` runs its live-run guard (`refuse_a_live_runner`, through
+/// `reserve_launch`'s `resume_guards`) before any write it makes. Over a live recorded run
+/// with a leaked auto-chain flag planted and `--agent` given, a guard moved below the
+/// `--agent` handoff's state commit or below `repair_leaked_auto_chain_flag` would write
+/// the state or rewrite `.planning/config.json` before refusing; at the guard's place
+/// nothing changes: config bytes, HEAD, the events log and the state file.
+#[test]
+fn resume_over_a_live_run_writes_nothing_before_its_refusal() {
+    let repo = tempfile::tempdir().unwrap();
+    let home = common::HermeticHome::new();
+    let root = repo.path();
+    let phase = PhaseId::new(95);
+    init_repo(root, phase);
+    let fake_claude = common::fake_bin_dir_for("claude", SLEEPING_CLAUDE);
+    let _reaper = common::LaunchedRunReaper::for_home(&home, root, phase);
+    let run = LiveRun::launch(&home, root, phase);
+    plant_leaked_auto_chain_flag(root);
+
+    // The premise: the flag is set in the working tree and uncommitted, so a repair that
+    // ran would rewrite it; without it the arm is vacuous.
+    let config_file = devflow_core::gsd_config::config_path(root);
+    let config_before = fs::read(&config_file).expect("read the planted config");
+    let planted: serde_json::Value =
+        serde_json::from_slice(&config_before).expect("the planted config parses");
+    assert_eq!(
+        planted["workflow"]["_auto_chain_active"],
+        serde_json::Value::Bool(true),
+        "the fixture's config carries the leaked auto-chain flag"
+    );
+    let status = porcelain(root);
+    assert!(
+        status
+            .lines()
+            .any(|line| line.ends_with(".planning/config.json") && !line.starts_with("  ")),
+        "the fixture's planted config is uncommitted\ngit status --porcelain:\n{status}"
+    );
+
+    let head_before = head_sha(root);
+    let events_file = devflow_core::events::events_path(root);
+    let events_before = fs::read(&events_file).unwrap_or_default();
+    let state_file = devflow_core::workflow::state_path(root, phase);
+    let state_before = fs::read(&state_file).expect("read the live run's state");
+    let launched_before = stage_launched_count(root);
+
+    let output = resume_command(&home, root, phase, &fake_claude)
+        .args(["--agent", "claude"])
+        .output()
+        .expect("run devflow resume --agent claude");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success(),
+        "resume must refuse a phase whose runner is live\nstdout: {stdout}\nstderr: {stderr}"
+    );
+    assert!(
+        stderr.contains(&format!("devflow stop --phase {phase}")),
+        "the refusal names `devflow stop --phase {phase}`\nstderr: {stderr}"
+    );
+    assert_eq!(
+        fs::read(&config_file).expect("read the config after the refusal"),
+        config_before,
+        "the auto-chain repair rewrote .planning/config.json before the refusal\nstderr: {stderr}"
+    );
+    assert_eq!(
+        head_sha(root),
+        head_before,
+        "a commit landed before the refusal\nstderr: {stderr}"
+    );
+    assert_eq!(
+        fs::read(&events_file).unwrap_or_default(),
+        events_before,
+        "an event was appended before the refusal\nstderr: {stderr}"
+    );
+    assert_eq!(
+        fs::read(&state_file).expect("read the state after the refusal"),
+        state_before,
+        "the handoff or the resume commit wrote the state before the refusal\nstderr: {stderr}"
     );
     assert_eq!(
         stage_launched_count(root),

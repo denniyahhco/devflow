@@ -332,11 +332,12 @@ pub enum GateError {
         observed: String,
         current: String,
     },
-    /// The answer was published for a gate that closed while it was being written.
-    /// It cannot answer the next gate. It was set aside, unless that gate's waiter
-    /// consumed it before the re-check ran.
+    /// The answer was published for a gate that closed while it was being written,
+    /// and was set aside unconsumed: it cannot answer the next gate. An answer the
+    /// gate's waiter consumed before the gate closed is applied, and
+    /// [`Gates::answer`] returns `Ok` for it (#270).
     #[error(
-        "the answer for gate {observed} at phase {phase} stage {stage} was published after that gate closed, and it was set aside unless its waiter had already consumed it"
+        "the answer for gate {observed} at phase {phase} stage {stage} was published after that gate closed, and it was set aside"
     )]
     GateClosedAfterPublish {
         phase: PhaseId,
@@ -1386,13 +1387,12 @@ impl Gates {
         phase: PhaseId,
         stage: Stage,
     ) -> Result<bool, GateError> {
-        let prefix = format!(".{}-{stage}.", phase.padded());
         let mut removed = false;
         for entry in std::fs::read_dir(Self::dir(project_root))? {
             let entry = entry?;
             let name = entry.file_name();
             let Some(name) = name.to_str() else { continue };
-            if name.starts_with(&prefix) && name.ends_with(".tmp") {
+            if is_stage_temp_name(phase, stage, name) {
                 removed |= crate::durable::remove_durably(&entry.path())?;
             }
         }
@@ -1450,9 +1450,10 @@ impl Gates {
     /// Under the gate lock: the gate file must name `observed`, and a body in its
     /// slot that does not bind is moved, so a refused answer never blocks a valid
     /// one (D-05). Then the exclusive publish, outside the lock. Then under the gate
-    /// lock again: if the gate closed meanwhile, this writer sets its own publish
-    /// aside, so a decision about one gate can never be read as a decision about the
-    /// next.
+    /// lock again: if the gate closed meanwhile, this writer sets aside whatever is
+    /// left at its path, so a decision about one gate can never be read as a decision
+    /// about the next, and reports its own answer applied when its waiter consumed it
+    /// first (no quarantined body carries this publish's id, #270).
     fn answer_with_hook(
         project_root: &Path,
         phase: PhaseId,
@@ -1505,16 +1506,19 @@ impl Gates {
             gate_id: observed.to_string(),
             response: response.clone(),
         };
+        let publication = crate::liveness::new_launch_id();
         let body = WithChoice {
             answer: &answer,
             choice,
             decision,
+            publication: Some(&publication),
         };
         publish_response_exclusive(&path, &serde_json::to_string_pretty(&body)?, phase, stage)?;
         info!(
             "gate answer written for phase {phase} {stage} gate {observed}: approved={}",
             response.approved
         );
+        run_answer_after_publish_hook();
 
         // The answer is published: "nothing was changed" is no longer true, and
         // without the lock this writer cannot tell an open gate from a closed one,
@@ -1532,6 +1536,13 @@ impl Gates {
         {
             return Ok(path);
         }
+        // The gate is gone. Whatever is still at the path cannot answer the next
+        // gate, so it is set aside, as before. This writer's answer was then either
+        // set aside (here, by the gate's close, or by another writer's re-check) or
+        // consumed by its waiter before the gate closed: a quarantined body that
+        // carries this publish's id says which (#270). A count of quarantines could
+        // not, since another publisher's late answer can be set aside into the slot
+        // a consumed one vacated.
         set_aside_if_present(
             project_root,
             phase,
@@ -1540,11 +1551,17 @@ impl Gates {
             observed.as_str(),
             REASON_GATE_CLOSED,
         )?;
-        Err(GateError::GateClosedAfterPublish {
-            phase,
-            stage,
-            observed: observed.to_string(),
-        })
+        if publication_set_aside(project_root, phase, stage, observed.as_str(), &publication) {
+            return Err(GateError::GateClosedAfterPublish {
+                phase,
+                stage,
+                observed: observed.to_string(),
+            });
+        }
+        info!(
+            "gate answer for phase {phase} {stage} gate {observed} was consumed before its gate closed"
+        );
+        Ok(path)
     }
 
     /// The id the stage's gate file names, or `None` with no gate file.
@@ -1720,6 +1737,10 @@ impl Gates {
     /// reach gate files that outlived their phase's state. A waiter's in-flight take
     /// temp is not one: it is never a gate write, and the sweep of orphaned hold temps
     /// removes one a dead creator left.
+    ///
+    /// #291 R-8: a phase is named only by a file whose whole name is one of those a
+    /// [`close`](Self::close) of one of its stages removes ([`Self::is_gate_artifact_name`]),
+    /// so a stray `NN-notes.txt` names no phase.
     pub fn phases_on_disk(project_root: &Path) -> std::collections::BTreeSet<PhaseId> {
         let mut phases = std::collections::BTreeSet::new();
         let Ok(entries) = std::fs::read_dir(Self::dir(project_root)) else {
@@ -1731,14 +1752,43 @@ impl Gates {
             if name.ends_with(liveness::HOLD_TEMP_SUFFIX) {
                 continue;
             }
-            let name = name.strip_prefix('.').unwrap_or(name);
-            if let Some((phase, _)) = name.split_once('-')
+            let bare = name.strip_prefix('.').unwrap_or(name);
+            if let Some((phase, _)) = bare.split_once('-')
                 && let Ok(phase) = phase.parse::<PhaseId>()
+                && Self::is_gate_artifact_name(project_root, phase, name)
             {
                 phases.insert(phase);
             }
         }
         phases
+    }
+
+    /// Whether `name` is the whole file name of a gate artifact of `phase` at some
+    /// stage in [`STAGES`]: its gate file ([`Self::gate_path`]), one gate's answer
+    /// ([`Self::answer_path`]) or claim ([`Self::claim_path`]), or an orphaned write
+    /// temp of the stage, as [`Self::remove_stage_temps`] matches one.
+    fn is_gate_artifact_name(project_root: &Path, phase: PhaseId, name: &str) -> bool {
+        let file_name = |path: PathBuf| path.file_name().is_some_and(|file| file == name);
+        STAGES.into_iter().any(|stage| {
+            if is_stage_temp_name(phase, stage, name)
+                || file_name(Self::gate_path(project_root, phase, stage))
+            {
+                return true;
+            }
+            // An answer or claim name carries its gate id between the stage and its
+            // suffix; the id is parsed, then the name is rebuilt by the path builder.
+            let Some(rest) = name.strip_prefix(&format!("{}-{stage}.", phase.padded())) else {
+                return false;
+            };
+            let id = rest
+                .strip_suffix(".response.json")
+                .or_else(|| rest.strip_suffix(".ack.json"))
+                .and_then(|id| GateId::parse(id).ok());
+            id.is_some_and(|id| {
+                file_name(Self::answer_path(project_root, phase, stage, &id))
+                    || file_name(Self::claim_path(project_root, phase, stage, &id))
+            })
+        })
     }
 
     /// The path-returning form of [`open_gate`](Self::open_gate), with the same
@@ -1863,6 +1913,35 @@ fn run_answer_publish_hook() {
 /// A release build runs no closure inside an answer (T-50.1-104).
 #[cfg(not(any(test, feature = "test-support")))]
 fn run_answer_publish_hook() {}
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    /// What the next answer this thread publishes runs, after its publish and before
+    /// its re-check. See [`crate::test_support::with_answer_after_publish`].
+    static ANSWER_AFTER_PUBLISH_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Install `hook` for the after-publish point, replacing any earlier one, or clear
+/// the slot with `None`.
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) fn set_answer_after_publish_hook(hook: Option<Box<dyn FnOnce()>>) {
+    ANSWER_AFTER_PUBLISH_HOOK.with(|slot| *slot.borrow_mut() = hook);
+}
+
+/// Take the installed after-publish hook out of its slot and run it, so it runs
+/// once, and with the slot free in case it answers a gate itself.
+#[cfg(any(test, feature = "test-support"))]
+fn run_answer_after_publish_hook() {
+    let hook = ANSWER_AFTER_PUBLISH_HOOK.with(|slot| slot.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+/// A release build runs no closure after an answer's publish (T-50.1-104).
+#[cfg(not(any(test, feature = "test-support")))]
+fn run_answer_after_publish_hook() {}
 
 #[cfg(test)]
 thread_local! {
@@ -2144,7 +2223,8 @@ fn run_notify_command_to(
     err: &mut dyn std::io::Write,
 ) {
     use std::os::unix::process::CommandExt;
-    let spawned = Command::new("sh")
+    let mut command = Command::new("sh");
+    command
         .arg("-c")
         .arg(cmd)
         .env("DEVFLOW_GATE_PHASE", phase.to_string())
@@ -2156,7 +2236,11 @@ fn run_notify_command_to(
         .env(
             "DEVFLOW_NON_SILENT_GATE",
             if unexpected { "1" } else { "0" },
-        )
+        );
+    // D-39.3 (#252): the hook may run git, so no inherited `GIT_*` redirect
+    // may reach it. No working directory is set; the hook keeps DevFlow's.
+    crate::git::scrub_git_redirects(&mut command);
+    let spawned = command
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
@@ -2468,6 +2552,13 @@ fn set_aside_unclaimed(
     set_aside_if_present(project_root, phase, stage, &answer.path, &label, reason)
 }
 
+/// Whether `name` is an orphaned durable write temp of `phase`'s `stage`
+/// (`.NN-{stage}.….tmp`): a gate or answer write that never renamed into place. A
+/// waiter's `*.hold-tmp` never matches.
+fn is_stage_temp_name(phase: PhaseId, stage: Stage, name: &str) -> bool {
+    name.starts_with(&format!(".{}-{stage}.", phase.padded())) && name.ends_with(".tmp")
+}
+
 /// Parse `NN-{stage}.{label}.{secs}.{pid}.{seq}.quarantined.json`.
 fn parse_quarantine_name(path: &Path) -> Option<QuarantinedAnswer> {
     let name = path.file_name()?.to_str()?;
@@ -2593,9 +2684,9 @@ struct QuestionKey {
     question: Option<QuestionSpec>,
 }
 
-/// An answer body as published: the [`GateAnswer`], plus a question's choice
-/// and an answer's decision, each under its own key. A reader of
-/// [`GateAnswer`] ignores the extra keys.
+/// An answer body as published: the [`GateAnswer`], plus a question's choice,
+/// an answer's decision and the publish's own id, each under its own key. A
+/// reader of [`GateAnswer`] ignores the extra keys.
 #[derive(Serialize)]
 struct WithChoice<'a> {
     #[serde(flatten)]
@@ -2604,6 +2695,39 @@ struct WithChoice<'a> {
     choice: Option<&'a QuestionChoice>,
     #[serde(skip_serializing_if = "Option::is_none")]
     decision: Option<GateDecision>,
+    /// Unique to one publish, so the writer's re-check can tell its own body,
+    /// set aside, from another publisher's (#270).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    publication: Option<&'a str>,
+}
+
+/// The `publication` key of an answer body, read on its own.
+#[derive(Deserialize)]
+struct PublicationKey {
+    #[serde(default)]
+    publication: Option<String>,
+}
+
+/// Whether the answer published as `publication` for `gate` was set aside: a
+/// quarantined answer for this phase, stage and gate id carries it, or one cannot
+/// be read or parsed (fail closed, so an answer is never reported applied on a
+/// body nobody can check). Read under the gate lock the caller's re-check holds.
+fn publication_set_aside(
+    project_root: &Path,
+    phase: PhaseId,
+    stage: Stage,
+    gate: &str,
+    publication: &str,
+) -> bool {
+    Gates::quarantined(project_root)
+        .into_iter()
+        .filter(|entry| entry.phase == phase && entry.stage == stage && entry.label == gate)
+        .any(|entry| {
+            std::fs::read(&entry.path)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<PublicationKey>(&bytes).ok())
+                .is_none_or(|key| key.publication.as_deref() == Some(publication))
+        })
 }
 
 /// The `choice` key of an answer body, read on its own.
@@ -2649,11 +2773,13 @@ fn publish_response_exclusive(
 
 /// Write `contents` to `path` through [`crate::durable::replace_durably`], so
 /// readers never see a partial write and a power loss cannot lose the rename.
+/// A write renamed into place whose directory sync failed is still
+/// [`GateError::Io`] here, like one that never happened (#374, D-12).
 fn write_atomic(path: &Path, contents: &str) -> Result<(), GateError> {
     if let Some(parent) = path.parent() {
         crate::workflow::ensure_devflow_dir(parent)?;
     }
-    crate::durable::replace_durably(path, contents.as_bytes())?;
+    crate::durable::replace_durably(path, contents.as_bytes()).map_err(std::io::Error::from)?;
     Ok(())
 }
 
@@ -3253,6 +3379,27 @@ mod tests {
             "control: with no fault the same gate's answer can still be claimed"
         );
         assert!(path.exists());
+    }
+
+    /// #374 (D-12): a gate file written through `write_atomic` whose directory sync
+    /// fails after the rename is still `GateError::Io` to the gate writer (no new
+    /// `GateError` variant, F6). Control: the same open with no fault succeeds.
+    #[test]
+    fn a_gate_write_whose_directory_sync_fails_is_an_io_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let (phase, stage) = (PhaseId::new(13), Stage::Validate);
+        let gates_dir = Gates::dir(dir.path());
+        crate::workflow::ensure_devflow_dir(&gates_dir).unwrap();
+
+        crate::durable::fail_next_dir_fsync_of(&gates_dir);
+        let result = Gates::open_gate(dir.path(), phase, stage, GateKind::StageFailure, "ctx");
+        assert!(
+            matches!(&result, Err(GateError::Io(error)) if error.to_string().contains("injected directory fsync failure")),
+            "a gate write not known durable must be an I/O error: {result:?}"
+        );
+
+        Gates::open_gate(dir.path(), phase, stage, GateKind::StageFailure, "ctx")
+            .expect("control: with no fault the gate opens");
     }
 
     #[test]
@@ -4251,6 +4398,70 @@ mod tests {
         assert!(sentinel.exists());
     }
 
+    /// D-39.3 (#252): the notify hook is an operator command that may run
+    /// git, so a parent's `GIT_DIR`/`GIT_WORK_TREE`/`GIT_INDEX_FILE` must not
+    /// reach it. The variables are set on a child test process (never with
+    /// `set_var` here); the child fires the hook, which writes its `env`.
+    /// `DEVFLOW_GATE_PHASE=11` is the control that the hook ran with its own
+    /// variables still set.
+    #[test]
+    fn the_notify_hook_sees_no_git_redirect_variables() {
+        const NAME: &str = "gates::tests::the_notify_hook_sees_no_git_redirect_variables";
+        if crate::test_support::in_child_test(NAME) {
+            let dir = tempfile::tempdir().unwrap();
+            let env_file = dir.path().join("hook-env");
+            let cmd = format!("env > '{}'", env_file.display());
+            fire_gate_notify_from(
+                None,
+                PhaseId::new(11),
+                Stage::Validate,
+                "ctx",
+                false,
+                Some(&cmd),
+                &|| false,
+            );
+            crate::test_support::wait_until(
+                std::time::Duration::from_secs(10),
+                "the notify hook to write its environment",
+                || env_file.exists(),
+            );
+            let env = std::fs::read_to_string(&env_file).unwrap();
+            // Only these lines are shown on a failure: the rest of the
+            // environment can carry secrets.
+            let shown: Vec<&str> = env
+                .lines()
+                .filter(|line| line.starts_with("GIT_") || line.starts_with("DEVFLOW_GATE_"))
+                .collect();
+            for var in ["GIT_DIR=", "GIT_WORK_TREE=", "GIT_INDEX_FILE="] {
+                assert!(
+                    !env.lines().any(|line| line.starts_with(var)),
+                    "the notify hook inherited a `{var}` line: {shown:?}"
+                );
+            }
+            assert!(
+                env.lines().any(|line| line == "DEVFLOW_GATE_PHASE=11"),
+                "the notify hook lost DEVFLOW_GATE_PHASE: {shown:?}"
+            );
+            return;
+        }
+        let path_dir = tempfile::tempdir().unwrap();
+        let path = std::env::var_os("PATH").expect("PATH is set");
+        let output = crate::test_support::run_test_in_child(
+            NAME,
+            path_dir.path(),
+            &[
+                ("PATH", path.as_os_str()),
+                ("GIT_DIR", std::ffi::OsStr::new("/nonexistent-252/.git")),
+                ("GIT_WORK_TREE", std::ffi::OsStr::new("/nonexistent-252")),
+                (
+                    "GIT_INDEX_FILE",
+                    std::ffi::OsStr::new("/nonexistent-252/.git/index"),
+                ),
+            ],
+        );
+        crate::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
+    }
+
     /// R-2 (50-13): a cancel set during the wait ends it within a second,
     /// even once the backoff has grown past a second. The cancel is set
     /// 3.2 s in, where the wait's own read schedule (gaps of 1, 2, then
@@ -4703,6 +4914,140 @@ mod tests {
             Gates::read_answer(dir.path(), phase, stage, &next.unwrap()),
             AnswerRead::None
         );
+    }
+
+    /// The quarantined answers labelled `gate`.
+    fn quarantined_for(root: &Path, gate: &GateId) -> Vec<QuarantinedAnswer> {
+        Gates::quarantined(root)
+            .into_iter()
+            .filter(|entry| entry.label == gate.as_str())
+            .collect()
+    }
+
+    /// #270 (D-11): a waiter that claims the answer and closes its gate between the
+    /// writer's publish and its re-check consumed the answer, so the writer reports
+    /// it applied.
+    #[test]
+    fn an_answer_its_waiter_consumed_before_the_recheck_is_applied() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let (phase, stage) = (PhaseId::new(7), Stage::Code);
+        let (opened, _registration) =
+            Gates::open_registered(&root, phase, stage, GateKind::StageFailure, "ctx").unwrap();
+        let gate = opened.gate_id;
+        let (hook_root, hook_gate) = (root.clone(), gate.clone());
+
+        let applied = crate::test_support::with_answer_after_publish(
+            move || {
+                assert_eq!(
+                    Gates::claim(&hook_root, phase, stage, &hook_gate).unwrap(),
+                    Claim::Claimed
+                );
+                let report = Gates::close(&hook_root, phase, stage).unwrap();
+                assert!(report.quarantined.is_empty(), "{report:?}");
+            },
+            || Gates::answer(&root, phase, stage, &gate, &approved()),
+        );
+
+        assert!(applied.is_ok(), "{applied:?}");
+        assert!(quarantined_for(&root, &gate).is_empty());
+    }
+
+    /// #270 control: a gate that closes unconsumed between the publish and the
+    /// re-check sets the answer aside, and the writer reports that.
+    #[test]
+    fn an_answer_whose_gate_closed_unconsumed_is_set_aside() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let (phase, stage) = (PhaseId::new(7), Stage::Code);
+        let (opened, _registration) =
+            Gates::open_registered(&root, phase, stage, GateKind::StageFailure, "ctx").unwrap();
+        let gate = opened.gate_id;
+        let hook_root = root.clone();
+
+        let refused = crate::test_support::with_answer_after_publish(
+            move || {
+                Gates::close(&hook_root, phase, stage).unwrap();
+            },
+            || Gates::answer(&root, phase, stage, &gate, &approved()),
+        );
+
+        assert!(
+            matches!(&refused, Err(GateError::GateClosedAfterPublish { observed, .. })
+                if observed == gate.as_str()),
+            "{refused:?}"
+        );
+        assert_eq!(quarantined_for(&root, &gate).len(), 1);
+        assert!(!Gates::answer_path(&root, phase, stage, &gate).exists());
+    }
+
+    /// #270, REVIEWS finding 8: A's answer is consumed; B, past its check, then
+    /// publishes into the vacated slot and is set aside. A reports applied and B
+    /// reports set aside: a second publisher's quarantine cannot flip A's outcome.
+    #[test]
+    fn a_second_publishers_set_aside_answer_does_not_fail_the_consumed_first() {
+        use std::sync::mpsc;
+        const WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let (phase, stage) = (PhaseId::new(7), Stage::Code);
+        let (opened, _registration) =
+            Gates::open_registered(&root, phase, stage, GateKind::StageFailure, "ctx").unwrap();
+        let gate = opened.gate_id;
+
+        let (b_past_check_tx, b_past_check_rx) = mpsc::channel::<()>();
+        let (go_b_tx, go_b_rx) = mpsc::channel::<()>();
+        let (b_done_tx, b_done_rx) = mpsc::channel::<()>();
+
+        // B: past its check, it waits until A's answer was consumed, then publishes
+        // into the vacated slot, re-checks, and signals that it is done.
+        let b = {
+            let (root, gate) = (root.clone(), gate.clone());
+            std::thread::spawn(move || {
+                let b = crate::test_support::with_answer_before_publish(
+                    move || {
+                        b_past_check_tx.send(()).unwrap();
+                        go_b_rx.recv_timeout(WAIT).expect("go B never came");
+                    },
+                    || Gates::answer(&root, phase, stage, &gate, &approved()),
+                );
+                b_done_tx.send(()).unwrap();
+                b
+            })
+        };
+        b_past_check_rx
+            .recv_timeout(WAIT)
+            .expect("B never passed its check");
+
+        // A: publishes, its waiter consumes it, then B runs to the end before A's
+        // re-check.
+        let (hook_root, hook_gate) = (root.clone(), gate.clone());
+        let a = crate::test_support::with_answer_after_publish(
+            move || {
+                assert_eq!(
+                    Gates::claim(&hook_root, phase, stage, &hook_gate).unwrap(),
+                    Claim::Claimed
+                );
+                Gates::close(&hook_root, phase, stage).unwrap();
+                go_b_tx.send(()).unwrap();
+                b_done_rx.recv_timeout(WAIT).expect("B never finished");
+            },
+            || Gates::answer(&root, phase, stage, &gate, &approved()),
+        );
+        let b = b.join().unwrap();
+
+        assert!(a.is_ok(), "A's consumed answer reads as applied: {a:?}");
+        assert!(
+            matches!(&b, Err(GateError::GateClosedAfterPublish { observed, .. })
+                if observed == gate.as_str()),
+            "B's late answer reads as set aside: {b:?}"
+        );
+        let quarantined = quarantined_for(&root, &gate);
+        assert_eq!(quarantined.len(), 1, "{quarantined:?}");
+        let body: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&quarantined[0].path).unwrap()).unwrap();
+        assert!(body.get("publication").is_some(), "{body}");
+        assert!(!Gates::answer_path(&root, phase, stage, &gate).exists());
     }
 
     /// T-50.1-20: an id in a body is untrusted, so no path is built from one that
@@ -5493,11 +5838,23 @@ mod tests {
         let code = listed.iter().find(|q| q.stage == Stage::Code).unwrap();
         assert_eq!(code.phase, PhaseId::new(7));
         assert_eq!(code.label, first.as_str());
+        // The body is moved unchanged; its `publication` id is fresh per publish
+        // (#270), so it is read back to rebuild the expected bytes.
+        let moved = std::fs::read_to_string(&code.path).unwrap();
+        let publication = serde_json::from_str::<PublicationKey>(&moved)
+            .unwrap()
+            .publication
+            .expect("a published answer carries its publication id");
         assert_eq!(
-            std::fs::read_to_string(&code.path).unwrap(),
-            serde_json::to_string_pretty(&GateAnswer {
-                gate_id: first.to_string(),
-                response: approved(),
+            moved,
+            serde_json::to_string_pretty(&WithChoice {
+                answer: &GateAnswer {
+                    gate_id: first.to_string(),
+                    response: approved(),
+                },
+                choice: None,
+                decision: None,
+                publication: Some(&publication),
             })
             .unwrap()
         );
@@ -6159,6 +6516,37 @@ mod tests {
         assert!(
             Gates::phases_on_disk(control.path()).contains(&phase),
             "the control: a durable temp marks a gate write that outlived its phase"
+        );
+    }
+
+    /// #291 R-8: a stray `NN-*` file in the gates directory names no phase, so nothing
+    /// takes that phase's lock for it; a gate file, an answer file and a gate write temp
+    /// each still name theirs (the control).
+    #[test]
+    fn phases_on_disk_ignores_a_non_gate_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let gates = Gates::dir(root);
+        std::fs::create_dir_all(&gates).unwrap();
+        std::fs::write(gates.join("05-notes.txt"), "not a gate file").unwrap();
+        Gates::open_gate(
+            root,
+            PhaseId::new(6),
+            Stage::Validate,
+            GateKind::StageFailure,
+            "a real gate",
+        )
+        .unwrap();
+        std::fs::write(
+            Gates::answer_path(root, PhaseId::new(7), Stage::Code, &GateId::new()),
+            "{}",
+        )
+        .unwrap();
+        std::fs::write(gates.join(".09-plan.json.1.0.tmp"), "").unwrap();
+
+        assert_eq!(
+            Gates::phases_on_disk(root),
+            [6, 7, 9].into_iter().map(PhaseId::new).collect(),
         );
     }
 

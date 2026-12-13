@@ -510,10 +510,11 @@ fn a_manager_that_fails_at_once_is_an_error_not_still_running() {
     );
 }
 
-/// The `phase N:` line `devflow status` prints for `phase`.
+/// The `phase N:` line `devflow status --verbose` prints for `phase` (the verbose
+/// view's row line since #513, D-16).
 fn status_line(home: &common::HermeticHome, root: &Path, phase: PhaseId) -> String {
     let output = common::hermetic_devflow(home)
-        .arg("status")
+        .args(["status", "--verbose"])
         .arg(root)
         .current_dir(root)
         .output()

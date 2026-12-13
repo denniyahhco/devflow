@@ -4,6 +4,21 @@ use devflow_core::stage::Stage;
 use devflow_core::state::AgentKind;
 use std::path::PathBuf;
 
+// #495 (D-14): the binary's own `println!`/`print!`. This must stay the first module:
+// macro_rules scope is textual, so a module declared above it would use std's
+// `println!`, which panics when stdout closes early.
+#[macro_use]
+mod closed_stdout;
+
+// #513 (D-16, D-33): the colour rule and state painting every text view shares.
+mod render;
+
+// #500 (D-16, D-33): `devflow history`'s readable view, grouped by stage.
+mod history_view;
+
+// #501 (D-16): `devflow ledger`'s readable view, outcome first.
+mod ledger_view;
+
 #[cfg(test)]
 mod test_support;
 
@@ -30,6 +45,8 @@ mod auto_answer_score;
 
 mod phase_worktree;
 
+mod run_ownership;
+
 mod service;
 
 mod log_collapse;
@@ -47,9 +64,15 @@ mod wait_for;
 
 mod verb_line;
 
+mod question_letters;
+
 mod code_gaps;
 
 mod gate_signoff;
+
+mod stop_record;
+
+mod discard_registry;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -64,7 +87,8 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Begin the workflow for a phase: Plan → Code → Validate.
+    /// Begin a phase's run (Plan → Code → Validate) and report its next stop point,
+    /// exiting like `devflow wait`.
     ///
     /// It launches the run, then waits up to 8 s for the run's next stop (the bound
     /// covers that wait, not the launch) and exits 0, 1 or 75 like `devflow wait`,
@@ -179,7 +203,9 @@ enum Command {
         #[arg(long, default_value = devflow_core::auto_answer::DEFAULT_MODEL)]
         model: String,
     },
-    /// Resume a phase from its saved stage after a rate limit or infrastructure pause.
+    /// Relaunch a phase's run from its saved stage (after a rate limit, an infrastructure
+    /// failure, an `--until` halt, `devflow pause` or `devflow stop`) and report its next
+    /// stop point, exiting like `devflow wait`.
     ///
     /// Unlike `start`, this loads the persisted per-phase state and
     /// relaunches its saved stage — it does NOT create a new branch/worktree
@@ -225,8 +251,7 @@ enum Command {
         #[arg(default_value = ".")]
         project: PathBuf,
     },
-    /// Inspect and answer human gates (the pause points where the workflow
-    /// waits for approval).
+    /// Inspect and answer gates: the points where a run stops for your answer.
     Gate {
         #[command(subcommand)]
         action: GateCmd,
@@ -243,12 +268,22 @@ enum Command {
         /// Show the agent's stderr capture instead of stdout.
         #[arg(long)]
         stderr: bool,
+        /// Print a finished launch's kept output instead. `devflow history` shows K as
+        /// that launch's number among the phase's launches, and pruning old output never changes it.
+        #[arg(long, value_name = "K", value_parser = clap::value_parser!(u32).range(1..), conflicts_with = "follow")]
+        attempt: Option<u32>,
         /// Project root.
         #[arg(default_value = ".")]
         project: PathBuf,
     },
-    /// Wait up to 8 s (`--for` sets 1-600 s) for the run's next stop point; exit 0 at a
-    /// stop, 1 at a failure, 75 while still running.
+    /// Wait for the run's next stop point, so you know when to act (answer a gate, resume,
+    /// or read a failure); exit 0 at a stop, 1 at a failure, 75 while still running.
+    ///
+    /// The run lives in a systemd user unit and keeps going after `start`, `resume` and
+    /// `gate answer` return; `wait` is how a person or a driving agent learns the run needs
+    /// them. Each call is bounded, 8 s by default (`--for` sets 1-600 s), under the 10 s
+    /// after which Codex and Antigravity move a tool call to the background. It only reads,
+    /// so on 75 call it again.
     Wait {
         /// Phase to wait on.
         #[arg(long)]
@@ -264,6 +299,9 @@ enum Command {
     History {
         /// Phase to show (defaults to the single active phase).
         phase: Option<PhaseId>,
+        /// Print every event, including DevFlow's internal ones, with its evidence.
+        #[arg(long)]
+        verbose: bool,
         /// Project root.
         #[arg(default_value = ".")]
         project: PathBuf,
@@ -290,10 +328,12 @@ enum Command {
         #[command(subcommand)]
         action: CalibrationCmd,
     },
-    /// Remove what is safe to remove: a finished run, a dead start's reservation, or
-    /// a worktree with no run state, once its branch is merged into the base, its
-    /// worktree is clean and no run is live. Says why it keeps the rest, and names
-    /// `devflow discard` (or `devflow resume` for an incomplete run).
+    /// Remove what a run record names once it is safe: a finished run's recorded
+    /// worktree and state when its branch is merged into the base and its worktree
+    /// is clean, a dead start's reservation, and a recorded phase's merged branch,
+    /// with no run live. Keeps every worktree no run record names and says why it
+    /// keeps the rest, naming `devflow discard` (or `git worktree remove`, or
+    /// `devflow resume` for an incomplete run).
     Cleanup {
         /// Project root.
         #[arg(default_value = ".")]
@@ -315,8 +355,13 @@ enum Command {
         #[arg(default_value = ".")]
         project: PathBuf,
     },
-    /// Show current workflow state.
+    /// Show each phase's run: whether it is live, its stage, open gate, fallback and stop
+    /// reason.
     Status {
+        /// Print every detail: project root, runner pid, fallback, worktree, branches and
+        /// calibration ids.
+        #[arg(long)]
+        verbose: bool,
         /// Project root.
         #[arg(default_value = ".")]
         project: PathBuf,
@@ -346,7 +391,9 @@ enum Command {
         #[arg(default_value = ".")]
         project: PathBuf,
     },
-    /// Stop the phase's DevFlow user service and report how the run ended.
+    /// Stop the phase's run (its DevFlow user service),
+    /// ending the runner and the coding agent, and say whether it was stopped, finished,
+    /// stopped during launch, or crashed.
     ///
     /// Stops the phase's systemd user unit (`systemctl --user stop`), which ends its
     /// runner and the agent, then reports from the run state: stopped, finished, stopped
@@ -492,9 +539,10 @@ enum GateCmd {
         /// Stage of the gate: only `validate` is accepted.
         #[arg(long = "stage")]
         stage: Stage,
-        /// The gate id `gate list` showed; a gate opened since is refused.
+        /// The gate id `gate list` showed. Without it the command answers the
+        /// gate open now; with it, a gate opened since is refused.
         #[arg(long = "gate-id")]
-        gate_id: String,
+        gate_id: Option<String>,
         /// The sign-off results `/gsd-verify-work` records.
         #[arg(long)]
         note: String,
@@ -544,10 +592,10 @@ enum GateCmd {
         /// open gate).
         #[arg(long = "stage")]
         stage: Option<Stage>,
-        /// The gate id `gate list` showed: one answer decides only the gate
-        /// it names.
+        /// The gate id `gate list` showed. Without it the command answers the
+        /// gate open now; with it, a gate opened since is refused.
         #[arg(long = "gate-id")]
-        gate_id: String,
+        gate_id: Option<String>,
         /// The id of the chosen option, matched exactly.
         #[arg(long)]
         option: Option<String>,
@@ -608,6 +656,10 @@ pub(crate) enum CliError {
     /// nothing was consumed, closed or cleared (#376, 54.3 R2-M4, R3-C4).
     #[error("{0}")]
     AbortNotRecorded(String),
+    /// A gate answer whose decision could not be read; nothing was consumed and the
+    /// gate stays pending (#507, #519 WR-01).
+    #[error("{0}")]
+    GateDecisionUnreadable(String),
 }
 
 /// `--version`'s text after the binary name: the package version, then the
@@ -698,8 +750,19 @@ fn follow_and_exit(
     }
 }
 
+/// Whether `command` ends quietly when its stdout closes early (#495, D-14): every
+/// command but the runner and the ask server. Those two keep std's print behaviour, a
+/// failed print panicking as before: the runner's stdout is its unit's journal and the
+/// ask server's is the agent's MCP channel, and neither changes here.
+fn tolerates_closed_stdout(command: &Command) -> bool {
+    !matches!(command, Command::Runner { .. } | Command::Ask { .. })
+}
+
 fn run() -> Result<(), CliError> {
     let cli = Cli::parse();
+    if tolerates_closed_stdout(&cli.command) {
+        closed_stdout::enable();
+    }
     match cli.command {
         Command::Start {
             phase,
@@ -822,7 +885,8 @@ fn run() -> Result<(), CliError> {
                 project,
             } => {
                 let root = project_root(project)?;
-                let answered = gate_signoff::gate_signoff(&root, phase, stage, &gate_id, &note)?;
+                let answered =
+                    gate_signoff::gate_signoff(&root, phase, stage, gate_id.as_deref(), &note)?;
                 verb_line::print_and_exit(&root, phase, answered)
             }
             GateCmd::Abort {
@@ -853,7 +917,7 @@ fn run() -> Result<(), CliError> {
                     &root,
                     phase,
                     stage,
-                    &gate_id,
+                    gate_id.as_deref(),
                     &answer_choice(option, text)?,
                 )?;
                 verb_line::print_and_exit(&root, phase, answered)
@@ -873,8 +937,9 @@ fn run() -> Result<(), CliError> {
             phase,
             follow,
             stderr,
+            attempt,
             project,
-        } => logs(&project_root(project)?, phase, follow, stderr),
+        } => logs(&project_root(project)?, phase, follow, stderr, attempt),
         Command::Wait {
             phase,
             for_,
@@ -885,7 +950,11 @@ fn run() -> Result<(), CliError> {
             Some(wait::WaitFrom::Now),
             for_.unwrap_or(wait::WAIT_BOUND),
         ),
-        Command::History { phase, project } => history_cmd(&project_root(project)?, phase),
+        Command::History {
+            phase,
+            verbose,
+            project,
+        } => history_cmd(&project_root(project)?, phase, verbose),
         Command::Ledger {
             action:
                 Some(LedgerCmd::Override {
@@ -933,7 +1002,7 @@ fn run() -> Result<(), CliError> {
             phase,
             delete_unmerged_branch.as_deref(),
         ),
-        Command::Status { project } => status(&project_root(project)?),
+        Command::Status { verbose, project } => status(&project_root(project)?, verbose),
         Command::Doctor { json, project } => doctor(&project_root(project)?, json),
         Command::Pause {
             phase,
@@ -965,7 +1034,9 @@ fn project_root(project: PathBuf) -> Result<PathBuf, CliError> {
             return Ok(probe.to_path_buf());
         }
         let git_entry = probe.join(".git");
-        if git_entry.is_dir() {
+        // A `.git/` with no `HEAD` is not a repository (an empty stray
+        // directory), so the walk goes past it (#420).
+        if git_entry.is_dir() && git_entry.join("HEAD").is_file() {
             return Ok(probe.to_path_buf());
         }
         if git_entry.is_file() {
@@ -983,43 +1054,68 @@ fn project_root(project: PathBuf) -> Result<PathBuf, CliError> {
     }
 }
 
-/// If `worktree` is a git linked worktree (its `.git` file points to a gitdir
-/// containing a `commondir` file referencing `<main>/.git`), return the
-/// canonical `<main>` path. Returns `None` for submodules or malformed `.git`
-/// files.
-fn linked_worktree_main_root(worktree: &std::path::Path) -> Option<PathBuf> {
-    let dot_git = std::fs::read_to_string(worktree.join(".git")).ok()?;
-    let raw_gitdir = dot_git
-        .lines()
-        .next()?
-        .trim()
-        .strip_prefix("gitdir:")?
-        .trim();
-    if raw_gitdir.is_empty() {
-        return None;
-    }
-    let gitdir_path = std::path::Path::new(raw_gitdir);
-    let gitdir = if gitdir_path.is_absolute() {
-        gitdir_path.to_path_buf()
+/// The gitdir a `<dir>/.git` file points at (`gitdir: <path>`), resolved
+/// against `dir` when relative. `None` when `.git` is not a readable pointer
+/// file.
+fn gitdir_pointer(dir: &std::path::Path) -> Option<PathBuf> {
+    let gitdir_path = first_line_path(&dir.join(".git"), "gitdir:")?;
+    Some(if gitdir_path.is_absolute() {
+        gitdir_path
     } else {
-        worktree.join(gitdir_path)
-    };
-    let raw_commondir = std::fs::read_to_string(gitdir.join("commondir")).ok()?;
-    let raw_commondir = raw_commondir.lines().next()?.trim();
-    if raw_commondir.is_empty() {
-        return None;
+        dir.join(gitdir_path)
+    })
+}
+
+/// The first line of `file`, trimmed, with `prefix` stripped and the rest
+/// trimmed, as a path; `None` when the file is unreadable, the prefix is
+/// absent, or the rest is empty. Unix reads raw bytes so a valid non-UTF-8
+/// path survives (#420); other targets read UTF-8.
+fn first_line_path(file: &std::path::Path, prefix: &str) -> Option<PathBuf> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let bytes = std::fs::read(file).ok()?;
+        let line = bytes.split(|&byte| byte == b'\n').next()?.trim_ascii();
+        let rest = line.strip_prefix(prefix.as_bytes())?.trim_ascii();
+        (!rest.is_empty()).then(|| PathBuf::from(std::ffi::OsStr::from_bytes(rest)))
     }
-    let commondir_path = std::path::Path::new(raw_commondir);
+    #[cfg(not(unix))]
+    {
+        let text = std::fs::read_to_string(file).ok()?;
+        let rest = text.lines().next()?.trim().strip_prefix(prefix)?.trim();
+        (!rest.is_empty()).then(|| PathBuf::from(rest))
+    }
+}
+
+/// If `worktree` is a git linked worktree (its `.git` file points to a gitdir
+/// containing a `commondir` file), return the canonical path of the checkout
+/// that owns the common git dir: `<main>` for a common dir `<main>/.git`, or,
+/// for a checkout made with `git init --separate-git-dir` (a common dir not
+/// named `.git`), the nearest ancestor of `worktree` whose `.git` file points
+/// at that same common dir (#420). Returns `None` for submodules, malformed
+/// `.git` files, and a worktree no ancestor checkout owns.
+fn linked_worktree_main_root(worktree: &std::path::Path) -> Option<PathBuf> {
+    let gitdir = gitdir_pointer(worktree)?;
+    let commondir_path = first_line_path(&gitdir.join("commondir"), "")?;
     let commondir = if commondir_path.is_absolute() {
-        commondir_path.to_path_buf()
+        commondir_path
     } else {
         gitdir.join(commondir_path)
     };
     let common_git_dir = commondir.canonicalize().ok()?;
-    if common_git_dir.file_name() != Some(std::ffi::OsStr::new(".git")) {
-        return None;
+    if common_git_dir.file_name() == Some(std::ffi::OsStr::new(".git")) {
+        return common_git_dir.parent().map(std::path::Path::to_path_buf);
     }
-    common_git_dir.parent().map(std::path::Path::to_path_buf)
+    worktree
+        .ancestors()
+        .skip(1)
+        .find(|dir| {
+            dir.join(".git").is_file()
+                && gitdir_pointer(dir)
+                    .and_then(|pointed| pointed.canonicalize().ok())
+                    .is_some_and(|pointed| pointed == common_git_dir)
+        })
+        .map(std::path::Path::to_path_buf)
 }
 
 /// The choice `gate answer`'s `--option` / `--text` group names. The group
@@ -1166,6 +1262,8 @@ mod tests {
         let inner = outer.join("scratch/fresh");
         let inner_sub = inner.join("src");
         std::fs::create_dir_all(inner.join(".git")).unwrap();
+        // A repository's `.git/` holds `HEAD`; an empty one is walked past (#420).
+        std::fs::write(inner.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
         std::fs::create_dir_all(&inner_sub).unwrap();
 
         let inner_canon = inner.canonicalize().unwrap();
@@ -1236,6 +1334,127 @@ mod tests {
         assert_eq!(
             project_root(submodule.clone()).unwrap(),
             submodule.canonicalize().unwrap()
+        );
+    }
+
+    /// Run `git` in `dir` with `args`, which may be non-UTF-8 paths, and
+    /// assert it succeeded.
+    fn git_ok(dir: &std::path::Path, args: &[&std::ffi::OsStr]) {
+        let out = devflow_core::test_support::git_command(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    /// A real checkout at `<base>/checkout` with one commit and `.devflow/`,
+    /// plus a linked worktree at `<checkout>/.worktrees/phase-9`. With
+    /// `separate_git_dir`, the checkout is made by
+    /// `git init --separate-git-dir <base>/storage`, so its `.git` is a file
+    /// and the common git dir is not named `.git`. Returns
+    /// `(checkout, worktree)`.
+    fn checkout_with_linked_worktree(
+        base: &std::path::Path,
+        separate_git_dir: bool,
+    ) -> (PathBuf, PathBuf) {
+        use std::ffi::OsStr;
+        let os = |s: &'static str| OsStr::new(s);
+        let checkout = base.join("checkout");
+        let storage = base.join("storage");
+        std::fs::create_dir_all(base).unwrap();
+        let mut init = vec![os("init"), os("-q")];
+        if separate_git_dir {
+            init.extend([os("--separate-git-dir"), storage.as_os_str()]);
+        }
+        init.push(checkout.as_os_str());
+        git_ok(base, &init);
+        for (key, value) in [
+            ("user.email", "devflow@example.com"),
+            ("user.name", "DevFlow Tests"),
+            ("commit.gpgsign", "false"),
+            ("core.hooksPath", "/dev/null"),
+        ] {
+            git_ok(&checkout, &[os("config"), os(key), os(value)]);
+        }
+        std::fs::write(checkout.join("README"), "fixture\n").unwrap();
+        git_ok(&checkout, &[os("add"), os("README")]);
+        git_ok(&checkout, &[os("commit"), os("-q"), os("-m"), os("init")]);
+        std::fs::create_dir_all(checkout.join(".devflow")).unwrap();
+        let worktree = checkout.join(".worktrees/phase-9");
+        git_ok(
+            &checkout,
+            &[os("worktree"), os("add"), os("-q"), worktree.as_os_str()],
+        );
+        (checkout, worktree)
+    }
+
+    /// #420 item 1: a linked worktree of a `git init --separate-git-dir`
+    /// checkout resolves to that checkout, as the conventional `.git` case
+    /// does.
+    #[test]
+    fn project_root_resolves_a_separate_git_dir_linked_worktree_to_its_checkout() {
+        let dir = tempfile::tempdir().unwrap();
+        let (checkout, worktree) = checkout_with_linked_worktree(dir.path(), true);
+        assert!(
+            checkout.join(".git").is_file(),
+            "--separate-git-dir leaves a `.git` file in the checkout"
+        );
+        assert_eq!(
+            project_root(worktree).unwrap(),
+            checkout.canonicalize().unwrap()
+        );
+
+        // Negative control: a linked worktree of another separate-git-dir
+        // repo (a different common git dir), nested inside the checkout, stops
+        // at its own root.
+        let (foreign_checkout, _) = checkout_with_linked_worktree(&dir.path().join("other"), true);
+        let foreign_wt = checkout.join("scratch/foreign-wt");
+        git_ok(
+            &foreign_checkout,
+            &[
+                std::ffi::OsStr::new("worktree"),
+                std::ffi::OsStr::new("add"),
+                std::ffi::OsStr::new("-q"),
+                foreign_wt.as_os_str(),
+            ],
+        );
+        assert_eq!(
+            project_root(foreign_wt.clone()).unwrap(),
+            foreign_wt.canonicalize().unwrap()
+        );
+    }
+
+    /// #420 item 2: an empty `.git/` directory (no `HEAD`) is not a
+    /// repository, so the walk goes past it to the `.devflow/` root.
+    #[test]
+    fn project_root_walks_past_an_empty_git_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        std::fs::create_dir_all(root.join(".devflow")).unwrap();
+        std::fs::create_dir_all(root.join("src/.git")).unwrap();
+        assert_eq!(
+            project_root(root.join("src")).unwrap(),
+            root.canonicalize().unwrap()
+        );
+    }
+
+    /// #420 item 3: a linked worktree under a non-UTF-8 directory name routes
+    /// to its checkout like a UTF-8 one.
+    #[cfg(unix)]
+    #[test]
+    fn project_root_follows_a_linked_worktree_at_a_non_utf8_path() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join(std::ffi::OsStr::from_bytes(b"wt-\xff"));
+        let (checkout, worktree) = checkout_with_linked_worktree(&base, false);
+        assert!(checkout.to_str().is_none(), "the fixture path is non-UTF-8");
+        assert_eq!(
+            project_root(worktree).unwrap(),
+            checkout.canonicalize().unwrap()
         );
     }
 
@@ -1313,6 +1532,113 @@ mod tests {
             with(&[]).expect("the flag is optional"),
             None,
             "omitting the flag leaves no fallback"
+        );
+    }
+
+    /// #495 (D-14): every command tolerates a closed stdout but the runner and the ask
+    /// server, which keep std's print behaviour.
+    #[test]
+    fn a_closed_stdout_is_tolerated_by_every_command_but_the_runner_and_the_ask_server() {
+        let tolerates = |args: &[&str]| {
+            let cli = Cli::try_parse_from(args).unwrap_or_else(|error| panic!("{args:?}: {error}"));
+            tolerates_closed_stdout(&cli.command)
+        };
+        assert!(
+            !tolerates(&["devflow", "__runner", "--project", ".", "--phase", "54"]),
+            "the runner keeps std's print behaviour"
+        );
+        assert!(
+            !tolerates(&[
+                "devflow",
+                "__ask",
+                "--project",
+                ".",
+                "--phase",
+                "54",
+                "--stage",
+                "code",
+                "--timeout-secs",
+                "60",
+                "--run-started-at",
+                "2026-12-11T00:00:00Z",
+            ]),
+            "the ask server keeps std's print behaviour"
+        );
+        let tolerant: [&[&str]; 5] = [
+            &["devflow", "status"],
+            &[
+                "devflow",
+                "gate",
+                "approve",
+                "54",
+                "--gate-id",
+                "0123456789abcdef",
+            ],
+            &["devflow", "discard", "--phase", "54"],
+            &["devflow", "cleanup"],
+            &["devflow", "history"],
+        ];
+        for args in tolerant {
+            assert!(tolerates(args), "{args:?} tolerates a closed stdout");
+        }
+    }
+
+    /// Every `.rs` file under `dir`, recursively.
+    fn rust_sources(dir: &std::path::Path, found: &mut Vec<PathBuf>) {
+        for entry in std::fs::read_dir(dir).expect("read a source directory") {
+            let path = entry.expect("read a source entry").path();
+            if path.is_dir() {
+                rust_sources(&path, found);
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                found.push(path);
+            }
+        }
+    }
+
+    /// #495 (D-14): `mod closed_stdout;` is main.rs's first module, under `#[macro_use]`,
+    /// so its `println!`/`print!` shadow std's in every module of the binary; and no
+    /// source of the binary touches the SIGPIPE disposition, so spawned agents, the
+    /// runner and the ask server keep today's.
+    #[test]
+    fn the_closed_stdout_shadow_reaches_every_module_and_sigpipe_is_untouched() {
+        let main: Vec<&str> = include_str!("main.rs").lines().collect();
+        let first = main
+            .iter()
+            .position(|line| line.trim().starts_with("mod "))
+            .expect("main.rs declares a module");
+        assert_eq!(
+            main[first].trim(),
+            "mod closed_stdout;",
+            "the first module main.rs declares is closed_stdout"
+        );
+        assert_eq!(
+            first.checked_sub(1).map(|above| main[above].trim()),
+            Some("#[macro_use]"),
+            "closed_stdout is declared under #[macro_use]"
+        );
+
+        let token = ["SIG", "PIPE"].concat();
+        let mut sources = Vec::new();
+        rust_sources(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+            &mut sources,
+        );
+        assert!(
+            sources.iter().any(|path| path.ends_with("main.rs")),
+            "premise: the walk finds main.rs: {sources:?}"
+        );
+        let mut offenders = Vec::new();
+        for path in &sources {
+            let text = std::fs::read_to_string(path).expect("read a source file");
+            for (index, line) in text.lines().enumerate() {
+                if !line.trim_start().starts_with("//") && line.contains(&token) {
+                    offenders.push(format!("{}:{}: {}", path.display(), index + 1, line.trim()));
+                }
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "a source names the {token} disposition: {offenders:#?}"
         );
     }
 }

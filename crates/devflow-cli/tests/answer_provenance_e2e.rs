@@ -75,11 +75,12 @@ fn wait_for_answered_event(fixture: &AskFixture) -> Value {
     }
 }
 
-/// `devflow history 1`'s stdout, asserting it exited 0.
+/// `devflow history 1 --verbose`'s stdout (the answer row is a verbose line since
+/// #500), asserting it exited 0.
 fn history(fixture: &AskFixture) -> String {
     let output = fixture
         .devflow()
-        .args(["history", "1"])
+        .args(["history", "1", "--verbose"])
         .output()
         .expect("run devflow history");
     assert!(

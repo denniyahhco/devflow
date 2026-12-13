@@ -1,0 +1,486 @@
+//! What a refused `start` undoes (#370, #349; D-09, D-33): a `start` that fails after
+//! forking its run (the stale-build refusal is the case that strands one) removes the
+//! phase worktree and `feature/phase-NN` branch it recorded creating, and puts the
+//! primary checkout back where a `--no-worktree` start found it, so the next start is not
+//! refused as a leftover. It removes only what this call recorded in [`StartCreated`],
+//! never anything chosen by name or ancestry, and deletes a branch only while it has no
+//! commit beyond the base, measured just before. Whatever it does not remove it keeps and
+//! names with `devflow discard --phase N`.
+//!
+//! It also holds [`LivenessKeep`], how `cleanup` tells a run confirmed live (a keep)
+//! from a liveness it could not settle (a failure) (#497, D-14).
+//!
+//! And it holds what `cleanup` may remove (#177, D-05): only what a run record names. A
+//! run record is a `.devflow/state-NN.json` file, or a registry entry whose project root
+//! is this project ([`recorded_phases`]). The merged-branch sweep deletes only a recorded
+//! phase's derived `feature/phase-NN` ([`sweep_recorded_merged_branches`]), never a branch
+//! chosen by its name prefix or by its ancestry, so a recovery ref or a hand-made branch
+//! survives whatever its merge state. A worktree is removed only at the exact path a
+//! loaded run state recorded ([`recorded_worktree_phase`]): no directory-name parse and
+//! no branch match joins a worktree to a record. Every other worktree is kept and named
+//! ([`unrecorded_worktree_keep_line`]). Cleanup's state-only lines name the phase's
+//! derived worktree only when Git lists it and its directory exists
+//! ([`dead_reservation_removed_line`], [`kept_state_keep_reason`], WR-01).
+
+use devflow_core::config::GitFlowConfig;
+use devflow_core::git::GitFlow;
+use devflow_core::phase_id::PhaseId;
+use devflow_core::state::State;
+use devflow_core::{registry, workflow, worktree};
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+
+use crate::CliError;
+use crate::phase_worktree::unmerged_commits;
+use crate::staleness::run_git_stdout;
+
+/// What one `start` call created before it could fail, filled by `start_reserved` as
+/// each step succeeds. Empty fields mean the step did not run or did not succeed, so
+/// there is nothing of it to undo.
+#[derive(Debug, Default)]
+pub(crate) struct StartCreated {
+    /// The resolved base the phase branch was cut from: a created branch is deleted
+    /// only while it has no commit beyond it.
+    pub(crate) base: String,
+    /// The phase worktree `ensure_phase_worktree` added.
+    pub(crate) worktree: Option<PathBuf>,
+    /// The phase branch this call created (in the worktree, or by `feature_start`).
+    pub(crate) branch: Option<String>,
+    /// What the primary checkout had checked out before a `--no-worktree` start's
+    /// `feature_start` switched it: a branch name, or a commit when HEAD was detached.
+    pub(crate) prior_checkout: Option<String>,
+}
+
+/// Why `cleanup` keeps a phase whose liveness it read (#497, 54.8 D-14). A held runner
+/// lock is a run confirmed live: keeping it is the correct outcome, so it is a keep and
+/// does not make `cleanup` exit non-zero. Anything that leaves liveness unknown (an
+/// answer that cannot be read, a unit that does not read inactive within the wait, a
+/// unit that reads stopping again) is unsettled and does. Each carries the reason text
+/// `cleanup` prints on stderr.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum LivenessKeep {
+    /// The phase's runner holds its runner lock.
+    Live(String),
+    /// A live run cannot be ruled out.
+    Unsettled(String),
+}
+
+/// The phases a run record names for `project_root` (#177, D-05): every phase with a
+/// `.devflow/state-NN.json` file, and every phase of a registry entry whose project root
+/// is this one. The roots are compared after `std::fs::canonicalize` of both, each side
+/// falling back to the path as given; another project's entries are ignored.
+pub(crate) fn recorded_phases(project_root: &Path) -> BTreeSet<PhaseId> {
+    let canonical = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let this = canonical(project_root);
+    let mut phases: BTreeSet<PhaseId> = workflow::state_file_phases(project_root)
+        .into_iter()
+        .collect();
+    phases.extend(
+        registry::load_roots()
+            .into_iter()
+            .filter(|entry| canonical(&entry.project_root) == this)
+            .map(|entry| entry.phase),
+    );
+    phases
+}
+
+/// The branch a run record of `phase` names: its derived `feature/phase-NN`.
+pub(crate) fn recorded_branch(phase: PhaseId) -> String {
+    format!(
+        "{}phase-{padded}",
+        devflow_core::config::FEATURE_PREFIX,
+        padded = phase.padded()
+    )
+}
+
+/// Delete the merged derived branch of each phase in `recorded` whose state file is gone
+/// after `cleanup`'s per-phase pass (#177, D-05). A branch is skipped when it does not
+/// exist, when any checkout has it checked out, or when it has a commit not in `git`'s
+/// trunk (or that count does not read); otherwise it is deleted, having just measured
+/// zero commits beyond the trunk. No other branch is considered, whatever its name or
+/// merge state. A phase in `kept` (one cleanup's per-phase pass kept) is passed over,
+/// and every other phase is deleted only under `guard` (its foreground holder, after a
+/// liveness check, #553): a live run is passed over, and a guard that cannot settle
+/// liveness or claim the holder keeps the branch as a failure. Returns how many
+/// branches failed, each named on stderr, so cleanup exits non-zero for them (#552).
+pub(crate) fn sweep_recorded_merged_branches<H>(
+    project_root: &Path,
+    git: &GitFlow,
+    recorded: &BTreeSet<PhaseId>,
+    kept: &BTreeSet<PhaseId>,
+    guard: impl Fn(PhaseId) -> Result<H, LivenessKeep>,
+) -> Result<usize, CliError> {
+    let mut failed = 0;
+    let checkouts = worktree::list(project_root)?;
+    for &phase in recorded {
+        if kept.contains(&phase) || workflow::state_path(project_root, phase).exists() {
+            continue;
+        }
+        let branch = recorded_branch(phase);
+        let eligible = |checkouts: &[worktree::WorktreeInfo]| {
+            !workflow::state_path(project_root, phase).exists()
+                && git.branch_exists(&branch)
+                && !checkouts
+                    .iter()
+                    .any(|wt| wt.branch.as_deref() == Some(branch.as_str()))
+                && matches!(git.commits_not_in_develop(&branch), Ok(0))
+        };
+        // Judged once before the guard, so a phase with nothing to sweep takes no holder,
+        // and again under it, so nothing that changed in between is deleted.
+        if !eligible(&checkouts) {
+            continue;
+        }
+        let _hold = match guard(phase) {
+            Ok(hold) => hold,
+            Err(LivenessKeep::Live(why)) => {
+                eprintln!("keeping merged branch {branch} of phase {phase}: {why}");
+                continue;
+            }
+            Err(LivenessKeep::Unsettled(why)) => {
+                eprintln!("keeping merged branch {branch} of phase {phase}: {why}");
+                failed += 1;
+                continue;
+            }
+        };
+        // The checkouts are read again under the holder: one may have changed during the
+        // liveness read's wait.
+        let now = match worktree::list(project_root) {
+            Ok(now) => now,
+            Err(err) => {
+                eprintln!(
+                    "keeping merged branch {branch} of phase {phase}: the checkouts did not read: {err}"
+                );
+                failed += 1;
+                continue;
+            }
+        };
+        if !eligible(&now) {
+            continue;
+        }
+        match git.delete_branch(&branch, true) {
+            Ok(()) => println!("deleted merged branch {branch}"),
+            Err(err) => {
+                eprintln!("warning: could not delete merged branch {branch}: {err}");
+                failed += 1;
+            }
+        }
+    }
+    Ok(failed)
+}
+
+/// Whether two paths name the same place: their canonical forms are compared, and a
+/// path that does not resolve is compared as written.
+pub(crate) fn same_path(left: &Path, right: &Path) -> bool {
+    let canonical = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    canonical(left) == canonical(right)
+}
+
+/// The phase whose loaded run state recorded the worktree at `path` (#177, D-05, review
+/// finding 1): the state in `states` whose `worktree_path` is that exact path, compared
+/// with [`same_path`]. Nothing else joins a worktree to a record, so a registry entry or
+/// a state that does not load names no worktree.
+pub(crate) fn recorded_worktree_phase(states: &[State], path: &Path) -> Option<PhaseId> {
+    states
+        .iter()
+        .find(|state| {
+            state
+                .worktree_path
+                .as_deref()
+                .is_some_and(|recorded| same_path(recorded, path))
+        })
+        .map(|state| state.phase)
+}
+
+/// The phase whose derived worktree `wt` is: its last path component is `phase-`
+/// followed by a whole [`PhaseId`], it is that phase's `.worktrees/phase-NN`, and it has
+/// the phase's derived `feature/phase-NN` checked out. That is exactly what `devflow
+/// discard --phase N` removes, so it is the only worktree a keep line names discard for.
+/// It never joins a worktree to a run record.
+pub(crate) fn derived_worktree_phase(
+    project_root: &Path,
+    wt: &worktree::WorktreeInfo,
+) -> Option<PhaseId> {
+    let phase: PhaseId = wt
+        .path
+        .file_name()?
+        .to_str()?
+        .strip_prefix("phase-")?
+        .parse()
+        .ok()?;
+    (same_path(&wt.path, &worktree::phase_path(project_root, phase))
+        && wt.branch.as_deref() == Some(recorded_branch(phase).as_str()))
+    .then_some(phase)
+}
+
+/// The line `cleanup` prints for a worktree at `path` that no run record names: kept,
+/// with the verb that removes it. `phase` is [`derived_worktree_phase`]'s answer: with
+/// one, `devflow discard --phase N`; without, `git worktree remove`.
+pub(crate) fn unrecorded_worktree_keep_line(path: &Path, phase: Option<PhaseId>) -> String {
+    let path = path.display();
+    let verb = match phase {
+        Some(phase) => {
+            format!("run devflow discard --phase {phase} to remove the worktree and its branch")
+        }
+        None => format!("remove it with git worktree remove {path} when it is no longer needed"),
+    };
+    format!("keeping worktree {path}: no DevFlow run record names it, so cleanup leaves it; {verb}")
+}
+
+/// Describe the phase's unrecorded derived worktree when cleanup's Git listing
+/// includes it and its directory is on disk (#177, WR-01). These checks exclude
+/// plain directories and prunable entries whose directories are gone.
+fn kept_worktree_note(
+    project_root: &Path,
+    phase: PhaseId,
+    worktrees: &[worktree::WorktreeInfo],
+) -> Option<String> {
+    let path = worktree::phase_path(project_root, phase);
+    (path.is_dir() && worktrees.iter().any(|entry| same_path(&entry.path, &path))).then(|| {
+        format!(
+            "its worktree {} is kept (no run record names it)",
+            path.display()
+        )
+    })
+}
+
+/// The line cleanup prints after clearing a dead start's reservation (#177, WR-01).
+pub(crate) fn dead_reservation_removed_line(
+    project_root: &Path,
+    phase: PhaseId,
+    worktrees: &[worktree::WorktreeInfo],
+) -> String {
+    let path = workflow::state_path(project_root, phase);
+    let suffix = match kept_worktree_note(project_root, phase, worktrees) {
+        Some(note) => format!("; {note}"),
+        None => ", and it has no worktree".to_string(),
+    };
+    format!(
+        "removed run state {} for phase {phase}: the start that reserved it never prepared its run{suffix}",
+        path.display()
+    )
+}
+
+/// The keep reason for a state with no recorded worktree, naming the derived
+/// worktree when it is on disk (#177, WR-01).
+pub(crate) fn kept_state_keep_reason(
+    project_root: &Path,
+    phase: PhaseId,
+    worktrees: &[worktree::WorktreeInfo],
+    run_description: &str,
+) -> String {
+    let reason = match kept_worktree_note(project_root, phase, worktrees) {
+        Some(note) => format!("{run_description}; {note}"),
+        None => format!("{run_description}, with no worktree"),
+    };
+    format!(
+        "{reason}; run `devflow discard --phase {phase}` to remove the run's state and the branch \
+         (discard refuses a branch with commits not merged into the base unless you name it)"
+    )
+}
+
+/// The primary checkout's current branch name, or its HEAD commit when HEAD is
+/// detached; `None` when neither reads.
+pub(crate) fn current_checkout(project_root: &Path) -> Option<String> {
+    run_git_stdout(
+        project_root,
+        &["symbolic-ref", "--quiet", "--short", "HEAD"],
+    )
+    .or_else(|| run_git_stdout(project_root, &["rev-parse", "HEAD"]))
+    .map(|out| out.trim().to_string())
+    .filter(|out| !out.is_empty())
+}
+
+/// Undo what `created` records, for a `start` of `phase` that returned an error. Returns
+/// the lines `start` prints on stderr: one per removal or restore, and one naming
+/// `devflow discard --phase N` for anything kept.
+pub(crate) fn undo_refused_start(
+    project_root: &Path,
+    phase: PhaseId,
+    created: &StartCreated,
+) -> Vec<String> {
+    let git = GitFlow::with_config(
+        project_root,
+        GitFlowConfig {
+            develop: created.base.clone(),
+            ..GitFlowConfig::default()
+        },
+    );
+    if let Some(prior) = created.prior_checkout.as_deref() {
+        return undo_checkout_start(project_root, phase, created, &git, prior);
+    }
+    let mut lines = Vec::new();
+    let (Some(wt), Some(branch)) = (created.worktree.as_deref(), created.branch.as_deref()) else {
+        return lines;
+    };
+    let keep = |why: String| {
+        format!(
+            "start: kept the worktree {} and branch `{branch}` that this refused start \
+             created ({why}); run `devflow discard --phase {phase}` to remove them",
+            wt.display()
+        )
+    };
+    if let Err(why) = no_commits_beyond_base(&git, branch, &created.base) {
+        lines.push(keep(why));
+        return lines;
+    }
+    if let Err(err) = worktree::remove(project_root, wt, false) {
+        lines.push(keep(format!("the worktree could not be removed: {err}")));
+        return lines;
+    }
+    lines.push(format!(
+        "start: removed the worktree {} that this refused start created",
+        wt.display()
+    ));
+    lines.push(delete_created_branch(&git, phase, branch));
+    lines
+}
+
+/// The `--no-worktree` half of [`undo_refused_start`]: check `prior` out again, then
+/// delete the branch `feature_start` created under the no-commits rule. A failed
+/// checkout keeps the branch, since it may still be the one checked out.
+fn undo_checkout_start(
+    project_root: &Path,
+    phase: PhaseId,
+    created: &StartCreated,
+    git: &GitFlow,
+    prior: &str,
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    if let Err(err) = git.checkout(prior) {
+        let on = current_checkout(project_root).unwrap_or_else(|| "an unreadable HEAD".into());
+        lines.push(match created.branch.as_deref() {
+            Some(branch) => format!(
+                "start: kept the branch `{branch}` that this refused start created (the \
+                 checkout could not be restored to `{prior}`: {err}; it is on `{on}`); run \
+                 `devflow discard --phase {phase}` to remove it"
+            ),
+            None => format!(
+                "start: could not restore the checkout to `{prior}` ({err}); it is on `{on}`"
+            ),
+        });
+        return lines;
+    }
+    lines.push(format!(
+        "start: restored the checkout to `{prior}`, where this refused start found it"
+    ));
+    let Some(branch) = created.branch.as_deref() else {
+        return lines;
+    };
+    match no_commits_beyond_base(git, branch, &created.base) {
+        Ok(()) => lines.push(delete_created_branch(git, phase, branch)),
+        Err(why) => lines.push(format!(
+            "start: kept the branch `{branch}` that this refused start created ({why}); run \
+             `devflow discard --phase {phase}` to remove it"
+        )),
+    }
+    lines
+}
+
+/// `Ok` when `branch` has no commit beyond `base`, else why it is kept.
+fn no_commits_beyond_base(git: &GitFlow, branch: &str, base: &str) -> Result<(), String> {
+    match git.commits_not_in_develop(branch) {
+        Ok(0) => Ok(()),
+        Ok(count) => Err(unmerged_commits(count, base)),
+        Err(err) => Err(format!(
+            "its commits beyond `{base}` could not be counted: {err}"
+        )),
+    }
+}
+
+/// Delete `branch`, which [`no_commits_beyond_base`] just measured at zero commits
+/// beyond the base, so `-D` loses nothing; the line says what happened.
+fn delete_created_branch(git: &GitFlow, phase: PhaseId, branch: &str) -> String {
+    match git.delete_branch(branch, true) {
+        Ok(()) => format!("start: removed the branch `{branch}` that this refused start created"),
+        Err(err) => format!(
+            "start: kept the branch `{branch}` that this refused start created (it could \
+             not be deleted: {err}); run `devflow discard --phase {phase}` to remove it"
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::phase_worktree::ensure_phase_worktree;
+
+    /// `git` in `root`, asserting success, returning its trimmed stdout.
+    fn git_out(root: &Path, args: &[&str]) -> String {
+        let output = devflow_core::test_support::git_command(root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    }
+
+    fn phase_branch(phase: PhaseId) -> String {
+        format!("feature/phase-{}", phase.padded())
+    }
+
+    /// #349 control (D-33): a phase worktree and branch that existed before the start are
+    /// not in its record, so the undo removes neither and says nothing.
+    #[test]
+    fn undo_removes_nothing_this_start_did_not_create() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, phase) = (dir.path(), PhaseId::new(5804));
+        crate::test_support::init_repo(root);
+        let wt = ensure_phase_worktree(root, phase, "develop").unwrap();
+        let branch = phase_branch(phase);
+        let tip = git_out(root, &["rev-parse", &branch]);
+
+        let created = StartCreated {
+            base: "develop".to_string(),
+            ..StartCreated::default()
+        };
+        let lines = undo_refused_start(root, phase, &created);
+
+        assert!(lines.is_empty(), "{lines:?}");
+        assert!(wt.exists(), "the leftover worktree was removed");
+        assert_eq!(git_out(root, &["rev-parse", &branch]), tip);
+    }
+
+    /// #349: a branch this start created but that has a commit beyond the base is kept
+    /// with its worktree, and the line names `devflow discard --phase N`.
+    #[test]
+    fn undo_keeps_a_created_branch_with_commits_beyond_the_base() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, phase) = (dir.path(), PhaseId::new(5805));
+        crate::test_support::init_repo(root);
+        let wt = ensure_phase_worktree(root, phase, "develop").unwrap();
+        std::fs::write(wt.join("work.txt"), "work\n").unwrap();
+        git_out(&wt, &["add", "work.txt"]);
+        git_out(&wt, &["commit", "-q", "-m", "work on the phase"]);
+        let branch = phase_branch(phase);
+        let tip = git_out(root, &["rev-parse", &branch]);
+
+        let created = StartCreated {
+            base: "develop".to_string(),
+            worktree: Some(wt.clone()),
+            branch: Some(branch.clone()),
+            prior_checkout: None,
+        };
+        let lines = undo_refused_start(root, phase, &created);
+
+        assert_eq!(
+            devflow_core::test_support::git_command(root)
+                .args(["rev-parse", "--verify", "--quiet", &branch])
+                .output()
+                .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
+                .unwrap(),
+            tip,
+            "the branch with work on it is not at its tip"
+        );
+        assert!(wt.exists(), "the worktree with work on it was removed");
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("devflow discard --phase 5805")),
+            "{lines:?}"
+        );
+    }
+}

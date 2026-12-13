@@ -709,11 +709,12 @@ fn save_stopped_state(root: &Path, phase: u32) {
     devflow_core::workflow::save_state(&state).expect("save a stopped run state");
 }
 
-/// `devflow status`'s stdout in `root`; the command must succeed.
+/// `devflow status --verbose`'s stdout in `root`; the command must succeed. The row
+/// and indented calibration lines read here are the verbose view's since #513 (D-16).
 fn status_stdout(home: &common::HermeticHome, root: &Path) -> String {
     let output = common::hermetic_devflow(home)
         .current_dir(root)
-        .arg("status")
+        .args(["status", "--verbose"])
         .output()
         .expect("run devflow status");
     assert!(

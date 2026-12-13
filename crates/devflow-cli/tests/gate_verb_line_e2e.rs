@@ -177,6 +177,27 @@ fn the_stop_clause_drops_the_confirmation() {
     assert_eq!(common::the_stop_clause(wait, "7"), wait);
 }
 
+/// An answer echo that itself contains ` taken at the ` and `; ` does not mangle the
+/// stop clause (#526 item 1): the helper finds the confirmation by its full shape.
+#[test]
+fn the_stop_clause_reads_past_an_answer_that_echoes_the_marker() {
+    let verb = "phase 7: answer \"x taken at the y; z\" taken at the code gate g-1; still running \
+                in code — call `devflow wait --phase 7`";
+    assert_eq!(
+        common::the_stop_clause(verb, "7"),
+        "phase 7: still running in code — call `devflow wait --phase 7`"
+    );
+}
+
+/// A line whose answer echo carries a whole confirmation has two candidates; the helper
+/// refuses it rather than guess which one the verb wrote (#526 item 1).
+#[test]
+#[should_panic(expected = "ambiguous")]
+fn the_stop_clause_refuses_an_ambiguous_confirmation() {
+    let verb = "phase 7: answer \"a taken at the code gate g-0; b\" taken at the code gate g-1; c";
+    common::the_stop_clause(verb, "7");
+}
+
 /// A live run of `phase` waiting at a `kind` gate at Validate, whose waiter and runner
 /// lock the test holds and whose answer nobody consumes; the gate's id, the waiter's
 /// registration and the lock.
@@ -379,5 +400,175 @@ fn a_refused_answer_prints_no_confirmation() {
         "a refused answer wrote an answer: {}",
         describe(&output)
     );
+    registration.finish();
+}
+
+/// A live run of `phase` waiting at a question gate at Code offering the options `keep`
+/// and `drop` (letters `a` and `b`), whose waiter and runner lock the test holds and
+/// whose answer nobody consumes; the gate's id, the waiter's registration and the lock.
+fn planted_question_gate(
+    root: &Path,
+    phase: PhaseId,
+) -> (
+    devflow_core::gates::GateId,
+    devflow_core::gates::WaiterRegistration,
+    devflow_core::liveness::Hold,
+) {
+    use devflow_core::question::{QuestionKind, QuestionOption, QuestionSpec};
+    save_run(root, phase, Stage::Code, |_| {});
+    let option = |id: &str| QuestionOption {
+        id: id.to_string(),
+        label: id.to_string(),
+        description: None,
+    };
+    let spec = QuestionSpec {
+        question_id: devflow_core::question::new_question_id(),
+        question: "Keep or drop?".to_string(),
+        options: vec![option("keep"), option("drop")],
+        context: None,
+        kind: QuestionKind::Decision,
+        recommended: None,
+    };
+    let (opened, registration) =
+        Gates::open_question_registered(root, phase, Stage::Code, &spec).unwrap();
+    let hold = devflow_core::liveness::claim_runner_lock(root, phase).expect("hold the lock");
+    (opened.gate_id, registration, hold)
+}
+
+/// The option the answer slot of `phase`'s Code gate `gate` carries, or `None`.
+fn answered_option(
+    root: &Path,
+    phase: PhaseId,
+    gate: &devflow_core::gates::GateId,
+) -> Option<String> {
+    match Gates::read_question_choice(root, phase, Stage::Code, gate).unwrap() {
+        Some(devflow_core::question::QuestionChoice::Option { option_id }) => Some(option_id),
+        _ => None,
+    }
+}
+
+/// #512 (D-17): `gate answer` without `--gate-id` answers the one gate open now, as
+/// `gate approve` does, and its one line names the gate id it answered (54.7 D-13).
+#[test]
+fn gate_answer_without_a_gate_id_answers_the_one_open_gate() {
+    let home = common::HermeticHome::new();
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path().canonicalize().unwrap();
+    let phase = PhaseId::new(512);
+    let (gate, registration, _hold) = planted_question_gate(&root, phase);
+    let phase_arg = phase.to_string();
+    let output = gate_verb(&home, &root, &["answer", &phase_arg, "--option", "keep"]);
+    let lines = stdout_lines(&output);
+    assert_eq!(lines.len(), 1, "one stdout line: {}", describe(&output));
+    assert!(
+        lines[0].contains(&format!("answer \"keep\" taken at the code gate {gate}")),
+        "the line confirms the option and names the gate answered: {}",
+        describe(&output)
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(common::STILL_RUNNING),
+        "an answered verb follows the run: {}",
+        describe(&output)
+    );
+    assert_eq!(
+        answered_option(&root, phase, &gate).as_deref(),
+        Some("keep"),
+        "the answer carries the option: {}",
+        describe(&output)
+    );
+    registration.finish();
+}
+
+/// #512 (D-17) control: a `--gate-id` naming another gate is still refused with the
+/// existing wording, and nothing is written.
+#[test]
+fn gate_answer_with_a_wrong_gate_id_is_still_refused() {
+    let home = common::HermeticHome::new();
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path().canonicalize().unwrap();
+    let phase = PhaseId::new(513);
+    let (gate, registration, _hold) = planted_question_gate(&root, phase);
+    let phase_arg = phase.to_string();
+    let wrong = "0000000000000000";
+    let output = gate_verb(
+        &home,
+        &root,
+        &["answer", &phase_arg, "--gate-id", wrong, "--option", "keep"],
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "refused: {}",
+        describe(&output)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains(&format!(
+            "phase {phase} code is at gate {gate}, not gate {wrong}; nothing was written"
+        )),
+        "refused with the existing wording: {}",
+        describe(&output)
+    );
+    assert!(
+        !Gates::answer_path(&root, phase, Stage::Code, &gate).exists(),
+        "a refused answer wrote an answer: {}",
+        describe(&output)
+    );
+    registration.finish();
+}
+
+/// #512 (D-17): a letter given without `--gate-id` is resolved against the question of
+/// the one open gate the verb answers: `b` is its second option.
+#[test]
+fn gate_answer_by_letter_without_a_gate_id_answers_the_open_question() {
+    let home = common::HermeticHome::new();
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path().canonicalize().unwrap();
+    let phase = PhaseId::new(514);
+    let (gate, registration, _hold) = planted_question_gate(&root, phase);
+    let phase_arg = phase.to_string();
+    let output = gate_verb(&home, &root, &["answer", &phase_arg, "--option", "b"]);
+    assert_eq!(
+        output.status.code(),
+        Some(common::STILL_RUNNING),
+        "an answered verb follows the run: {}",
+        describe(&output)
+    );
+    assert_eq!(
+        answered_option(&root, phase, &gate).as_deref(),
+        Some("drop"),
+        "the letter b publishes the second option: {}",
+        describe(&output)
+    );
+    registration.finish();
+}
+
+/// #512 (D-17): `gate signoff` without `--gate-id` signs off the one gate open now at
+/// its stage, as `gate approve` does; `--stage` stays required, and the one line names
+/// the gate id it answered (54.7 D-13).
+#[test]
+fn gate_signoff_without_a_gate_id_signs_off_the_one_open_gate() {
+    let home = common::HermeticHome::new();
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path().canonicalize().unwrap();
+    let phase = PhaseId::new(515);
+    let (gate_id, registration, _hold) = planted_validate_gate(&root, phase, GateKind::HumanNeeded);
+    std::fs::create_dir_all(
+        root.join(".planning/phases")
+            .join(format!("{}-fixture", phase.padded())),
+    )
+    .unwrap();
+    let gsd_logs = tempfile::tempdir().unwrap();
+    let human_needed = devflow_core::test_support::gsd_status_json(
+        devflow_core::gsd_reader::GsdStatus::HumanNeeded,
+    );
+    common::stub_gsd_run(&home, &[human_needed], gsd_logs.path());
+    let phase_arg = phase.to_string();
+    let output = gate_verb(
+        &home,
+        &root,
+        &["signoff", &phase_arg, "--stage", "validate", "--note", "x"],
+    );
+    assert_confirms_at_validate(&output, phase, "signoff", &gate_id);
     registration.finish();
 }

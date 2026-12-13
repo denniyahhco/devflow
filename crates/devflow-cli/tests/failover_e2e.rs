@@ -857,21 +857,22 @@ fn answer_the_failed_canary_gate(rig: &Rig, answer: &[&str]) -> (Vec<Value>, Str
         .output()
         .expect("run devflow gate");
     // A fast waiter can consume the answer and close its gate before the writer's
-    // re-check (backlog 999.177); the event below decides whether it was applied.
+    // re-check (backlog 999.177); the writer now reports a consumed answer as
+    // applied (#270), so the verb never reports a closed gate here.
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-    if stderr.contains("published after that gate closed") {
-        assert!(!output.status.success(), "the gate answer: {stderr}");
-    } else {
-        // Rule case 3 (#376): the answer follows to the stop the refused relaunch
-        // records, a failure naming the resume on another agent (exit 1).
-        let (code, line) = rig.follow(output, Some(&answered));
-        assert_eq!(code, 1, "{line}");
-        assert!(
-            line.starts_with(&format!("phase {phase}: stopped by a failure ("))
-                && line.contains(&format!("`devflow resume --phase {phase} --agent <other>`")),
-            "{line}"
-        );
-    }
+    assert!(
+        !stderr.contains("published after that gate closed"),
+        "the gate answer: {stderr}"
+    );
+    // Rule case 3 (#376): the answer follows to the stop the refused relaunch
+    // records, a failure naming the resume on another agent (exit 1).
+    let (code, line) = rig.follow(output, Some(&answered));
+    assert_eq!(code, 1, "{line}");
+    assert!(
+        line.starts_with(&format!("phase {phase}: stopped by a failure ("))
+            && line.contains(&format!("`devflow resume --phase {phase} --agent <other>`")),
+        "{line}"
+    );
     rig.wait_for_any(&["gate_relaunch_refused", "workflow_finished"]);
     (rig.events(), rig.events_text())
 }
@@ -1538,14 +1539,15 @@ fn answer_and_wait_for_the_relaunch(rig: &Rig, verb: &str, extra: &[&str]) {
     let answered = rig.code_gate_id();
     let output = rig.gate(verb, extra);
     // A fast waiter can consume the answer and close its gate before the writer's
-    // re-check (backlog 999.177); the relaunch below decides whether it was applied.
+    // re-check (backlog 999.177); the writer now reports a consumed answer as
+    // applied (#270), so the verb never reports a closed gate here.
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-    if stderr.contains("published after that gate closed") {
-        assert!(!output.status.success(), "gate {verb}: {stderr}");
-    } else {
-        // Rule case 3 (#376): the answer follows to the relaunch's own denial gate.
-        rig.assert_at_rate_limit_gate(rig.follow(output, Some(&answered)));
-    }
+    assert!(
+        !stderr.contains("published after that gate closed"),
+        "gate {verb}: {stderr}"
+    );
+    // Rule case 3 (#376): the answer follows to the relaunch's own denial gate.
+    rig.assert_at_rate_limit_gate(rig.follow(output, Some(&answered)));
     wait_for_gates(rig, 2);
 }
 

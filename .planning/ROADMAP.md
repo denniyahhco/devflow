@@ -956,10 +956,118 @@ removals. Recast 2026-12-05.
      on the operator's approval, and the first plan confirms that file before any fix plan is written.
   3. `scripts/check.sh all` and `scripts/check-in-container.sh` pass at the phase head.
 **Depends on:** Phase 54.7
-**Plans:** 0 plans
+**Plans:** 51/51 plans complete
 
 Plans:
-- [ ] TBD (run /gsd-plan-phase 54.8 to break down)
+**Wave 1**
+- [x] 54.8-01-PLAN.md — re-confirm LIVENESS.md at HEAD; record #517 and #488
+
+**Wave 2** *(blocked on Wave 1 completion)*
+- [x] 54.8-02-PLAN.md — a stale-build refusal removes the worktree it created (#370, #349)
+- [x] 54.8-03-PLAN.md — close-phase.sh passes `--include` and re-cuts its own PR branch (#522)
+
+**Wave 3** *(blocked on Wave 2 completion)*
+- [x] 54.8-04-PLAN.md — cleanup over a live run exits 0; a failed removal fails (#497)
+- [x] 54.8-05-PLAN.md — a stop the runner cannot write exits non-zero (#527)
+
+**Wave 4** *(blocked on Wave 3 completion)*
+- [x] 54.8-06-PLAN.md — cleanup removes only worktrees and branches a run names (#177)
+- [x] 54.8-07-PLAN.md — a stop under a held state lock ends before SIGKILL (#397)
+
+**Wave 5** *(blocked on Wave 4 completion)*
+- [x] 54.8-08-PLAN.md — Validate failures count against the recorded base (#304)
+- [x] 54.8-09-PLAN.md — a refused resume over a live run writes nothing (#293)
+- [x] 54.8-10-PLAN.md — handoff and fallback re-arm in one commit (#299)
+- [x] 54.8-12-PLAN.md — a failed deregister fails discard and names the entry (#421)
+- [x] 54.8-17-PLAN.md — a clean agent exit leaves no group member running (#317)
+- [x] 54.8-32-PLAN.md — Jev never sees an emphasised or nested recommendation (#483, #486)
+- [x] 54.8-33-PLAN.md — a torn log keeps the next event whole; macOS test build (#486)
+- [x] 54.8-34-PLAN.md — a glob-character forbidden path removes only itself (#486)
+- [x] 54.8-35-PLAN.md — remove the helpers orphaned by #508 (#515, #526)
+- [x] 54.8-37-PLAN.md — the full-execute lead names phase-plan-index (#519)
+- [x] 54.8-40-PLAN.md — closure record for out-of-scope and out-of-repo issues
+
+**Wave 6** *(blocked on Wave 5 completion)*
+- [x] 54.8-11-PLAN.md — a refused auto-chain recording commit is logged as refused (#303)
+- [x] 54.8-13-PLAN.md — an answer its waiter consumed is reported applied (#270)
+- [x] 54.8-20-PLAN.md — a separate-git-dir worktree resolves to its checkout (#420)
+- [x] 54.8-36-PLAN.md — a complete and a blocked SUMMARY count as executed (#519)
+
+**Wave 7** *(blocked on Wave 6 completion)*
+- [x] 54.8-14-PLAN.md — a pause not known durable is reported as such (#374)
+- [x] 54.8-16-PLAN.md — stop at a gate and resume; #269 verdict (D-32)
+- [x] 54.8-22-PLAN.md — a closed stdout ends by SIGPIPE and keeps the answer (#495)
+
+**Wave 8** *(blocked on Wave 7 completion)*
+- [x] 54.8-15-PLAN.md — verb-by-state invariants and ledger (D-32; #270, #293, #177)
+- [x] 54.8-18-PLAN.md — the notify hook sees no GIT_* redirects (#252)
+- [x] 54.8-23-PLAN.md — wait, stop and gate help say what they do and why (#499, #504)
+
+**Wave 9** *(blocked on Wave 8 completion)*
+- [x] 54.8-19-PLAN.md — cleanup removes a dead phase's orphaned state temp (#291)
+
+**Wave 10** *(blocked on Wave 9 completion)*
+- [x] 54.8-24-PLAN.md — status does not list a cut PR branch (#498)
+
+**Wave 11** *(blocked on Wave 10 completion)*
+- [x] 54.8-25-PLAN.md — status renders the rate-limit reset at read time (#505)
+
+**Wave 12** *(blocked on Wave 11 completion)*
+- [x] 54.8-26-PLAN.md — gate answer takes a letter; gate show lists the mapping (#512)
+
+**Wave 13** *(blocked on Wave 12 completion)*
+- [x] 54.8-27-PLAN.md — gate answer without --gate-id answers the one open gate (#512)
+
+**Wave 14** *(blocked on Wave 13 completion)*
+- [x] 54.8-28-PLAN.md — status: one headline per phase under the colour rule (#513)
+- [x] 54.8-39-PLAN.md — the stop clause parses its confirmation by full shape (#526)
+
+**Wave 15** *(blocked on Wave 14 completion)*
+- [x] 54.8-29-PLAN.md — history grouped by stage with local times (#500)
+
+**Wave 16** *(blocked on Wave 15 completion)*
+- [x] 54.8-30-PLAN.md — a summary line and outcome-first entries (#501)
+
+**Wave 17** *(blocked on Wave 16 completion)*
+- [x] 54.8-31-PLAN.md — doctor lines lead with aligned marks (#503)
+
+**Wave 18** *(blocked on Wave 17 completion)*
+- [x] 54.8-21-PLAN.md — an unasked unit stop reads as unexpected, naming oom-kill (#531)
+
+**Wave 19** *(blocked on Wave 18 completion)*
+- [x] 54.8-41-PLAN.md — #269's closure path: no launch while the state reads stopped
+
+**Wave 20** *(blocked on Wave 19 completion)*
+- [x] 54.8-38-PLAN.md — an unreadable gate decision keeps the gate pending (#519, #526)
+
+**Wave 21** *(blocked on Wave 20 completion)*
+- [x] 54.8-42-PLAN.md — SC3: check.sh all and check-in-container.sh at the phase head
+
+**Wave 22** *(blocked on Wave 21 completion)*
+- [x] 54.8-43-PLAN.md
+- [x] 54.8-45-PLAN.md
+- [x] 54.8-46-PLAN.md
+
+**Wave 23** *(blocked on Wave 22 completion)*
+- [x] 54.8-44-PLAN.md
+- [x] 54.8-47-PLAN.md
+
+**Wave 24** *(blocked on Wave 23 completion)*
+- [x] 54.8-48-PLAN.md
+
+**Wave 25** *(blocked on Wave 24 completion)*
+- [x] 54.8-49-PLAN.md
+
+**Wave 26** *(blocked on Wave 25 completion)*
+- [x] 54.8-50-PLAN.md
+
+**Wave 27** *(blocked on Wave 26 completion)*
+- [x] 54.8-51-PLAN.md
+
+**Cross-cutting constraints:** <!-- gsd:generated -->
+- D-16 (confirmed by the operator 2026-12-11): `54.8-D16-PREVIEW.md` is written, approved and committed by the orchestrating session before Code; no plan and no Code-stage checkpoint produces it; Task 1 halts without it
+- ROADMAP 54.8 SC3: `scripts/check-in-container.sh all`, the pinned devcontainer image CI uses, exits 0 at the same head
+- Each result is the exit status of the check command itself, read from an unpiped run whose full output is kept in a log; the SUMMARY quotes each log's last lines, its exit status and the commit hash it ran at
 
 ### Phase 55: Failover Generalized
 
@@ -1185,7 +1293,7 @@ exists to fix, only the (unused-by-HYGIENE-03) plans-total figure.
 | 54.5. Test isolation and flaky tests | 15/15 | Complete    | 2026-12-06 |
 | 54.6. Auto-answer correctness and close-out tooling | 26/26 | Complete    | 2026-12-08 |
 | 54.7. Unattended dead ends | 14/14 | Complete    | 2026-12-09 |
-| 54.8. Stop, state and recovery integrity | 0/0 | Not started | - |
+| 54.8. Stop, state and recovery integrity | 51/51 | Complete    | 2026-12-13 |
 | 56. devflow init and run chaining | 0/0 | Not started | - |
 
 ## v2.4.0 milestone (CLOSED 2026-08-06 — Resume Unattended Dogfooding)

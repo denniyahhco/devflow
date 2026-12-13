@@ -469,7 +469,7 @@ pub(crate) fn precedent_state(precedent: &Precedent) -> Value {
 /// trimmed at both ends. A stripped line left with no letter or digit is
 /// dropped. Lines keep their order. Text with no marker is returned
 /// unchanged; whitespace-only text is returned empty.
-fn strip_recommendation(text: &str) -> String {
+pub(crate) fn strip_recommendation(text: &str) -> String {
     if text.trim().is_empty() {
         return String::new();
     }
@@ -512,18 +512,41 @@ fn has_content(text: &str) -> bool {
 
 /// The byte range of the first recommendation marker on `line`: a `(` whose
 /// text starts with the word `recommended`, in any ASCII case, after
-/// optional whitespace ([`starts_with_recommended`], the same group test the
-/// public stripper uses), through its first `)`, or to the end of the line
-/// when it is never closed. D-01 rules 1 and 2, operator decision
-/// 2026-12-08: no other form is a marker, and only the parenthetical goes.
+/// optional whitespace and `*`/`_` emphasis
+/// ([`starts_with_emphasised_recommended`], D-18), through the `)` that
+/// balances it (D-19, #486 item 3), or to the end of the line when it is
+/// never closed. D-01 rules 1 and 2, operator decision 2026-12-08: no other
+/// form is a marker, and only the parenthetical goes.
 fn recommended_group(line: &str) -> Option<Range<usize>> {
     let (open, _) = line
         .char_indices()
-        .find(|&(index, ch)| ch == '(' && starts_with_recommended(&line[index + 1..]))?;
-    let end = line[open..]
-        .find(')')
-        .map_or(line.len(), |close| open + close + 1);
-    Some(open..end)
+        .find(|&(index, ch)| ch == '(' && starts_with_emphasised_recommended(&line[index + 1..]))?;
+    let mut depth = 0usize;
+    for (offset, ch) in line[open..].char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(open..open + offset + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+    Some(open..line.len())
+}
+
+/// Whether the first word of `text`, after leading whitespace and leading
+/// `*`/`_` emphasis, is `recommended` in any ASCII case (D-18, #483). The
+/// Jev-only group test: the public [`strip_recommended_marker`] keeps
+/// [`starts_with_recommended`] (54.6 D-01a).
+fn starts_with_emphasised_recommended(text: &str) -> bool {
+    text.trim_start()
+        .trim_start_matches(['*', '_'])
+        .split(|ch: char| !ch.is_alphanumeric())
+        .next()
+        .is_some_and(|word| word.eq_ignore_ascii_case("recommended"))
 }
 
 /// `text` without a recommendation marker, and whether one was removed (D-10).
@@ -1528,7 +1551,7 @@ mod tests {
     mod jev_only_stripper {
         use super::*;
 
-        fn assert_question_reaches_jev_unchanged(question: &str) {
+        pub(super) fn assert_question_reaches_jev_unchanged(question: &str) {
             let spec = QuestionSpec {
                 question: question.to_string(),
                 ..two_options()
@@ -1541,7 +1564,7 @@ mod tests {
             assert!(sendable(&spec), "question {question:?} was not sendable");
         }
 
-        fn assert_question_reaches_jev_as(question: &str, expected: &str) {
+        pub(super) fn assert_question_reaches_jev_as(question: &str, expected: &str) {
             let spec = QuestionSpec {
                 question: question.to_string(),
                 ..two_options()
@@ -1553,7 +1576,7 @@ mod tests {
             );
         }
 
-        fn assert_label_reaches_jev_stripped(label: &str) {
+        pub(super) fn assert_label_reaches_jev_stripped(label: &str) {
             let spec = spec(
                 vec![option("a", label, None), option("b", "Nested", None)],
                 None,
@@ -1692,13 +1715,6 @@ mod tests {
             assert_question_reaches_jev_unchanged("## Recommended");
         }
 
-        /// By the operator decision of 2026-12-08, an emphasised
-        /// parenthetical is not a marker and reaches Jev unchanged.
-        #[test]
-        fn an_emphasised_recommended_parenthetical_reaches_jev_unchanged_by_decision() {
-            assert_question_reaches_jev_unchanged("Use SQLite (**Recommended**)");
-        }
-
         #[test]
         fn a_capitalised_recommended_parenthetical_is_stripped() {
             assert_label_reaches_jev_stripped("Use SQLite (Recommended)");
@@ -1720,6 +1736,58 @@ mod tests {
         fn only_the_recommended_parenthetical_is_cut_from_its_line() {
             assert_question_reaches_jev_as("Option a (Recommended) is flat", "Option a is flat");
         }
+    }
+
+    /// D-18 (#483): emphasis inside the parentheses does not hide the
+    /// marker word, in any ASCII case.
+    #[test]
+    fn an_emphasised_recommended_parenthetical_is_stripped_for_jev() {
+        for label in [
+            "Use SQLite (**Recommended**)",
+            "Use SQLite (__recommended__)",
+            "Use SQLite (**RECOMMENDED**)",
+        ] {
+            jev_only_stripper::assert_label_reaches_jev_stripped(label);
+        }
+    }
+
+    /// D-18 control: the word after trimming the emphasis is `not`, so
+    /// the parenthetical is prose, not a marker.
+    #[test]
+    fn not_recommended_in_emphasis_is_kept() {
+        jev_only_stripper::assert_question_reaches_jev_unchanged(
+            "Keep it (not **recommended** for CI)",
+        );
+    }
+
+    /// D-19 (#486 item 3): the group ends where its parentheses balance,
+    /// so a nested parenthetical does not leak the rest of the marker.
+    #[test]
+    fn nested_parentheses_strip_to_the_matching_close() {
+        jev_only_stripper::assert_question_reaches_jev_as(
+            "Use A (Recommended (fast) over B) in CI?",
+            "Use A in CI?",
+        );
+    }
+
+    /// D-19 (#486 item 3) and #483 edges: an unclosed group runs to the
+    /// end of its line, every marker on a line goes, and an empty `()`
+    /// is not a marker.
+    #[test]
+    fn an_unclosed_or_repeated_marker_is_stripped() {
+        jev_only_stripper::assert_question_reaches_jev_as("Use A (**Recommended**", "Use A");
+        jev_only_stripper::assert_question_reaches_jev_as(
+            "A (Recommended) or B (recommended: fast)",
+            "A or B",
+        );
+        jev_only_stripper::assert_question_reaches_jev_unchanged("Use A ()");
+    }
+
+    /// #483 encoding edge: only the ASCII word is a marker; a Cyrillic
+    /// `е` lookalike is not.
+    #[test]
+    fn a_non_ascii_lookalike_is_not_a_marker() {
+        jev_only_stripper::assert_question_reaches_jev_unchanged("Use A (R\u{0435}commended)");
     }
 
     fn unparsable(body: &Value) -> String {

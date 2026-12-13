@@ -10,13 +10,15 @@
 //! `/bin/bash`, `/usr/bin/sh` or `/usr/bin/bash`. A builder's window is its
 //! head line and the next ten uncommented lines.
 //!
+//! Comments are removed before any line is read, the way Rust reads them:
+//! `//` to the end of the line and `/* … */`, nested (#486 item 7). Text in a
+//! comment is neither code, nor a string literal, nor a builder head.
+//!
 //! Only one-line string literals inside the builder's window are read. A
 //! script built by a function or a literal split across lines is out of
 //! reach; nextest's leak check stays the backstop for those.
 
-use crate::doc_check::{
-    allowlisted_tokens, load_allowlist, rust_file_paths, uncommented_lines, workspace_root,
-};
+use crate::doc_check::{allowlisted_tokens, load_allowlist, rust_file_paths, workspace_root};
 
 /// Shell names whose `Command` builders are scanned.
 const SHELLS: [&str; 6] = [
@@ -38,7 +40,8 @@ const OWN_PROCESS_GROUP: &str = ".process_group(0)";
 /// `(head line, first backgrounding literal)` for every shell builder whose
 /// window holds a literal with a lone `&` and no `.process_group(0)`.
 fn background_child_findings(source: &str) -> Vec<(usize, String)> {
-    let lines: Vec<(usize, &str)> = uncommented_lines(source).collect();
+    let stripped = strip_comments(source);
+    let lines: Vec<(usize, &str)> = uncommented_lines(source, &stripped);
     let mut findings = Vec::new();
     for (position, &(head, head_line)) in lines.iter().enumerate() {
         if !is_shell_head(head_line) {
@@ -71,9 +74,23 @@ fn is_shell_head(line: &str) -> bool {
     })
 }
 
+/// `(line number, line)` of `stripped`, which is `source` through
+/// [`strip_comments`], leaving out each line a comment filled: blank once
+/// stripped but not blank in `source`. A line left blank by its author stays.
+fn uncommented_lines<'a>(source: &str, stripped: &'a str) -> Vec<(usize, &'a str)> {
+    source
+        .lines()
+        .zip(stripped.lines())
+        .enumerate()
+        .filter(|(_, (original, code))| !code.trim().is_empty() || original.trim().is_empty())
+        .map(|(index, (_, code))| (index + 1, code))
+        .collect()
+}
+
 /// The head line (`lines[0]`) plus up to `CHAIN_WINDOW_LINES` uncommented
-/// lines after it, stopping before the next builder. Comment lines are
-/// already gone from `lines`, so they do not use up the window.
+/// lines after it, stopping before the next builder. `lines` come from
+/// [`strip_comments`]: a builder named in a comment ends no window, and
+/// comment lines are already gone, so they do not use up the window.
 fn chain_window<'a>(lines: &[(usize, &'a str)]) -> Vec<&'a str> {
     let following = lines[1..]
         .iter()
@@ -86,8 +103,10 @@ fn chain_window<'a>(lines: &[(usize, &'a str)]) -> Vec<&'a str> {
 /// The one-line string literals of `line`, as written in the source: plain
 /// `"…"` with its escapes kept, raw `r"…"` and `r#"…"#`. Char literals are
 /// skipped so `'"'` opens no string; an unterminated literal ends the line.
+/// The line goes through [`strip_comments`] first, so a quoted word in a
+/// comment is no literal.
 fn string_literals(line: &str) -> Vec<String> {
-    let chars: Vec<char> = line.chars().collect();
+    let chars: Vec<char> = strip_comments(line).chars().collect();
     let mut literals = Vec::new();
     let mut index = 0;
     while index < chars.len() {
@@ -106,15 +125,14 @@ fn string_literals(line: &str) -> Vec<String> {
     literals
 }
 
-/// The code of `line`: its text outside string and char literals, up to a
-/// `//` that starts outside a literal. An unterminated literal ends the code.
+/// The code of `line`: its text outside comments ([`strip_comments`]) and
+/// outside string and char literals. An unterminated literal ends the code.
 fn code_text(line: &str) -> String {
-    let chars: Vec<char> = line.chars().collect();
+    let chars: Vec<char> = strip_comments(line).chars().collect();
     let mut code = String::new();
     let mut index = 0;
     while index < chars.len() {
         let end = match chars[index] {
-            '/' if chars.get(index + 1) == Some(&'/') => break,
             '"' => plain_literal(&chars, index).map(|(_, end)| end),
             'r' if raw_hashes(&chars, index).is_some() => {
                 raw_literal(&chars, index).map(|(_, end)| end)
@@ -131,6 +149,67 @@ fn code_text(line: &str) -> String {
         index = end;
     }
     code
+}
+
+/// `source` with its comments removed: `//` to the end of the line and
+/// `/* … */`, nested the way Rust nests them. A block comment's newlines are
+/// kept, so line numbers do not move. String and char literals are copied
+/// whole, so a `//` or `/*` inside one opens no comment; an unterminated
+/// literal runs to the end of `source`.
+fn strip_comments(source: &str) -> String {
+    let chars: Vec<char> = source.chars().collect();
+    let mut kept = String::with_capacity(source.len());
+    let mut index = 0;
+    while index < chars.len() {
+        let next = chars.get(index + 1);
+        let end = match chars[index] {
+            '/' if next == Some(&'/') => {
+                index = (index..chars.len())
+                    .find(|&at| chars[at] == '\n')
+                    .unwrap_or(chars.len());
+                continue;
+            }
+            '/' if next == Some(&'*') => {
+                let end = block_comment_end(&chars, index);
+                kept.extend(chars[index..end].iter().filter(|&&c| c == '\n'));
+                index = end;
+                continue;
+            }
+            '"' => plain_literal(&chars, index).map_or(chars.len(), |(_, end)| end),
+            'r' if raw_hashes(&chars, index).is_some() => {
+                raw_literal(&chars, index).map_or(chars.len(), |(_, end)| end)
+            }
+            '\'' => char_literal_end(&chars, index),
+            _ => index + 1,
+        };
+        kept.extend(&chars[index..end]);
+        index = end;
+    }
+    kept
+}
+
+/// The index after the block comment opening at `open`, counting the
+/// comments nested in it; an unclosed one runs to the end of `chars`.
+fn block_comment_end(chars: &[char], open: usize) -> usize {
+    let mut depth = 0_usize;
+    let mut index = open;
+    while index < chars.len() {
+        match (chars[index], chars.get(index + 1)) {
+            ('/', Some('*')) => {
+                depth += 1;
+                index += 2;
+            }
+            ('*', Some('/')) => {
+                depth -= 1;
+                index += 2;
+                if depth == 0 {
+                    return index;
+                }
+            }
+            _ => index += 1,
+        }
+    }
+    chars.len()
 }
 
 type Scanned = Option<(Option<String>, usize)>;
@@ -410,4 +489,59 @@ fn every_background_child_allowlist_entry_matches_a_finding() {
         stale.is_empty(),
         "stale `{ALLOWLIST_KIND}` allowlist entries match no finding of the scan: {stale:?}"
     );
+}
+
+/// #486 item 7: the scanners must read comments the way Rust does, block
+/// comments included, or a comment can silence the #451 guard.
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_block_comment_does_not_silence_the_process_group_guard() {
+        let source = [
+            concat!("    let mut command = ", "Command::", "new(\"sh\");"),
+            "    /* grouped by the caller: /* nested */",
+            "        .process_group(0) */",
+            r#"    command.arg("-c").arg("sleep 30 &");"#,
+        ]
+        .join("\n");
+        assert_eq!(
+            background_child_findings(&source),
+            vec![(1, "sleep 30 &".to_owned())],
+            "a .process_group(0) inside a block comment must not count as the builder's own"
+        );
+    }
+
+    #[test]
+    fn a_string_in_a_trailing_comment_is_not_a_literal() {
+        assert_eq!(
+            string_literals(r#"let x = 1; // "not a literal""#),
+            Vec::<String>::new(),
+            "a quoted word in a line comment is not a string literal"
+        );
+        assert_eq!(
+            string_literals(r#"let x = "kept"; /* "not a literal" */"#),
+            vec!["kept".to_owned()],
+            "a quoted word in a block comment is not a string literal"
+        );
+    }
+
+    #[test]
+    fn a_commented_command_new_does_not_end_the_chain_window() {
+        let source = [
+            concat!(
+                "    let mut command = std::process::",
+                "Command::",
+                "new(\"sh\")"
+            ),
+            concat!("        .arg(\"-c\") // not ", "Command::", "new(\"true\")"),
+            "        .arg(\"sleep 30 &\");",
+        ]
+        .join("\n");
+        assert_eq!(
+            background_child_findings(&source),
+            vec![(1, "sleep 30 &".to_owned())],
+            "a builder named in a comment must not end the real builder's window"
+        );
+    }
 }

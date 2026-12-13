@@ -689,12 +689,14 @@ fn agent_environment_after_plan_gate(
         .expect("run gate approve");
     // Rule case 2 (#376): the approve follows its run, whose agent sleeps, so it exits 75
     // with the still-running line. A fast waiter can consume the answer and close its
-    // gate before the writer's re-check, which reports a closed gate for an applied
-    // answer (backlog 999.177). The launch below decides whether it was applied.
+    // gate before the writer's re-check (backlog 999.177); the writer now reports a
+    // consumed answer as applied (#270), so the verb never reports a closed gate here.
     let approve_stderr = String::from_utf8_lossy(&approve.stderr);
-    if !approve_stderr.contains("published after that gate closed") {
-        common::the_still_running_line(&approve, &phase.to_string());
-    }
+    assert!(
+        !approve_stderr.contains("published after that gate closed"),
+        "gate approve: {approve_stderr}"
+    );
+    common::the_still_running_line(&approve, &phase.to_string());
     let marker = root.to_string_lossy().into_owned();
     let _reaper = MarkedReaper(marker.clone());
     let agent = fake_bin.path.join(agent).to_string_lossy().into_owned();

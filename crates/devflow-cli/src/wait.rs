@@ -15,7 +15,7 @@
 
 use crate::commands::{self, LivenessError, PendingGate, RunnerLiveness};
 use crate::pipeline_gate::{
-    pause_fired, paused_after, read_gate_file, until_cap_fired, until_halt_reason,
+    parse_gate_file, pause_fired, paused_after, until_cap_fired, until_halt_reason,
 };
 use devflow_core::events;
 use devflow_core::gates::{GateId, GateKind, Gates, render_gate_context};
@@ -788,7 +788,9 @@ fn gate_outcome(stop: StopKind, phase: PhaseId, stage: Stage, gate: &PendingGate
 /// [`commands::question_answer_line`]'s, never one of `wait`'s own (R3-M5).
 fn open_question(project_root: &Path, state: &State, held: Option<&GateId>) -> Option<WaitOutcome> {
     let (phase, stage) = (state.phase, state.stage);
-    let gate = read_gate_file(project_root, phase, stage)?;
+    // One read gives the gate and the question it carries (#512).
+    let text = std::fs::read_to_string(Gates::gate_path(project_root, phase, stage)).ok()?;
+    let gate = parse_gate_file(&text)?;
     if gate.gate_kind != Some(GateKind::Question)
         || answered(project_root, phase, stage, &gate.gate_id)
         || is_held(held, &gate.gate_id)
@@ -798,9 +800,25 @@ fn open_question(project_root: &Path, state: &State, held: Option<&GateId>) -> O
     let gate_id = GateId::parse(&gate.gate_id).ok()?;
     Some(StopKind::QuestionOpen.outcome(format!(
         "phase {phase}: waiting at its {stage} question gate {gate_id} — answer it with \
-         `{answer}`; end it with `devflow stop --phase {phase}`",
+         `{answer}`{options}; end it with `devflow stop --phase {phase}`",
         answer = commands::question_answer_line(phase, stage, &gate_id),
+        options = question_options_clause(&text),
     )))
+}
+
+/// `; options: a) <id>: <label>, b) …` for the question the gate file `text`
+/// carries, on one line (54.7 D-13), or nothing when it carries none (#512, D-17,
+/// D-33). Each string is agent text, so it is sanitised as `gate show` does.
+fn question_options_clause(text: &str) -> String {
+    let Some(spec) = commands::gate_text_question(text) else {
+        return String::new();
+    };
+    let safe = |text: &str| render_gate_context(text, usize::MAX);
+    let options: Vec<String> = crate::question_letters::option_lines(&spec, &safe)
+        .iter()
+        .map(|line| line.trim_start().to_string())
+        .collect();
+    format!("; options: {}", options.join(", "))
 }
 
 /// Whether `gate_id` is the gate a following verb answered and the runner is not yet
@@ -1356,6 +1374,27 @@ mod tests {
         registration.finish();
     }
 
+    /// #512 (D-17, D-33): the question stop-point line lists each option with its
+    /// letter, and stays one line (54.7 D-13).
+    #[test]
+    fn the_question_stop_point_lists_lettered_options() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, phase) = (dir.path(), PhaseId::new(7603));
+        let _hold = live_run(root, phase, Stage::Code, |_| {});
+        let (_question, registration) = open_question(root, phase, Stage::Code);
+        let outcome = wait_short(root, phase);
+        assert_eq!(outcome.code, 0, "{}", outcome.line);
+        for option in ["a) budget-30: budget-30", "b) budget-120: budget-120"] {
+            assert!(
+                outcome.line.contains(option),
+                "`{option}` missing from: {}",
+                outcome.line
+            );
+        }
+        assert!(!outcome.line.contains('\n'), "{}", outcome.line);
+        registration.finish();
+    }
+
     #[test]
     fn the_question_answer_wait_prints_runs_verbatim_with_an_old_gate_at_another_stage() {
         use clap::Parser as _;
@@ -1398,14 +1437,30 @@ mod tests {
         };
         // Failing direction: the same command without its stage is refused.
         let (p, stage, gate_id, choice) = parsed(&command.replace(" --stage code", ""));
-        let refused = crate::commands::gate_answer_report(root, p, stage, &gate_id, &choice)
-            .expect_err("an answer without its stage is refused")
-            .to_string();
+        let refused = crate::commands::gate_answer_report(
+            root,
+            p,
+            stage,
+            gate_id
+                .as_deref()
+                .expect("the printed command names the gate id"),
+            &choice,
+        )
+        .expect_err("an answer without its stage is refused")
+        .to_string();
         assert!(refused.contains("has several open gates"), "{refused}");
 
         let (p, stage, gate_id, choice) = parsed(&command);
-        crate::commands::gate_answer_report(root, p, stage, &gate_id, &choice)
-            .expect("the printed answer is accepted");
+        crate::commands::gate_answer_report(
+            root,
+            p,
+            stage,
+            gate_id
+                .as_deref()
+                .expect("the printed command names the gate id"),
+            &choice,
+        )
+        .expect("the printed answer is accepted");
         assert!(
             matches!(
                 Gates::read_answer(root, phase, Stage::Code, &question.gate_id),

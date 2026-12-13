@@ -100,7 +100,11 @@ if [ -f "$FAKE_DIR/cutter-replay" ]; then
 else
     git branch -f feature/phase-7.1-pr feature/phase-7.1
 fi
-if [ -f "$FAKE_DIR/cutter-out" ]; then cat "$FAKE_DIR/cutter-out"; fi
+# The real cutter replays an included commit instead of reporting it skipped.
+case " $* " in
+    *" --include "*) ;;
+    *) if [ -f "$FAKE_DIR/cutter-out" ]; then cat "$FAKE_DIR/cutter-out"; fi ;;
+esac
 if [ -f "$FAKE_DIR/cutter-log-to-dir" ]; then
     log="$(cat "$FAKE_DIR/cutter-log-to-dir")"
     rm -f "$log" && mkdir "$log"
@@ -366,8 +370,14 @@ impl Fixture {
     }
 
     fn run(&self, mode: &str) -> Output {
+        self.run_with(mode, &[])
+    }
+
+    /// `run` with `extra` arguments after the phase number.
+    fn run_with(&self, mode: &str, extra: &[&str]) -> Output {
         self.hermetic("bash", &self.repo())
             .args([SCRIPT, mode, PHASE])
+            .args(extra)
             .output()
             .expect("run close-phase.sh")
     }
@@ -521,18 +531,169 @@ fn pr_ignores_a_skipped_commit_made_before_the_phase_forked() {
     );
 }
 
+/// The foreign-branch control under D-23 (#522): a PR branch made by hand before any
+/// run is not one this script cut, so it is refused and the cutter never runs. (Before
+/// D-23 this test asserted the opposite case: a re-run refusing the script's own cut.)
 #[test]
 fn pr_rerun_refuses_a_pr_branch_it_did_not_approve() {
+    let fixture = Fixture::new("passed");
+    fixture.git(&["branch", PR_BRANCH, "develop"]);
+    let out = fixture.run("pr");
+    assert_refused(&out, "exists that this script did not approve");
+    assert_eq!(fixture.log_lines("push-count"), 0, "{}", describe(&out));
+    assert!(
+        fixture.ctl_log("cutter.log").is_empty(),
+        "the cutter must not run: {}",
+        describe(&out)
+    );
+}
+
+/// #522 (D-23): the 54.7 shape. A cut skips two out-of-scope commits made on the phase
+/// branch; the re-run passes one `--include` for each, the cutter gets them after
+/// `--phase`, and the script goes on over the PR branch its own first run cut.
+#[test]
+fn pr_rerun_with_include_completes_the_cut_it_stopped() {
+    let fixture = Fixture::new("passed");
+    let worktree = fixture.worktree();
+    let mut lines = Vec::new();
+    let mut shas = Vec::new();
+    for (file, subject) in [
+        ("one.txt", "fix(x): out of scope one"),
+        ("two.txt", "fix(y): out of scope two"),
+    ] {
+        std::fs::write(worktree.join(file), format!("{subject}\n")).expect("write commit file");
+        fixture.git_in(&worktree, &["add", file]);
+        fixture.git_in(&worktree, &["commit", "-q", "-m", subject]);
+        let sha = fixture.git_in(&worktree, &["rev-parse", "HEAD"]);
+        lines.push(format!("  skipped {} {subject}", &sha[..7]));
+        shas.push(sha);
+    }
+    fixture.ctl("cutter-out", &format!("{}\n", lines.join("\n")));
+    let first = fixture.run("pr");
+    for line in &lines {
+        assert_refused(&first, line);
+    }
+    assert!(
+        !fixture.state_dir().join("cut.ok").exists(),
+        "a cut that skipped commits writes no cut.ok: {}",
+        describe(&first)
+    );
+
+    let out = fixture.run_with("pr", &["--include", &shas[0], "--include", &shas[1]]);
+    assert_succeeded(&out);
+    let cutter_log = fixture.ctl_log("cutter.log");
+    let runs: Vec<&str> = cutter_log.lines().collect();
+    assert_eq!(runs.len(), 2, "the cutter ran again: {cutter_log:?}");
+    let wanted = format!("--phase 7.1 --include {} --include {}", shas[0], shas[1]);
+    assert!(
+        runs[1].contains(&wanted),
+        "expected {wanted:?} in the second cutter run: {cutter_log:?}"
+    );
+    assert!(
+        fixture.state_dir().join("cut.ok").exists(),
+        "{}",
+        describe(&out)
+    );
+}
+
+/// #522 (D-23), without `--include`: a re-run cuts again over the PR branch the first
+/// run cut, and stops on the cutter's report, not on its own branch.
+#[test]
+fn pr_rerun_cuts_again_over_the_pr_branch_it_cut() {
     let fixture = Fixture::new("passed");
     fixture.ctl("cutter-out", "  skipped abc1234 fix(x): y\n");
     assert_refused(&fixture.run("pr"), "skipped abc1234");
     let out = fixture.run("pr");
-    assert_refused(&out, "exists that this script did not approve");
+    assert!(
+        !combined(&out).contains("did not approve"),
+        "the script's own PR branch must be accepted: {}",
+        describe(&out)
+    );
+    assert_eq!(
+        fixture.log_lines("cutter.log"),
+        2,
+        "the cutter must run again: {}",
+        describe(&out)
+    );
+    assert_refused(&out, "skipped abc1234 fix(x): y");
+    assert_refused(&out, "close-phase.sh pr 7.1 --include <sha>");
     assert_eq!(fixture.log_lines("push-count"), 0, "{}", describe(&out));
+}
+
+/// Asserts a re-run after a cut that stopped on a skipped line is refused for the PR
+/// branch and the cutter ran only the first time.
+fn assert_rerun_refused_for_the_pr_branch(fixture: &Fixture, out: &Output) {
+    assert_refused(out, "exists that this script did not approve");
     assert_eq!(
         fixture.log_lines("cutter.log"),
         1,
-        "the cutter must not run again"
+        "the cutter must not run again: {}",
+        describe(out)
+    );
+    assert_eq!(fixture.log_lines("push-count"), 0, "{}", describe(out));
+}
+
+/// #522 control: the script's own cut, moved by hand afterwards, is no longer its own.
+#[test]
+fn pr_rerun_refuses_its_pr_branch_once_moved_by_hand() {
+    let fixture = Fixture::new("passed");
+    fixture.ctl("cutter-out", "  skipped abc1234 fix(x): y\n");
+    assert_refused(&fixture.run("pr"), "skipped abc1234");
+    fixture.git(&["branch", "-f", PR_BRANCH, "develop"]);
+    let out = fixture.run("pr");
+    assert_rerun_refused_for_the_pr_branch(&fixture, &out);
+}
+
+/// #522 control: the script's own cut, once on origin, is refused; cutting over it would
+/// need a force-push, which the script never does.
+#[test]
+fn pr_rerun_refuses_its_pr_branch_once_on_origin() {
+    let fixture = Fixture::new("passed");
+    fixture.ctl("cutter-out", "  skipped abc1234 fix(x): y\n");
+    assert_refused(&fixture.run("pr"), "skipped abc1234");
+    fixture.git(&["push", "-q", "--no-verify", "origin", PR_BRANCH]);
+    let out = fixture.run("pr");
+    assert_rerun_refused_for_the_pr_branch(&fixture, &out);
+}
+
+/// #522 (T-54.8-06): only a 4 to 64 hex character value reaches the cutter as an
+/// `--include`; anything else, and any other extra argument, is refused before the cut.
+#[test]
+fn pr_refuses_an_include_that_is_not_a_commit_id() {
+    let fixture = Fixture::new("passed");
+    for (extra, needle) in [
+        (
+            &["--include", "--force"][..],
+            "'--force' is not a commit id",
+        ),
+        (&["--include"][..], "--include needs a commit id"),
+        (&["--include", "abc;x"][..], "'abc;x' is not a commit id"),
+        (&["--include=12"][..], "'12' is not a commit id"),
+        (&["--bogus"][..], "usage: scripts/close-phase.sh pr <N>"),
+    ] {
+        let out = fixture.run_with("pr", extra);
+        assert_refused(&out, needle);
+        assert!(
+            fixture.ctl_log("cutter.log").is_empty(),
+            "{extra:?} must be refused before the cutter runs: {}",
+            describe(&out)
+        );
+    }
+}
+
+#[test]
+fn finish_refuses_extra_arguments() {
+    let fixture = Fixture::new("passed");
+    fixture.record_merged_pr(PRIOR_HEAD, PRIOR_HEAD);
+    let out = fixture.run_with("finish", &["--include", "abc1234"]);
+    assert_refused(
+        &out,
+        "usage: scripts/close-phase.sh pr <N> [--include <sha>]... | finish <N>",
+    );
+    assert!(
+        fixture.ctl_log("gh.log").is_empty(),
+        "finish must stop before it reads the PR: {}",
+        describe(&out)
     );
 }
 
@@ -891,4 +1052,88 @@ fn pr_stops_when_the_cut_log_cannot_be_read_back() {
         "the error names the cut log: {}",
         describe(&out)
     );
+}
+
+/// #486 item 5 (D-19): the cutter made the PR branch, then its log could not be read
+/// back. The refusal names a step, and following it (the log's cause gone, the log path
+/// made a writable file again, then the named re-run) completes `pr`.
+#[test]
+fn pr_after_an_unreadable_cut_log_names_a_step_that_works() {
+    let fixture = Fixture::new("passed");
+    fixture.ctl("cutter-out", "Cut: done\n");
+    let cut_log = fixture.cut_log_path();
+    fixture.ctl("cutter-log-to-dir", &cut_log.display().to_string());
+    let out = fixture.run("pr");
+    let step = format!(
+        "make {} a file this script can write and read (remove it if it is not one), then re-run scripts/close-phase.sh pr 7.1",
+        cut_log.display()
+    );
+    assert_refused(&out, &step);
+    assert!(
+        !fixture.git(&["branch", "--list", PR_BRANCH]).is_empty(),
+        "the cutter made the PR branch before the log was lost: {}",
+        describe(&out)
+    );
+    std::fs::remove_file(fixture.ctl_dir().join("cutter-log-to-dir"))
+        .expect("the log's cause goes away");
+    std::fs::remove_dir(&cut_log).expect("remove the log path, as the step says");
+    let out = fixture.run("pr");
+    assert_succeeded(&out);
+    assert_eq!(
+        fixture.log_lines("cutter.log"),
+        2,
+        "the re-run cut again over the script's own PR branch: {}",
+        describe(&out)
+    );
+    assert_eq!(fixture.log_lines("push-count"), 1, "{}", describe(&out));
+}
+
+/// #486 item 5 (D-19): when the cutter ran and exited 0 but its log could not be
+/// written, the refusal names the log write and the cutter's own status, not `the cut
+/// exited 1`; the named re-run then completes `pr` over the PR branch the cutter made.
+#[test]
+fn pr_reports_a_cut_log_write_failure_as_such() {
+    let fixture = Fixture::new("passed");
+    fixture.ctl("cutter-out", "Cut: done\n");
+    let cut_log = fixture.cut_log_path();
+    std::os::unix::fs::symlink("/dev/full", &cut_log).expect("link cut.log to /dev/full");
+    let out = fixture.run_within("pr", LOST_LOG_RUN_LIMIT);
+    assert_refused(
+        &out,
+        &format!(
+            "could not write the cut log {} (the cutter exited 0)",
+            cut_log.display()
+        ),
+    );
+    assert!(
+        !combined(&out).contains("the cut exited"),
+        "a log-write failure must not read as the cut's exit status: {}",
+        describe(&out)
+    );
+    assert_refused(&out, "then re-run scripts/close-phase.sh pr 7.1");
+    assert_eq!(fixture.log_lines("push-count"), 0, "{}", describe(&out));
+    std::fs::remove_file(&cut_log).expect("remove the log path, as the step says");
+    let out = fixture.run("pr");
+    assert_succeeded(&out);
+    assert_eq!(fixture.log_lines("push-count"), 1, "{}", describe(&out));
+}
+
+/// #486 item 5 (D-19): a cutter that exits non-zero after making the PR branch leaves
+/// no cut.made, so a plain re-run would refuse the branch; the refusal names deleting
+/// it first, and following that completes `pr`.
+#[test]
+fn pr_after_a_failed_cut_names_a_step_that_works() {
+    let fixture = Fixture::new("passed");
+    fixture.ctl("cutter-exit", "3");
+    let out = fixture.run("pr");
+    assert_refused(&out, "the cut exited 3");
+    assert_refused(
+        &out,
+        "(git branch -D feature/phase-7.1-pr), then re-run scripts/close-phase.sh pr 7.1",
+    );
+    std::fs::remove_file(fixture.ctl_dir().join("cutter-exit")).expect("the cut's cause goes away");
+    fixture.git(&["branch", "-D", PR_BRANCH]);
+    let out = fixture.run("pr");
+    assert_succeeded(&out);
+    assert_eq!(fixture.log_lines("push-count"), 1, "{}", describe(&out));
 }

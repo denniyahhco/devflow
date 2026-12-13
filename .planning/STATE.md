@@ -2,20 +2,21 @@
 gsd_state_version: "1.0"
 milestone: v4.0
 milestone_name: milestone (ACTIVE — Session Continuity)
-current_phase: "54.8"
-current_phase_name: Stop, state and recovery integrity
+current_phase: 55
+current_phase_name: Failover Generalized
 status: planning
-stopped_at: Phase 54.8 context gathered
-last_updated: "2026-12-10T13:06:10.520Z"
-last_activity: 2026-12-09
-last_activity_desc: Phase 54.7 complete, transitioned to Phase 54.8
-state_head: 6805764ce174438e7763a25d8fbc019f57a64077
+stopped_at: Phase 54.8 complete, ready to plan Phase 55
+last_updated: "2026-12-13T12:53:27.908Z"
+last_activity: 2026-12-13
+last_activity_desc: Phase 54.8 complete, transitioned to Phase 55
+state_head: 8584e695b3d0a570d6a6eb902415d51ca4d7a1cf
 progress:
   total_phases: 17
   completed_phases: 1
-  total_plans: 222
-  completed_plans: 222
+  total_plans: 273
+  completed_plans: 273
   percent: 6
+last_gate_trip: 54.8-43/1
 ---
 
 # DevFlow — Project State
@@ -178,10 +179,10 @@ change earns 2.0.
 
 ## Current Position
 
-Phase: 54.8 — Stop, state and recovery integrity
+Phase: 55 — Failover Generalized
 Plan: Not started
 Status: Ready to plan
-Last activity: 2026-12-09 — Phase 54.7 complete, transitioned to Phase 54.8
+Last activity: 2026-12-13 — Phase 54.8 complete, transitioned to Phase 55
 ## Recently Shipped
 
 - **Phase 21 — Operator Legibility & Observability (Complete + Verified +
@@ -1277,6 +1278,83 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 54.7]: #215: after a Code success the orphan check reads commits against the run's persisted base; an orphaned plan or any failed git/GSD read opens StageFailure at Code naming it; no plan commits moves to Validate with no GSD call
 - [Phase 54.7]: #484 (D-15): reject_route_by_kind has no kind-keyed arm; a reject with a note runs /gsd-quick at every verification gate, and the Quick arm still arms the stale re-verify mark at a human_needed Validate gate
 - [Phase 54.7]: #484 (D-15): signoff is listed by kind (human_needed, disagreement_over_human_needed) on the answer clause and the way-on sentence, and on no other kind
+- [Phase 54.8]: 54.8-01: #254 closure evidence is inaccurate (Cargo.toml lists three workspace members, not two); flagged for the operator, nothing reopened
+- [Phase 54.8]: 54.8-02: the stale-build check runs directly after the fork, before the GSD-derived-paths warning and the auto-chain repair (D-42.1); a refused start undoes only what its StartCreated record says it created
+- [Phase 54.8]: 54.8-03: close-phase.sh refuses a PR branch on origin even when it cut it (re-cut would need a force-push); cut.made only allows a re-cut, cut.ok alone allows push
+- [Phase 54.8]: 54.8-04 (#497, D-14): only a held runner lock is a run confirmed live; cleanup keeps it with exit 0, while an unreadable liveness, a held foreground holder, a unit that will not go inactive, a failed probe or a failed removal stay non-zero
+- [Phase 54.8]: 54.8-05: a state removed between record_runner_stop's load and write is NoRun (exit 143), matching D-42.2
+- [Phase 54.8]: #177 (D-05): cleanup removes a branch or worktree only when a run record names it (a state file, or a registry entry for this project); the merged-branch sweep deletes only a recorded phase's merged derived feature/phase-NN
+- [Phase 54.8]: Review finding 1: cleanup joins a worktree to a run record only by the exact worktree_path a loaded state recorded; any other worktree is kept and named (discard for a derived worktree on its derived branch, else git worktree remove)
+- [Phase 54.8]: D-42.3: after gate abort, cleanup keeps the worktree and names devflow discard --phase N; discard behaviour unchanged
+- [Phase 54.8]: 54.8-07: #397 was live (verify-first RED); both stop records now wait at most STOP_RECORD_WAIT (500 ms) for the state write lock, and a held lock ends as an unrecorded stop (runner_stop_unrecorded, exit 1), never a stop written past the holder
+- [Phase 54.8]: D-13 (#304): record_validate_failure measures the phase's source commits against the run's recorded base (git_flow_for_run); a run with no recorded base still resolves the project's base
+- [Phase 54.8]: D-13 (#293): the guard-order arm passed at HEAD (a test gap, no production change); its failing direction is shown by M3 and M-late, each failing on the config-bytes write assertion
+- [Phase 54.8]: D-13 (#299): resume_loaded passes its --fallback-agent into hand_off_agent, so the agent switch and the fallback re-arm are one state commit; the rate-limit failover passes None and still spends the fallback
+- [Phase 54.8]: D-10 (#421): discard reads and removes its roots registry entry through the new discard_registry module (fallible, via registry::deregister_in); registry::deregister keeps its pub best-effort contract and devflow-core is unchanged
+- [Phase 54.8]: Review finding 10 (#421): only ErrorKind::NotFound (or no cache dir) reads as no registry entry; any other read error refuses discard before its first removal
+- [Phase 54.8]: 54.8-17 D-02 (#317): observe_agent_exit SIGKILLs the agent's leftover group members on every exit, only when pgid == child.id(); seven leftover test fixtures now leave the group via setsid
+- [Phase 54.8]: 54.8-32: classify_block strips only a chosen label before is_delegation; own-words text is checked as written, matching what precedent_state sends to Jev (#486 item 8)
+- [Phase 54.8]: 54.8-32: D-18 reverses the 54.6 2026-12-08 'not a marker' ruling for (**Recommended**); the pinning 54.6 test was removed, the public strip_recommended_marker is unchanged (D-01a)
+- [Phase 54.8]: 54.8-33: an unreadable non-empty event log takes one newline prefix (readers skip the blank line; a missing one glues an event onto a torn line)
+- [Phase 54.8]: 54.8-33: test_support pipe2 replaced by cloexec_pipe so devflow-core tests build for aarch64-apple-darwin (Rule 3, outside files_modified)
+- [Phase 54.8]: 54.8-33: fixture_scan strips // and nested /* */ comments once; comment-only lines leave the chain window, author-blank lines still count
+- [Phase 54.8]: cut.made is written when the cutter exited 0 and left the PR branch, even if the cut log failed, so the named plain re-run cuts again over it (54.8-34, #486)
+- [Phase 54.8]: close-phase.sh cut refusals name the step that works; git branch -D <pr branch> appears only when the PR branch tip has no cut.made record (54.8-34, #486)
+- [Phase 54.8]: 54.8-35: D-40.3 semver break taken for exactly PhasePlans::with_uncommitted and PlanState::committed (semver-checks vs origin/develop: 2 major fails, nothing else); 54.7 records left as written, cross-referenced in 54.8-35-SUMMARY
+- [Phase 54.8]: 54.8-37: #519 WR-03 re-read at HEAD (D-19) still held; full-execute lead now names gsd query phase-plan-index and has_summary: false instead of init.execute-phase incomplete_plans
+- [Phase 54.8]: 54.8-40: #435 lead (agent-hooks 0ec275e) does not fix it; installed guard still refuses timeout-prefixed semver-checks with --baseline-rev (exit 2), so D-21 must-pass fails today
+- [Phase 54.8]: 54.8-40: #254 recorded as an open operator decision (three workspace members), not settled
+- [Phase 54.8]: 54.8-40: D-24 recorded as done late, during Code
+- [Phase 54.8]: 54.8-11 (#303): auto_chain_flag_repaired is written only when something was repaired; a refused recording commit with nothing repaired is logged as auto_chain_record_refused {entry_point, commit_refused} (D-13, name D-42.4)
+- [Phase 54.8]: #270 (D-11): a gate answer is reported set aside only when a quarantined body for its gate id carries its own publication id (or cannot be read); otherwise its waiter consumed it and Gates::answer returns Ok
+- [Phase 54.8]: 54.8-20 (#420): all three items reproduced and were fixed; a non-.git common dir resolves to the nearest ancestor whose .git file points at the same canonical common dir, a .git dir counts as a root only with HEAD, and git pointer files are read as raw bytes on Unix
+- [Phase 54.8]: #519 IN-a: blocked_plans returns plans paired with a blocked SUMMARY minus plans paired with a non-blocked one (gsd-core 1.24.0 phase-plan-index), order-independent
+- [Phase 54.8]: #519 IN-01: a listed SUMMARY that is not a regular file or exceeds 1048576 bytes is ReaderFailure::SummaryStatus
+- [Phase 54.8]: #519 WR-02 closed by the #525 change, no code change (plan_snapshot.rs:371-382)
+- [Phase 54.8]: 54.8-14 (#374 D-12): replace_durably returns ReplaceError::{NotWritten, NotDurable}; a NotDurable state write runs after_write and returns WorkflowError::NotDurable; only pause accepts it (exit 0, caveat "durability is not confirmed"), gates map it to GateError::Io
+- [Phase 54.8]: 54.8-14 (#374): the auto-mode Validate pause line names an open question gate and says Validate passing (the run finishes) or ending at a gate clears the pause
+- [Phase 54.8]: 54.8-16: #269 is LIVE — an approve over a hand-written stopped flag at a parked Plan gate launches the Plan agent; ISSUE_269_LIVE = true in stop_notify_e2e.rs, 54.8-41 flips it to false as its RED step
+- [Phase 54.8]: 54.8-22 (#495, D-14): every verb but __runner/__ask swallows a broken pipe through closed_stdout.rs's println!/print! and exits with its own status; SIGPIPE disposition untouched
+- [Phase 54.8]: D-32 matrix (54.8-15): 375 cells over five commands::tests tables, each with planted-branch, write-nothing and claimed-write invariants; KNOWN_FAILING_CELLS empty at the plan head
+- [Phase 54.8]: 54.8-15: pause at a live devflow_ask question gate is accepted per OPERATIONS.md; question gates are planted with gate_pending false
+- [Phase 54.8]: 54.8-18 D-39.3 (#252): git::scrub_git_redirects (pub(crate), no cwd) is the one GIT_* scrub; hermetic_command_at, the gate notify hook and run_external_verification all use it
+- [Phase 54.8]: 54.8-23: help sweep reworded start, resume and status summaries; logs, history, ledger, calibration, cleanup, discard, doctor, pause left as they were
+- [Phase 54.8]: 54.8-19: phases_on_disk's canonical names come from close's builders (gate_path, answer_path, claim_path, shared stage-temp rule) because Gates::cleanup was deleted under D-05
+- [Phase 54.8]: 54.8-19: phases_on_disk no longer names a phase by a waiter registration or quarantined answer alone; status no longer shows such a phase as Debris
+- [Phase 54.8]: 54.8-19: clear_orphaned_state_temps re-checks state-NN.json under the state write lock and reports an unremovable temp as an error, so cleanup exits non-zero for it
+- [Phase 54.8]: 54.8-24 (#498): open_branch_lines' compare takes a compared-line label apart from the source, so only a compared non-run line reads (compared with the project's base); not-compared lines keep (the project's base) and the run's-base line is unchanged
+- [Phase 54.8]: 54.8-24 (#498): is_cut_pr_branch matches the literal feature/phase-<PhaseId>-pr that scripts/cut-pr-branch.sh makes, not the configured feature prefix; it filters only branches no run owns
+- [Phase 54.8]: 54.8-25: status's banner shows a rate-limit gate as '!!!: rate limited — waiting for you: phase N <stage> (<age>)'; the reset is rendered at read time in place of the stored clause (#505)
+- [Phase 54.8]: 54.8-25: the spent-allowance line names 'devflow gate approve <phase> --stage <stage>'; an unreadable run state prints that the relaunch is unknown
+- [Phase 54.8]: 54.8-25: gate list and the --all-roots row still print the stored context unchanged (open operator question, D-00d)
+- [Phase 54.8]: 54.8-26: option_lines returns one line per option; gate show adds descriptions, so status and the one-line wait outcome reuse it
+- [Phase 54.8]: 54.8-26: the wait question stop-point lists options on one line (; options: a) id: label, ...) so 54.7 D-13 holds
+- [Phase 54.8]: 54.8-26: gate answer reads the gate id and question from one gate-file text and refuses an id mismatch, binding a letter to the answered gate (T-54.8-44)
+- [Phase 54.8]: 54.8-27: gate answer and gate signoff take --gate-id as optional; without it they pick the gate exactly as gate approve does (single open gate / gate open now at --stage); signoff keeps --stage required (#512, D-17)
+- [Phase 54.8]: 54.8-28: status --verbose prints the pre-#513 view verbatim; the default view is a separate brief path built in status_report
+- [Phase 54.8]: 54.8-28: the calibration count says every question comes to you only while no option threshold is in force or Jev only scores
+- [Phase 54.8]: 54.8-28: render::paint under render::colour_for_stdout is the one place an SGR escape is added (terminal and NO_COLOR rule)
+- [Phase 54.8]: 54.8-39: the_stop_clause matches the full confirmation shape (` taken at the <stage> gate <id>; `) and panics on zero or several valid matches (#526 item 1)
+- [Phase 54.8]: 54.8-39: #526 item-6 suspicions (a) unreadable capture = silence, (b) --for 600 no harness margin, (c) init.execute-phase pinned only by hand-written JSON, (d) exit/kill-decision race all confirmed; none fixed, operator decides (D-00d)
+- [Phase 54.8]: 54.8-29: history --verbose prints the pre-#500 timeline verbatim; the default view groups events by stage at the local clock with gate causes from gate_kind/context (D-33, no event field)
+- [Phase 54.8]: 54.8-29: a retained capture is hinted on the launch whose output it holds (the launch before its capture_archived), numbered from 1; a Plan launch after an --until plan halt with no transition is labelled a reviews replan
+- [Phase 54.8]: 54.8-29: logs --attempt K prints the K-th retained stdout; --attempt with --stderr is refused because an attempt keeps stdout only; 7 D-16 departures recorded in 54.8-29-SUMMARY.md for the post-31 batch
+- [Phase 54.8]: #501 ledger: render_ledger takes the whole Ledger plus an answer-time map (override hint needs the phase; LedgerEntry has no answer time and --json must not change)
+- [Phase 54.8]: #501 ledger: near the threshold = 0 to 2 points above it inclusive; against the recommendation = an operator option answer differing from a recorded recommendation
+- [Phase 54.8]: #501 ledger: text drops model id and gate id, --json keeps both; 6 D-16 departures (stage tag, 100-char questions, all ids, --question-id, full labels, unshown states) batched for the operator after plan 31
+- [Phase 54.8]: #503: doctor relabels at render time only; Check names and finding details are unchanged so doctor --json is byte-identical
+- [Phase 54.8]: #503: Info/Warn findings earn the yellow ! mark, Problem the red ✗; an unparsable RUST_LOG stays a ! warning, unset/valid are plain notes
+- [Phase 54.8]: 54.8-21: classify_stop caches the unit Result read once per process, so a gate-wait stop classified by record_advance_stop and record_runner_stop spends one UNIT_RESULT_READ_BOUND inside STOP_HEADROOM
+- [Phase 54.8]: 54.8-21: devflow stop marks its own stops with a per-launch stop intent (.devflow/stop-intent-NN.json, STOP_INTENT_TTL); the phase holder is never evidence of an operator stop (#531)
+- [Phase 54.8]: 54.8-41: #269 was live in-process (branch a); settle_advance's Some(launch) arm now calls stop_record::honour_a_recorded_stop, dropping a launch while the state reads stopped and not finished (fix 189a622)
+- [Phase 54.8]: 54.8-38: an unreadable gate decision has its own CliError::GateDecisionUnreadable and recover_failed_advance passes it through like AbortNotRecorded, so the runner keeps the gate pending (#519 WR-01, #526 item 7)
+- [Phase 54.8]: 54.8-42: SC3 holds at 4e16d56; host check.sh all and pinned-image check-in-container.sh all both exit 0 (3342 passed each); the container run went through mac-run because the operator's bash-command-guard hook refuses it on this host
+- [Phase 54.8]: Operator denniyahh accepted signed, test-only inline Rust RED evidence for the GSD path-recognition miss through DevFlow question 18f295eac179d424.
+- [Phase 54.8]: Ran the post-gap pinned-image gate through the configured Mac runner after the command hook blocked local Docker.
+- [Phase 54.8]: Used the successful host gate invocation for its identical automated tracer verification.
+- [Phase 54.8]: Operator denniyahh selected require_archive_event in 18e1a5cff1877ee9. A retained capture requires an exact marker with unambiguous launch ownership to supply a hint or logs output.
+- [Phase 54.8]: Verified the final #500 phase head and tree with both SC3 gates, including the configured Mac pinned-image route and Docker cache retention check.
+- [Phase 54.8]: Used the successful host gate invocation for its identical automated tracer verification.
 
 ## Roadmap Evolution
 
@@ -1608,12 +1686,63 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 54.7 P13 | 36min | 3 tasks | 9 files |
 | Phase 54.7 P12 | 27min | 2 tasks | 3 files |
 | Phase 54.7 P14 | 52min | 3 tasks | 6 files |
+| Phase 54.8 P01 | 4min | 2 tasks | 1 files |
+| Phase 54.8 P02 | 26min | 3 tasks | 4 files |
+| Phase 54.8 P03 | 5min | 2 tasks | 2 files |
+| Phase 54.8 P04 | 8min | 2 tasks | 5 files |
+| Phase 54.8 P05 | 9 min | 2 tasks | 4 files |
+| Phase 54.8 P06 | 24min | 3 tasks | 5 files |
+| Phase 54.8 P07 | 12min | 2 tasks | 2 files |
+| Phase 54.8 P08 | 9min | 2 tasks | 1 files |
+| Phase 54.8 P09 | 9min | 2 tasks | 1 files |
+| Phase 54.8 P10 | 10min | 2 tasks | 1 files |
+| Phase 54.8 P12 | 14min | 3 tasks | 4 files |
+| Phase 54.8 P17 | 30min | 2 tasks | 3 files |
+| Phase 54.8 P32 | 10 min | 2 tasks | 2 files |
+| Phase 54.8 P33 | 18min | 3 tasks | 5 files |
+| Phase 54.8 P34 | 15min | 2 tasks | 4 files |
+| Phase 54.8 P35 | 4 min | 1 tasks | 1 files |
+| Phase 54.8 P37 | 3min | 1 tasks | 8 files |
+| Phase 54.8 P40 | 4min | 2 tasks | 1 files |
+| Phase 54.8 P11 | 9min | 2 tasks | 3 files |
+| Phase 54.8 P13 | 49min | 3 tasks | 5 files |
+| Phase 54.8 P20 | 15min | 2 tasks | 1 files |
+| Phase 54.8 P36 | 20min | 3 tasks | 2 files |
+| Phase 54.8 P14 | 16 min | 3 tasks | 6 files |
+| Phase 54.8 P16 | 11min | 2 tasks | 2 files |
+| Phase 54.8 P22 | 21min | 2 tasks | 4 files |
+| Phase 54.8 P15 | 26min | 3 tasks | 1 files |
+| Phase 54.8 P18 | 5min | 2 tasks | 3 files |
+| Phase 54.8 P23 | 4 min | 2 tasks | 4 files |
+| Phase 54.8 P19 | 15 min | 2 tasks | 4 files |
+| Phase 54.8 P24 | 7min | 2 tasks | 1 files |
+| Phase 54.8 P25 | 14 min | 2 tasks | 3 files |
+| Phase 54.8 P26 | 11min | 3 tasks | 4 files |
+| Phase 54.8 P27 | 13min | 2 tasks | 6 files |
+| Phase 54.8 P28 | 37 min | 3 tasks | 12 files |
+| Phase 54.8 P39 | 6min | 3 tasks | 4 files |
+| Phase 54.8 P29 | 27min | 3 tasks | 7 files |
+| Phase 54.8 P30 | 31min | 2 tasks | 6 files |
+| Phase 54.8 P31 | 19 min | 2 tasks | 3 files |
+| Phase 54.8 P21 | 42min | 3 tasks | 9 files |
+| Phase 54.8 P41 | 15min | 2 tasks | 4 files |
+| Phase 54.8 P38 | 11min | 2 tasks | 3 files |
+| Phase 54.8 P42 | 32 min | 2 tasks | 0 files |
+| Phase 54.8 P43 | 2h 16m wall including checkpoint | 2 tasks | 2 files |
+| Phase 54.8 P45 | 7 min | 2 tasks | 4 files |
+| Phase 54.8 P46 | 7 min | 2 tasks | 3 files |
+| Phase 54.8 P44 | 12 min | 2 tasks | 4 files |
+| Phase 54.8 P47 | 23 min | 3 tasks | 5 files |
+| Phase 54.8 P48 | 36min | 2 tasks | 0 files |
+| Phase 54.8 P49 | 10 min | 2 tasks | 5 files |
+| Phase 54.8 P50 | 9min | 2 tasks | 3 files |
+| Phase 54.8 P51 | 33min | 2 tasks | 0 files |
 
 ## Session
 
-**Last session:** 2026-12-10T13:05:47.318Z
-**Stopped at:** Phase 54.8 context gathered
-**Resume file:** /var/home/denniyahh/Github/devflow/.planning/phases/54.8-stop-state-and-recovery-integrity/54.8-CONTEXT.md
+**Last session:** 2026-12-13T00:59:04.530Z
+**Stopped at:** Phase 54.8 complete, ready to plan Phase 55
+**Resume file:** None
 
 ## Operator Next Steps
 
