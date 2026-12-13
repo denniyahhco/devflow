@@ -829,6 +829,54 @@ fn cleanup_exits_non_zero_when_the_sweep_cannot_delete_a_merged_branch() {
     );
 }
 
+/// #553: a registry-only phase whose runner lock is held is kept by the per-phase pass,
+/// and the merged-branch sweep must not then delete its merged branch.
+#[test]
+fn cleanup_keeps_the_merged_branch_of_a_registry_phase_whose_runner_is_live() {
+    let case = Case::new(PhaseId::new(105));
+    git(&case.root, &["branch", &case.branch(), "develop"]);
+    devflow_core::registry::register_in(&case.home.cache_dir(), &case.root, case.phase)
+        .expect("register the phase");
+    let hold = liveness::claim_runner_lock(&case.root, case.phase).expect("hold the runner lock");
+
+    let out = case.cleanup();
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("devflow stop --phase 105"),
+        "premise: the per-phase pass keeps the live phase:\n{}",
+        text(&out)
+    );
+    assert!(
+        case.tip_of(&case.branch()).is_some(),
+        "the sweep deleted the branch of a phase cleanup kept as live:\n{}",
+        text(&out)
+    );
+    drop(hold);
+}
+
+/// #553: the sweep takes the phase's foreground holder before deleting, so a branch
+/// whose phase another verb holds is kept, named, and cleanup exits non-zero.
+#[test]
+fn cleanup_keeps_the_merged_branch_of_a_registry_phase_another_verb_holds() {
+    let case = Case::new(PhaseId::new(106));
+    git(&case.root, &["branch", &case.branch(), "develop"]);
+    devflow_core::registry::register_in(&case.home.cache_dir(), &case.root, case.phase)
+        .expect("register the phase");
+    let holder = liveness::claim_phase_holder(&case.root, case.phase).expect("hold the phase");
+
+    let out = case.cleanup();
+    assert!(
+        case.tip_of(&case.branch()).is_some(),
+        "the sweep deleted the branch of a phase another verb holds:\n{}",
+        text(&out)
+    );
+    assert!(
+        !out.status.success(),
+        "a held phase's branch kept by the sweep let cleanup exit 0:\n{}",
+        text(&out)
+    );
+    drop(holder);
+}
+
 /// 52.1 D-09.5 amendment: an incomplete stopped run is kept even when its branch is
 /// merged and its worktree clean, naming `devflow resume` and `devflow discard`.
 #[test]
