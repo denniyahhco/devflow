@@ -601,14 +601,17 @@ fn a_rule_answer_is_listed_as_a_standing_answer_in_the_ledger() {
     let phase = fixture.phase().to_string();
     let root = fixture.root().display().to_string();
 
+    // #501: the readable view names the rule as who decided and leaves out the
+    // empty sections.
     let text = devflow_as_operator(&fixture, &["ledger", &phase, &root]);
-    assert!(text.contains("Standing answers (1)"), "{text}");
+    assert!(text.contains("1 question: 1 by standing rule"), "{text}");
+    assert!(text.contains("Standing rule (1)"), "{text}");
     assert!(
-        text.contains("answer: option research by rule:research-first via standing_answer"),
+        text.contains("→ research · standing rule research-first"),
         "{text}"
     );
-    assert!(text.contains("Decided (0)"), "{text}");
-    assert!(text.contains("Escalated (0)"), "{text}");
+    assert!(!text.contains("Decided"), "{text}");
+    assert!(!text.contains("Escalated"), "{text}");
 
     let json = devflow_as_operator(&fixture, &["ledger", &phase, &root, "--json"]);
     let json: Value = serde_json::from_str(&json).expect("the ledger JSON parses");

@@ -140,12 +140,14 @@ const RATE_LIMIT_FAR_RESET_SECS: i64 = 6 * 60 * 60;
 /// show only the start. A reset more than [`RATE_LIMIT_FAR_RESET_SECS`] away
 /// then names the way to another agent first (`devflow stop`, then `devflow
 /// resume --agent`; D-04), so no variable-length part precedes it inside the
-/// display cut, then the reset as a UTC time and a distance and the same-agent
-/// resume command. A near, past or unreadable reset names the same-agent resume
+/// display cut, then the reset as a UTC time and the same-agent resume
+/// command. A near, past or unreadable reset names the same-agent resume
 /// command (with `--agent` when the run is not on the default agent) first,
 /// then the reset. So does any reset when `now` is `None` (the system clock
 /// could not be read): its distance is unknown, so it is never taken as far. The
-/// cause comes last.
+/// cause comes last. No distance is baked into the text (#505, D-14): one
+/// computed now is stale when read, so `status` and `gate show` render it at
+/// read time from the gate file's `not_before` (`commands::rate_limit_view`).
 fn rate_limit_gate_context(
     state: &State,
     phase: PhaseId,
@@ -161,11 +163,7 @@ fn rate_limit_gate_context(
     let reset_at = reset_time::parse_reset_time(&retry_after_from_reason(reason.as_deref()));
     let reset = match reset_at {
         Some(at) => match now {
-            Some(now) => format!(
-                "the limit resets at {}, {}",
-                reset_time::format_utc(at),
-                reset_distance(at, now)
-            ),
+            Some(_) => format!("the limit resets at {}", reset_time::format_utc(at)),
             None => format!(
                 "the limit resets at {}; the system clock could not be read, so how far off \
                  that is is unknown",
@@ -210,27 +208,6 @@ fn other_agent_for_resume(state: &State) -> String {
             fallback.to_string()
         }
         _ => "<other>".to_string(),
-    }
-}
-
-/// How far `reset` lies past `now`, in the two largest whole units that fit
-/// (D-04): `in 2 d 5 h`, `in 1 h 5 m`, `in 4 m`, `in under a minute`, or
-/// `already passed` once `reset` is not after `now`.
-fn reset_distance(reset: i64, now: i64) -> String {
-    const MINUTE: i64 = 60;
-    const HOUR: i64 = 60 * MINUTE;
-    const DAY: i64 = 24 * HOUR;
-    let left = reset.saturating_sub(now);
-    if left <= 0 {
-        "already passed".to_string()
-    } else if left >= DAY {
-        format!("in {} d {} h", left / DAY, left % DAY / HOUR)
-    } else if left >= HOUR {
-        format!("in {} h {} m", left / HOUR, left % HOUR / MINUTE)
-    } else if left >= MINUTE {
-        format!("in {} m", left / MINUTE)
-    } else {
-        "in under a minute".to_string()
     }
 }
 
@@ -2640,9 +2617,11 @@ fn record_validate_failure(project_root: &Path, state: &mut State) -> Result<boo
     // D-34 (52-27): only commits that change a path outside `.planning/` are
     // progress, for every Validate failure. A fix or gap-closure pass whose
     // commits are only GSD's `.planning/` artifacts continues the streak.
+    // D-13 (#304): the count is run-scoped, so it reads the base the run
+    // recorded, like the handoff's count.
     let measured_commit_count = agent_result::phase_source_commit_count(
         project_root,
-        &devflow_core::config::git_flow_for_project(project_root),
+        &devflow_core::config::git_flow_for_run(project_root, state.base_branch.as_deref()),
         state.phase,
     );
     commit(state, |s| {
@@ -6779,6 +6758,105 @@ mod tests {
         assert_eq!(on_disk.phase_validate_failures, 3);
     }
 
+    /// A repository whose `feature/phase-NN` branches off `base`, itself two
+    /// source commits ahead of `develop`, with one commit of its own: the phase's
+    /// count is 1 against `base` and 3 against `develop`.
+    fn repo_with_a_phase_branch_off(root: &Path, phase: PhaseId, base: &str) {
+        init_repo(root);
+        let git = |args: &[&str]| {
+            let ok = devflow_core::test_support::git_command(root)
+                .args(args)
+                .output()
+                .unwrap()
+                .status
+                .success();
+            assert!(ok, "git {args:?} failed");
+        };
+        git(&["checkout", "-q", "-b", base]);
+        for file in ["base-a.txt", "base-b.txt"] {
+            std::fs::write(root.join(file), file).unwrap();
+            git(&["add", file]);
+            git(&["commit", "-q", "-m", file]);
+        }
+        commit_on_feature_branch(root, phase, "seed");
+    }
+
+    /// A Supervise state at Validate with one failure recorded against `baseline`,
+    /// saved under `base_branch`; returns what is on disk at the Validate gate after
+    /// one more failure.
+    fn validate_failure_on_disk(
+        root: &Path,
+        phase: PhaseId,
+        base_branch: Option<&str>,
+        baseline: u32,
+    ) -> State {
+        let mut state = State::new(
+            phase,
+            AgentKind::Claude,
+            Mode::Supervise,
+            root.to_path_buf(),
+        );
+        state.gate_notify_cmd = Some("true".to_string());
+        state.stage = Stage::Validate;
+        state.base_branch = base_branch.map(str::to_string);
+        state.consecutive_failures = 1;
+        state.phase_validate_failures = 1;
+        state.last_validate_failure_commit_count = Some(baseline);
+        workflow::save_state(&state).unwrap();
+        state_on_disk_at_gate(root, phase, Stage::Validate, || {
+            handle_validate_outcome(root, &mut state, ValidateOutcome::Failed).unwrap();
+        })
+    }
+
+    /// D-13 (#304): a Validate failure measures the phase's source commits against
+    /// the base the run recorded, not the project's ambient base. Against `develop`
+    /// the base's own two commits would count as the phase's, read as progress, and
+    /// restart the streak.
+    #[test]
+    fn a_validate_failure_counts_commits_against_the_runs_recorded_base() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5821);
+        repo_with_a_phase_branch_off(root, phase, "workspace/base");
+
+        let on_disk = validate_failure_on_disk(root, phase, Some("workspace/base"), 1);
+
+        assert_eq!(
+            on_disk.last_validate_failure_commit_count,
+            Some(1),
+            "the count is measured against the recorded base"
+        );
+        assert_eq!(
+            on_disk.consecutive_failures, 2,
+            "no progress: the streak continues"
+        );
+        assert_eq!(on_disk.phase_validate_failures, 2);
+    }
+
+    /// D-13 (#304) control: a run that recorded no base still measures against the
+    /// project's base (`develop` here), so the fix did not make every run read the
+    /// phase branch's parent.
+    #[test]
+    fn a_validate_failure_with_no_recorded_base_counts_against_the_project_base() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5822);
+        repo_with_a_phase_branch_off(root, phase, "workspace/base");
+
+        let on_disk = validate_failure_on_disk(root, phase, None, 3);
+
+        assert_eq!(
+            on_disk.last_validate_failure_commit_count,
+            Some(3),
+            "the count is measured against the project's base"
+        );
+        assert_eq!(
+            on_disk.consecutive_failures, 2,
+            "no progress: the streak continues"
+        );
+        assert_eq!(on_disk.phase_validate_failures, 2);
+    }
+
     /// D-08: an infra outcome increments the counter on disk, not the caller's copy.
     #[test]
     fn an_infra_outcome_increments_the_on_disk_counter() {
@@ -6855,9 +6933,10 @@ mod tests {
         assert!(resume < reset && reset < cause, "way on first: {context}");
     }
 
-    /// D-04: the rate-limit gate names its reset as a UTC time and how far
-    /// away it is, in epoch and RFC 3339 form alike, and keeps the raw reset
-    /// out of the text before the cause. Control: a reason with no readable
+    /// D-04: the rate-limit gate names its reset as a UTC time, in epoch and
+    /// RFC 3339 form alike, and keeps the raw reset out of the text before the
+    /// cause. Since #505 no distance follows the time (it is rendered when
+    /// printed). Control: a reason with no readable
     /// reset still says the denial carried none.
     #[test]
     fn a_rate_limit_gate_shows_its_reset_as_a_utc_time_and_a_distance() {
@@ -6869,7 +6948,7 @@ mod tests {
             PathBuf::from("/nonexistent"),
         );
         let now = 1_795_102_140;
-        let clause = "the limit resets at 2026-11-19 16:34 UTC, in 1 h 5 m";
+        let clause = "the limit resets at 2026-11-19 16:34 UTC. Cause: ";
         for reason in [
             "rate limited until 1795106040",
             "rate limited until 2026-11-19T16:34:00Z",
@@ -6896,9 +6975,40 @@ mod tests {
         );
     }
 
+    /// #505 (D-14): the gate context names the reset as a UTC time and bakes
+    /// no distance into it, since a distance computed when the gate fired is
+    /// stale by the time anyone reads it (`status` and `gate show` render it at
+    /// read time). The far/near decision is unchanged: a reset two days out
+    /// still leads with the way to another agent, one an hour out does not.
+    #[test]
+    fn a_rate_limit_gate_context_names_the_reset_time_without_a_distance() {
+        let phase = PhaseId::new(5505);
+        let state = State::new(
+            phase,
+            AgentKind::Claude,
+            Mode::Supervise,
+            PathBuf::from("/nonexistent"),
+        );
+        let now = 1_795_102_140;
+        let stop = format!("`devflow stop --phase {phase}`");
+        for (reset, far) in [(1_795_106_040, false), (1_795_294_800, true)] {
+            let reason = format!("rate limited until {reset}");
+            let context =
+                rate_limit_gate_context(&state, phase, Stage::Code, Some(reason), Some(now));
+            let clause = format!("the limit resets at {}", reset_time::format_utc(reset));
+            assert!(context.contains(&clause), "{context}");
+            assert!(
+                !context.contains(&format!("{clause}, in ")),
+                "a distance is baked: {context}"
+            );
+            assert_eq!(context.contains(&stop), far, "far/near routing: {context}");
+        }
+    }
+
     /// D-04: a reset two days out (the Phase 53 values) leads, right after the
     /// way-on sentence, with the way to another agent, and still names the
-    /// reset as a UTC time and a distance inside the display cut; approve
+    /// reset as a UTC time inside the display cut (its distance is rendered
+    /// when printed, #505); approve
     /// says it relaunches into the same limit. Controls: a reset an hour out
     /// keeps the near layout; a spent fallback is named in place of
     /// `<other>`; an unused fallback, which `resume --agent` refuses, is not.
@@ -6925,7 +7035,7 @@ mod tests {
             &context,
             devflow_core::gates::GATE_CONTEXT_DISPLAY_CHARS,
         );
-        for wanted in ["2026-11-21 21:00 UTC", "in 2 d 5 h", &stop, &other] {
+        for wanted in ["2026-11-21 21:00 UTC", &stop, &other] {
             assert!(shown.contains(wanted), "`{wanted}` inside the cut: {shown}");
         }
         let lead = &context[..context.find(" Cause: ").expect("a cause")];

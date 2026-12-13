@@ -497,3 +497,134 @@ fn a_refused_discard_keeps_the_phases_roots_registry_entry() {
         text(&out)
     );
 }
+
+/// #421 (D-10): a roots registry entry discard cannot remove (a directory, which
+/// `unlink` refuses with EISDIR even as root) fails the discard, naming the entry,
+/// after the rest of the discard ran.
+#[test]
+fn a_failed_registry_deregister_exits_non_zero_naming_the_entry() {
+    let (case, _) = case_with_a_run(PhaseId::new(87));
+    let entry =
+        devflow_core::registry::entry_path_in(&case.home.cache_dir(), &case.root, case.phase);
+    fs::create_dir_all(&entry).unwrap();
+    let state = devflow_core::workflow::state_path(&case.root, case.phase);
+
+    let out = case.discard();
+    assert!(
+        !out.status.success(),
+        "a discard that left its registry entry exited 0:\n{}",
+        text(&out)
+    );
+    let all = text(&out);
+    assert!(all.contains(&entry.display().to_string()), "{all}");
+    assert!(
+        all.contains("could not remove the roots registry entry"),
+        "{all}"
+    );
+    assert!(
+        !state.exists(),
+        "the rest of the discard did not run:\n{all}"
+    );
+}
+
+/// #421, review finding 10: an entry whose metadata read fails with anything but
+/// NotFound (here ENOTDIR, from a regular file where `roots/` belongs) refuses the
+/// discard before its first removal, naming the entry's path.
+#[test]
+fn a_discard_refuses_a_registry_entry_it_cannot_read() {
+    let (case, _) = case_with_a_run(PhaseId::new(79));
+    let cache = case.home.cache_dir();
+    let roots = devflow_core::registry::roots_dir_in(&cache);
+    if roots.is_dir() {
+        fs::remove_dir_all(&roots).unwrap();
+    }
+    fs::create_dir_all(&cache).unwrap();
+    fs::write(&roots, "not a directory").unwrap();
+    let entry = devflow_core::registry::entry_path_in(&cache, &case.root, case.phase);
+    let state = devflow_core::workflow::state_path(&case.root, case.phase);
+
+    let out = case.discard();
+    assert!(
+        !out.status.success(),
+        "a discard went on past an unreadable registry entry:\n{}",
+        text(&out)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains(&entry.display().to_string()),
+        "{}",
+        text(&out)
+    );
+    assert!(stderr.contains("could not be read"), "{}", text(&out));
+    assert!(stderr.contains("nothing was removed"), "{}", text(&out));
+    assert!(state.exists(), "the run state was removed:\n{}", text(&out));
+}
+
+/// #421 (D-10): the roots registry entry is a discard item, so a discard retried after
+/// everything else is gone reaches it: listed, removed, exit 0. Control: the same phase
+/// with no entry left still refuses with nothing to discard.
+#[test]
+fn a_discard_retry_removes_a_registry_entry_left_behind() {
+    let case = Case::new(PhaseId::new(88));
+    let cache = case.home.cache_dir();
+    devflow_core::registry::register_in(&cache, &case.root, case.phase).expect("register phase");
+    let entry = devflow_core::registry::entry_path_in(&cache, &case.root, case.phase);
+
+    let out = case.discard();
+    assert!(out.status.success(), "discard refused:\n{}", text(&out));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let listing = stdout.split("\nremoved ").next().unwrap_or_default();
+    assert!(
+        listing.contains(&entry.display().to_string()),
+        "the listing does not name the entry:\n{}",
+        text(&out)
+    );
+    assert!(
+        stdout.contains("removed roots registry entry"),
+        "{}",
+        text(&out)
+    );
+    assert!(!entry.exists(), "the entry is still there:\n{}", text(&out));
+
+    let out = case.discard();
+    assert!(
+        !out.status.success(),
+        "control: a discard with nothing left succeeded:\n{}",
+        text(&out)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("nothing to discard"),
+        "control: {}",
+        text(&out)
+    );
+}
+
+/// #421 (D-10): the `state_gone` guard. A discard that could not remove the run state
+/// (here a directory where `.devflow/state-89.json` belongs) keeps the roots registry
+/// entry, says why, and exits non-zero.
+#[test]
+fn a_discard_that_cannot_clear_the_state_keeps_the_registry_entry() {
+    let (case, _) = case_with_a_run(PhaseId::new(89));
+    let cache = case.home.cache_dir();
+    devflow_core::registry::register_in(&cache, &case.root, case.phase).expect("register phase");
+    let entry = devflow_core::registry::entry_path_in(&cache, &case.root, case.phase);
+    let state = devflow_core::workflow::state_path(&case.root, case.phase);
+    fs::remove_file(&state).unwrap();
+    fs::create_dir(&state).unwrap();
+    fs::write(state.join("keep"), "").unwrap();
+
+    let out = case.discard();
+    assert!(
+        !out.status.success(),
+        "a discard that kept the run state exited 0:\n{}",
+        text(&out)
+    );
+    let all = text(&out);
+    assert!(all.contains("could not remove the run state"), "{all}");
+    assert!(all.contains("kept the roots registry entry"), "{all}");
+    assert!(
+        entry.is_file(),
+        "the registry entry of a run state that could not be removed was removed: {}\n{all}",
+        entry.display()
+    );
+}

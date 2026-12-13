@@ -985,10 +985,11 @@ fn the_request_carries_this_projects_precedents() {
     );
 }
 
-/// `devflow status ROOT` under `home`: its stdout.
+/// `devflow status --verbose ROOT` under `home`: its stdout. The row and indented
+/// project lines read here are the verbose view's since #513 (D-16).
 fn status_stdout(home: &common::HermeticHome, root: &std::path::Path) -> String {
     let output = common::hermetic_devflow(home)
-        .arg("status")
+        .args(["status", "--verbose"])
         .arg(root)
         .current_dir(root)
         .output()

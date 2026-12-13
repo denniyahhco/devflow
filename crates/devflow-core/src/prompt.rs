@@ -940,13 +940,15 @@ const STOP_AT_VERDICT: &str = "Stop at the verdict; do not run `phase.complete`,
 `update_roadmap` or `transition`: DevFlow completes the phase.";
 
 /// The full-execute pass's lead (#167 IN-05, D-07), shared by both renderers:
-/// the pass runs because GSD still lists plans with no summary, so the phase
-/// continues; it is not a validation defect.
+/// the pass runs because GSD's `phase-plan-index` still lists plans with
+/// `has_summary: false` (no SUMMARY, or a `status: blocked` one: #519 WR-03),
+/// so the phase continues; it is not a validation defect.
 fn full_execute_lead(phase: PhaseId) -> String {
     format!(
-        "This phase still has unexecuted plans. Continue the phase: GSD still lists plans with \
-        no summary (`incomplete_plans` in `gsd query init.execute-phase {phase}`), and \
-        execute-phase runs them first and then verifies the phase. {STOP_AT_VERDICT}"
+        "This phase still has unexecuted plans. Continue the phase: `gsd query \
+        phase-plan-index {phase}` still lists plans with `has_summary: false` (no SUMMARY, or \
+        one with `status: blocked`), and execute-phase runs them first and then verifies the \
+        phase. {STOP_AT_VERDICT}"
     )
 }
 
@@ -1539,8 +1541,9 @@ mod tests {
 
     /// #167 IN-05 (D-07): the full-execute pass runs because the phase still
     /// has unexecuted plans, so its preamble says the phase continues and
-    /// points at GSD's own `incomplete_plans`; it does not call the pass a
-    /// validation defect. Both renderers.
+    /// points at GSD's own `phase-plan-index` (#519 WR-03: a plan whose
+    /// SUMMARY is `status: blocked` reads `has_summary: false` there); it does
+    /// not call the pass a validation defect. Both renderers.
     #[test]
     fn the_full_execute_fix_prompt_says_the_phase_continues() {
         let phase = PhaseId::new(52);
@@ -1560,8 +1563,9 @@ mod tests {
                 prompt.contains("This phase still has unexecuted plans. Continue the phase:"),
                 "{style}: {prompt}"
             );
-            assert!(prompt.contains("incomplete_plans"), "{style}: {prompt}");
-            assert!(prompt.contains("init.execute-phase"), "{style}: {prompt}");
+            assert!(prompt.contains("phase-plan-index"), "{style}: {prompt}");
+            assert!(prompt.contains("has_summary: false"), "{style}: {prompt}");
+            assert!(!prompt.contains("incomplete_plans"), "{style}: {prompt}");
             assert!(
                 !prompt.contains("Validation reported issues"),
                 "{style}: {prompt}"

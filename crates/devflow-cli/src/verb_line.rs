@@ -106,7 +106,8 @@ pub(crate) fn no_waiter_line(phase: PhaseId, confirmation: &Confirmation) -> Str
 /// The runner claims an answer and finishes its waiter registration before it records
 /// `gate_resolved`, so the waiter probe alone reads "no waiter" for an answer that was
 /// taken. Live when the waiter is live, or the gate's claim file exists, or the
-/// phase's last `gate_resolved` names `gate`; NoWaiter only when none holds. A waiter
+/// phase's log has a `gate_resolved` or `question_answered` naming `gate`; NoWaiter
+/// only when none holds for [`PICKUP_RECHECK_BOUND`] (#554). A waiter
 /// probe error is printed to stderr and counts as not live.
 pub(crate) fn pickup_after_write(
     project_root: &Path,
@@ -114,20 +115,50 @@ pub(crate) fn pickup_after_write(
     stage: Stage,
     gate: &GateId,
 ) -> Pickup {
-    let taken = crate::commands::waiter_is_live(project_root, phase, stage, gate)
-        || Gates::claim_path(project_root, phase, stage, gate).exists()
-        || resolved(project_root, phase, gate);
-    if taken {
-        Pickup::Live
-    } else {
-        Pickup::NoWaiter
+    let taken = || {
+        crate::commands::waiter_is_live(project_root, phase, stage, gate)
+            || Gates::claim_path(project_root, phase, stage, gate).exists()
+            || resolved(project_root, phase, gate)
+    };
+    // #554: a question's server removes its claim before it records
+    // `question_answered`, so a check in that gap is repeated within a short bound
+    // before it reads as no waiter.
+    let deadline = std::time::Instant::now() + PICKUP_RECHECK_BOUND;
+    loop {
+        if taken() {
+            return Pickup::Live;
+        }
+        if std::time::Instant::now() >= deadline {
+            return Pickup::NoWaiter;
+        }
+        std::thread::sleep(PICKUP_RECHECK_TICK);
     }
 }
 
-/// Whether `phase`'s last `gate_resolved` event names `gate`.
+/// How long [`pickup_after_write`] keeps re-checking before it reads no waiter (#554).
+const PICKUP_RECHECK_BOUND: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The pause between [`pickup_after_write`]'s checks.
+const PICKUP_RECHECK_TICK: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// Whether any `gate_resolved` or `question_answered` event of `phase` names `gate` (a
+/// question's server records `question_answered`, never `gate_resolved`, and a later
+/// rule or auto-answer `question_answered` carries no `gate_id`, #554). An unreadable
+/// log reads as no such event; a line that is not JSON (or not UTF-8) is skipped.
 fn resolved(project_root: &Path, phase: PhaseId, gate: &GateId) -> bool {
-    events::last_event_of_kind_for_phase(project_root, phase, "gate_resolved")
-        .is_some_and(|event| event["gate_id"] == gate.as_str())
+    let Ok(log) = std::fs::read(events::events_path(project_root)) else {
+        return false;
+    };
+    log.split(|byte| *byte == b'\n')
+        .filter_map(|line| serde_json::from_slice::<serde_json::Value>(line).ok())
+        .any(|event| {
+            phase.matches_json(event.get("phase"))
+                && matches!(
+                    event["event"].as_str(),
+                    Some("gate_resolved" | events::QUESTION_ANSWERED)
+                )
+                && event["gate_id"] == gate.as_str()
+        })
 }
 
 /// Print the answering verb's one line and exit with its code; `None` (an abort, which
@@ -235,6 +266,114 @@ mod tests {
         );
     }
 
+    /// #554: a question's server finishes its waiter, closes the gate and records
+    /// `question_answered`, never `gate_resolved`; an answer it took before the
+    /// post-write check is taken.
+    #[test]
+    fn a_question_answered_before_the_post_write_check_reads_as_taken() {
+        let (dir, phase, gate) = answered_gate_with_no_waiter();
+        events::emit(
+            dir.path(),
+            phase,
+            events::QUESTION_ANSWERED,
+            serde_json::json!({ "stage": "code", "gate_id": gate.as_str() }),
+        );
+        assert_eq!(
+            pickup_after_write(dir.path(), phase, Stage::Code, &gate),
+            Pickup::Live,
+            "a question its server answered, with no claim file and its waiter gone, was read as no waiter"
+        );
+    }
+
+    /// #554: a later `question_answered` (a rule or auto-answer records one with no
+    /// `gate_id`) does not hide the one that took this gate's answer.
+    #[test]
+    fn a_later_question_answered_does_not_hide_this_gates() {
+        let (dir, phase, gate) = answered_gate_with_no_waiter();
+        events::emit(
+            dir.path(),
+            phase,
+            events::QUESTION_ANSWERED,
+            serde_json::json!({ "stage": "code", "gate_id": gate.as_str() }),
+        );
+        events::emit(
+            dir.path(),
+            phase,
+            events::QUESTION_ANSWERED,
+            serde_json::json!({ "stage": "code", "policy": "rule" }),
+        );
+        assert_eq!(
+            pickup_after_write(dir.path(), phase, Stage::Code, &gate),
+            Pickup::Live,
+            "a later question_answered hid the one that took this gate's answer"
+        );
+    }
+
+    /// #554: the question's server finishes its waiter and removes the claim before it
+    /// records `question_answered`; an event that lands within the post-write check's
+    /// bound is still this answer's pickup.
+    #[test]
+    fn a_question_answered_just_after_the_post_write_check_starts_reads_as_taken() {
+        let (dir, phase, gate) = answered_gate_with_no_waiter();
+        let root = dir.path().to_path_buf();
+        let late = gate.clone();
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            events::emit(
+                &root,
+                phase,
+                events::QUESTION_ANSWERED,
+                serde_json::json!({ "stage": "code", "gate_id": late.as_str() }),
+            );
+        });
+        let pickup = pickup_after_write(dir.path(), phase, Stage::Code, &gate);
+        writer.join().expect("the event writer");
+        assert_eq!(
+            pickup,
+            Pickup::Live,
+            "a question_answered that landed 200 ms into the check was read as no waiter"
+        );
+    }
+
+    /// #554: a line of the event log that is not UTF-8 does not hide the event that
+    /// took this gate's answer.
+    #[test]
+    fn a_non_utf8_log_line_does_not_hide_this_gates_question_answered() {
+        let (dir, phase, gate) = answered_gate_with_no_waiter();
+        let log = events::events_path(dir.path());
+        let mut bytes = std::fs::read(&log).unwrap_or_default();
+        bytes.extend_from_slice(b"\xff\xfe torn\n");
+        std::fs::write(&log, bytes).expect("write a torn line");
+        events::emit(
+            dir.path(),
+            phase,
+            events::QUESTION_ANSWERED,
+            serde_json::json!({ "stage": "code", "gate_id": gate.as_str() }),
+        );
+        assert_eq!(
+            pickup_after_write(dir.path(), phase, Stage::Code, &gate),
+            Pickup::Live,
+            "a non-UTF-8 line hid the question_answered that took this gate's answer"
+        );
+    }
+
+    /// #554 control: `question_answered` for another gate is not this answer's pickup.
+    #[test]
+    fn a_question_answered_for_another_gate_reads_as_no_waiter() {
+        let (dir, phase, gate) = answered_gate_with_no_waiter();
+        events::emit(
+            dir.path(),
+            phase,
+            events::QUESTION_ANSWERED,
+            serde_json::json!({ "stage": "code", "gate_id": "00000000000000b2" }),
+        );
+        assert_eq!(
+            pickup_after_write(dir.path(), phase, Stage::Code, &gate),
+            Pickup::NoWaiter,
+            "another gate's question_answered read as this answer's pickup"
+        );
+    }
+
     #[test]
     fn an_answer_nobody_claimed_with_no_waiter_reads_as_no_waiter() {
         let (dir, phase, gate) = answered_gate_with_no_waiter();
@@ -265,10 +404,11 @@ mod tests {
         );
     }
 
-    /// The no-waiter branch is reachable from the CLI only in the window between
-    /// `refuse_a_gate_with_no_waiter` and the post-write check (both read the waiter),
-    /// so it is tested here at the formatter; the CLI's refusal path is covered by
-    /// `ask_e2e`'s refused-approve control.
+    /// The no-waiter line at the formatter. The branch is reachable from the CLI only in
+    /// the window between `refuse_a_gate_with_no_waiter` and the post-write check (both
+    /// read the waiter); its print-and-exit-1 is covered by
+    /// `print_and_exit_with_no_waiter_prints_the_repair_and_exits_1`, and the CLI's
+    /// refusal path by `ask_e2e`'s refused-approve control.
     #[test]
     fn a_written_answer_with_no_waiter_names_the_repair_and_no_still_running_clause() {
         let line = no_waiter_line(PhaseId::new(PHASE), &confirmation(Pickup::NoWaiter));
@@ -276,6 +416,48 @@ mod tests {
         assert!(line.contains("no registered waiter will act"), "{line}");
         assert!(line.contains("devflow resume --phase 7"), "{line}");
         assert!(!line.contains("still running"), "{line}");
+    }
+
+    /// `print_and_exit` with a written answer nothing will act on prints the no-waiter
+    /// line and exits the process with 1 (#526 item 2). It exits, so it runs in a child
+    /// with `--nocapture`: captured output would be lost at the exit.
+    #[test]
+    fn print_and_exit_with_no_waiter_prints_the_repair_and_exits_1() {
+        const NAME: &str =
+            "verb_line::tests::print_and_exit_with_no_waiter_prints_the_repair_and_exits_1";
+        if std::env::var_os(devflow_core::test_support::CHILD_TEST_ENV).is_some() {
+            let (dir, phase, _gate) = answered_gate_with_no_waiter();
+            let _ = print_and_exit(
+                dir.path(),
+                phase,
+                Some((confirmation(Pickup::NoWaiter), WaitFrom::Now)),
+            );
+            panic!("print_and_exit returned for an answer with no waiter");
+        }
+        // The child exits before its fixture's TempDir drops; its TMPDIR is a scratch
+        // directory this parent owns, so the leftover goes with it.
+        let scratch = tempfile::tempdir().expect("scratch for the child's temp files");
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([NAME, "--exact", "--test-threads=1", "--nocapture"])
+            .env(devflow_core::test_support::CHILD_TEST_ENV, NAME)
+            .env("TMPDIR", scratch.path())
+            .output()
+            .expect("run the child test");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let context = format!("\n--- child stdout ---\n{stdout}\n--- child stderr ---\n{stderr}");
+        assert_eq!(output.status.code(), Some(1), "{context}");
+        assert!(
+            stdout
+                .lines()
+                .any(|line| line.contains("no registered waiter will act")
+                    && line.contains("devflow resume --phase")),
+            "no stdout line names the repair{context}"
+        );
+        assert!(
+            !stdout.lines().any(|line| line.contains("still running")),
+            "a stdout line carries a still-running clause{context}"
+        );
     }
 
     #[test]

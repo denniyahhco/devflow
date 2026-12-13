@@ -1663,7 +1663,8 @@ fn start_dry_run_without_until_has_no_stop_annotation() {
     );
 }
 
-/// `cleanup` removes a phase worktree once its run has ended.
+/// After `gate abort` ends a run, `cleanup` keeps its worktree, which no run record
+/// names any more, and names `devflow discard --phase N` (D-05, 54.8 D-42.3).
 #[test]
 fn cleanup_worktree_cli_flow() {
     let home = common::HermeticHome::new();
@@ -1729,8 +1730,9 @@ esac
         "worktree not created"
     );
 
-    // status — lists active worktrees
-    let out = run_devflow(&home, root, &fake_bin.path, &["status"]);
+    // status --verbose — lists active worktrees (a run's standard worktree is the
+    // verbose view's since #513, D-16)
+    let out = run_devflow(&home, root, &fake_bin.path, &["status", "--verbose"]);
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
         stdout.contains(".worktrees/phase-08"),
@@ -1786,12 +1788,24 @@ esac
     // cleanup refuses while the lock is held (D-07), so wait for the lock too.
     wait_for_runner_lock_free(root, PhaseId::new(8));
 
-    // cleanup — removes worktrees
+    // cleanup — D-05 (#177, 54.8 D-42.3): `gate abort` cleared the run state and
+    // deregistered the phase, so no run record names the worktree any more. Cleanup
+    // keeps it and names `devflow discard --phase 8`, the verb that removes it.
     let out = run_devflow(&home, root, &fake_bin.path, &["cleanup"]);
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains("removed"));
-
-    assert!(!root.join(".worktrees/phase-08").is_dir());
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.status.success(), "cleanup failed: {text}");
+    assert!(
+        root.join(".worktrees/phase-08").is_dir(),
+        "cleanup removed a worktree no run record names: {text}"
+    );
+    assert!(
+        text.contains("devflow discard --phase 8"),
+        "cleanup's keep line names `devflow discard --phase 8`: {text}"
+    );
 }
 
 /// #330 (D-20): codex runs discuss inside Plan through `devflow_ask`, like
@@ -2049,7 +2063,7 @@ fn cleanup_names_why_it_keeps_a_worktree() {
     }
 
     // A live run (D-07, D-12a): another process holds the phase's runner lock. It is
-    // refused.
+    // kept, not refused (#497, 54.8 D-14): keeping a live run is the correct outcome.
     let home = common::HermeticHome::new();
     let repo = tempfile::tempdir().unwrap();
     let phase = PhaseId::new(23);
@@ -2061,8 +2075,8 @@ fn cleanup_names_why_it_keeps_a_worktree() {
         let text = String::from_utf8_lossy(&out.stdout).to_string()
             + &String::from_utf8_lossy(&out.stderr);
         assert!(
-            !out.status.success(),
-            "{args:?}: a live run is refused: {text}"
+            out.status.success(),
+            "{args:?}: a kept live run is not a failure: {text}"
         );
         assert!(
             wt.is_dir(),
@@ -2077,7 +2091,7 @@ fn cleanup_names_why_it_keeps_a_worktree() {
         for other in ["finished", "--until", "devflow resume"] {
             assert!(
                 !text.contains(other),
-                "{args:?}: the live refusal names {other:?}: {text}"
+                "{args:?}: the live keep names {other:?}: {text}"
             );
         }
     }

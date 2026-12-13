@@ -8,8 +8,7 @@
 //! |-------|--------|
 //! | `plan_file` | [`verify::phase_plan_files`] (file names only) |
 //! | `human_only_checkpoint` | [`verify::phase_checkpoint_declarations`], `blocking_human OR human_action` |
-//! | `committed` | a caller-supplied list of uncommitted plan paths (git, #305) |
-//! | `executed` | GSD's `init.execute-phase`: not in `incomplete_plans` (which drops superseded plans and counts any SUMMARY as done), and the plan's SUMMARY in `summaries` is not `status: blocked` |
+//! | `executed` | GSD's `init.execute-phase`: not in `incomplete_plans` (which drops superseded plans and counts any SUMMARY as done), and the plan's SUMMARYs in `summaries` are not all `status: blocked` |
 //! | `commit_refs` | git subjects `{type}(<plan id>): …` on `base..HEAD` and `base..worktree-agent-*` |
 //!
 //! A fact not yet read is `None`, never `false`: a fresh [`PhasePlans::read`]
@@ -31,8 +30,6 @@ pub struct PlanState {
     pub plan_file: String,
     /// Whether a task declares a checkpoint no GSD mode auto-approves.
     pub human_only_checkpoint: bool,
-    /// Whether the plan file is committed; `None` until read.
-    pub committed: Option<bool>,
     /// Whether GSD counts the plan as executed; `None` until read.
     pub executed: Option<bool>,
     /// The refs carrying this plan's executor commits; `None` until read.
@@ -45,7 +42,6 @@ impl PlanState {
         PlanState {
             plan_file,
             human_only_checkpoint,
-            committed: None,
             executed: None,
             commit_refs: None,
         }
@@ -115,31 +111,6 @@ impl PhasePlans {
 }
 
 impl PhasePlans {
-    /// Set `committed` from git's uncommitted plan paths (repo-relative, as
-    /// #305's `uncommitted_plan_files` returns them), matched on file name:
-    /// `Some(false)` for a listed plan, `Some(true)` for every other. A listed
-    /// plan the snapshot did not read from disk (a deleted tracked plan) is
-    /// added, so no listed plan is dropped.
-    #[must_use]
-    pub fn with_uncommitted(mut self, uncommitted: &[String]) -> PhasePlans {
-        let names: BTreeSet<&str> = uncommitted
-            .iter()
-            .map(|path| path.rsplit('/').next().unwrap_or(path))
-            .collect();
-        for plan in &mut self.plans {
-            plan.committed = Some(!names.contains(plan.plan_file.as_str()));
-        }
-        for name in names {
-            if !self.plans.iter().any(|plan| plan.plan_file == name) {
-                let mut added = PlanState::unread(name.to_owned(), false);
-                added.committed = Some(false);
-                self.plans.push(added);
-            }
-        }
-        self.plans.sort_by(|a, b| a.plan_file.cmp(&b.plan_file));
-        self
-    }
-
     /// Set `commit_refs` from [`read_commit_refs`]; a plan with no entry has
     /// no executor commits, an empty list.
     #[must_use]
@@ -179,7 +150,7 @@ impl PhasePlans {
             )
         });
         Some(format!(
-            "{} plan(s) have executor commits and no SUMMARY: {}",
+            "{} plan(s) have executor commits and no complete SUMMARY: {}",
             orphaned.len(),
             bounded_list(named, "; ")
         ))
@@ -345,7 +316,11 @@ impl PlanProgress {
     }
 
     /// Whether `plan_file` is executed: GSD does not list it as incomplete
-    /// and its SUMMARY is not `status: blocked` (#215, #424).
+    /// and its listed SUMMARYs are not all `status: blocked` (#215, #424, #519).
+    ///
+    /// A progress built by [`PlanProgress::from_init_json`] alone has read no
+    /// SUMMARY, so it reads a plan with a blocked SUMMARY as executed;
+    /// [`read_progress`] reads them.
     #[must_use]
     pub fn is_executed(&self, plan_file: &str) -> bool {
         !self.is_incomplete(plan_file) && !self.blocked.contains(plan_file)
@@ -374,36 +349,67 @@ pub fn read_progress(
     Ok(progress)
 }
 
-/// The plans in the reply's `plans` whose SUMMARY in `summaries`, read under
-/// `phase_dir`, is `status: blocked`. A SUMMARY that cannot be read is a
-/// failure, never "executed"; a blocked one that pairs with no live plan (a
-/// superseded plan's) is not counted, as GSD does not count it (#525).
+/// The plans in the reply's `plans` with a SUMMARY in `summaries`, read under
+/// `phase_dir`, that is `status: blocked` and no listed candidate SUMMARY that
+/// is not blocked: gsd-core 1.24.0's phase-plan-index counts a plan with any
+/// non-blocked candidate SUMMARY as summarized, whatever order GSD lists them
+/// in (#519). A SUMMARY with no `status` is not blocked. A SUMMARY that cannot
+/// be read is a failure, never "executed"; one that pairs with no live plan (a
+/// superseded plan's) counts for neither side, as GSD does not count it (#525).
 fn blocked_plans(init: &Value, phase_dir: &Path) -> Result<BTreeSet<String>, ReaderFailure> {
     let plans = string_list(init, "plans")?;
     let mut blocked = BTreeSet::new();
+    let mut summarized = BTreeSet::new();
     for summary in string_list(init, "summaries")? {
         let status_unknown = |message: String| ReaderFailure::SummaryStatus {
             summary: summary.to_owned(),
             message,
         };
-        let text = std::fs::read(phase_dir.join(summary))
-            .map_err(|error| status_unknown(error.to_string()))?;
-        if !frontmatter_status(&String::from_utf8_lossy(&text))
-            .is_some_and(|status| status.eq_ignore_ascii_case("blocked"))
-        {
-            continue;
-        }
-        let paired: Vec<&str> = plans
+        let paired: Vec<String> = plans
             .iter()
             .copied()
             .filter(|plan| summary_candidates(plan).iter().any(|name| name == summary))
+            .map(str::to_owned)
             .collect();
         // GSD keeps a superseded plan's SUMMARY in `summaries` but drops the
         // plan from `plans`; a SUMMARY that pairs with no live plan is counted
-        // by neither GSD nor DevFlow (#525).
-        blocked.extend(paired.into_iter().map(str::to_owned));
+        // by neither GSD nor DevFlow (#525), so it is never read (#555).
+        if paired.is_empty() {
+            continue;
+        }
+        let text = read_summary(&phase_dir.join(summary)).map_err(status_unknown)?;
+        let is_blocked = frontmatter_status(&String::from_utf8_lossy(&text))
+            .is_some_and(|status| status.eq_ignore_ascii_case("blocked"));
+        if is_blocked {
+            blocked.extend(paired);
+        } else {
+            summarized.extend(paired);
+        }
     }
-    Ok(blocked)
+    Ok(blocked.difference(&summarized).cloned().collect())
+}
+
+/// The most bytes [`blocked_plans`] reads of one SUMMARY; a SUMMARY is tens of
+/// KiB, so a larger one is refused rather than read without bound (#519).
+const SUMMARY_READ_CAP: u64 = 1_048_576;
+
+/// The bytes of the SUMMARY at `path`, which must be a regular file (a symlink
+/// to one counts) of at most [`SUMMARY_READ_CAP`] bytes, so a FIFO, a directory
+/// or a huge file is a failure, never a hang or an unbounded read (#519).
+fn read_summary(path: &Path) -> Result<Vec<u8>, String> {
+    use std::io::Read as _;
+    let metadata = std::fs::metadata(path).map_err(|error| error.to_string())?;
+    if !metadata.is_file() {
+        return Err("not a regular file".to_owned());
+    }
+    let mut text = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|file| file.take(SUMMARY_READ_CAP + 1).read_to_end(&mut text))
+        .map_err(|error| error.to_string())?;
+    if text.len() as u64 > SUMMARY_READ_CAP {
+        return Err(format!("larger than {SUMMARY_READ_CAP} bytes"));
+    }
+    Ok(text)
 }
 
 /// The reply's `key`, which must be an array of strings.
@@ -614,7 +620,6 @@ mod tests {
         let snapshot = PhasePlans::read(dir.path(), PhaseId::new(92));
 
         let plan = &snapshot.plans[0];
-        assert_eq!(plan.committed, None);
         assert_eq!(plan.executed, None);
         assert_eq!(plan.commit_refs, None);
     }
@@ -775,6 +780,36 @@ mod tests {
         );
     }
 
+    /// A plan with a listed candidate SUMMARY that is not blocked is executed,
+    /// whatever another candidate says, as gsd-core 1.24.0's phase-plan-index
+    /// counts it summarized. GSD lists the blocked SUMMARY last here (#519 IN-a).
+    #[test]
+    fn a_plan_with_a_complete_and_a_blocked_summary_reads_as_executed() {
+        let dir = tempfile::tempdir().unwrap();
+        write_plan(
+            dir.path(),
+            "92-01-PLAN-SUMMARY.md",
+            "---\nstatus: complete\n---\n",
+        );
+        write_plan(
+            dir.path(),
+            "92-01-SUMMARY.md",
+            "---\nstatus: blocked\n---\n",
+        );
+        let reply = serde_json::json!({
+            "phase_found": true,
+            "phase_dir": ".planning/phases/92-probe",
+            "plans": ["92-01-PLAN.md"],
+            "summaries": ["92-01-PLAN-SUMMARY.md", "92-01-SUMMARY.md"],
+            "incomplete_plans": []
+        });
+
+        let read = read_progress_answering(dir.path(), &reply).expect("both SUMMARYs read");
+
+        assert!(read.is_executed("92-01-PLAN.md"), "{read:?}");
+        assert!(!read.any_unexecuted(), "{read:?}");
+    }
+
     /// A SUMMARY GSD lists that cannot be read is a reader failure, never
     /// "executed".
     #[test]
@@ -791,6 +826,58 @@ mod tests {
         assert!(
             matches!(read, Err(ref failure) if failure.label() == "gsd_summary_status_unknown"
                 && failure.to_string().contains("92-01-SUMMARY.md")),
+            "{read:?}"
+        );
+    }
+
+    /// A listed SUMMARY that is not a regular file (here a directory) is a
+    /// reader failure, never read as executed (#519 IN-01).
+    #[test]
+    fn a_summary_that_is_a_directory_is_a_reader_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(
+            dir.path()
+                .join(".planning/phases/92-probe/92-01-SUMMARY.md"),
+        )
+        .unwrap();
+        write_plan(
+            dir.path(),
+            "92-02-SUMMARY.md",
+            "---\nstatus: complete\n---\n",
+        );
+
+        let read = read_progress_answering(dir.path(), &both_plans_summarized());
+
+        assert!(
+            matches!(read, Err(ReaderFailure::SummaryStatus { ref summary, ref message })
+                if summary == "92-01-SUMMARY.md" && message.contains("not a regular file")),
+            "{read:?}"
+        );
+    }
+
+    /// A listed SUMMARY larger than `SUMMARY_READ_CAP` is a reader failure,
+    /// never read without bound (#519 IN-01).
+    #[test]
+    fn a_summary_over_the_read_cap_is_a_reader_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut oversized = "---\nstatus: complete\n---\n".to_owned().into_bytes();
+        oversized.resize(1_048_577, b'x');
+        write_plan(
+            dir.path(),
+            "92-01-SUMMARY.md",
+            std::str::from_utf8(&oversized).unwrap(),
+        );
+        write_plan(
+            dir.path(),
+            "92-02-SUMMARY.md",
+            "---\nstatus: complete\n---\n",
+        );
+
+        let read = read_progress_answering(dir.path(), &both_plans_summarized());
+
+        assert!(
+            matches!(read, Err(ReaderFailure::SummaryStatus { ref summary, ref message })
+                if summary == "92-01-SUMMARY.md" && message.contains("larger than 1048576 bytes")),
             "{read:?}"
         );
     }
@@ -868,6 +955,50 @@ mod tests {
             .expect("a superseded plan's blocked SUMMARY is not a reader failure");
 
         assert!(!read.any_unexecuted(), "{read:?}");
+    }
+
+    /// #555: a SUMMARY that pairs with no live plan is never read, so a missing
+    /// one is not a reader failure.
+    #[test]
+    fn a_missing_summary_of_a_superseded_plan_is_not_read() {
+        let dir = tempfile::tempdir().unwrap();
+        write_plan(
+            dir.path(),
+            "92-02-SUMMARY.md",
+            "---\nstatus: complete\n---\n",
+        );
+        let reply = serde_json::json!({
+            "phase_found": true,
+            "phase_dir": ".planning/phases/92-probe",
+            "plans": ["92-02-PLAN.md"],
+            "summaries": ["92-01-SUMMARY.md", "92-02-SUMMARY.md"],
+            "incomplete_plans": []
+        });
+
+        let read = read_progress_answering(dir.path(), &reply)
+            .expect("a superseded plan's missing SUMMARY is not a reader failure");
+
+        assert!(!read.any_unexecuted(), "{read:?}");
+    }
+
+    /// #555 control: a missing SUMMARY that pairs with a live plan still fails.
+    #[test]
+    fn a_missing_summary_of_a_live_plan_is_a_reader_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let reply = serde_json::json!({
+            "phase_found": true,
+            "phase_dir": ".planning/phases/92-probe",
+            "plans": ["92-02-PLAN.md"],
+            "summaries": ["92-02-SUMMARY.md"],
+            "incomplete_plans": []
+        });
+
+        let read = read_progress_answering(dir.path(), &reply);
+
+        assert!(
+            matches!(read, Err(ReaderFailure::SummaryStatus { ref summary, .. }) if summary == "92-02-SUMMARY.md"),
+            "{read:?}"
+        );
     }
 
     /// A reply without `summaries` cannot say which SUMMARY is blocked, so it
@@ -1004,7 +1135,6 @@ mod tests {
         PlanState {
             plan_file: "92-01-PLAN.md".to_owned(),
             human_only_checkpoint: false,
-            committed: Some(true),
             executed,
             commit_refs: commit_refs.map(|refs| refs.iter().map(|r| (*r).to_owned()).collect()),
         }
@@ -1093,6 +1223,19 @@ mod tests {
         assert_eq!(none.orphan_reason(), None, "no plan is orphaned");
     }
 
+    /// A plan with commits and a blocked SUMMARY is orphaned too, so the
+    /// reason says "no complete SUMMARY", not "no SUMMARY" (#519 WR-04).
+    #[test]
+    fn the_orphan_reason_says_no_complete_summary() {
+        let reason = orphaned_plans(1)
+            .orphan_reason()
+            .expect("one orphaned plan");
+        assert!(
+            reason.contains("have executor commits and no complete SUMMARY"),
+            "{reason}"
+        );
+    }
+
     #[test]
     fn with_commit_refs_reads_a_plan_without_commits_as_an_empty_list() {
         let snapshot = PhasePlans {
@@ -1100,34 +1243,5 @@ mod tests {
         }
         .with_commit_refs(&refs(&[("92-02-PLAN.md", &["feature"])]));
         assert_eq!(snapshot.plans[0].commit_refs, Some(Vec::new()));
-    }
-
-    #[test]
-    fn with_uncommitted_marks_the_listed_plans_and_keeps_absent_ones() {
-        let dir = tempfile::tempdir().unwrap();
-        write_plan(dir.path(), "92-01-PLAN.md", &task("type=\"auto\""));
-        write_plan(dir.path(), "92-02-PLAN.md", &task("type=\"auto\""));
-        let read = PhasePlans::read(dir.path(), PhaseId::new(92));
-
-        let marked = read.clone().with_uncommitted(&files(&[
-            ".planning/phases/92-probe/92-02-PLAN.md",
-            ".planning/phases/92-probe/92-03-PLAN.md",
-        ]));
-        let committed: Vec<_> = marked
-            .plans
-            .iter()
-            .map(|p| (p.plan_file.as_str(), p.committed))
-            .collect();
-        assert_eq!(
-            committed,
-            [
-                ("92-01-PLAN.md", Some(true)),
-                ("92-02-PLAN.md", Some(false)),
-                ("92-03-PLAN.md", Some(false)),
-            ]
-        );
-
-        let clean = read.with_uncommitted(&[]);
-        assert!(clean.plans.iter().all(|p| p.committed == Some(true)));
     }
 }

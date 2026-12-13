@@ -155,7 +155,7 @@ fn append_event(
         .append(true)
         .open(&path)
         .and_then(|mut f| {
-            let record = if ends_torn(&path)? {
+            let record = if ends_torn(&path, &f)? {
                 format!("\n{line}\n")
             } else {
                 format!("{line}\n")
@@ -167,12 +167,20 @@ fn append_event(
 
 /// Whether the log's last byte is not a newline: a writer killed mid-line
 /// left a torn last line that the next event must not be glued onto. The
-/// log is read through its own handle; a log that cannot be opened for
-/// reading is not torn, so its event is appended without a newline prefix.
-fn ends_torn(path: &Path) -> std::io::Result<bool> {
+/// log is read through its own handle. A log the process may only write
+/// (the read open is refused) cannot show its last byte, so any non-empty
+/// one, measured through the `append` handle, counts as torn: a needless
+/// newline only leaves a blank line readers skip, while a missing one glues
+/// the event onto a torn line (#486 item 2). Any other open error is
+/// returned.
+fn ends_torn(path: &Path, append: &std::fs::File) -> std::io::Result<bool> {
     use std::os::unix::fs::FileExt;
-    let Ok(file) = std::fs::File::open(path) else {
-        return Ok(false);
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+            return Ok(append.metadata()?.len() != 0);
+        }
+        Err(err) => return Err(err),
     };
     let len = file.metadata()?.len();
     if len == 0 {
@@ -936,38 +944,76 @@ mod tests {
         assert_eq!(lines[0]["question_id"], "q-1");
     }
 
-    /// The unprivileged uid and gid the root branch of the write-only test
+    /// The unprivileged uid and gid the root branch of the write-only tests
     /// switches to, so that mode bits stop a read.
+    #[cfg(target_os = "linux")]
     const NOBODY: u32 = 65534;
 
-    #[test]
-    fn a_write_only_event_log_takes_the_append() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
-        let path = events_path(dir.path());
-        let devflow_dir = path.parent().unwrap().to_path_buf();
-        std::fs::create_dir_all(&devflow_dir).unwrap();
-        std::fs::write(
-            &path,
-            "{\"v\":1,\"ts\":4,\"phase\":7,\"event\":\"intact\"}\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o200)).unwrap();
+    /// Root reads through any mode bits. As root, hand the test's tree to
+    /// [`NOBODY`] and switch this thread's filesystem uid to it until the
+    /// guard drops, so a 0o200 log really refuses a read; as anyone else,
+    /// do nothing. `setfsuid` is Linux-only (#486 item 1), so are its users.
+    #[cfg(target_os = "linux")]
+    struct FsuidGuard;
 
-        // SAFETY: geteuid has no preconditions and cannot fail.
-        let as_root = unsafe { libc::geteuid() } == 0;
-        if as_root {
-            for owned in [dir.path(), devflow_dir.as_path(), path.as_path()] {
+    #[cfg(target_os = "linux")]
+    impl FsuidGuard {
+        fn unprivileged(root: &Path, log: &Path) -> Option<Self> {
+            use std::os::unix::fs::PermissionsExt;
+            // SAFETY: geteuid has no preconditions and cannot fail.
+            if unsafe { libc::geteuid() } != 0 {
+                return None;
+            }
+            let devflow_dir = log.parent().unwrap();
+            for owned in [root, devflow_dir, log] {
                 std::os::unix::fs::chown(owned, Some(NOBODY), Some(NOBODY)).unwrap();
             }
-            for traversable in [dir.path(), devflow_dir.as_path()] {
+            for traversable in [root, devflow_dir] {
                 std::fs::set_permissions(traversable, std::fs::Permissions::from_mode(0o755))
                     .unwrap();
             }
             // SAFETY: setfsuid changes only this test thread's filesystem uid;
-            // it is restored to 0 below before anything else reads the log.
+            // `Drop` restores it to 0, on a panic too.
             unsafe { libc::setfsuid(NOBODY) };
+            Some(Self)
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Drop for FsuidGuard {
+        fn drop(&mut self) {
+            // SAFETY: restores the filesystem uid `unprivileged` changed.
+            unsafe { libc::setfsuid(0) };
+        }
+    }
+
+    /// A project whose event log holds `contents` and is write-only (0o200).
+    #[cfg(target_os = "linux")]
+    fn write_only_log(contents: &str) -> (tempfile::TempDir, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = events_path(dir.path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, contents).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o200)).unwrap();
+        (dir, path)
+    }
+
+    /// Restore read access to a [`write_only_log`] and read it back.
+    #[cfg(target_os = "linux")]
+    fn read_back(path: &Path) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::read_to_string(path).unwrap()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_write_only_event_log_takes_the_append() {
+        let intact = r#"{"v":1,"ts":4,"phase":7,"event":"intact"}"#;
+        let (dir, path) = write_only_log(&format!("{intact}\n"));
+
+        let fsuid = FsuidGuard::unprivileged(dir.path(), &path);
         let read_write = std::fs::OpenOptions::new()
             .read(true)
             .append(true)
@@ -978,10 +1024,7 @@ mod tests {
             "probe",
             serde_json::json!({"question_id": "q-1"}),
         );
-        if as_root {
-            // SAFETY: restores the filesystem uid this test changed above.
-            unsafe { libc::setfsuid(0) };
-        }
+        drop(fsuid);
         assert_eq!(
             read_write.map(|_| ()).unwrap_err().kind(),
             std::io::ErrorKind::PermissionDenied,
@@ -989,11 +1032,57 @@ mod tests {
         );
         emitted.expect("a write-only log takes the append");
 
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-        let text = std::fs::read_to_string(&path).unwrap();
+        let text = read_back(&path);
         let lines: Vec<&str> = text.lines().collect();
-        assert_eq!(lines.len(), 2, "one intact line and the event: {text:?}");
-        let last: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
+        // An unreadable non-empty log cannot show whether it ends torn, so the
+        // event takes one newline prefix (#486 item 2): one blank line, which
+        // readers skip, and no more.
+        assert_eq!(lines.len(), 3, "intact, one blank, the event: {text:?}");
+        assert_eq!(lines[0], intact);
+        assert_eq!(lines[1], "", "exactly one blank line: {text:?}");
+        let last: serde_json::Value = serde_json::from_str(lines[2]).unwrap();
         assert_eq!(last["event"], "probe");
+        let latest = last_event_for_phase(dir.path(), PhaseId::new(7)).unwrap();
+        assert_eq!(latest["event"], "probe", "readers skip the blank line");
+    }
+
+    /// #486 item 2: a writer killed mid-line leaves a torn last line, and a
+    /// log the process may only write cannot be read to see it. The next
+    /// event must still start on its own line, not be glued onto the tear.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_torn_write_only_log_keeps_the_next_event_on_its_own_line() {
+        let complete = r#"{"v":1,"ts":4,"phase":54,"event":"question_asked"}"#;
+        let torn = r#"{"v":1,"ts":5,"phase":54,"event":"question_ask"#;
+        let (dir, path) = write_only_log(&format!("{complete}\n{torn}"));
+
+        let fsuid = FsuidGuard::unprivileged(dir.path(), &path);
+        let readable = std::fs::File::open(&path);
+        let emitted = try_emit(
+            dir.path(),
+            PhaseId::new(54),
+            "after_torn",
+            serde_json::json!({}),
+        );
+        drop(fsuid);
+        assert_eq!(
+            readable.map(|_| ()).unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied,
+            "precondition: the log must refuse a read open"
+        );
+        emitted.expect("a write-only log takes the append");
+
+        let text = read_back(&path);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(
+            lines.len(),
+            3,
+            "the torn fragment and the event must be separate lines: {text:?}"
+        );
+        let first: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(first["event"], "question_asked");
+        assert_eq!(lines[1], torn, "the torn fragment must stand alone");
+        let last: serde_json::Value = serde_json::from_str(lines[2]).unwrap();
+        assert_eq!(last["event"], "after_torn");
     }
 }

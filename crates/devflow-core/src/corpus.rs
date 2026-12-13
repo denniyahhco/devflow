@@ -18,7 +18,7 @@ use serde_json::Value;
 
 use crate::auto_answer::{
     self, AutoAnswerConfig, JevScores, Precedent, PrecedentAnswer, precedent_state,
-    strip_recommended_marker,
+    strip_recommendation, strip_recommended_marker,
 };
 use crate::events;
 use crate::phase_id::PhaseId;
@@ -651,7 +651,14 @@ fn classify_block(block: &LogBlock, options: &[QuestionOption]) -> LogOutcome {
     if said.is_empty() {
         return LogOutcome::Unparsed;
     }
-    if is_delegation(&said) {
+    // The delegation check reads a chosen label as Jev reads it, without its
+    // recommendation parenthetical (#486 item 8); own words stay as written,
+    // as `precedent_state` sends them.
+    let delegation_text = match &answer {
+        PrecedentAnswer::Option { .. } => strip_recommendation(&said),
+        _ => said,
+    };
+    if is_delegation(&delegation_text) {
         return LogOutcome::Delegation;
     }
     LogOutcome::Label(answer)
@@ -2237,6 +2244,38 @@ mod tests {
             .map(|e| e.question.as_str())
             .collect();
         assert_eq!(questions, ["Chosen"]);
+        assert_eq!(report.excluded.delegation, 1);
+    }
+
+    /// #486 item 8: the delegation check reads the label without its
+    /// recommendation parenthetical, the text Jev reads; a delegation phrase
+    /// outside the parenthetical still classifies the block (control).
+    #[test]
+    fn delegation_words_inside_a_recommended_parenthetical_do_not_classify_the_block() {
+        let (_dir, root) = project();
+        let text = log_file(&[
+            area(
+                "Inside",
+                &[
+                    ("Keep it (Recommended over your call)", "✓"),
+                    ("Drop it", ""),
+                ],
+                "",
+            ),
+            area(
+                "Outside",
+                &[("Keep it, your call (Recommended)", "✓"), ("Drop it", "")],
+                "",
+            ),
+        ]);
+        write_log(&root, ".planning/phases/60-x/60-DISCUSSION-LOG.md", &text);
+
+        let report = mine_project(&root, "p", &[]);
+        let questions: Vec<&str> = log_entries(&report)
+            .iter()
+            .map(|e| e.question.as_str())
+            .collect();
+        assert_eq!(questions, ["Inside"]);
         assert_eq!(report.excluded.delegation, 1);
     }
 

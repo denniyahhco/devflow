@@ -295,6 +295,14 @@ pub fn gate_answer_files(
     files
 }
 
+/// Make this thread's next directory fsync of `dir` fail once, as a dying disk's `EIO`
+/// would; other directories sync as usual. Test-only: an injected fault for another
+/// crate's tests, such as a state write renamed into place whose directory sync fails
+/// (D-34, #374).
+pub fn fail_next_dir_fsync_of(dir: &std::path::Path) {
+    crate::durable::fail_next_dir_fsync_of(dir);
+}
+
 /// Answer a gate that has not opened yet: the next gate opened at this stage gets
 /// `response` as its answer. Only for tests whose subject is what an answer leads
 /// to, never for the binding itself.
@@ -308,7 +316,9 @@ pub fn preanswer_gate(
         .expect("create the gates directory");
     let body = serde_json::to_string_pretty(response).expect("serialize the response");
     let path = crate::gates::Gates::preanswer_path(root, phase, stage);
-    crate::durable::replace_durably(&path, body.as_bytes()).expect("write the pre-answer");
+    crate::durable::replace_durably(&path, body.as_bytes())
+        .map_err(std::io::Error::from)
+        .expect("write the pre-answer");
 }
 
 /// Answer the gate the gate file names, as a human answering the gate they see.
@@ -330,11 +340,13 @@ pub fn answer_open_gate(
 }
 
 /// Run `body` with `hook` installed for this thread, to run once inside the first
-/// answer `body` publishes, after its id check and before its publish. That is the
-/// only point at which a gate can close under a writer's publish, so a CLI test of how
-/// a writer reports `GateClosedAfterPublish` installs it here; a hook run before
-/// `Gates::answer` yields `GateIdMismatch` instead. No gate lock is held when it runs,
-/// so it may close and open gates. A hook `body` never reached is dropped unrun.
+/// answer `body` publishes, after its id check and before its publish. A gate closed
+/// here closes before the answer lands, so its answer is set aside unconsumed and a
+/// CLI test of how a writer reports `GateClosedAfterPublish` installs it here; a hook
+/// run before `Gates::answer` yields `GateIdMismatch` instead. The point at which a
+/// waiter can consume the answer before the writer's re-check is
+/// [`with_answer_after_publish`]'s. No gate lock is held when it runs, so it may close
+/// and open gates. A hook `body` never reached is dropped unrun.
 pub fn with_answer_before_publish<R>(hook: impl FnOnce() + 'static, body: impl FnOnce() -> R) -> R {
     /// Clears the slot however `body` ends, so a later answer on this thread runs
     /// no hook.
@@ -345,6 +357,26 @@ pub fn with_answer_before_publish<R>(hook: impl FnOnce() + 'static, body: impl F
         }
     }
     crate::gates::set_answer_publish_hook(Some(Box::new(hook)));
+    let _clear = ClearOnDrop;
+    body()
+}
+
+/// Run `body` with `hook` installed for this thread, to run once inside the first
+/// answer `body` publishes, after its publish and before its re-check of the gate.
+/// That is the point at which a gate's waiter can claim and consume the answer and
+/// close its gate before the writer looks again, so a test of how a writer reports a
+/// consumed answer installs it here. No gate lock is held when it runs, so it may
+/// claim, close and open gates. A hook `body` never reached is dropped unrun.
+pub fn with_answer_after_publish<R>(hook: impl FnOnce() + 'static, body: impl FnOnce() -> R) -> R {
+    /// Clears the slot however `body` ends, so a later answer on this thread runs
+    /// no hook.
+    struct ClearOnDrop;
+    impl Drop for ClearOnDrop {
+        fn drop(&mut self) {
+            crate::gates::set_answer_after_publish_hook(None);
+        }
+    }
+    crate::gates::set_answer_after_publish_hook(Some(Box::new(hook)));
     let _clear = ClearOnDrop;
     body()
 }
@@ -524,12 +556,38 @@ impl Drop for ForkHeldBeforeExec {
     }
 }
 
+/// Open a pipe into `fds` with both ends close-on-exec and `status_flags`
+/// (such as `O_NONBLOCK`) set; returns 0 or -1 like `pipe`. Linux opens it
+/// atomically with `pipe2`. macOS has no `pipe2` (#486 item 1), so there the
+/// flags are set after `pipe`, and a sibling test's fork between the calls
+/// can inherit the ends.
+fn cloexec_pipe(fds: &mut [libc::c_int; 2], status_flags: libc::c_int) -> libc::c_int {
+    // SAFETY: `pipe2` writes two descriptors into the two-element `fds`.
+    #[cfg(target_os = "linux")]
+    let piped = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | status_flags) };
+    // SAFETY: `pipe` writes two descriptors into the two-element `fds`; each
+    // `fcntl` touches only a descriptor `pipe` just returned.
+    #[cfg(not(target_os = "linux"))]
+    let piped = unsafe {
+        let mut piped = libc::pipe(fds.as_mut_ptr());
+        for fd in *fds {
+            if piped == 0 {
+                piped = libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+            }
+            if piped == 0 && status_flags != 0 {
+                piped = libc::fcntl(fd, libc::F_SETFL, status_flags);
+            }
+        }
+        piped
+    };
+    piped
+}
+
 /// Fork a child that parks before any `exec` and holds every descriptor open
 /// in this process right now. See [`ForkHeldBeforeExec`].
 pub fn fork_held_before_exec() -> ForkHeldBeforeExec {
     let mut fds = [0 as libc::c_int; 2];
-    // SAFETY: `pipe2` writes two descriptors into the two-element `fds`.
-    let piped = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) };
+    let piped = cloexec_pipe(&mut fds, 0);
     assert_eq!(
         piped,
         0,
@@ -1112,6 +1170,67 @@ mod tests {
         assert_eq!(runs.get(), 1);
     }
 
+    /// The after-publish hook runs once the answer is on disk, before the writer's
+    /// re-check, and only for the first answer its body publishes (#270).
+    #[test]
+    fn with_answer_after_publish_runs_between_the_publish_and_the_recheck() {
+        let dir = tempfile::tempdir().unwrap();
+        let gate = Gates::open_gate(
+            dir.path(),
+            PHASE,
+            STAGE,
+            crate::gates::GateKind::StageFailure,
+            "ctx",
+        )
+        .unwrap()
+        .gate_id;
+        let next = Gates::open_gate(
+            dir.path(),
+            PHASE,
+            Stage::Validate,
+            crate::gates::GateKind::StageFailure,
+            "ctx",
+        )
+        .unwrap()
+        .gate_id;
+        let answer = Gates::answer_path(dir.path(), PHASE, STAGE, &gate);
+        let runs = Rc::new(Cell::new(0));
+        let seen_published = Rc::new(Cell::new(false));
+        let (hook_runs, hook_seen) = (runs.clone(), seen_published.clone());
+        let hook_answer = answer.clone();
+
+        with_answer_after_publish(
+            move || {
+                hook_runs.set(hook_runs.get() + 1);
+                hook_seen.set(hook_answer.exists());
+            },
+            || {
+                Gates::answer(dir.path(), PHASE, STAGE, &gate, &approved()).unwrap();
+                Gates::answer(dir.path(), PHASE, Stage::Validate, &next, &approved()).unwrap();
+            },
+        );
+
+        assert_eq!(runs.get(), 1, "the hook runs once");
+        assert!(
+            seen_published.get(),
+            "the hook ran after the answer was published"
+        );
+        assert!(answer.exists(), "an open gate keeps its answer");
+
+        // A later answer on this thread, after the body, runs no hook.
+        let third = Gates::open_gate(
+            dir.path(),
+            PHASE,
+            Stage::Plan,
+            crate::gates::GateKind::StageFailure,
+            "ctx",
+        )
+        .unwrap()
+        .gate_id;
+        Gates::answer(dir.path(), PHASE, Stage::Plan, &third, &approved()).unwrap();
+        assert_eq!(runs.get(), 1, "an answer after the body runs no hook");
+    }
+
     #[test]
     fn gate_answer_files_lists_keyed_and_legacy_answers() {
         let dir = tempfile::tempdir().unwrap();
@@ -1416,9 +1535,8 @@ mod tests {
     #[test]
     fn a_fork_held_before_exec_keeps_an_inherited_pipe_open_until_released() {
         let mut fds = [0 as libc::c_int; 2];
-        // SAFETY: `pipe2` writes two descriptors into the two-element `fds`.
-        let piped = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) };
-        assert_eq!(piped, 0, "pipe2: {}", std::io::Error::last_os_error());
+        let piped = cloexec_pipe(&mut fds, libc::O_NONBLOCK);
+        assert_eq!(piped, 0, "pipe: {}", std::io::Error::last_os_error());
         let (read_end, write_end) = (fds[0], fds[1]);
 
         let held = fork_held_before_exec();
@@ -1619,7 +1737,7 @@ mod tests {
         ),
         (
             "crates/devflow-core/src/events.rs",
-            "(&path, std::fs::Permissions::from_mode(0o600))",
+            "(path, std::fs::Permissions::from_mode(0o600))",
             "restores read access so the write-only append test can read the log back; \
              nothing is executed",
         ),

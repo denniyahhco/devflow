@@ -74,6 +74,94 @@ fn stop_help_names_the_user_service_not_the_supervisor_socket() {
     assert!(names_the_user_service_stop(line), "{line}");
 }
 
+fn cleanup_line(help: &str) -> &str {
+    command_line(help, "cleanup")
+}
+
+fn states_the_run_record_rule(line: &str) -> bool {
+    line.contains("run record names") && !line.contains("a worktree with no run state")
+}
+
+#[test]
+fn cleanup_help_states_the_run_record_rule() {
+    const LINE_BEFORE_177_WORDING: &str = "  cleanup      Remove what is safe to remove: a finished run, a dead start's reservation, or a worktree with no run state, once its branch is merged into the base, its worktree is clean and no run is live. Says why it keeps the rest, and names `devflow discard` (or `devflow resume` for an incomplete run)";
+    assert!(!states_the_run_record_rule(LINE_BEFORE_177_WORDING));
+
+    let line = cleanup_line(include_str!("snapshots/devflow-help.txt"));
+    assert!(states_the_run_record_rule(line), "{line}");
+    assert!(line.is_ascii(), "{line}");
+}
+
+fn readme_cleanup_row(readme: &str) -> &str {
+    readme
+        .lines()
+        .find(|line| line.starts_with("| `devflow cleanup` |"))
+        .expect("README lists the `devflow cleanup` row")
+}
+
+#[test]
+fn readme_cleanup_row_states_the_run_record_rule() {
+    const ROW_BEFORE_177_WORDING: &str =
+        "| `devflow cleanup` | Remove phase worktrees and their feature branches |";
+    let states_rule = |row: &str| {
+        states_the_run_record_rule(row)
+            && !row.contains("Remove phase worktrees and their feature branches")
+    };
+    assert!(!states_rule(ROW_BEFORE_177_WORDING));
+
+    let row = readme_cleanup_row(include_str!("../../../README.md"));
+    assert!(states_rule(row), "{row}");
+}
+
+fn attempt_help_line(help: &str) -> &str {
+    let mut lines = help
+        .lines()
+        .filter(|line| line.trim_start().starts_with("--attempt <K>"));
+    let line = lines.next().expect("logs --help lists --attempt <K>");
+    assert!(
+        lines.next().is_none(),
+        "logs --help lists --attempt <K> only once"
+    );
+    line
+}
+
+fn says_k_survives_pruning(text: &str) -> bool {
+    text.contains("pruning old output never changes it") && !text.contains("1 is the oldest")
+}
+
+fn readme_logs_row(readme: &str) -> &str {
+    readme
+        .lines()
+        .find(|line| line.starts_with("| `devflow logs "))
+        .expect("README lists the `devflow logs` row")
+}
+
+#[test]
+fn logs_attempt_help_says_k_survives_pruning() {
+    const ATTEMPT_LINE_BEFORE_500_FIX: &str = "      --attempt <K>    Print a finished attempt's retained output instead: 1 is the oldest attempt `devflow history` lists";
+    assert!(!says_k_survives_pruning(ATTEMPT_LINE_BEFORE_500_FIX));
+
+    let home = common::HermeticHome::new();
+    let output = common::hermetic_devflow(&home)
+        .args(["logs", "--help"])
+        .output()
+        .expect("run devflow logs --help");
+    assert!(output.status.success());
+    let help = String::from_utf8(output.stdout).expect("help is UTF-8");
+    let line = attempt_help_line(&help);
+    assert!(says_k_survives_pruning(line), "{line}");
+    assert!(line.is_ascii(), "{line}");
+}
+
+#[test]
+fn readme_logs_row_says_k_survives_pruning() {
+    const ROW_BEFORE_500_FIX: &str = "| `devflow logs [--phase N] [--follow] [--stderr] [--attempt K]` | Print or follow (`-f`) an agent's captured output for a phase; a `devflow_ask` call waiting for an answer prints one waiting line and one closing line on stderr instead of a heartbeat every 30 s. `--attempt K` prints a finished launch's kept output instead (1 is the oldest; `devflow history` names the attempt on each launch line); an attempt keeps stdout only |";
+    assert!(!says_k_survives_pruning(ROW_BEFORE_500_FIX));
+
+    let row = readme_logs_row(include_str!("../../../README.md"));
+    assert!(says_k_survives_pruning(row), "{row}");
+}
+
 /// Help terms for surface v4.0 removed (D-01, D-03): the Ship and Define stages, the
 /// rate-limit cron arm cut in 52-09/52-10, and the `recover` verb (D-06). Matched
 /// case-insensitively as whole words or phrases, so `shipped`, `relationship`, `undefined`
@@ -144,4 +232,56 @@ fn help_names_no_removed_surface() {
             args.join(" ")
         );
     }
+}
+
+/// The line of a `devflow --help` output that lists subcommand `name`.
+fn command_line<'a>(help: &'a str, name: &str) -> &'a str {
+    let prefix = format!("{name} ");
+    help.lines()
+        .find(|line| line.trim_start().starts_with(&prefix))
+        .unwrap_or_else(|| panic!("the help lists {name}"))
+}
+
+/// #499 and #504 (D-15): `wait` says why to call it, `stop` says it ends the coding agent
+/// too and which outcomes it reports, and `gate` no longer calls gates "pause points",
+/// which collided with `devflow pause`. `wait --help` names the systemd user unit the run
+/// lives in, the reason a caller has to wait at all.
+#[test]
+fn help_says_why_to_wait_and_what_stop_and_gate_do() {
+    let home = common::HermeticHome::new();
+    let output = common::hermetic_devflow(&home)
+        .arg("--help")
+        .output()
+        .expect("run devflow --help");
+    assert!(output.status.success(), "devflow --help failed");
+    let help = String::from_utf8_lossy(&output.stdout);
+
+    let wait = command_line(&help, "wait");
+    assert!(wait.contains("so you know when to act"), "{wait}");
+    let stop = command_line(&help, "stop");
+    assert!(
+        stop.contains("ending the runner and the coding agent"),
+        "{stop}"
+    );
+    assert!(names_the_user_service_stop(stop), "{stop}");
+    let gate = command_line(&help, "gate");
+    assert!(
+        gate.contains("the points where a run stops for your answer"),
+        "{gate}"
+    );
+    assert!(
+        !gate
+            .to_lowercase()
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|w| w == "pause"),
+        "the gate line still says pause: {gate}"
+    );
+
+    let output = common::hermetic_devflow(&home)
+        .args(["wait", "--help"])
+        .output()
+        .expect("run devflow wait --help");
+    assert!(output.status.success(), "devflow wait --help failed");
+    let wait_help = String::from_utf8_lossy(&output.stdout);
+    assert!(wait_help.contains("systemd user unit"), "{wait_help}");
 }
