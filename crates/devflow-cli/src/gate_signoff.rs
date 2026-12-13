@@ -54,7 +54,7 @@ pub(crate) fn gate_signoff(
             "decision": GateDecision::SignOff,
         }),
     );
-    let pickup = verb_line::pickup_after_write(project_root, phase, stage, &observed);
+    let pickup = verb_line::pickup_after_write(project_root, phase, stage, &observed, &cursor);
     let confirmation = Confirmation::new(TAKEN.to_owned(), stage, observed.clone(), pickup);
     Ok(Some((
         confirmation,

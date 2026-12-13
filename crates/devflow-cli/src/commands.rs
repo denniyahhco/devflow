@@ -5373,6 +5373,7 @@ pub(crate) fn gate_respond(
         note,
         observed_gate_id,
         answerer(),
+        &cursor,
     )?;
     if kind == GateAnswerKind::Abort {
         print!("{report}");
@@ -5438,6 +5439,7 @@ fn gate_respond_report_by(
     observed_gate_id: Option<String>,
     answerer: Result<String, CliError>,
 ) -> Result<String, CliError> {
+    let since = crate::wait::LogCursor::at_end(project_root);
     gate_respond_answered_by(
         project_root,
         phase,
@@ -5446,6 +5448,7 @@ fn gate_respond_report_by(
         note,
         observed_gate_id,
         answerer,
+        &since,
     )
     .map(|(report, _)| report)
 }
@@ -5453,7 +5456,9 @@ fn gate_respond_report_by(
 /// [`gate_respond`]'s work as `answerer`, returning its report and the confirmation of
 /// the answer it wrote. An answer the supervisor's own answer screen would refuse is refused
 /// here, before anything is written (D-10); a refused answerer is returned before
-/// anything is written.
+/// anything is written. `since` is the event log's end before the answer: the
+/// post-write pickup reads the log from there (#559).
+#[allow(clippy::too_many_arguments)]
 fn gate_respond_answered_by(
     project_root: &Path,
     phase: PhaseId,
@@ -5462,6 +5467,7 @@ fn gate_respond_answered_by(
     note: Option<String>,
     observed_gate_id: Option<String>,
     answerer: Result<String, CliError>,
+    since: &crate::wait::LogCursor,
 ) -> Result<(String, Confirmation), CliError> {
     // A malformed id is refused before anything is read, so it can never name a
     // path (T-50.1-42).
@@ -5523,7 +5529,7 @@ fn gate_respond_answered_by(
             "via": "cli",
         }),
     );
-    let pickup = written_pickup(project_root, phase, stage, &observed);
+    let pickup = written_pickup(project_root, phase, stage, &observed, since);
     let mut report = format!(
         "{} gate for phase {phase} {stage} — response was written; {} (response at {})\n",
         kind.past_tense(),
@@ -5559,8 +5565,15 @@ pub(crate) fn gate_answer(
     // A malformed id is refused before anything is read (T-50.1-42).
     gate_id.map(GateId::parse).transpose()?;
     let (cursor, launch) = follow_start(project_root, phase);
-    let (_, confirmation) =
-        gate_answer_report_by(project_root, phase, stage, gate_id, choice, answerer())?;
+    let (_, confirmation) = gate_answer_report_by(
+        project_root,
+        phase,
+        stage,
+        gate_id,
+        choice,
+        answerer(),
+        &cursor,
+    )?;
     let answered = confirmation.gate_id().clone();
     Ok(Some((
         confirmation,
@@ -5605,6 +5618,7 @@ pub(crate) fn gate_answer_report(
         Some(gate_id),
         choice,
         answerer(),
+        &crate::wait::LogCursor::at_end(project_root),
     )
     .map(|(report, _)| report)
 }
@@ -5620,6 +5634,7 @@ fn gate_answer_report_by(
     gate_id: Option<&str>,
     choice: &QuestionChoice,
     answerer: Result<String, CliError>,
+    since: &crate::wait::LogCursor,
 ) -> Result<(String, Confirmation), CliError> {
     let given_gate_id = gate_id.map(GateId::parse).transpose()?;
     let open = Gates::list_open(project_root);
@@ -5706,7 +5721,7 @@ fn gate_answer_report_by(
     });
     written[choice_key] = serde_json::Value::from(choice_value.as_str());
     events::emit(project_root, phase, "gate_response_written", written);
-    let pickup = written_pickup(project_root, phase, stage, &observed);
+    let pickup = written_pickup(project_root, phase, stage, &observed, since);
     let report = format!(
         "answered the question gate for phase {phase} {stage} with {answered_with} — {} \
          (response at {})\n",
@@ -5731,8 +5746,9 @@ fn written_pickup(
     phase: PhaseId,
     stage: Stage,
     observed: &GateId,
+    since: &crate::wait::LogCursor,
 ) -> (Pickup, String) {
-    let pickup = crate::verb_line::pickup_after_write(project_root, phase, stage, observed);
+    let pickup = crate::verb_line::pickup_after_write(project_root, phase, stage, observed, since);
     let wording = match pickup {
         Pickup::Live => response_pickup_message(WaiterStatus::Live).to_owned(),
         Pickup::NoWaiter => format!(
@@ -6011,13 +6027,23 @@ pub(crate) fn waiter_is_live(
     match Gates::waiter_status(project_root, phase, stage, observed) {
         Ok(status) => status == WaiterStatus::Live,
         Err(error) => {
-            eprintln!(
-                "warning: could not probe the waiter registration of phase {phase} {stage} \
-                 gate {observed}: {error}"
-            );
+            eprintln!("{}", waiter_probe_warning(phase, stage, observed, &error));
             false
         }
     }
+}
+
+/// The stderr line for a waiter registration that could not be probed.
+pub(crate) fn waiter_probe_warning(
+    phase: PhaseId,
+    stage: Stage,
+    observed: &GateId,
+    error: &dyn std::fmt::Display,
+) -> String {
+    format!(
+        "warning: could not probe the waiter registration of phase {phase} {stage} gate \
+         {observed}: {error}"
+    )
 }
 
 pub(crate) fn no_waiter_repair(phase: PhaseId) -> String {
@@ -13183,6 +13209,7 @@ mod tests {
                 option_id: "budget-30".into(),
             },
             answerer_from(Some("auto:jev".into()), Some("op".into())),
+            &crate::wait::LogCursor::at_end(root),
         )
         .expect_err("an answer given as auto-answer is refused")
         .to_string();
@@ -13257,6 +13284,7 @@ mod tests {
                 option_id: "budget-30".into(),
             },
             Ok("agent:claude".into()),
+            &crate::wait::LogCursor::at_end(root),
         )
         .unwrap();
 

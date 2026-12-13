@@ -2332,6 +2332,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let phase = PhaseId::new(1557);
+        let since = crate::wait::LogCursor::at_end(root);
         let (args, spec, gate, result) = taken_question(root, phase);
         let (stage, gate_id) = (args.stage, gate.gate_id.clone());
         let mut at_append = Vec::new();
@@ -2342,7 +2343,7 @@ mod tests {
                 Gates::gate_path(root, phase, stage).exists(),
                 Gates::claim_path(root, phase, stage, &gate_id).exists(),
                 Gates::waiter_status(root, phase, stage, &gate_id).unwrap(),
-                pickup_after_write(root, phase, stage, &gate_id),
+                pickup_after_write(root, phase, stage, &gate_id, &since),
             ));
             Err(std::io::Error::other("the event log is unwritable"))
         });
@@ -2361,7 +2362,7 @@ mod tests {
              closed, its claim and waiter are gone, and the answer must read as taken"
         );
         assert_eq!(
-            pickup_after_write(root, phase, stage, &gate_id),
+            pickup_after_write(root, phase, stage, &gate_id, &since),
             Pickup::Live,
             "an answer the server took read as no waiter after its record failed to append"
         );
@@ -2381,6 +2382,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let phase = PhaseId::new(1558);
+        let since = crate::wait::LogCursor::at_end(root);
         let (args, spec, gate, result) = taken_question(root, phase);
         let (stage, gate_id) = (args.stage, gate.gate_id.clone());
         let mut receipt_at_append = None;
@@ -2398,7 +2400,7 @@ mod tests {
             "a recorded answer leaves no receipt behind"
         );
         assert_eq!(
-            pickup_after_write(root, phase, stage, &gate_id),
+            pickup_after_write(root, phase, stage, &gate_id, &since),
             Pickup::Live,
             "the recorded question_answered is the answer's pickup"
         );
@@ -2415,7 +2417,7 @@ mod tests {
             "a question that took no answer wrote a receipt"
         );
         assert_eq!(
-            pickup_after_write(root, timed_out, stage, &gate_id),
+            pickup_after_write(root, timed_out, stage, &gate_id, &since),
             Pickup::NoWaiter,
             "a timed-out question read as having taken an answer"
         );

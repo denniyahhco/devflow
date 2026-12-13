@@ -985,6 +985,23 @@ impl LogCursor {
         }
     }
 
+    /// The byte of `project_root`'s event log a read of what came after this cursor
+    /// starts at: the cursor's offset while the cursor still holds, 0 otherwise (no
+    /// log, or one replaced, shortened or changed before the offset). One digest of
+    /// the prefix; a caller that re-reads keeps the offset (#559).
+    pub(crate) fn read_offset(&self, project_root: &Path) -> u64 {
+        let Ok(mut file) = std::fs::File::open(events::events_path(project_root)) else {
+            return 0;
+        };
+        let Ok(metadata) = file.metadata() else {
+            return 0;
+        };
+        match self.still_holds(&mut file, &metadata, &|| Ok(())) {
+            Ok(true) => self.offset,
+            Ok(false) | Err(Late) => 0,
+        }
+    }
+
     /// Whether `file`, with `metadata`, is still the log this cursor was taken on, with
     /// every byte before the offset unchanged; [`Late`] when `check` ends the digest.
     fn still_holds(
