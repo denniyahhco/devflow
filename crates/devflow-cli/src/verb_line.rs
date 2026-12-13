@@ -106,7 +106,8 @@ pub(crate) fn no_waiter_line(phase: PhaseId, confirmation: &Confirmation) -> Str
 /// The runner claims an answer and finishes its waiter registration before it records
 /// `gate_resolved`, so the waiter probe alone reads "no waiter" for an answer that was
 /// taken. Live when the waiter is live, or the gate's claim file exists, or the
-/// phase's last `gate_resolved` names `gate`; NoWaiter only when none holds. A waiter
+/// phase's last `gate_resolved` or `question_answered` names `gate`; NoWaiter only
+/// when none holds. A waiter
 /// probe error is printed to stderr and counts as not live.
 pub(crate) fn pickup_after_write(
     project_root: &Path,
@@ -124,10 +125,16 @@ pub(crate) fn pickup_after_write(
     }
 }
 
-/// Whether `phase`'s last `gate_resolved` event names `gate`.
+/// Whether `phase`'s last `gate_resolved` event, or its last `question_answered`
+/// event (a question's server records that one, never `gate_resolved`, #554), names
+/// `gate`.
 fn resolved(project_root: &Path, phase: PhaseId, gate: &GateId) -> bool {
-    events::last_event_of_kind_for_phase(project_root, phase, "gate_resolved")
-        .is_some_and(|event| event["gate_id"] == gate.as_str())
+    ["gate_resolved", events::QUESTION_ANSWERED]
+        .iter()
+        .any(|kind| {
+            events::last_event_of_kind_for_phase(project_root, phase, kind)
+                .is_some_and(|event| event["gate_id"] == gate.as_str())
+        })
 }
 
 /// Print the answering verb's one line and exit with its code; `None` (an abort, which
