@@ -261,6 +261,30 @@ mod tests {
         );
     }
 
+    /// #554: a later `question_answered` (a rule or auto-answer records one with no
+    /// `gate_id`) does not hide the one that took this gate's answer.
+    #[test]
+    fn a_later_question_answered_does_not_hide_this_gates() {
+        let (dir, phase, gate) = answered_gate_with_no_waiter();
+        events::emit(
+            dir.path(),
+            phase,
+            events::QUESTION_ANSWERED,
+            serde_json::json!({ "stage": "code", "gate_id": gate.as_str() }),
+        );
+        events::emit(
+            dir.path(),
+            phase,
+            events::QUESTION_ANSWERED,
+            serde_json::json!({ "stage": "code", "policy": "rule" }),
+        );
+        assert_eq!(
+            pickup_after_write(dir.path(), phase, Stage::Code, &gate),
+            Pickup::Live,
+            "a later question_answered hid the one that took this gate's answer"
+        );
+    }
+
     /// #554 control: `question_answered` for another gate is not this answer's pickup.
     #[test]
     fn a_question_answered_for_another_gate_reads_as_no_waiter() {
@@ -269,7 +293,7 @@ mod tests {
             dir.path(),
             phase,
             events::QUESTION_ANSWERED,
-            serde_json::json!({ "stage": "code", "gate_id": "another-gate" }),
+            serde_json::json!({ "stage": "code", "gate_id": "00000000000000b2" }),
         );
         assert_eq!(
             pickup_after_write(dir.path(), phase, Stage::Code, &gate),
