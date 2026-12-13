@@ -323,3 +323,70 @@ fn an_unmarked_archive_remains_evidence_after_a_failed_marker_write() {
         &[rows[0], rows[1], ("00:05", None)],
     );
 }
+
+#[test]
+fn an_archive_claimed_by_two_launches_supplies_no_attempt() {
+    let home = HermeticHome::new();
+    let repeated = empty_repo();
+    let conflicting = empty_repo();
+    for repo in [&repeated, &conflicting] {
+        let root = repo.path();
+        append(root, &[launch(7, 100), archive(200, FIRST_STAMP)]);
+        fs::write(capture_path(root, FIRST_STAMP), FIRST_BYTES).unwrap();
+        assert_capture(&home, root, "1", FIRST_BYTES, "original claim");
+        assert_launch_rows(&home, root, &[("00:01", Some("1"))], "original claim");
+    }
+
+    let one_owner = repeated.path();
+    append(one_owner, &[archive(210, FIRST_STAMP), launch(7, 220)]);
+    let case = "repeated claim from K1";
+    let k1_only = [("00:01", Some("1")), ("00:03", None)];
+    assert_capture(&home, one_owner, "1", FIRST_BYTES, case);
+    assert_refusal(&home, one_owner, "2", "it keeps attempt 1", case);
+    assert_launch_rows(&home, one_owner, &k1_only, case);
+
+    let two_owners = conflicting.path();
+    append(two_owners, &[launch(7, 220)]);
+    assert_capture(&home, two_owners, "1", FIRST_BYTES, "before claim from K2");
+    assert_launch_rows(&home, two_owners, &k1_only, "before claim from K2");
+
+    append(two_owners, &[archive(230, FIRST_STAMP)]);
+    let case = "K2 also claims the same stamp";
+    assert_verbose_capture(&home, two_owners, FIRST_STAMP, case);
+    assert_refusal(&home, two_owners, "1", "it keeps none yet", case);
+    assert_refusal(&home, two_owners, "2", "it keeps none yet", case);
+    assert_launch_rows(&home, two_owners, &[("00:01", None), ("00:03", None)], case);
+}
+
+#[test]
+fn pruning_one_of_two_claimed_archives_cannot_retarget_an_attempt() {
+    let home = HermeticHome::new();
+    let repo = empty_repo();
+    let root = repo.path();
+    append(root, &[launch(7, 100), archive(200, FIRST_STAMP)]);
+    fs::write(capture_path(root, FIRST_STAMP), FIRST_BYTES).unwrap();
+    assert_capture(&home, root, "1", FIRST_BYTES, "one capture and one claim");
+    assert_launch_rows(
+        &home,
+        root,
+        &[("00:01", Some("1"))],
+        "one capture and one claim",
+    );
+
+    fs::write(capture_path(root, SECOND_STAMP), SECOND_BYTES).unwrap();
+    assert_capture(&home, root, "1", FIRST_BYTES, "before second claim");
+    assert_launch_rows(&home, root, &[("00:01", Some("1"))], "before second claim");
+
+    append(root, &[archive(300, SECOND_STAMP)]);
+    let case = "K1 claims two stamps";
+    assert_verbose_capture(&home, root, FIRST_STAMP, case);
+    assert_verbose_capture(&home, root, SECOND_STAMP, case);
+    assert_refusal(&home, root, "1", "it keeps none yet", case);
+    assert_launch_rows(&home, root, &[("00:01", None)], case);
+
+    fs::remove_file(capture_path(root, FIRST_STAMP)).unwrap();
+    let case = "after pruning the original capture";
+    assert_verbose_capture(&home, root, SECOND_STAMP, case);
+    assert_refusal(&home, root, "1", "it keeps none yet", case);
+    assert_launch_rows(&home, root, &[("00:01", None)], case);
+}
