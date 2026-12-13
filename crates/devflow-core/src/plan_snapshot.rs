@@ -365,17 +365,21 @@ fn blocked_plans(init: &Value, phase_dir: &Path) -> Result<BTreeSet<String>, Rea
             summary: summary.to_owned(),
             message,
         };
-        let text = read_summary(&phase_dir.join(summary)).map_err(status_unknown)?;
-        let is_blocked = frontmatter_status(&String::from_utf8_lossy(&text))
-            .is_some_and(|status| status.eq_ignore_ascii_case("blocked"));
-        let paired = plans
+        let paired: Vec<String> = plans
             .iter()
             .copied()
             .filter(|plan| summary_candidates(plan).iter().any(|name| name == summary))
-            .map(str::to_owned);
+            .map(str::to_owned)
+            .collect();
         // GSD keeps a superseded plan's SUMMARY in `summaries` but drops the
         // plan from `plans`; a SUMMARY that pairs with no live plan is counted
-        // by neither GSD nor DevFlow (#525).
+        // by neither GSD nor DevFlow (#525), so it is never read (#555).
+        if paired.is_empty() {
+            continue;
+        }
+        let text = read_summary(&phase_dir.join(summary)).map_err(status_unknown)?;
+        let is_blocked = frontmatter_status(&String::from_utf8_lossy(&text))
+            .is_some_and(|status| status.eq_ignore_ascii_case("blocked"));
         if is_blocked {
             blocked.extend(paired);
         } else {
