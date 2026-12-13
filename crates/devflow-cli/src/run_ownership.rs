@@ -117,7 +117,7 @@ pub(crate) fn sweep_recorded_merged_branches<H>(
             continue;
         }
         let branch = recorded_branch(phase);
-        let eligible = || {
+        let eligible = |checkouts: &[worktree::WorktreeInfo]| {
             !workflow::state_path(project_root, phase).exists()
                 && git.branch_exists(&branch)
                 && !checkouts
@@ -127,7 +127,7 @@ pub(crate) fn sweep_recorded_merged_branches<H>(
         };
         // Judged once before the guard, so a phase with nothing to sweep takes no holder,
         // and again under it, so nothing that changed in between is deleted.
-        if !eligible() {
+        if !eligible(&checkouts) {
             continue;
         }
         let _hold = match guard(phase) {
@@ -142,7 +142,19 @@ pub(crate) fn sweep_recorded_merged_branches<H>(
                 continue;
             }
         };
-        if !eligible() {
+        // The checkouts are read again under the holder: one may have changed during the
+        // liveness read's wait.
+        let now = match worktree::list(project_root) {
+            Ok(now) => now,
+            Err(err) => {
+                eprintln!(
+                    "keeping merged branch {branch} of phase {phase}: the checkouts did not read: {err}"
+                );
+                failed += 1;
+                continue;
+            }
+        };
+        if !eligible(&now) {
             continue;
         }
         match git.delete_branch(&branch, true) {
