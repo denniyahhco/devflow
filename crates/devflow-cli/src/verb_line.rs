@@ -107,7 +107,7 @@ pub(crate) fn no_waiter_line(phase: PhaseId, confirmation: &Confirmation) -> Str
 /// `gate_resolved`, so the waiter probe alone reads "no waiter" for an answer that was
 /// taken. Live when the waiter is live, or the gate's claim file exists, or the
 /// phase's log has a `gate_resolved` or `question_answered` naming `gate`; NoWaiter
-/// only when none holds. A waiter
+/// only when none holds for [`PICKUP_RECHECK_BOUND`] (#554). A waiter
 /// probe error is printed to stderr and counts as not live.
 pub(crate) fn pickup_after_write(
     project_root: &Path,
@@ -115,26 +115,42 @@ pub(crate) fn pickup_after_write(
     stage: Stage,
     gate: &GateId,
 ) -> Pickup {
-    let taken = crate::commands::waiter_is_live(project_root, phase, stage, gate)
-        || Gates::claim_path(project_root, phase, stage, gate).exists()
-        || resolved(project_root, phase, gate);
-    if taken {
-        Pickup::Live
-    } else {
-        Pickup::NoWaiter
+    let taken = || {
+        crate::commands::waiter_is_live(project_root, phase, stage, gate)
+            || Gates::claim_path(project_root, phase, stage, gate).exists()
+            || resolved(project_root, phase, gate)
+    };
+    // #554: a question's server removes its claim before it records
+    // `question_answered`, so a check in that gap is repeated within a short bound
+    // before it reads as no waiter.
+    let deadline = std::time::Instant::now() + PICKUP_RECHECK_BOUND;
+    loop {
+        if taken() {
+            return Pickup::Live;
+        }
+        if std::time::Instant::now() >= deadline {
+            return Pickup::NoWaiter;
+        }
+        std::thread::sleep(PICKUP_RECHECK_TICK);
     }
 }
+
+/// How long [`pickup_after_write`] keeps re-checking before it reads no waiter (#554).
+const PICKUP_RECHECK_BOUND: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The pause between [`pickup_after_write`]'s checks.
+const PICKUP_RECHECK_TICK: std::time::Duration = std::time::Duration::from_millis(50);
 
 /// Whether any `gate_resolved` or `question_answered` event of `phase` names `gate` (a
 /// question's server records `question_answered`, never `gate_resolved`, and a later
 /// rule or auto-answer `question_answered` carries no `gate_id`, #554). An unreadable
-/// log or line reads as no such event.
+/// log reads as no such event; a line that is not JSON (or not UTF-8) is skipped.
 fn resolved(project_root: &Path, phase: PhaseId, gate: &GateId) -> bool {
-    let Ok(log) = std::fs::read_to_string(events::events_path(project_root)) else {
+    let Ok(log) = std::fs::read(events::events_path(project_root)) else {
         return false;
     };
-    log.lines()
-        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+    log.split(|byte| *byte == b'\n')
+        .filter_map(|line| serde_json::from_slice::<serde_json::Value>(line).ok())
         .any(|event| {
             phase.matches_json(event.get("phase"))
                 && matches!(

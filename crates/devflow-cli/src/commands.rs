@@ -2146,23 +2146,23 @@ fn cleanup_phase_worktree(
             true
         }
     };
-    // #552: a kept branch keeps the run state too, so a later cleanup or discard still
+    // #552: a kept branch keeps the run state too, so `devflow discard --phase N` still
     // reads the run's recorded base for it. A state that records another worktree still
     // owns that one and is kept (OPS-02, 999.213).
     let state_removed = match existing {
-        _ if !branch_removed => {
+        workflow::Existing::Missing => true,
+        workflow::Existing::Loaded(_) if !state_owns_worktree => true,
+        workflow::Existing::Loaded(_) | workflow::Existing::Unloadable(_) if !branch_removed => {
             eprintln!(
                 "keeping run state {} for phase {phase}: its branch was not deleted; run \
-                 `devflow cleanup` again once it can be, or `devflow discard --phase {phase}`",
+                 `devflow discard --phase {phase}` once the branch can be deleted",
                 workflow::state_path(project_root, phase).display()
             );
             false
         }
-        workflow::Existing::Loaded(_) if !state_owns_worktree => true,
         workflow::Existing::Loaded(_) | workflow::Existing::Unloadable(_) => {
             clear_run_state(project_root, phase)
         }
-        workflow::Existing::Missing => true,
     };
     if branch_removed && state_removed {
         CleanupOutcome::Removed
