@@ -1841,25 +1841,9 @@ pub(crate) fn cleanup(project_root: &Path) -> Result<(), CliError> {
     }
 
     worktree::prune(project_root)?;
-    if !outcomes.iter().any(|outcome| {
-        matches!(
-            outcome,
-            CleanupOutcome::Removed | CleanupOutcome::PartlyRemoved
-        )
-    }) {
-        let kept = outcomes
-            .iter()
-            .filter(|outcome| matches!(outcome, CleanupOutcome::Kept | CleanupOutcome::Unsettled))
-            .count();
-        if kept == 0 {
-            println!("no worktrees to clean up");
-        } else {
-            println!("removed nothing; kept {kept} (each listed above with its reason)");
-        }
-    }
     // #553: the sweep passes over every phase the per-phase pass kept, and takes each
     // other phase's holder and liveness check before it deletes that phase's branch.
-    let sweep_failures = crate::run_ownership::sweep_recorded_merged_branches(
+    let sweep = crate::run_ownership::sweep_recorded_merged_branches(
         project_root,
         &git,
         &recorded,
@@ -1871,6 +1855,27 @@ pub(crate) fn cleanup(project_root: &Path) -> Result<(), CliError> {
             Ok(hold)
         },
     )?;
+    // #561: the summary follows the sweep and counts it, so a run whose only work was
+    // the sweep is never summed up as "no worktrees to clean up".
+    let removed_any = sweep.deleted > 0
+        || outcomes.iter().any(|outcome| {
+            matches!(
+                outcome,
+                CleanupOutcome::Removed | CleanupOutcome::PartlyRemoved
+            )
+        });
+    if !removed_any {
+        let kept = outcomes
+            .iter()
+            .filter(|outcome| matches!(outcome, CleanupOutcome::Kept | CleanupOutcome::Unsettled))
+            .count()
+            + sweep.kept();
+        if kept == 0 {
+            println!("no worktrees to clean up");
+        } else {
+            println!("removed nothing; kept {kept} (each listed above with its reason)");
+        }
+    }
     let unsettled = outcomes
         .iter()
         .filter(|outcome| {
@@ -1880,7 +1885,7 @@ pub(crate) fn cleanup(project_root: &Path) -> Result<(), CliError> {
             )
         })
         .count()
-        + sweep_failures;
+        + sweep.failed;
     if unsettled > 0 {
         return Err(CliError::Message(format!(
             "cleanup kept {unsettled} item(s) whose run may still be live or that could not be \

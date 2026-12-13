@@ -907,6 +907,18 @@ fn cleanup_exits_non_zero_when_the_sweep_cannot_delete_a_merged_branch() {
         "the failed sweep delete is not named on stderr:\n{}",
         text(&out)
     );
+    // #561: the summary follows the sweep and counts the branch it kept.
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        !stdout.contains("no worktrees to clean up"),
+        "cleanup kept a merged branch and also said there was nothing to clean up:\n{}",
+        text(&out)
+    );
+    assert!(
+        stdout.contains("removed nothing; kept 1 "),
+        "the summary does not count the branch the sweep kept:\n{}",
+        text(&out)
+    );
 }
 
 /// #553: a registry-only phase whose runner lock is held is kept by the per-phase pass,
@@ -1220,10 +1232,17 @@ fn cleanup_sweeps_a_merged_branch_a_registry_entry_names() {
         "the merged branch a registry entry names was kept:\n{}",
         text(&out)
     );
+    let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
-        String::from_utf8_lossy(&out.stdout)
-            .contains(&format!("deleted merged branch {}", case.branch())),
+        stdout.contains(&format!("deleted merged branch {}", case.branch())),
         "the sweep names the branch it deleted:\n{}",
+        text(&out)
+    );
+    // #561: the summary follows the sweep and counts it, so a cleanup whose only work
+    // was the sweep's delete does not also say it removed nothing.
+    assert!(
+        !stdout.contains("no worktrees to clean up") && !stdout.contains("removed nothing"),
+        "cleanup deleted a merged branch and also said it removed nothing:\n{}",
         text(&out)
     );
 }
