@@ -2458,7 +2458,8 @@ impl DiscardDebris {
 
 /// Read the phase's gate files and hold temps, removing nothing. Refuses a gate whose
 /// waiter registration is held, or cannot be probed: something may still wait on it
-/// (T-52.2-22). The lock files `.holder-NN` and `.runner-NN` are never listed.
+/// (T-52.2-22). Refuses a pickup receipt whose stage's ask lock is held, or cannot be
+/// probed: its question server may still be closing (#557). The lock files `.holder-NN` and `.runner-NN` are never listed.
 fn discard_debris(project_root: &Path, phase: PhaseId) -> Result<DiscardDebris, CliError> {
     let gates = Gates::dir(project_root);
     let gate_prefix = format!("{}-", phase.padded());
@@ -2476,6 +2477,9 @@ fn discard_debris(project_root: &Path, phase: PhaseId) -> Result<DiscardDebris, 
         };
         if name.ends_with(GATE_WAITER_SUFFIX) {
             refuse_discard_of_a_live_waiter(phase, stage, &path)?;
+        }
+        if let Some(stage) = crate::ask_server::pickup_receipt_stage(project_root, phase, &path) {
+            refuse_discard_of_a_closing_question(project_root, phase, stage, &path)?;
         }
         if !debris.gate_stages.contains(&stage) {
             debris.gate_stages.push(stage);
@@ -2564,6 +2568,32 @@ fn refuse_discard_of_a_live_waiter(
          may still wait on it; run `devflow status` to see the run and end it, then run \
          `devflow discard --phase {phase}` again; nothing was removed",
         path.display()
+    )))
+}
+
+/// Refuse discard when the pickup receipt at `receipt` may belong to a question server
+/// still closing its question (#557): that server has finished its waiter registration,
+/// so [`refuse_discard_of_a_live_waiter`] no longer sees it, but it holds `stage`'s ask
+/// lock until its close is done. A held ask lock, or one that cannot be probed, refuses.
+fn refuse_discard_of_a_closing_question(
+    project_root: &Path,
+    phase: PhaseId,
+    stage: Stage,
+    receipt: &Path,
+) -> Result<(), CliError> {
+    let lock = liveness::ask_lock_path(project_root, phase, stage);
+    let why = match liveness::probe(&lock) {
+        Ok(liveness::Held::Live) => "is held".to_string(),
+        Ok(liveness::Held::Abandoned | liveness::Held::Missing) => return Ok(()),
+        Err(error) => format!("could not be probed ({error})"),
+    };
+    Err(CliError::Message(format!(
+        "refusing to discard phase {phase} — its {stage} stage has a pickup receipt ({}) and \
+         that stage's ask lock ({}) {why}, so a question server may still be closing the \
+         question it answered; run `devflow status` to see the run and end it, then run \
+         `devflow discard --phase {phase}` again; nothing was removed",
+        receipt.display(),
+        lock.display()
     )))
 }
 

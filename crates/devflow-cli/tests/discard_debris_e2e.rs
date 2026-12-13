@@ -229,6 +229,53 @@ fn discard_leaves_a_taken_json_that_is_not_a_pickup_receipt() {
     assert!(!out.status.success(), "discard exited 0:\n{}", text(&out));
 }
 
+/// #557 (review round 2): a question server closing its question has finished its
+/// waiter registration but still holds the stage's ask lock, with its pickup receipt
+/// on disk. Discard must not unlink that receipt under it: while the stage's ask lock
+/// is held, discard refuses, names the receipt, and removes nothing. Once the lock is
+/// free the receipt is a leftover, and discard removes it.
+#[test]
+fn discard_refuses_a_pickup_receipt_whose_question_server_is_still_closing() {
+    let case = Case::new(PhaseId::new(74));
+    let gates = Gates::dir(&case.root);
+    fs::create_dir_all(&gates).unwrap();
+    let name = format!("{}-code.00000000000000a1.taken.json", case.phase.padded());
+    let receipt = gates.join(&name);
+    fs::write(&receipt, "{}\n").unwrap();
+    let closing = liveness::claim_ask_lock(&case.root, case.phase, Stage::Code)
+        .expect("probe the ask lock")
+        .expect("hold the stage's ask lock, as a closing question server does");
+
+    let out = case.discard();
+    assert!(
+        receipt.is_file(),
+        "discard removed the receipt of a question server still closing:\n{}",
+        text(&out)
+    );
+    assert!(
+        !out.status.success(),
+        "discard exited 0 with a question server still closing:\n{}",
+        text(&out)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("refusing to discard phase 74")
+            && stderr.contains(&receipt.display().to_string())
+            && stderr.contains("question server")
+            && stderr.contains("nothing was removed"),
+        "the refusal does not name the receipt and the closing question server:\n{}",
+        text(&out)
+    );
+
+    drop(closing);
+    let out = case.discard();
+    assert!(
+        out.status.success() && !receipt.exists(),
+        "control: with the ask lock free, discard removes the leftover receipt:\n{}",
+        text(&out)
+    );
+}
+
 /// D-06: discard removes the phase's hold temps whose creator died, in `.devflow/` and
 /// in the gates directory, on a phase with nothing else. Control: a temp of the same
 /// phase whose creator is this live test process is kept.
