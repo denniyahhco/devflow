@@ -17,13 +17,38 @@ use crate::commands::rate_limit_view::two_units;
 use crate::log_collapse::{HeartbeatCollapse, WaitEnd};
 use crate::pipeline_outcomes::render_gate_context;
 use crate::render::{RunLook, paint};
-use devflow_core::agent_result;
 use devflow_core::events;
 use devflow_core::history::{self, AttemptTimeline};
 use devflow_core::phase_id::PhaseId;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+
+mod attempt_index;
+
+fn read_input(project_root: &Path, phase: PhaseId) -> (AttemptTimeline, Vec<usize>, Vec<PathBuf>) {
+    let (timeline, event_order) = history::attempt_timeline_with_event_order(project_root, phase);
+    let attempts = attempt_index::retained_attempts(project_root, phase);
+    (timeline, event_order, attempts)
+}
+
+pub(crate) fn read_history(
+    project_root: &Path,
+    phase: PhaseId,
+    verbose: bool,
+    tz_offset_secs: i32,
+    colour: bool,
+) -> Vec<String> {
+    let (timeline, event_order, attempts) = read_input(project_root, phase);
+    render_history(
+        &timeline,
+        &event_order,
+        &attempts,
+        verbose,
+        tz_offset_secs,
+        colour,
+    )
+}
 
 /// The group an event with no stage is printed under.
 const RUN_GROUP: &str = "run";
@@ -60,126 +85,49 @@ const MONTHS: [&str; 12] = [
 /// captures in archive order; `tz_offset_secs` is the local UTC offset the clock times
 /// are shown at; `colour` paints the title line. With `verbose`, or with no event to
 /// group, the lines are the timeline's own rendering, every event and its evidence.
-pub(crate) fn render_history(
+fn render_history(
     timeline: &AttemptTimeline,
+    event_order: &[usize],
     attempts: &[PathBuf],
     verbose: bool,
     tz_offset_secs: i32,
     colour: bool,
 ) -> Vec<String> {
-    let events: Vec<&Value> = timeline
-        .entries
-        .iter()
-        .filter_map(|entry| entry.event.as_ref())
-        .collect();
+    let events = timeline_events(timeline);
     if verbose || events.is_empty() {
         return history::render_timeline(timeline)
             .lines()
             .map(String::from)
             .collect();
     }
-    let mut view = View {
+    let outputs = attempt_index::launch_captures(&events, event_order, attempts)
+        .into_keys()
+        .map(|launch| (launch.display_index, launch.number))
+        .collect();
+    let view = View {
         phase: timeline.phase.to_string(),
         events,
         tz: i64::from(tz_offset_secs),
-        outputs: HashMap::new(),
+        outputs,
     };
-    view.outputs = view.kept_outputs(attempts);
     view.render(colour)
 }
 
-/// The phase's retained attempt captures (their `-stdout` files under
-/// `.devflow/history/phase-NN/`) in archive order, by the stamp's nanoseconds then
-/// its sequence. The attempt number is the launch's place among all phase launches,
-/// so pruning the directory leaves the number intact.
-pub(crate) fn retained_attempts(project_root: &Path, phase: PhaseId) -> Vec<PathBuf> {
-    let Ok(files) = std::fs::read_dir(agent_result::history_dir(project_root, phase)) else {
-        return Vec::new();
-    };
-    let mut attempts: Vec<((u128, u64), PathBuf)> = files
-        .flatten()
-        .map(|file| file.path())
-        .filter_map(|path| {
-            let stamp = path
-                .file_name()?
-                .to_str()?
-                .strip_suffix("-stdout")?
-                .to_string();
-            let (nanos, sequence) = stamp_order(&stamp)?;
-            Some(((nanos, sequence), path))
-        })
-        .collect();
-    attempts.sort();
-    attempts.into_iter().map(|(_, path)| path).collect()
-}
-
-/// An archive stamp `<nanos>-<sequence>` as its sort key.
-fn stamp_order(stamp: &str) -> Option<(u128, u64)> {
-    let mut parts = stamp.split('-');
-    let nanos = parts.next()?.parse::<u128>().ok()?;
-    let sequence = parts
-        .next()
-        .and_then(|n| n.parse::<u64>().ok())
-        .unwrap_or(0);
-    Some((nanos, sequence))
-}
-
-/// The archive stamp of a retained capture's path.
-fn capture_stamp(path: &Path) -> Option<&str> {
-    path.file_name()?.to_str()?.strip_suffix("-stdout")
-}
-
-/// A capture belongs to the launch before its matching `capture_archived` event.
-/// Older archives without a matching event fall back to the launch before the
-/// stamp's time. The first capture in archive order wins if several name one launch.
-fn launch_captures<'a>(events: &[&Value], attempts: &'a [PathBuf]) -> HashMap<usize, &'a PathBuf> {
-    let mut captures = HashMap::new();
-    for path in attempts {
-        let Some(stamp) = capture_stamp(path) else {
-            continue;
-        };
-        let archived = events.iter().position(|event| {
-            name(event) == "capture_archived" && field(event, "stamp") == Some(stamp)
-        });
-        let launch = match archived {
-            Some(at) => events[..at]
-                .iter()
-                .rposition(|event| name(event) == "stage_launched"),
-            None => stamp_order(stamp).and_then(|(nanos, _)| {
-                let at = i64::try_from(nanos / 1_000_000_000).ok()?;
-                events
-                    .iter()
-                    .rposition(|event| name(event) == "stage_launched" && ts(event) < at)
-            }),
-        };
-        if let Some(launch) = launch {
-            captures.entry(launch).or_insert(path);
-        }
-    }
-    captures
-}
-
-/// A launch's 1-based place among the phase's launch events.
-fn launch_number(events: &[&Value], index: usize) -> usize {
-    1 + events[..index]
-        .iter()
-        .filter(|event| name(event) == "stage_launched")
-        .count()
-}
-
-/// The retained stdout captures by the attempt numbers shown in `history` (#500).
-pub(crate) fn kept_attempts(
-    timeline: &AttemptTimeline,
-    attempts: &[PathBuf],
-) -> BTreeMap<usize, PathBuf> {
-    let events: Vec<&Value> = timeline
+fn timeline_events(timeline: &AttemptTimeline) -> Vec<&Value> {
+    timeline
         .entries
         .iter()
         .filter_map(|entry| entry.event.as_ref())
-        .collect();
-    launch_captures(&events, attempts)
+        .collect()
+}
+
+/// The retained stdout captures by the attempt numbers shown in `history` (#500).
+pub(crate) fn read_kept_attempts(project_root: &Path, phase: PhaseId) -> BTreeMap<usize, PathBuf> {
+    let (timeline, event_order, attempts) = read_input(project_root, phase);
+    let events = timeline_events(&timeline);
+    attempt_index::launch_captures(&events, &event_order, &attempts)
         .into_iter()
-        .map(|(index, path)| (launch_number(&events, index), path.clone()))
+        .map(|(launch, path)| (launch.number, path.clone()))
         .collect()
 }
 
@@ -469,14 +417,6 @@ fn plumbing_name(event: &str) -> &str {
 }
 
 impl View<'_> {
-    /// History hints use each kept launch's place among the phase's launch events.
-    fn kept_outputs(&self, attempts: &[PathBuf]) -> HashMap<usize, usize> {
-        launch_captures(&self.events, attempts)
-            .into_keys()
-            .map(|index| (index, launch_number(&self.events, index)))
-            .collect()
-    }
-
     fn gate_id(&self, index: usize) -> Option<&str> {
         field(self.events[index], "gate_id")
     }
@@ -1071,7 +1011,8 @@ mod tests {
     }
 
     fn render(events: &[serde_json::Value], offset: i32) -> Vec<String> {
-        render_history(&timeline(events), &[], false, offset, false)
+        let event_order: Vec<_> = (0..events.len()).collect();
+        render_history(&timeline(events), &event_order, &[], false, offset, false)
     }
 
     fn launched(ts: i64, stage: &str) -> serde_json::Value {
@@ -1317,7 +1258,8 @@ mod tests {
             "the default view says what it hid:\n{}",
             quiet.join("\n")
         );
-        let verbose = render_history(&timeline(&events), &[], true, 0, false);
+        let event_order: Vec<_> = (0..events.len()).collect();
+        let verbose = render_history(&timeline(&events), &event_order, &[], true, 0, false);
         let text = verbose.join("\n");
         for plumbing in PLUMBING_EVENTS {
             assert!(
@@ -1342,7 +1284,8 @@ mod tests {
         let capture = PathBuf::from(format!("/root/.devflow/history/phase-07/{stamp}-stdout"));
         let mut timeline = timeline(&events);
         timeline.entries[3].capture_files.push(capture.clone());
-        let lines = render_history(&timeline, &[capture], false, 0, false);
+        let event_order: Vec<_> = (0..events.len()).collect();
+        let lines = render_history(&timeline, &event_order, &[capture], false, 0, false);
         let text = lines.join("\n");
         assert!(
             lines.iter().any(|line| line
@@ -1379,14 +1322,16 @@ mod tests {
         ];
         let attempts = [s2, s4]
             .map(|stamp| PathBuf::from(format!("/root/.devflow/history/phase-07/{stamp}-stdout")));
-        let hints: Vec<_> = render_history(&timeline(&events), &attempts, false, 0, false)
-            .iter()
-            .filter(|line| line.contains("launched: "))
-            .map(|line| {
-                line.split_once(" --attempt ")
-                    .map(|(_, k)| k.parse::<u32>().unwrap())
-            })
-            .collect();
+        let event_order: Vec<_> = (0..events.len()).collect();
+        let hints: Vec<_> =
+            render_history(&timeline(&events), &event_order, &attempts, false, 0, false)
+                .iter()
+                .filter(|line| line.contains("launched: "))
+                .map(|line| {
+                    line.split_once(" --attempt ")
+                        .map(|(_, k)| k.parse::<u32>().unwrap())
+                })
+                .collect();
         assert_eq!(hints, [None, Some(2), None, Some(4), None]);
     }
 

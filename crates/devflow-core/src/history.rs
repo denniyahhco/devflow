@@ -30,7 +30,18 @@ pub struct AttemptTimeline {
 /// Correlate schema-v1 events, retained capture generations, and review
 /// artifacts without creating a second history store.
 pub fn attempt_timeline(project_root: &Path, phase: PhaseId) -> AttemptTimeline {
+    attempt_timeline_with_event_order(project_root, phase).0
+}
+
+/// Read the chronological timeline and each event's zero-based JSONL line position.
+/// The positions align with the event-bearing entries in timeline order. Entries
+/// that hold only artifacts have no position in the vector.
+pub fn attempt_timeline_with_event_order(
+    project_root: &Path,
+    phase: PhaseId,
+) -> (AttemptTimeline, Vec<usize>) {
     let indexed_events = phase_events(project_root, phase);
+    let event_order = indexed_events.iter().map(|(_, line, _)| *line).collect();
 
     let mut entries = indexed_events
         .into_iter()
@@ -76,7 +87,7 @@ pub fn attempt_timeline(project_root: &Path, phase: PhaseId) -> AttemptTimeline 
     }
     entries.sort_by_key(|entry| entry.timestamp);
 
-    AttemptTimeline { phase, entries }
+    (AttemptTimeline { phase, entries }, event_order)
 }
 
 /// The phase's schema-v1 events from `.devflow/events.jsonl` with their

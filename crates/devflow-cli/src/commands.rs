@@ -6904,10 +6904,7 @@ fn write_logs_attempt(
              current stage's stderr"
         )));
     }
-    let kept = crate::history_view::kept_attempts(
-        &history::attempt_timeline(project_root, phase),
-        &crate::history_view::retained_attempts(project_root, phase),
-    );
+    let kept = crate::history_view::read_kept_attempts(project_root, phase);
     crate::history_view::write_kept_attempt(phase, attempt, &kept, out, notes)
 }
 
@@ -7090,9 +7087,9 @@ pub(crate) fn history_cmd(
             CliError::Message("no active phase — pass a phase number to `devflow history`".into())
         })?,
     };
-    let lines = crate::history_view::render_history(
-        &history::attempt_timeline(project_root, phase),
-        &crate::history_view::retained_attempts(project_root, phase),
+    let lines = crate::history_view::read_history(
+        project_root,
+        phase,
         verbose,
         local_tz_offset_now(),
         crate::render::colour_for_stdout(),
@@ -15028,20 +15025,14 @@ mod tests {
     }
 
     fn history_attempt_hints(root: &Path, phase: PhaseId) -> Vec<Option<u32>> {
-        crate::history_view::render_history(
-            &history::attempt_timeline(root, phase),
-            &crate::history_view::retained_attempts(root, phase),
-            false,
-            0,
-            false,
-        )
-        .iter()
-        .filter(|line| line.contains("launched: "))
-        .map(|line| {
-            line.split_once(" --attempt ")
-                .map(|(_, k)| k.parse().unwrap())
-        })
-        .collect()
+        crate::history_view::read_history(root, phase, false, 0, false)
+            .iter()
+            .filter(|line| line.contains("launched: "))
+            .map(|line| {
+                line.split_once(" --attempt ")
+                    .map(|(_, k)| k.parse().unwrap())
+            })
+            .collect()
     }
 
     #[test]
