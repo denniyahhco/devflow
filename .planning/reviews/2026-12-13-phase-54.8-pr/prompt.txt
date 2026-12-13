@@ -1,0 +1,13 @@
+You are a skeptical reviewer. Challenge the following diff. Do not summarize or praise it.
+
+Context: this directory is a snapshot of the DevFlow repository (Rust workspace: crates/devflow-core lib, crates/devflow-cli bin "devflow") at the head of the Phase 54.8 pull request branch (a0ab4c142bdffcfd525bccac3a2897860ff98032), which targets the develop branch. Phase 54.8 goal: stop, discard, cleanup, gate approval and resume preserve state and recovery refs and report their outcomes accurately. The full diff against develop is in ./PR-54.8.diff (75 files, ~16k lines); the commit list is in ./PR-54.8-commits.txt. OPERATIONS.md is the user-facing contract. You may read any file and run read-only commands; do not modify files.
+
+Find, with the exact file and the exact line/quoted text for each:
+1. Contradictions between the code and OPERATIONS.md/README/docs, or between code paths.
+2. Unstated assumptions that would break under real use or edge loads.
+3. Code that does not do what its doc comment or test name claims.
+4. Scope leaks (work that belongs in another abstraction layer), or devflow-core pub API changes that break semver.
+5. Tests that cannot fail (no negative control, assertions that hold for broken code).
+6. Missing edge cases, concurrency hazards (locks, rename/fsync, process groups, signals), or unhandled failure modes that could lose run state, a branch, a worktree, or a recorded answer.
+
+Be specific and unsparing. Prefer 5-10 sharp, reproducible findings with file:line citations to 20 vague ones. Label speculation explicitly. Output two sections: "## CONFIRMED" (verified against the source) and "## SUSPECTED", each finding with severity (critical/major/minor), file:line, the quoted text, the failure scenario, and a fix shape.

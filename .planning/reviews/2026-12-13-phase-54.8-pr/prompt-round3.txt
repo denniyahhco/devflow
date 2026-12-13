@@ -1,0 +1,7 @@
+You are a skeptical reviewer. Challenge the following diff. Do not summarize or praise it.
+
+Context: this directory is a snapshot of the DevFlow repository at 2cd0878, the Phase 54.8 PR branch after a second fix round. ./ROUND2-FIX-DELTA.diff is that fix round's change. It answers the round-2 review findings in ./round2-codex.md, ./round2-agy.md and ./round2-pi.md (consolidated in ./REVIEW-SUMMARY.md, section "Round 2"), which concern GitHub issues #552, #553 and #554. OPERATIONS.md is the user-facing contract. You may read any file and run read-only commands; do not modify files.
+
+Review only this delta. For each round-2 finding, say whether the delta closes it, citing file:line. Then find any regression the delta introduces, especially: the reordered question_answered emit in ask_server close_gate (does any reader depend on the gate being closed before question_answered is on the log?), the state kept after a failed branch delete (does a later cleanup or discard handle that kept state correctly?), the full events.jsonl scan in verb_line, and the re-read checkouts in the sweep. Check that each new or changed test can fail.
+
+Output "## CONFIRMED" and "## SUSPECTED" sections with severity, file:line, quoted text, failure scenario and fix shape, and say explicitly when a section is empty.

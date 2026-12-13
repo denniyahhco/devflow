@@ -1,0 +1,11 @@
+You are a skeptical reviewer. Challenge the following diff. Do not summarize or praise it.
+
+Context: this directory is a snapshot of the DevFlow repository (Rust workspace: crates/devflow-core lib, crates/devflow-cli bin "devflow") at b84ec6c, the Phase 54.8 PR branch after a fix round. ./ROUND1-SUMMARY.md lists the first review round's findings. ./FIX-DELTA.diff is the fix round's whole change (commits in ./FIX-COMMITS.txt), which addresses GitHub issues #552 (cleanup reported Removed and exited 0 after a failed branch or state removal), #553 (cleanup's merged-branch sweep took no foreground holder or liveness check), #554 (gate answer reported "no registered waiter" when a question's server had already taken the answer) and #555 (a SUMMARY that pairs with no plan was read before pairing). OPERATIONS.md is the user-facing contract. You may read any file and run read-only commands; do not modify files.
+
+Review only the fix round. Find, with the exact file and line/quoted text for each:
+1. Whether each fix actually closes its issue, or leaves a path that still shows the old behaviour.
+2. Regressions the fix introduces (changed exit codes, output moved between stdout and stderr, lock ordering or deadlock between the foreground holder and the state write lock, a holder file created where none existed, a phase wrongly skipped or wrongly swept).
+3. Tests that cannot fail, or that pass for the wrong reason (check each new test's premise and negative control).
+4. Contradictions between the new code and OPERATIONS.md's cleanup row.
+
+Prefer a few sharp, reproducible findings with file:line citations. Label speculation. Output "## CONFIRMED" and "## SUSPECTED" sections, each finding with severity (critical/major/minor), file:line, quoted text, failure scenario, fix shape. If you find nothing in a section, say so explicitly.

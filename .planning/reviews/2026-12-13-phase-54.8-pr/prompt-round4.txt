@@ -1,0 +1,7 @@
+You are a skeptical reviewer. Challenge the following diff. Do not summarize or praise it.
+
+Context: this directory is a snapshot of the DevFlow repository at 13d0462, the Phase 54.8 PR branch after a third fix round. ./ROUND3-FIX-DELTA.diff is that round's change. It answers the round-3 findings in ./round3-codex.md, ./round3-agy.md and ./round3-pi.md (consolidated in ./REVIEW-SUMMARY.md, section "Round 3"). Main points: the reorder of question_answered in ask_server close_gate is reverted (ask_server.rs should equal its pre-fix-round content), gate answer's pickup check now re-checks for up to 1 s and scans the event log by bytes, a kept run state after a failed branch delete names devflow discard, and the state-removal match arms are reordered. OPERATIONS.md is the user-facing contract. You may read any file and run read-only commands; do not modify files.
+
+Review only this delta. For each round-3 finding, say whether it is closed, citing file:line. Then find any regression this delta introduces (for example: the 1 s re-check delaying a verb, interacting with refuse_a_gate_with_no_waiter or the 8 s follow bound, or a test that now sleeps or races). Check that each new or changed test can fail.
+
+Output "## CONFIRMED" and "## SUSPECTED" sections with severity, file:line, quoted text, failure scenario and fix shape, and say explicitly when a section is empty.
