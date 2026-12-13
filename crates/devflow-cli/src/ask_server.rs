@@ -1292,7 +1292,7 @@ fn close_gate_recording(
 /// ended is on the event log. It is an advisory marker, written with a plain
 /// `std::fs::write` (not fsynced, not renamed into place): only its existence is read. [`crate::verb_line::pickup_after_write`] reads its
 /// existence as the answer taken. `devflow discard` removes one left behind
-/// ([`is_pickup_receipt`]).
+/// ([`pickup_receipt_stage`]).
 pub(crate) fn pickup_receipt_path(
     project_root: &std::path::Path,
     phase: PhaseId,
@@ -1308,13 +1308,23 @@ pub(crate) fn pickup_receipt_path(
 /// What every pickup receipt's file name ends with.
 const PICKUP_RECEIPT_SUFFIX: &str = ".taken.json";
 
-/// Whether `path` is named as a pickup receipt ([`pickup_receipt_path`]). No gate
-/// close removes one (`devflow_core::gates` does not own the file), so
-/// `devflow discard` removes it by this name.
-pub(crate) fn is_pickup_receipt(path: &std::path::Path) -> bool {
-    path.file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(|name| name.ends_with(PICKUP_RECEIPT_SUFFIX))
+/// The stage of the pickup receipt `path` names, for `phase`: `Some` only for a whole
+/// file name [`pickup_receipt_path`] builds from `phase`, a stage and a valid gate id.
+/// Any other name ending the same way is not DevFlow's file. No gate close removes a
+/// receipt (`devflow_core::gates` does not own the file), so `devflow discard` removes
+/// one by this.
+pub(crate) fn pickup_receipt_stage(
+    project_root: &std::path::Path,
+    phase: PhaseId,
+    path: &std::path::Path,
+) -> Option<Stage> {
+    let name = path.file_name()?.to_str()?;
+    let rest = name.strip_prefix(&format!("{}-", phase.padded()))?;
+    let (stage, rest) = rest.split_once('.')?;
+    let stage: Stage = stage.parse().ok()?;
+    let gate = GateId::parse(rest.strip_suffix(PICKUP_RECEIPT_SUFFIX)?).ok()?;
+    let built = pickup_receipt_path(project_root, phase, stage, &gate);
+    (built.file_name() == path.file_name()).then_some(stage)
 }
 
 /// Whether a question ended because its server took an answer written to its gate:
@@ -2497,6 +2507,38 @@ mod tests {
             Pickup::Live,
             "an abort the server took read as no waiter after its record failed to append"
         );
+    }
+
+    /// #557 (review round 2): discard removes a file as a pickup receipt only when its
+    /// whole name is one the server builds: this phase, a stage, a valid gate id. A
+    /// `.taken.json` with anything else in the id's place is not DevFlow's to delete.
+    #[test]
+    fn only_a_name_the_server_builds_is_a_pickup_receipt() {
+        let root = std::path::Path::new("/repo");
+        let phase = PhaseId::new(13);
+        let gate = GateId::parse("00000000000000a1").unwrap();
+        let built = pickup_receipt_path(root, phase, Stage::Code, &gate);
+        assert_eq!(
+            pickup_receipt_stage(root, phase, &built),
+            Some(Stage::Code),
+            "the server's own receipt: {}",
+            built.display()
+        );
+        for name in [
+            "13-code.notes.taken.json",
+            "13-code.taken.json",
+            "13-code.00000000000000a1.extra.taken.json",
+            "13-nostage.00000000000000a1.taken.json",
+            "14-code.00000000000000a1.taken.json",
+            ".13-code.00000000000000a1.taken.json",
+            "13-code.00000000000000a1.taken.json.bak",
+        ] {
+            assert_eq!(
+                pickup_receipt_stage(root, phase, &Gates::dir(root).join(name)),
+                None,
+                "{name} is not a pickup receipt of phase 13"
+            );
+        }
     }
 
     /// The `question_closed` reasons on `root`'s event log that name `gate`.

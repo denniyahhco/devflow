@@ -199,6 +199,36 @@ fn discard_removes_a_pickup_receipt_left_behind() {
     case.assert_lock_files_remain(&out);
 }
 
+/// #557 (review round 2): a file that only ends like a pickup receipt
+/// (`NN-{stage}.notes.taken.json`: `notes` is no gate id) is not one DevFlow wrote, so
+/// discard does not delete it. It is reported as still there, as any other file of the
+/// phase a gate close leaves, and discard exits non-zero.
+#[test]
+fn discard_leaves_a_taken_json_that_is_not_a_pickup_receipt() {
+    let case = Case::new(PhaseId::new(73));
+    let gates = Gates::dir(&case.root);
+    fs::create_dir_all(&gates).unwrap();
+    let name = format!("{}-code.notes.taken.json", case.phase.padded());
+    let notes = gates.join(&name);
+    fs::write(&notes, "an operator's file\n").unwrap();
+
+    let out = case.discard();
+    assert!(
+        notes.is_file(),
+        "discard deleted a file that is not a pickup receipt:\n{}",
+        text(&out)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains(&format!(
+            "warning: the gate file {} is still there",
+            notes.display()
+        )),
+        "the file left is not reported:\n{}",
+        text(&out)
+    );
+    assert!(!out.status.success(), "discard exited 0:\n{}", text(&out));
+}
+
 /// D-06: discard removes the phase's hold temps whose creator died, in `.devflow/` and
 /// in the gates directory, on a phase with nothing else. Control: a temp of the same
 /// phase whose creator is this live test process is kept.

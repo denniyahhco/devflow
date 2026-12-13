@@ -2602,7 +2602,7 @@ fn remove_discarded_debris(
     for path in debris
         .gate_files
         .iter()
-        .filter(|path| crate::ask_server::is_pickup_receipt(path))
+        .filter(|path| crate::ask_server::pickup_receipt_stage(project_root, phase, path).is_some())
     {
         if let Err(err) = std::fs::remove_file(path)
             && err.kind() != std::io::ErrorKind::NotFound
