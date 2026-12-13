@@ -44,7 +44,7 @@ fn capture_stamp(path: &Path) -> Option<&str> {
     path.file_name()?.to_str()?.strip_suffix("-stdout")
 }
 
-/// Match retained paths to the exact markers that name preceding launches in append order.
+/// Match retained paths to exact markers with one stamp per launch and one launch per stamp.
 pub(super) fn launch_captures<'a>(
     events: &[&Value],
     event_order: &[usize],
@@ -53,7 +53,10 @@ pub(super) fn launch_captures<'a>(
     let mut positions: Vec<_> = event_order.iter().copied().enumerate().collect();
     positions.sort_unstable_by_key(|&(_, line)| line);
 
-    let mut archived = HashMap::new();
+    // Check claims from the entire event snapshot. A pruned path can still
+    // have a recorded claim that makes a surviving path ambiguous.
+    let mut stamp_owners = HashMap::new();
+    let mut launch_stamps = HashMap::new();
     let mut previous_launch = None;
     let mut launch_number = 0;
     for (display_index, _) in positions {
@@ -67,8 +70,18 @@ pub(super) fn launch_captures<'a>(
                 });
             }
             "capture_archived" => {
-                if let Some(stamp) = field(event, "stamp") {
-                    archived.entry(stamp).or_insert(previous_launch);
+                let Some(stamp) = field(event, "stamp") else {
+                    continue;
+                };
+                let owner = stamp_owners.entry(stamp).or_insert(previous_launch);
+                if *owner != previous_launch {
+                    *owner = None;
+                }
+                if let Some(launch) = previous_launch {
+                    let claim = launch_stamps.entry(launch).or_insert(Some(stamp));
+                    if *claim != Some(stamp) {
+                        *claim = None;
+                    }
                 }
             }
             _ => {}
@@ -80,8 +93,10 @@ pub(super) fn launch_captures<'a>(
         let Some(stamp) = capture_stamp(path) else {
             continue;
         };
-        if let Some(Some(launch)) = archived.get(stamp) {
-            captures.entry(*launch).or_insert(path);
+        if let Some(Some(launch)) = stamp_owners.get(stamp)
+            && launch_stamps.get(launch).copied().flatten() == Some(stamp)
+        {
+            captures.insert(*launch, path);
         }
     }
     captures
