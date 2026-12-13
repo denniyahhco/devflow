@@ -98,32 +98,62 @@ pub(crate) fn recorded_branch(phase: PhaseId) -> String {
 /// exist, when any checkout has it checked out, or when it has a commit not in `git`'s
 /// trunk (or that count does not read); otherwise it is deleted, having just measured
 /// zero commits beyond the trunk. No other branch is considered, whatever its name or
-/// merge state.
-pub(crate) fn sweep_recorded_merged_branches(
+/// merge state. A phase in `kept` (one cleanup's per-phase pass kept) is passed over,
+/// and every other phase is deleted only under `guard` (its foreground holder, after a
+/// liveness check, #553): a live run is passed over, and a guard that cannot settle
+/// liveness or claim the holder keeps the branch as a failure. Returns how many
+/// branches failed, each named on stderr, so cleanup exits non-zero for them (#552).
+pub(crate) fn sweep_recorded_merged_branches<H>(
     project_root: &Path,
     git: &GitFlow,
     recorded: &BTreeSet<PhaseId>,
-) -> Result<(), CliError> {
+    kept: &BTreeSet<PhaseId>,
+    guard: impl Fn(PhaseId) -> Result<H, LivenessKeep>,
+) -> Result<usize, CliError> {
+    let mut failed = 0;
     let checkouts = worktree::list(project_root)?;
     for &phase in recorded {
-        if workflow::state_path(project_root, phase).exists() {
+        if kept.contains(&phase) || workflow::state_path(project_root, phase).exists() {
             continue;
         }
         let branch = recorded_branch(phase);
-        if !git.branch_exists(&branch)
-            || checkouts
-                .iter()
-                .any(|wt| wt.branch.as_deref() == Some(branch.as_str()))
-            || !matches!(git.commits_not_in_develop(&branch), Ok(0))
-        {
+        let eligible = || {
+            !workflow::state_path(project_root, phase).exists()
+                && git.branch_exists(&branch)
+                && !checkouts
+                    .iter()
+                    .any(|wt| wt.branch.as_deref() == Some(branch.as_str()))
+                && matches!(git.commits_not_in_develop(&branch), Ok(0))
+        };
+        // Judged once before the guard, so a phase with nothing to sweep takes no holder,
+        // and again under it, so nothing that changed in between is deleted.
+        if !eligible() {
+            continue;
+        }
+        let _hold = match guard(phase) {
+            Ok(hold) => hold,
+            Err(LivenessKeep::Live(why)) => {
+                eprintln!("keeping merged branch {branch} of phase {phase}: {why}");
+                continue;
+            }
+            Err(LivenessKeep::Unsettled(why)) => {
+                eprintln!("keeping merged branch {branch} of phase {phase}: {why}");
+                failed += 1;
+                continue;
+            }
+        };
+        if !eligible() {
             continue;
         }
         match git.delete_branch(&branch, true) {
             Ok(()) => println!("deleted merged branch {branch}"),
-            Err(err) => println!("warning: could not delete merged branch {branch}: {err}"),
+            Err(err) => {
+                eprintln!("warning: could not delete merged branch {branch}: {err}");
+                failed += 1;
+            }
         }
     }
-    Ok(())
+    Ok(failed)
 }
 
 /// Whether two paths name the same place: their canonical forms are compared, and a

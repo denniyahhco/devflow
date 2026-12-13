@@ -1725,6 +1725,9 @@ enum CleanupOutcome {
     /// Kept because a live run could not be ruled out or a removal failed: a line on
     /// stderr says why, and cleanup exits non-zero at the end.
     Unsettled,
+    /// The worktree was removed, but its branch or state removal failed (#552): a line
+    /// on stderr names it, and cleanup exits non-zero at the end.
+    PartlyRemoved,
     /// Nothing exists for the phase.
     Untouched,
 }
@@ -1771,6 +1774,15 @@ pub(crate) fn cleanup(project_root: &Path) -> Result<(), CliError> {
 
     let mut outcomes = Vec::new();
     let mut seen = Vec::new();
+    // #553: the phases the per-phase pass did not settle as removed or absent; the
+    // merged-branch sweep passes over each of them.
+    let mut kept_phases = BTreeSet::new();
+    let mut record = |phase: PhaseId, outcome: CleanupOutcome| {
+        if !matches!(outcome, CleanupOutcome::Removed | CleanupOutcome::Untouched) {
+            kept_phases.insert(phase);
+        }
+        outcome
+    };
     let worktrees = worktree::list(project_root)?;
     for wt in worktrees
         .iter()
@@ -1782,7 +1794,10 @@ pub(crate) fn cleanup(project_root: &Path) -> Result<(), CliError> {
         match crate::run_ownership::recorded_worktree_phase(&states, &wt.path) {
             Some(phase) => {
                 seen.push(phase);
-                outcomes.push(cleanup_phase(project_root, phase, Some(wt), &worktrees));
+                outcomes.push(record(
+                    phase,
+                    cleanup_phase(project_root, phase, Some(wt), &worktrees),
+                ));
             }
             None => {
                 println!(
@@ -1799,7 +1814,10 @@ pub(crate) fn cleanup(project_root: &Path) -> Result<(), CliError> {
     for phase in workflow::state_file_phases(project_root) {
         if !seen.contains(&phase) {
             seen.push(phase);
-            outcomes.push(cleanup_phase(project_root, phase, None, &worktrees));
+            outcomes.push(record(
+                phase,
+                cleanup_phase(project_root, phase, None, &worktrees),
+            ));
         }
     }
     // #291 R-7: a phase whose only state artifact is an orphaned write temp has no state
@@ -1807,7 +1825,7 @@ pub(crate) fn cleanup(project_root: &Path) -> Result<(), CliError> {
     for phase in workflow::state_temp_phases(project_root) {
         if !seen.contains(&phase) {
             seen.push(phase);
-            outcomes.push(cleanup_state_temps(project_root, phase));
+            outcomes.push(record(phase, cleanup_state_temps(project_root, phase)));
         }
     }
     // D-07: a held runner lock is a live run whether or not a state names it, so its
@@ -1815,12 +1833,20 @@ pub(crate) fn cleanup(project_root: &Path) -> Result<(), CliError> {
     // probe fails is kept too and makes the exit non-zero.
     for phase in runner_lock_phases_not_free(project_root) {
         if !seen.contains(&phase) {
-            outcomes.push(cleanup_phase(project_root, phase, None, &worktrees));
+            outcomes.push(record(
+                phase,
+                cleanup_phase(project_root, phase, None, &worktrees),
+            ));
         }
     }
 
     worktree::prune(project_root)?;
-    if !outcomes.contains(&CleanupOutcome::Removed) {
+    if !outcomes.iter().any(|outcome| {
+        matches!(
+            outcome,
+            CleanupOutcome::Removed | CleanupOutcome::PartlyRemoved
+        )
+    }) {
         let kept = outcomes
             .iter()
             .filter(|outcome| matches!(outcome, CleanupOutcome::Kept | CleanupOutcome::Unsettled))
@@ -1831,11 +1857,30 @@ pub(crate) fn cleanup(project_root: &Path) -> Result<(), CliError> {
             println!("removed nothing; kept {kept} (each listed above with its reason)");
         }
     }
-    crate::run_ownership::sweep_recorded_merged_branches(project_root, &git, &recorded)?;
+    // #553: the sweep passes over every phase the per-phase pass kept, and takes each
+    // other phase's holder and liveness check before it deletes that phase's branch.
+    let sweep_failures = crate::run_ownership::sweep_recorded_merged_branches(
+        project_root,
+        &git,
+        &recorded,
+        &kept_phases,
+        |phase| {
+            let hold = claim_foreground_holder(project_root, phase)
+                .map_err(|err| LivenessKeep::Unsettled(err.to_string()))?;
+            cleanup_liveness(project_root, phase)?;
+            Ok(hold)
+        },
+    )?;
     let unsettled = outcomes
         .iter()
-        .filter(|outcome| **outcome == CleanupOutcome::Unsettled)
-        .count();
+        .filter(|outcome| {
+            matches!(
+                outcome,
+                CleanupOutcome::Unsettled | CleanupOutcome::PartlyRemoved
+            )
+        })
+        .count()
+        + sweep_failures;
     if unsettled > 0 {
         return Err(CliError::Message(format!(
             "cleanup kept {unsettled} item(s) whose run may still be live or that could not be \
@@ -2067,25 +2112,43 @@ fn cleanup_phase_worktree(
     }
     print!("removed worktree {}", wt.path.display());
     let (_, git) = discard_base(project_root, existing);
-    match &wt.branch {
+    // #552: a branch or state removal that fails leaves the phase part-removed, which
+    // is unsettled (named, and cleanup exits non-zero), never Removed.
+    let branch_removed = match &wt.branch {
         // #177, D-05: only the phase's derived branch goes with its recorded worktree.
         // Every commit of it is in the base: just measured, under the holder.
         Some(branch) if *branch == crate::run_ownership::recorded_branch(phase) => {
             match git.delete_branch(branch, true) {
-                Ok(()) => println!(" + deleted branch {branch}"),
-                Err(err) => println!(" (branch {branch} kept: {err})"),
+                Ok(()) => {
+                    println!(" + deleted branch {branch}");
+                    true
+                }
+                Err(err) => {
+                    println!();
+                    eprintln!(
+                        "keeping phase {phase}'s branch {branch}: it could not be deleted: {err}"
+                    );
+                    false
+                }
             }
         }
-        _ => println!(),
-    }
-    match existing {
+        _ => {
+            println!();
+            true
+        }
+    };
+    let state_removed = match existing {
         workflow::Existing::Loaded(state) => {
-            remove_run_state_with_worktree(project_root, state, &wt.path);
+            remove_run_state_with_worktree(project_root, state, &wt.path)
         }
         workflow::Existing::Unloadable(_) => clear_run_state(project_root, phase),
-        workflow::Existing::Missing => {}
+        workflow::Existing::Missing => true,
+    };
+    if branch_removed && state_removed {
+        CleanupOutcome::Removed
+    } else {
+        CleanupOutcome::PartlyRemoved
     }
-    CleanupOutcome::Removed
 }
 
 /// Why the worktree `wt` of a run that is not live is not yet safe to remove: its branch
@@ -2229,27 +2292,36 @@ fn run_description(existing: &workflow::Existing) -> String {
 /// of the run is left behind. Only a state that records this worktree, or none, is
 /// removed: a state joined by name whose recorded worktree is another path still owns
 /// that one.
-fn remove_run_state_with_worktree(project_root: &Path, state: &State, removed: &Path) {
+/// True when the state is gone or deliberately kept; false when its removal failed.
+fn remove_run_state_with_worktree(project_root: &Path, state: &State, removed: &Path) -> bool {
     if state
         .worktree_path
         .as_deref()
-        .is_some_and(|recorded| recorded != removed)
+        // #552: the worktree was matched by canonical path, so the state is too.
+        .is_some_and(|recorded| !crate::run_ownership::same_path(recorded, removed))
     {
-        return;
+        return true;
     }
-    clear_run_state(project_root, state.phase);
+    clear_run_state(project_root, state.phase)
 }
 
-/// Remove `phase`'s state file, printing what happened.
-fn clear_run_state(project_root: &Path, phase: PhaseId) {
+/// Remove `phase`'s state file, printing what happened; false when the removal failed
+/// (#552), which the failure line on stderr names.
+fn clear_run_state(project_root: &Path, phase: PhaseId) -> bool {
     let path = workflow::state_path(project_root, phase);
     match workflow::clear_state(project_root, phase) {
-        Ok(true) => println!("removed run state {}", path.display()),
-        Ok(false) => {}
-        Err(err) => println!(
-            "warning: could not remove the run state {} for phase {phase}: {err}",
-            path.display()
-        ),
+        Ok(true) => {
+            println!("removed run state {}", path.display());
+            true
+        }
+        Ok(false) => true,
+        Err(err) => {
+            eprintln!(
+                "warning: could not remove the run state {} for phase {phase}: {err}",
+                path.display()
+            );
+            false
+        }
     }
 }
 
