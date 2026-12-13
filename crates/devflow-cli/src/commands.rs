@@ -2628,23 +2628,30 @@ fn remove_discarded_debris(
         }
     }
     // #557: a question server's pickup receipt is the CLI's own file, which no gate
-    // close removes; one its server left behind goes here.
-    for path in debris
-        .gate_files
-        .iter()
-        .filter(|path| crate::ask_server::pickup_receipt_stage(project_root, phase, path).is_some())
-    {
-        if let Err(err) = std::fs::remove_file(path)
+    // close removes; one its server left behind goes here. A removal that fails is a
+    // failure with its own warning, whatever the path then reads as.
+    let mut unremoved_receipts = Vec::new();
+    for path in &debris.gate_files {
+        let is_receipt =
+            crate::ask_server::pickup_receipt_stage(project_root, phase, path).is_some();
+        if is_receipt
+            && let Err(err) = std::fs::remove_file(path)
             && err.kind() != std::io::ErrorKind::NotFound
         {
+            failed = true;
             println!(
                 "warning: could not remove the pickup receipt {}: {err}",
                 path.display()
             );
+            unremoved_receipts.push(path);
         }
     }
     for path in &debris.gate_files {
-        if path.exists() {
+        if unremoved_receipts.contains(&path) {
+            continue;
+        }
+        // symlink_metadata, not exists: a dangling symlink is still there.
+        if path.symlink_metadata().is_ok() {
             failed = true;
             println!("warning: the gate file {} is still there", path.display());
         } else {

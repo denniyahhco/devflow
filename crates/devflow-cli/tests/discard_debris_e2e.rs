@@ -276,6 +276,43 @@ fn discard_refuses_a_pickup_receipt_whose_question_server_is_still_closing() {
     );
 }
 
+/// #557 (review round 2): a pickup receipt discard cannot remove is a failure with
+/// one warning naming it: no "removed gate file" line for it, no second warning, and a
+/// non-zero exit. The fixture is a non-empty directory under the receipt's name, which
+/// no user can unlink, so the test does not depend on file permissions.
+#[test]
+fn a_pickup_receipt_discard_cannot_remove_is_one_warning_and_a_failure() {
+    let case = Case::new(PhaseId::new(75));
+    let gates = Gates::dir(&case.root);
+    let name = format!("{}-code.00000000000000a1.taken.json", case.phase.padded());
+    let receipt = gates.join(&name);
+    fs::create_dir_all(&receipt).unwrap();
+    fs::write(receipt.join("held"), "").unwrap();
+
+    let out = case.discard();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let about_it: Vec<&str> = stdout
+        .lines()
+        .filter(|line| line.contains(&name))
+        .filter(|line| line.starts_with("warning:") || line.starts_with("removed "))
+        .collect();
+    assert!(
+        matches!(about_it[..], [line] if line.starts_with(&format!(
+            "warning: could not remove the pickup receipt {}",
+            receipt.display()
+        ))),
+        "expected exactly one warning about the receipt and no removed line, found \
+         {about_it:?}:\n{}",
+        text(&out)
+    );
+    assert!(
+        !out.status.success(),
+        "discard exited 0 with a receipt it could not remove:\n{}",
+        text(&out)
+    );
+    assert!(receipt.is_dir(), "the fixture is gone:\n{}", text(&out));
+}
+
 /// D-06: discard removes the phase's hold temps whose creator died, in `.devflow/` and
 /// in the gates directory, on a phase with nothing else. Control: a temp of the same
 /// phase whose creator is this live test process is kept.
