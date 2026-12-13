@@ -217,9 +217,11 @@ written durably):
   pickup receipt (`ask_server::pickup_receipt_path`): it spans the server's close of a
   question whose answer it took, from before the claim is removed until
   `question_answered` (or `question_closed`, for an abort) is appended, and stays when
-  that append fails, so `gate answer`'s post-write check never reads a taken answer
-  as "no registered waiter". It is a plain `std::fs::write`, neither fsynced nor
-  renamed into place; `devflow discard` removes one left behind.
+  that append fails. While it exists, the post-write check of `gate answer` and
+  `gate abort` reads the answer as taken instead of "no registered waiter"; a receipt
+  that could not be written leaves that window open. It is a plain `std::fs::write`,
+  neither fsynced nor renamed into place; `devflow discard` removes one left behind,
+  and refuses while the stage's ask lock says its question server is still closing.
 - `.devflow/gates/{phase:02}-{stage}.{gate_id}.waiter` — the waiter's registration
   (`Gates::register_waiter()`).
 - `.devflow/gates/{phase:02}-{stage}.{gate_id|noid}.{secs}.{pid}.{seq}.quarantined.json`

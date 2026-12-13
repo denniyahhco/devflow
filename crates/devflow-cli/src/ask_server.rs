@@ -1290,8 +1290,8 @@ fn close_gate_recording(
 /// writes it once it has taken the gate's answer (an operator's choice or abort),
 /// before it closes the gate, and removes it once the record of how the question
 /// ended is on the event log. It is an advisory marker, written with a plain
-/// `std::fs::write` (not fsynced, not renamed into place): only its existence is read. [`crate::verb_line::pickup_after_write`] reads its
-/// existence as the answer taken. `devflow discard` removes one left behind
+/// `std::fs::write` (not fsynced, not renamed into place): only its existence is read.
+/// [`crate::verb_line::pickup_after_write`] reads its existence as the answer taken. `devflow discard` removes one left behind
 /// ([`pickup_receipt_stage`]).
 pub(crate) fn pickup_receipt_path(
     project_root: &std::path::Path,
@@ -1353,7 +1353,16 @@ fn write_pickup_receipt(args: &AskArgs, gate: &GateId) -> Option<PathBuf> {
         );
         // A write that failed part-way may have created the file; only its existence
         // is read, so it must not stay.
-        let _ = std::fs::remove_file(&path);
+        if let Err(error) = std::fs::remove_file(&path)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            eprintln!(
+                "devflow __ask: a part-written pickup receipt {} could not be removed \
+                 ({error}); it is left behind, and `devflow discard --phase {}` removes it",
+                path.display(),
+                args.phase
+            );
+        }
         return None;
     }
     Some(path)

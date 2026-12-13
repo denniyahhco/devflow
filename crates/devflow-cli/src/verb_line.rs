@@ -590,6 +590,24 @@ mod tests {
         assert!(err.contains(gate.as_str()), "{err}");
     }
 
+    /// #560 (review round 2): the bound `gate answer` really uses, through
+    /// [`pickup_after_write`] itself. An answer nothing took reads as no waiter only
+    /// after the whole production bound has been re-checked. The elapsed time is
+    /// asserted from below only, so a loaded machine cannot fail it.
+    #[test]
+    fn the_verbs_own_check_rechecks_for_the_production_bound() {
+        let (dir, phase, gate, since) = answered_gate_with_no_waiter();
+        let started = std::time::Instant::now();
+        let pickup = pickup_after_write(dir.path(), phase, Stage::Code, &gate, &since);
+        let elapsed = started.elapsed();
+        assert_eq!(pickup, Pickup::NoWaiter, "nothing took this answer");
+        assert!(
+            elapsed >= PICKUP_RECHECK_BOUND,
+            "pickup_after_write read no waiter after {elapsed:?}, before its \
+             {PICKUP_RECHECK_BOUND:?} bound: it did not re-check for the production bound"
+        );
+    }
+
     /// #560 (review round 1): every other test passes its own bound to
     /// [`pickup_within`], so nothing else would notice the bound `gate answer` really
     /// uses being cut to nothing. This is a direct assertion on the two constants: the
