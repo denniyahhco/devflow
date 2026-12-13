@@ -800,6 +800,22 @@ fn cleanup_exits_non_zero_when_a_merged_runs_branch_cannot_be_deleted() {
         "the failed removal is not counted:\n{}",
         text(&out)
     );
+    assert!(
+        !case.worktree().exists(),
+        "premise: the worktree was removed before the branch delete failed:\n{}",
+        text(&out)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr)
+            .contains(&format!("keeping phase 103's branch {}", case.branch())),
+        "the kept branch is not named on stderr:\n{}",
+        text(&out)
+    );
+    assert!(
+        case.state_file().is_file(),
+        "the run state went although its branch was kept, so a retry loses the run's base:\n{}",
+        text(&out)
+    );
 }
 
 /// #552: the merged-branch sweep's failed delete makes cleanup exit non-zero too.
@@ -823,8 +839,9 @@ fn cleanup_exits_non_zero_when_the_sweep_cannot_delete_a_merged_branch() {
         text(&out)
     );
     assert!(
-        text(&out).contains(&format!("could not delete merged branch {}", case.branch())),
-        "the failed sweep delete is not named:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+            .contains(&format!("could not delete merged branch {}", case.branch())),
+        "the failed sweep delete is not named on stderr:\n{}",
         text(&out)
     );
 }
@@ -848,6 +865,11 @@ fn cleanup_keeps_the_merged_branch_of_a_registry_phase_whose_runner_is_live() {
     assert!(
         case.tip_of(&case.branch()).is_some(),
         "the sweep deleted the branch of a phase cleanup kept as live:\n{}",
+        text(&out)
+    );
+    assert!(
+        out.status.success(),
+        "keeping a live run made cleanup exit non-zero (#497):\n{}",
         text(&out)
     );
     drop(hold);
@@ -874,7 +896,75 @@ fn cleanup_keeps_the_merged_branch_of_a_registry_phase_another_verb_holds() {
         "a held phase's branch kept by the sweep let cleanup exit 0:\n{}",
         text(&out)
     );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains(&format!(
+            "keeping merged branch {} of phase 106",
+            case.branch()
+        )),
+        "the sweep's keep is not named on stderr:\n{}",
+        text(&out)
+    );
     drop(holder);
+}
+
+/// #553: the sweep reads the phase's liveness under its holder, so a registry-only
+/// phase whose liveness cannot be read (no locatable user bus) keeps its merged branch,
+/// names why, and makes cleanup exit non-zero. The control is
+/// `cleanup_sweeps_a_merged_branch_a_registry_entry_names`, the same phase with a bus.
+#[test]
+fn cleanup_keeps_the_merged_branch_of_a_registry_phase_whose_liveness_does_not_read() {
+    let case = Case::new(PhaseId::new(107));
+    git(&case.root, &["branch", &case.branch(), "develop"]);
+    devflow_core::registry::register_in(&case.home.cache_dir(), &case.root, case.phase)
+        .expect("register the phase");
+    fs::write(case.home.service_bin().join("version.fail"), "").unwrap();
+
+    let out = case.cleanup_without_a_bus();
+    assert!(
+        case.tip_of(&case.branch()).is_some(),
+        "the sweep deleted a branch whose phase's liveness did not read:\n{}",
+        text(&out)
+    );
+    assert!(
+        !out.status.success(),
+        "an unread liveness let cleanup exit 0:\n{}",
+        text(&out)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains(&format!(
+            "keeping merged branch {} of phase 107",
+            case.branch()
+        )),
+        "the sweep's keep is not named on stderr:\n{}",
+        text(&out)
+    );
+}
+
+/// #552: a run state that records its worktree through a symlinked path is the state
+/// of the worktree cleanup removes, so it goes with it. The match is judged while the
+/// worktree exists; after its removal the alias no longer resolves.
+#[test]
+fn cleanup_removes_a_state_that_records_its_worktree_through_a_symlink() {
+    let case = Case::finished_merged(PhaseId::new(108));
+    let links = tempfile::tempdir().unwrap();
+    let alias = links.path().join("alias");
+    std::os::unix::fs::symlink(&case.root, &alias).expect("link the project");
+    let mut state = devflow_core::workflow::load_state(&case.root, case.phase).unwrap();
+    state.worktree_path = Some(alias.join(".worktrees").join("phase-108"));
+    devflow_core::workflow::save_state(&state).unwrap();
+
+    let out = case.cleanup();
+    assert!(out.status.success(), "cleanup failed:\n{}", text(&out));
+    assert!(
+        !case.worktree().exists(),
+        "premise: the recorded worktree was removed:\n{}",
+        text(&out)
+    );
+    assert!(
+        !case.state_file().exists(),
+        "the state of the removed worktree was left behind:\n{}",
+        text(&out)
+    );
 }
 
 /// 52.1 D-09.5 amendment: an incomplete stopped run is kept even when its branch is
