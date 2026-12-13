@@ -1,4 +1,4 @@
-//! The history hint and `logs --attempt` agree even when the clock steps back.
+//! The history hint and `logs --attempt` agree on retained archive ownership.
 
 mod common;
 
@@ -6,7 +6,8 @@ use common::HermeticHome;
 use serde_json::{Value, json};
 use std::fs;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::process::Output;
 use tempfile::TempDir;
 
 const FIRST_STAMP: &str = "200000000000-1";
@@ -35,23 +36,28 @@ fn append(root: &Path, rows: &[Value]) {
     }
 }
 
-fn fixture(second_marker_ts: u64) -> TempDir {
+fn empty_repo() -> TempDir {
     let repo = tempfile::tempdir().unwrap();
-    let root = repo.path();
-    let git = devflow_core::test_support::git_command(root)
+    let git = devflow_core::test_support::git_command(repo.path())
         .args(["init", "-q"])
         .output()
         .unwrap();
     assert!(git.status.success(), "git init failed: {git:?}");
 
-    let captures = root.join(".devflow/history/phase-07");
-    fs::create_dir_all(&captures).unwrap();
-    fs::write(captures.join(format!("{FIRST_STAMP}-stdout")), FIRST_BYTES).unwrap();
-    fs::write(
-        captures.join(format!("{SECOND_STAMP}-stdout")),
-        SECOND_BYTES,
-    )
-    .unwrap();
+    fs::create_dir_all(repo.path().join(".devflow/history/phase-07")).unwrap();
+    repo
+}
+
+fn capture_path(root: &Path, stamp: &str) -> PathBuf {
+    root.join(".devflow/history/phase-07")
+        .join(format!("{stamp}-stdout"))
+}
+
+fn fixture(second_marker_ts: u64) -> TempDir {
+    let repo = empty_repo();
+    let root = repo.path();
+    fs::write(capture_path(root, FIRST_STAMP), FIRST_BYTES).unwrap();
+    fs::write(capture_path(root, SECOND_STAMP), SECOND_BYTES).unwrap();
     append(
         root,
         &[
@@ -66,13 +72,17 @@ fn fixture(second_marker_ts: u64) -> TempDir {
     repo
 }
 
-fn run(home: &HermeticHome, root: &Path, args: &[&str], case: &str) -> Vec<u8> {
-    let output = common::hermetic_devflow(home)
+fn devflow_output(home: &HermeticHome, root: &Path, args: &[&str]) -> Output {
+    common::hermetic_devflow(home)
         .current_dir(root)
         .env("TZ", "UTC")
         .args(args)
         .output()
-        .unwrap();
+        .unwrap()
+}
+
+fn run(home: &HermeticHome, root: &Path, args: &[&str], case: &str) -> Vec<u8> {
+    let output = devflow_output(home, root, args);
     assert!(
         output.status.success(),
         "{case}: devflow {args:?} exited {}; stdout: {:?}; stderr: {:?}",
@@ -96,6 +106,34 @@ fn assert_capture(home: &HermeticHome, root: &Path, attempt: &str, expected: &[u
         "{case}: attempt {attempt} printed {:?}; expected {:?}",
         String::from_utf8_lossy(&payload),
         String::from_utf8_lossy(expected),
+    );
+}
+
+fn assert_refusal(home: &HermeticHome, root: &Path, attempt: &str, kept: &str, case: &str) {
+    let output = devflow_output(home, root, &["logs", "--phase", "7", "--attempt", attempt]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "{case}: attempt {attempt} should refuse; stdout: {stdout:?}; stderr: {stderr:?}"
+    );
+    assert!(output.stdout.is_empty(), "{case}: stdout: {stdout:?}");
+    assert!(!stderr.contains("== phase"), "{case}: stderr: {stderr:?}");
+    assert!(
+        stderr.contains(&format!(
+            "phase 7 has no retained attempt {attempt}; {kept}"
+        )),
+        "{case}: stderr: {stderr:?}"
+    );
+}
+
+fn assert_verbose_capture(home: &HermeticHome, root: &Path, stamp: &str, case: &str) {
+    let history = String::from_utf8(run(home, root, &["history", "7", "--verbose"], case)).unwrap();
+    let evidence = format!("  capture: {}", capture_path(root, stamp).display());
+    assert!(
+        history.lines().any(|line| line == evidence),
+        "{case}: {history}"
     );
 }
 
@@ -204,5 +242,84 @@ fn an_earlier_archive_marker_keeps_its_append_order_owner() {
         rollback.path(),
         &BASE_ROWS,
         "rolled-back marker clock",
+    );
+}
+
+#[test]
+fn a_pruned_attempt_refuses_before_the_next_archive_marker() {
+    const PUBLISHED_STAMP: &str = "200000000000-2";
+    let home = HermeticHome::new();
+    let before_marker = empty_repo();
+    let after_marker = empty_repo();
+    for repo in [&before_marker, &after_marker] {
+        let root = repo.path();
+        append(root, &[launch(7, 100), archive(200, FIRST_STAMP)]);
+        fs::write(capture_path(root, FIRST_STAMP), FIRST_BYTES).unwrap();
+        assert_capture(&home, root, "1", FIRST_BYTES, "before publication");
+        assert_launch_rows(&home, root, &[("00:01", Some("1"))], "before publication");
+
+        append(root, &[launch(7, 200)]);
+        fs::write(capture_path(root, PUBLISHED_STAMP), SECOND_BYTES).unwrap();
+        fs::remove_file(capture_path(root, FIRST_STAMP)).unwrap();
+    }
+
+    let confirmed = after_marker.path();
+    append(confirmed, &[archive(200, PUBLISHED_STAMP)]);
+    let case = "after exact marker";
+    assert_refusal(&home, confirmed, "1", "it keeps attempt 2", case);
+    assert_capture(&home, confirmed, "2", SECOND_BYTES, case);
+    assert_launch_rows(
+        &home,
+        confirmed,
+        &[("00:01", None), ("00:03", Some("2"))],
+        case,
+    );
+
+    let pending = before_marker.path();
+    let case = "before exact marker";
+    assert_verbose_capture(&home, pending, PUBLISHED_STAMP, case);
+    assert_refusal(&home, pending, "1", "it keeps none yet", case);
+    assert_refusal(&home, pending, "2", "it keeps none yet", case);
+    assert_launch_rows(&home, pending, &[("00:01", None), ("00:03", None)], case);
+}
+
+#[test]
+fn an_unmarked_archive_remains_evidence_after_a_failed_marker_write() {
+    const OLDER_STAMP: &str = "150000000000-1";
+    const UNMARKED_STAMP: &str = "250000000000-2";
+    let home = HermeticHome::new();
+    let repo = empty_repo();
+    let root = repo.path();
+    append(
+        root,
+        &[launch(7, 100), archive(150, OLDER_STAMP), launch(7, 200)],
+    );
+    fs::write(capture_path(root, OLDER_STAMP), FIRST_BYTES).unwrap();
+    let rows = [("00:01", Some("1")), ("00:03", None)];
+    assert_launch_rows(&home, root, &rows, "older exact marker only");
+    fs::write(capture_path(root, UNMARKED_STAMP), SECOND_BYTES).unwrap();
+
+    let check = |case, rows: &[(&str, Option<&str>)]| {
+        assert_capture(&home, root, "1", FIRST_BYTES, case);
+        assert_verbose_capture(&home, root, UNMARKED_STAMP, case);
+        assert_refusal(&home, root, "2", "it keeps attempt 1", case);
+        assert_launch_rows(&home, root, rows, case);
+    };
+    check("absent marker", &rows);
+
+    let mut log = fs::OpenOptions::new()
+        .append(true)
+        .open(root.join(".devflow/events.jsonl"))
+        .unwrap();
+    let marker = archive(250, UNMARKED_STAMP).to_string();
+    log.write_all(marker.strip_suffix('}').unwrap().as_bytes())
+        .unwrap();
+    check("torn marker", &rows);
+
+    log.write_all(b"\n").unwrap();
+    append(root, &[launch(7, 300)]);
+    check(
+        "framed torn marker followed by a launch",
+        &[rows[0], rows[1], ("00:05", None)],
     );
 }
