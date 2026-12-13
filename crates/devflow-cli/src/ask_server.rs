@@ -1199,10 +1199,9 @@ fn hold_question(args: &AskArgs, question: &mut OpenQuestion, watch: &RunWatch<'
     }
 }
 
-/// End a question's gate: finish the registration, record an answer
-/// (`question_answered`, before the close removes the claim file, #554), close
-/// the question's own gate (identity checked, so a gate that replaced it
-/// survives), record any other ending, and release the stage's ask lock last. True when it recorded the
+/// End a question's gate: finish the registration, close the question's own
+/// gate (identity checked, so a gate that replaced it survives), record how
+/// it ended, and release the stage's ask lock last. True when it recorded the
 /// operator's answer: the caller records a due calibration proposal after the
 /// reply is written, so the answer never waits on calibration I/O (WR-02).
 fn close_gate(
@@ -1218,18 +1217,16 @@ fn close_gate(
         ask_lock,
     } = gate;
     registration.finish();
-    // #554: `question_answered` is recorded before the close removes the claim file, so a
-    // `gate answer` checking its pickup always finds the claim or the event.
-    if let Ok(answer) = result {
-        emit_question_answered(args, &gate_id, answer);
-    }
     if !keeps_gate_open(result)
         && let Err(error) = Gates::close_if_current(root, phase, stage, &gate_id)
     {
         eprintln!("devflow __ask: could not close phase {phase} {stage}'s gate {gate_id}: {error}");
     }
     let answered = match result {
-        Ok(_) => true,
+        Ok(answer) => {
+            emit_question_answered(args, &gate_id, answer);
+            true
+        }
         Err(Unanswered::Closed {
             ending, closed_by, ..
         }) => {

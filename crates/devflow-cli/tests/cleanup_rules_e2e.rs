@@ -816,6 +816,31 @@ fn cleanup_exits_non_zero_when_a_merged_runs_branch_cannot_be_deleted() {
         "the run state went although its branch was kept, so a retry loses the run's base:\n{}",
         text(&out)
     );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("devflow discard --phase 103"),
+        "the kept run state does not name its recovery verb:\n{}",
+        text(&out)
+    );
+
+    // The recovery the line names: once the branch can be deleted, discard removes the
+    // kept branch and run state.
+    fs::remove_file(
+        case.root
+            .join(".git/refs/heads")
+            .join(format!("{}.lock", case.branch())),
+    )
+    .expect("release the ref lock");
+    let recovered = case.discard(&[]);
+    assert!(
+        recovered.status.success(),
+        "discard did not recover the part-removed phase:\n{}",
+        text(&recovered)
+    );
+    assert!(
+        case.tip_of(&case.branch()).is_none() && !case.state_file().exists(),
+        "discard left the kept branch or run state:\n{}",
+        text(&recovered)
+    );
 }
 
 /// #552: the merged-branch sweep's failed delete makes cleanup exit non-zero too.
