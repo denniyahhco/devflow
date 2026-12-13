@@ -2152,7 +2152,8 @@ fn cleanup_phase_worktree(
     let state_removed = match existing {
         _ if !branch_removed => {
             eprintln!(
-                "keeping run state {} for phase {phase}: its branch was not deleted",
+                "keeping run state {} for phase {phase}: its branch was not deleted; run \
+                 `devflow cleanup` again once it can be, or `devflow discard --phase {phase}`",
                 workflow::state_path(project_root, phase).display()
             );
             false
