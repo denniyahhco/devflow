@@ -546,8 +546,11 @@ mod tests {
         );
     }
 
-    /// #559: a waiter registration that cannot be probed is warned about once per
-    /// call, however many re-checks the bound allows (here 300 ms of 50 ms ticks).
+    /// #559, #560: a waiter registration that cannot be probed is warned about once per
+    /// call, however many checks the call makes. The number of checks is counted, not
+    /// timed: the bound is far longer than the test, two checks miss (each probes the
+    /// registration, and fails), then the claim is published so the third check, which
+    /// probes it again, ends the call. Three failed probes, one warning.
     #[test]
     fn a_failing_waiter_probe_is_warned_about_once_per_call() {
         let (dir, phase, gate, since) = answered_gate_with_no_waiter();
@@ -559,31 +562,48 @@ mod tests {
             "the fixture's registration must fail the probe"
         );
         let mut err = Vec::new();
-        let started = std::time::Instant::now();
+        let mut misses = 0;
         let pickup = pickup_within(
             (dir.path(), phase, Stage::Code, &gate),
             &since,
-            std::time::Duration::from_millis(300),
+            std::time::Duration::from_secs(120),
             &mut err,
-            &mut || {},
-        );
-        assert!(
-            started.elapsed() >= std::time::Duration::from_millis(300),
-            "the call must have re-checked for its bound"
+            &mut || {
+                misses += 1;
+                if misses == 2 {
+                    Gates::claim(dir.path(), phase, Stage::Code, &gate).expect("claim the answer");
+                }
+            },
         );
         assert_eq!(
-            pickup,
-            Pickup::NoWaiter,
-            "a failed probe is not a live waiter"
+            (pickup, misses),
+            (Pickup::Live, 2),
+            "two checks miss, each after a failed probe, and the third finds the claim"
         );
         let err = String::from_utf8(err).expect("utf-8 warnings");
         assert_eq!(
             err.matches("could not probe the waiter registration")
                 .count(),
             1,
-            "the probe warning must be printed once per call:\n{err}"
+            "three failed probes must print one warning:\n{err}"
         );
         assert!(err.contains(gate.as_str()), "{err}");
+    }
+
+    /// #560 (review round 1): every other test passes its own bound to
+    /// [`pickup_within`], so nothing else would notice the bound `gate answer` really
+    /// uses being cut to nothing. This is a direct assertion on the two constants: the
+    /// production bound must leave room for several re-checks after the first miss.
+    #[test]
+    fn the_production_bound_leaves_room_for_several_rechecks() {
+        let bound = std::hint::black_box(PICKUP_RECHECK_BOUND);
+        let tick = std::hint::black_box(PICKUP_RECHECK_TICK);
+        assert!(!tick.is_zero(), "a zero tick is a busy loop");
+        assert!(
+            bound >= tick * 4,
+            "the production re-check bound ({bound:?}) allows fewer than four {tick:?} ticks, \
+             so a pickup that lands just after the first miss is read as no waiter"
+        );
     }
 
     #[test]

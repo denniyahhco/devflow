@@ -1232,17 +1232,13 @@ fn cleanup_sweeps_a_merged_branch_a_registry_entry_names() {
         "the merged branch a registry entry names was kept:\n{}",
         text(&out)
     );
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(
-        stdout.contains(&format!("deleted merged branch {}", case.branch())),
-        "the sweep names the branch it deleted:\n{}",
-        text(&out)
-    );
     // #561: the summary follows the sweep and counts it, so a cleanup whose only work
-    // was the sweep's delete does not also say it removed nothing.
-    assert!(
-        !stdout.contains("no worktrees to clean up") && !stdout.contains("removed nothing"),
-        "cleanup deleted a merged branch and also said it removed nothing:\n{}",
+    // was the sweep's delete prints that one line and no "nothing removed" summary.
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(
+        stdout.lines().collect::<Vec<_>>(),
+        [format!("deleted merged branch {}", case.branch())],
+        "cleanup's stdout is not exactly the sweep's delete line:\n{}",
         text(&out)
     );
 }

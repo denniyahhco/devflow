@@ -2437,6 +2437,68 @@ mod tests {
         }
     }
 
+    /// #557 (review round 1): an operator's abort is an answer the server took, so its
+    /// close writes the receipt too. At the `question_closed` append the waiter and the
+    /// claim are gone and the receipt is there, so `gate abort`'s pickup reads as
+    /// taken; the append then fails, and it still does.
+    #[test]
+    fn an_abort_the_server_took_reads_as_taken_at_and_after_a_failed_append() {
+        use crate::verb_line::{Pickup, pickup_after_write};
+        use devflow_core::mode::Mode;
+        use devflow_core::state::{AgentKind, State};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(1564);
+        let since = crate::wait::LogCursor::at_end(root);
+        workflow::save_state(&State::new(
+            phase,
+            AgentKind::Claude,
+            Mode::Supervise,
+            root.to_path_buf(),
+        ))
+        .unwrap();
+        let (args, spec, gate, answer) = answered_question(root, phase, true);
+        let (stage, gate_id) = (args.stage, gate.gate_id.clone());
+        let result = consume(&args, &gate_id, &spec, &answer);
+        assert!(
+            matches!(
+                result,
+                Err(Unanswered::Closed {
+                    ending: Ending::AbortedByOperator,
+                    ..
+                })
+            ),
+            "premise: the server took the abort: {result:?}"
+        );
+        let mut at_append = Vec::new();
+
+        close_gate_recording(&args, &spec, gate, &result, &mut |event, _fields| {
+            at_append.push((
+                event.to_string(),
+                Gates::claim_path(root, phase, stage, &gate_id).exists(),
+                pickup_receipt_path(root, phase, stage, &gate_id).exists(),
+                pickup_after_write(root, phase, stage, &gate_id, &since),
+            ));
+            Err(std::io::Error::other("the event log is unwritable"))
+        });
+
+        assert_eq!(
+            at_append,
+            [(
+                events::QUESTION_CLOSED.to_string(),
+                false,
+                true,
+                Pickup::Live
+            )],
+            "(event, claim exists, receipt exists, pickup) at the append of an abort's close"
+        );
+        assert_eq!(
+            pickup_after_write(root, phase, stage, &gate_id, &since),
+            Pickup::Live,
+            "an abort the server took read as no waiter after its record failed to append"
+        );
+    }
+
     /// The `question_closed` reasons on `root`'s event log that name `gate`.
     fn closed_reasons(root: &std::path::Path, gate: &GateId) -> Vec<String> {
         std::fs::read_to_string(events::events_path(root))
