@@ -27,8 +27,10 @@ use std::path::{Path, PathBuf};
 mod attempt_index;
 
 fn read_input(project_root: &Path, phase: PhaseId) -> (AttemptTimeline, Vec<usize>, Vec<PathBuf>) {
-    let (timeline, event_order) = history::attempt_timeline_with_event_order(project_root, phase);
+    // Take the selectable path inventory before the event snapshot. The timeline
+    // can list newer files as evidence, but only inventory paths can be selected.
     let attempts = attempt_index::retained_attempts(project_root, phase);
+    let (timeline, event_order) = history::attempt_timeline_with_event_order(project_root, phase);
     (timeline, event_order, attempts)
 }
 
