@@ -765,6 +765,70 @@ fn cleanup_still_exits_non_zero_when_a_merged_runs_worktree_cannot_be_removed() 
     );
 }
 
+/// Hold `branch`'s ref lock, so a `git branch -D` of it fails (as root too).
+fn hold_ref_lock(case: &Case, branch: &str) -> PathBuf {
+    let lock = case
+        .root
+        .join(".git/refs/heads")
+        .join(format!("{branch}.lock"));
+    fs::write(&lock, "").expect("hold the ref lock");
+    lock
+}
+
+/// #552: a merged run whose worktree is removed but whose branch cannot be deleted is
+/// not removed whole, so cleanup names it and exits non-zero (OPERATIONS.md cleanup row).
+#[test]
+fn cleanup_exits_non_zero_when_a_merged_runs_branch_cannot_be_deleted() {
+    let case = Case::finished_merged(PhaseId::new(103));
+    let tip = case.tip();
+    hold_ref_lock(&case, &case.branch());
+
+    let out = case.cleanup();
+    assert_eq!(
+        case.tip_of(&case.branch()),
+        Some(tip),
+        "premise: the held ref lock keeps the branch:\n{}",
+        text(&out)
+    );
+    assert!(
+        !out.status.success(),
+        "a branch delete that failed let cleanup exit 0:\n{}",
+        text(&out)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("cleanup kept 1 item(s)"),
+        "the failed removal is not counted:\n{}",
+        text(&out)
+    );
+}
+
+/// #552: the merged-branch sweep's failed delete makes cleanup exit non-zero too.
+#[test]
+fn cleanup_exits_non_zero_when_the_sweep_cannot_delete_a_merged_branch() {
+    let case = Case::new(PhaseId::new(104));
+    git(&case.root, &["branch", &case.branch(), "develop"]);
+    devflow_core::registry::register_in(&case.home.cache_dir(), &case.root, case.phase)
+        .expect("register the phase");
+    hold_ref_lock(&case, &case.branch());
+
+    let out = case.cleanup();
+    assert!(
+        case.tip_of(&case.branch()).is_some(),
+        "premise: the held ref lock keeps the branch:\n{}",
+        text(&out)
+    );
+    assert!(
+        !out.status.success(),
+        "a sweep delete that failed let cleanup exit 0:\n{}",
+        text(&out)
+    );
+    assert!(
+        text(&out).contains(&format!("could not delete merged branch {}", case.branch())),
+        "the failed sweep delete is not named:\n{}",
+        text(&out)
+    );
+}
+
 /// 52.1 D-09.5 amendment: an incomplete stopped run is kept even when its branch is
 /// merged and its worktree clean, naming `devflow resume` and `devflow discard`.
 #[test]
