@@ -144,6 +144,11 @@ pub(crate) enum Ending {
     AbortedByOperator,
 }
 
+/// The `question_closed` reason of an abort the operator gave at the question's gate:
+/// the one ending in which the server took an answer written to the gate, so the one
+/// `question_closed` [`crate::verb_line::pickup_after_write`] reads as taken (#559).
+pub(crate) const ABORTED_BY_OPERATOR_REASON: &str = "aborted_by_operator";
+
 impl Ending {
     /// The `question_closed` reason, which also leads the reply's text.
     fn reason(self) -> &'static str {
@@ -154,7 +159,7 @@ impl Ending {
             Self::RunStopped => "run_stopped",
             Self::RunnerGone => "runner_gone",
             Self::TimedOut => "timed_out",
-            Self::AbortedByOperator => "aborted_by_operator",
+            Self::AbortedByOperator => ABORTED_BY_OPERATOR_REASON,
         }
     }
 
@@ -2270,17 +2275,14 @@ mod tests {
         }
     }
 
-    /// A question its server has taken the operator's answer to, short of the close:
-    /// the gate open, registered, answered and claimed, with the stage's ask lock held.
-    fn taken_question(
+    /// A question whose gate holds an answer its server has not read yet: the gate
+    /// open and registered, the stage's ask lock held, and the operator's answer (a
+    /// choice, or with `abort` an abort) written and read back.
+    fn answered_question(
         root: &std::path::Path,
         phase: PhaseId,
-    ) -> (
-        AskArgs,
-        QuestionSpec,
-        OpenGate,
-        Result<AskAnswer, Unanswered>,
-    ) {
+        abort: bool,
+    ) -> (AskArgs, QuestionSpec, OpenGate, GateAnswer) {
         let stage = Stage::Plan;
         let spec = QuestionSpec::from_arguments(&json!({
             "question": "Pick a budget",
@@ -2301,23 +2303,130 @@ mod tests {
             .expect("take the ask lock");
         let (opened, registration) =
             Gates::open_question_registered(root, phase, stage, &spec).unwrap();
-        let choice = QuestionChoice::Option {
-            option_id: "a".into(),
-        };
-        Gates::answer_question(root, phase, stage, &opened.gate_id, &choice, "operator").unwrap();
+        if abort {
+            let response = devflow_core::gates::GateResponse {
+                approved: false,
+                abort: true,
+                note: Some("stop".into()),
+                responded_by: Some("operator".into()),
+            };
+            Gates::answer(root, phase, stage, &opened.gate_id, &response).unwrap();
+        } else {
+            let choice = QuestionChoice::Option {
+                option_id: "a".into(),
+            };
+            Gates::answer_question(root, phase, stage, &opened.gate_id, &choice, "operator")
+                .unwrap();
+        }
         let AwaitOutcome::Answered(answer) =
             Gates::await_answer(root, phase, stage, &opened.gate_id, 1, || false)
         else {
             panic!("the written answer was not read back");
         };
-        let result = consume(&args, &opened.gate_id, &spec, &answer);
-        assert!(result.is_ok(), "the server takes the answer: {result:?}");
         let gate = OpenGate {
             gate_id: opened.gate_id,
             registration,
             ask_lock,
         };
+        (args, spec, gate, answer)
+    }
+
+    /// A question its server has taken the operator's answer to, short of the close:
+    /// [`answered_question`], its answer claimed.
+    fn taken_question(
+        root: &std::path::Path,
+        phase: PhaseId,
+    ) -> (
+        AskArgs,
+        QuestionSpec,
+        OpenGate,
+        Result<AskAnswer, Unanswered>,
+    ) {
+        let (args, spec, gate, answer) = answered_question(root, phase, false);
+        let result = consume(&args, &gate.gate_id, &spec, &answer);
+        assert!(result.is_ok(), "the server takes the answer: {result:?}");
         (args, spec, gate, result)
+    }
+
+    /// The `question_closed` reasons on `root`'s event log that name `gate`.
+    fn closed_reasons(root: &std::path::Path, gate: &GateId) -> Vec<String> {
+        std::fs::read_to_string(events::events_path(root))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter(|event| {
+                event["event"] == events::QUESTION_CLOSED && event["gate_id"] == gate.as_str()
+            })
+            .map(|event| event["reason"].as_str().unwrap_or_default().to_string())
+            .collect()
+    }
+
+    /// #559 (review round 1): `question_closed` says the question ended, not that an
+    /// answer was taken. A question that timed out with an answer in its slot it never
+    /// read records `question_closed` (the append succeeds here) and its close sets
+    /// that answer aside, so the answer's pickup must read as no waiter. Only the
+    /// operator's abort, which the server took, reads as taken by its `question_closed`
+    /// (its receipt is gone once that record is appended).
+    #[test]
+    fn a_recorded_timed_out_close_is_no_pickup_and_a_recorded_abort_is() {
+        use crate::verb_line::{Pickup, pickup_after_write};
+        use devflow_core::mode::Mode;
+        use devflow_core::state::{AgentKind, State};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let since = crate::wait::LogCursor::at_end(root);
+
+        let timed_out = PhaseId::new(1561);
+        let (args, spec, gate, _unread) = answered_question(root, timed_out, false);
+        let (stage, gate_id) = (args.stage, gate.gate_id.clone());
+        let result = Err(Unanswered::closed(Ending::TimedOut));
+        close_gate_recording(&args, &spec, gate, &result, &mut |event, fields| {
+            events::try_emit(root, timed_out, event, fields)
+        });
+        assert_eq!(
+            closed_reasons(root, &gate_id),
+            ["timed_out"],
+            "premise: the timed-out question's question_closed is on the log"
+        );
+        assert!(
+            !Gates::answer_path(root, timed_out, stage, &gate_id).exists(),
+            "premise: the close set the unread answer aside"
+        );
+        assert_eq!(
+            pickup_after_write(root, timed_out, stage, &gate_id, &since),
+            Pickup::NoWaiter,
+            "an answer a timed-out question never read was reported as taken"
+        );
+
+        let aborted = PhaseId::new(1562);
+        workflow::save_state(&State::new(
+            aborted,
+            AgentKind::Claude,
+            Mode::Supervise,
+            root.to_path_buf(),
+        ))
+        .unwrap();
+        let (args, spec, gate, answer) = answered_question(root, aborted, true);
+        let gate_id = gate.gate_id.clone();
+        let result = consume(&args, &gate_id, &spec, &answer);
+        assert!(took_gate_answer(&result), "premise: {result:?}");
+        close_gate_recording(&args, &spec, gate, &result, &mut |event, fields| {
+            events::try_emit(root, aborted, event, fields)
+        });
+        assert_eq!(
+            closed_reasons(root, &gate_id),
+            [ABORTED_BY_OPERATOR_REASON],
+            "premise: the abort's question_closed is on the log"
+        );
+        assert!(
+            !pickup_receipt_path(root, aborted, stage, &gate_id).exists(),
+            "premise: the recorded abort left no receipt, so only the event says taken"
+        );
+        assert_eq!(
+            pickup_after_write(root, aborted, stage, &gate_id, &since),
+            Pickup::Live,
+            "an abort the server took and recorded read as no waiter"
+        );
     }
 
     /// #557: when the server reaches its `question_answered` append, its waiter is

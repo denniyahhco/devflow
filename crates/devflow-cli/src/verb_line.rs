@@ -109,9 +109,9 @@ pub(crate) fn no_waiter_line(phase: PhaseId, confirmation: &Confirmation) -> Str
 /// question server's pickup receipt for `gate` exists (#557: it spans the server's
 /// close, from before the claim is removed until the record is appended, and stays
 /// when that append fails), or the phase's log has, after `since` (the log's end
-/// before the answer was written, #559), a `gate_resolved`, `question_answered` or
-/// `question_closed` naming `gate`; NoWaiter only when none holds for
-/// [`PICKUP_RECHECK_BOUND`] (#554). A waiter probe error counts as not live and is
+/// before the answer was written, #559), a `gate_resolved` or `question_answered`
+/// naming `gate`, or its `question_closed` for the operator's abort; NoWaiter only
+/// when none holds for [`PICKUP_RECHECK_BOUND`] (#554). A waiter probe error counts as not live and is
 /// printed to stderr once per call.
 pub(crate) fn pickup_after_write(
     project_root: &Path,
@@ -184,12 +184,13 @@ const PICKUP_RECHECK_BOUND: std::time::Duration = std::time::Duration::from_secs
 const PICKUP_RECHECK_TICK: std::time::Duration = std::time::Duration::from_millis(50);
 
 /// Whether an event of `phase` at or after byte `from` of the log says `gate`'s answer
-/// was taken: a `gate_resolved`, a `question_answered` or a `question_closed` naming
-/// `gate` (a question's server records `question_answered`, or `question_closed` for
-/// an abort it took, never `gate_resolved`; a later rule or auto-answer
-/// `question_answered` carries no `gate_id`, #554). An unreadable log reads as no such
-/// event; a log shorter than `from` is read whole; a line that is not JSON (or not
-/// UTF-8) is skipped.
+/// was taken: a `gate_resolved` or a `question_answered` naming `gate`, or a
+/// `question_closed` naming it whose reason is the operator's abort (a question's
+/// server records `question_answered`, or that `question_closed` for an abort it
+/// took, never `gate_resolved`; a `question_closed` with any other reason took no
+/// answer; a later rule or auto-answer `question_answered` carries no `gate_id`,
+/// #554). An unreadable log reads as no such event; a log shorter than `from` is read
+/// whole; a line that is not JSON (or not UTF-8) is skipped.
 fn resolved_since(project_root: &Path, phase: PhaseId, gate: &GateId, from: u64) -> bool {
     use std::io::{Read as _, Seek as _};
     let Ok(mut file) = std::fs::File::open(events::events_path(project_root)) else {
@@ -207,11 +208,16 @@ fn resolved_since(project_root: &Path, phase: PhaseId, gate: &GateId, from: u64)
         .filter_map(|line| serde_json::from_slice::<serde_json::Value>(line).ok())
         .any(|event| {
             phase.matches_json(event.get("phase"))
-                && matches!(
-                    event["event"].as_str(),
-                    Some("gate_resolved" | events::QUESTION_ANSWERED | events::QUESTION_CLOSED)
-                )
                 && event["gate_id"] == gate.as_str()
+                && match event["event"].as_str() {
+                    Some("gate_resolved" | events::QUESTION_ANSWERED) => true,
+                    // A question that ended any other way (timed out, its run stopped)
+                    // took no answer: its close set an unread one aside.
+                    Some(events::QUESTION_CLOSED) => {
+                        event["reason"] == crate::ask_server::ABORTED_BY_OPERATOR_REASON
+                    }
+                    _ => false,
+                }
         })
 }
 
@@ -458,22 +464,30 @@ mod tests {
 
     /// #559: a question's server records `question_closed`, not `question_answered`,
     /// for an abort it took, so `gate abort` reads it as taken at the first check
-    /// (a zero bound: no re-check). Control: another gate's `question_closed` is not.
+    /// (a zero bound: no re-check). Controls: another gate's `question_closed` is not
+    /// this answer's pickup, and neither is this gate's with any other reason (a
+    /// question that timed out, or ended with its run, took no answer).
     #[test]
     fn a_question_closed_for_this_gate_reads_as_taken_at_the_first_check() {
+        const OTHER: &str = "00000000000000b2";
         let at_once = std::time::Duration::ZERO;
-        for (names_this_gate, expected) in [(false, Pickup::NoWaiter), (true, Pickup::Live)] {
+        for (names_this_gate, reason, expected) in [
+            (false, "aborted_by_operator", Pickup::NoWaiter),
+            (true, "aborted_by_operator", Pickup::Live),
+            (true, "timed_out", Pickup::NoWaiter),
+            (true, "run_stopped", Pickup::NoWaiter),
+        ] {
             let (dir, phase, gate, since) = answered_gate_with_no_waiter();
             let named = if names_this_gate {
                 gate.as_str()
             } else {
-                "00000000000000b2"
+                OTHER
             };
             events::emit(
                 dir.path(),
                 phase,
                 events::QUESTION_CLOSED,
-                serde_json::json!({ "stage": "code", "gate_id": named, "reason": "aborted_by_operator" }),
+                serde_json::json!({ "stage": "code", "gate_id": named, "reason": reason }),
             );
             assert_eq!(
                 pickup_within(
@@ -484,7 +498,7 @@ mod tests {
                     &mut || {}
                 ),
                 expected,
-                "question_closed naming this gate: {names_this_gate}"
+                "question_closed naming this gate: {names_this_gate}, reason {reason}"
             );
         }
     }
