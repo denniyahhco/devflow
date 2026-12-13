@@ -200,7 +200,8 @@ A gate is a pause point where DevFlow writes a request to
 `.devflow/gates/` and waits for a human (or the Hermes cron poller) to drop an
 answer (`crates/devflow-core/src/gates.rs`, struct `Gates`). Phase and stage are
 a gate's location; its `gate_id`, fresh for every gate opened, is its identity.
-Files per gate (the waiter's registration is an advisory marker, the rest are
+Files per gate (the waiter's registration and the question server's pickup receipt
+are advisory markers, of which only the existence or held lock is read; the rest are
 written durably):
 
 - `.devflow/gates/{phase:02}-{stage}.json` — the request (`GateFile`, which must
@@ -217,7 +218,8 @@ written durably):
   question whose answer it took, from before the claim is removed until
   `question_answered` (or `question_closed`, for an abort) is appended, and stays when
   that append fails, so `gate answer`'s post-write check never reads a taken answer
-  as "no registered waiter".
+  as "no registered waiter". It is a plain `std::fs::write`, neither fsynced nor
+  renamed into place; `devflow discard` removes one left behind.
 - `.devflow/gates/{phase:02}-{stage}.{gate_id}.waiter` — the waiter's registration
   (`Gates::register_waiter()`).
 - `.devflow/gates/{phase:02}-{stage}.{gate_id|noid}.{secs}.{pid}.{seq}.quarantined.json`

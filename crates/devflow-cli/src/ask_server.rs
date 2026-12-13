@@ -1242,7 +1242,9 @@ fn close_gate_recording(
         ask_lock,
     } = gate;
     registration.finish();
-    let receipt = took_gate_answer(result).then(|| write_pickup_receipt(args, &gate_id));
+    let receipt = took_gate_answer(result)
+        .then(|| write_pickup_receipt(args, &gate_id))
+        .flatten();
     if !keeps_gate_open(result)
         && let Err(error) = Gates::close_if_current(root, phase, stage, &gate_id)
     {
@@ -1262,24 +1264,18 @@ fn close_gate_recording(
         Err(Unanswered::NotAsked(_) | Unanswered::Failed(_) | Unanswered::AbortUnsaved(_)) => None,
     };
     match recorded {
-        Some((event, Err(error))) => {
-            let kept = if receipt.is_some() {
-                "; its pickup receipt is kept, so the answer still reads as taken"
-            } else {
-                ""
-            };
-            eprintln!(
-                "devflow __ask: could not record the `{event}` event for phase {phase} {stage}'s \
-                 gate {gate_id}: {error}{kept}"
-            );
-        }
+        Some((event, Err(error))) => eprintln!(
+            "{}",
+            unrecorded_close_line(event, (phase, stage, &gate_id), &error, receipt.is_some())
+        ),
         Some((_, Ok(()))) => {
             if let Some(receipt) = &receipt
                 && let Err(error) = std::fs::remove_file(receipt)
                 && error.kind() != std::io::ErrorKind::NotFound
             {
                 eprintln!(
-                    "devflow __ask: could not remove the pickup receipt {}: {error}",
+                    "devflow __ask: could not remove the pickup receipt {} ({error}); it is \
+                     left behind, and `devflow discard --phase {phase}` removes it",
                     receipt.display()
                 );
             }
@@ -1293,7 +1289,8 @@ fn close_gate_recording(
 /// Path to the pickup receipt of one question gate (#557): the question's server
 /// writes it once it has taken the gate's answer (an operator's choice or abort),
 /// before it closes the gate, and removes it once the record of how the question
-/// ended is on the event log. [`crate::verb_line::pickup_after_write`] reads its
+/// ended is on the event log. It is an advisory marker, written with a plain
+/// `std::fs::write` (not fsynced, not renamed into place): only its existence is read. [`crate::verb_line::pickup_after_write`] reads its
 /// existence as the answer taken. `devflow discard` removes one left behind
 /// ([`is_pickup_receipt`]).
 pub(crate) fn pickup_receipt_path(
@@ -1334,8 +1331,9 @@ fn took_gate_answer(result: &Result<AskAnswer, Unanswered>) -> bool {
     )
 }
 
-/// Write `gate`'s pickup receipt; a failure is one stderr line, and the close goes on.
-fn write_pickup_receipt(args: &AskArgs, gate: &GateId) -> PathBuf {
+/// Write `gate`'s pickup receipt and return its path; `None` when it could not be
+/// written, which is one stderr line, and the close goes on.
+fn write_pickup_receipt(args: &AskArgs, gate: &GateId) -> Option<PathBuf> {
     let path = pickup_receipt_path(&args.project, args.phase, args.stage, gate);
     let body = json!({ "gate_id": gate.as_str(), "taken_at": unix_now() });
     if let Err(error) = std::fs::write(&path, format!("{body}\n")) {
@@ -1343,8 +1341,32 @@ fn write_pickup_receipt(args: &AskArgs, gate: &GateId) -> PathBuf {
             "devflow __ask: could not write the pickup receipt {}: {error}",
             path.display()
         );
+        // A write that failed part-way may have created the file; only its existence
+        // is read, so it must not stay.
+        let _ = std::fs::remove_file(&path);
+        return None;
     }
-    path
+    Some(path)
+}
+
+/// The stderr line for a close whose `event` could not be appended. It says the
+/// pickup receipt is kept only when one was written (`receipt_kept`).
+fn unrecorded_close_line(
+    event: &str,
+    at: (PhaseId, Stage, &GateId),
+    error: &std::io::Error,
+    receipt_kept: bool,
+) -> String {
+    let (phase, stage, gate_id) = at;
+    let kept = if receipt_kept {
+        "; its pickup receipt is kept, so the answer still reads as taken"
+    } else {
+        ""
+    };
+    format!(
+        "devflow __ask: could not record the `{event}` event for phase {phase} {stage}'s gate \
+         {gate_id}: {error}{kept}"
+    )
 }
 
 /// Whether a question's end leaves its gate open: only an abort that could not
@@ -2359,6 +2381,60 @@ mod tests {
         let result = consume(&args, &gate.gate_id, &spec, &answer);
         assert!(result.is_ok(), "the server takes the answer: {result:?}");
         (args, spec, gate, result)
+    }
+
+    /// #557 (review round 1): a receipt that could not be written is not a receipt.
+    /// The write reports it as absent, so the close neither removes nor promises it,
+    /// and the line for a record that then failed to append says the receipt is kept
+    /// only when there is one.
+    #[test]
+    fn a_receipt_that_was_not_written_is_not_reported_as_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(1563);
+        let (args, _spec, gate, _answer) = answered_question(root, phase, false);
+        let path = pickup_receipt_path(root, phase, args.stage, &gate.gate_id);
+        // A directory at the receipt's path: the write fails.
+        std::fs::create_dir(&path).expect("block the receipt's path");
+        assert_eq!(
+            write_pickup_receipt(&args, &gate.gate_id),
+            None,
+            "a receipt whose write failed was reported as written"
+        );
+        std::fs::remove_dir(&path).expect("unblock the receipt's path");
+        assert_eq!(
+            write_pickup_receipt(&args, &gate.gate_id),
+            Some(path.clone()),
+            "control: a written receipt is reported"
+        );
+        assert!(path.is_file(), "control: the receipt is on disk");
+
+        let error = std::io::Error::other("the event log is unwritable");
+        let line = |kept| {
+            unrecorded_close_line(
+                events::QUESTION_ANSWERED,
+                (phase, args.stage, &gate.gate_id),
+                &error,
+                kept,
+            )
+        };
+        assert!(
+            line(true).contains("its pickup receipt is kept"),
+            "{}",
+            line(true)
+        );
+        assert!(
+            !line(false).contains("receipt"),
+            "a close with no receipt claims one is kept: {}",
+            line(false)
+        );
+        for line in [line(true), line(false)] {
+            assert!(
+                line.contains("could not record the `question_answered` event")
+                    && line.contains("the event log is unwritable"),
+                "{line}"
+            );
+        }
     }
 
     /// The `question_closed` reasons on `root`'s event log that name `gate`.
