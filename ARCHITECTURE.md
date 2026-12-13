@@ -221,7 +221,8 @@ written durably):
   `gate abort` reads the answer as taken instead of "no registered waiter"; a receipt
   that could not be written leaves that window open. It is a plain `std::fs::write`,
   neither fsynced nor renamed into place; `devflow discard` removes one left behind,
-  and refuses while the stage's ask lock says its question server is still closing.
+  and refuses while the stage's ask lock is held or cannot be probed (its question server
+  may still be closing).
 - `.devflow/gates/{phase:02}-{stage}.{gate_id}.waiter` — the waiter's registration
   (`Gates::register_waiter()`).
 - `.devflow/gates/{phase:02}-{stage}.{gate_id|noid}.{secs}.{pid}.{seq}.quarantined.json`

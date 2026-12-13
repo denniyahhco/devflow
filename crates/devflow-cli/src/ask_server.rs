@@ -1342,7 +1342,7 @@ fn took_gate_answer(result: &Result<AskAnswer, Unanswered>) -> bool {
 }
 
 /// Write `gate`'s pickup receipt and return its path; `None` when it could not be
-/// written, which is one stderr line, and the close goes on.
+/// written, which is reported on stderr, and the close goes on.
 fn write_pickup_receipt(args: &AskArgs, gate: &GateId) -> Option<PathBuf> {
     let path = pickup_receipt_path(&args.project, args.phase, args.stage, gate);
     let body = json!({ "gate_id": gate.as_str(), "taken_at": unix_now() });
@@ -1353,8 +1353,11 @@ fn write_pickup_receipt(args: &AskArgs, gate: &GateId) -> Option<PathBuf> {
         );
         // A write that failed part-way may have created the file; only its existence
         // is read, so it must not stay.
+        // A failed unlink is reported only when a file is still there: a write that
+        // created nothing (a read-only filesystem) fails the unlink the same way.
         if let Err(error) = std::fs::remove_file(&path)
             && error.kind() != std::io::ErrorKind::NotFound
+            && path.symlink_metadata().is_ok_and(|found| !found.is_dir())
         {
             eprintln!(
                 "devflow __ask: a part-written pickup receipt {} could not be removed \
@@ -2538,6 +2541,8 @@ mod tests {
             "13-code.taken.json",
             "13-code.00000000000000a1.extra.taken.json",
             "13-nostage.00000000000000a1.taken.json",
+            // A stage parses whatever its case, so only the rebuilt name refuses this.
+            "13-CODE.00000000000000a1.taken.json",
             "14-code.00000000000000a1.taken.json",
             ".13-code.00000000000000a1.taken.json",
             "13-code.00000000000000a1.taken.json.bak",

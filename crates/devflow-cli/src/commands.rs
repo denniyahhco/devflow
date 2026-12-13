@@ -2650,8 +2650,7 @@ fn remove_discarded_debris(
         if unremoved_receipts.contains(&path) {
             continue;
         }
-        // symlink_metadata, not exists: a dangling symlink is still there.
-        if path.symlink_metadata().is_ok() {
+        if path.exists() {
             failed = true;
             println!("warning: the gate file {} is still there", path.display());
         } else {
