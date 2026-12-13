@@ -5,16 +5,16 @@ milestone_name: milestone (ACTIVE — Session Continuity)
 current_phase: "54.8"
 current_phase_name: Stop, state and recovery integrity
 status: executing
-stopped_at: Completed 54.8-49-PLAN.md
-last_updated: "2026-12-13T00:07:00.560Z"
+stopped_at: Completed 54.8-50-PLAN.md
+last_updated: "2026-12-13T00:20:52.749Z"
 last_activity: 2026-12-12
 last_activity_desc: Phase 54.8 execution started
-state_head: 0c2627171c668ad71c99751f4bf61056f4e2ddf4
+state_head: 957e94113711cf7160a4f146b13d2f061f258bf6
 progress:
   total_phases: 17
   completed_phases: 1
   total_plans: 273
-  completed_plans: 271
+  completed_plans: 272
   percent: 6
 last_gate_trip: 54.8-43/1
 ---
@@ -180,7 +180,7 @@ change earns 2.0.
 ## Current Position
 
 Phase: 54.8 (Stop, state and recovery integrity) — EXECUTING
-Plan: 50 of 51
+Plan: 51 of 51
 Status: Ready to execute
 Last activity: 2026-12-12 — Phase 54.8 execution started
 ## Recently Shipped
@@ -1352,6 +1352,7 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 54.8]: Operator denniyahh accepted signed, test-only inline Rust RED evidence for the GSD path-recognition miss through DevFlow question 18f295eac179d424.
 - [Phase 54.8]: Ran the post-gap pinned-image gate through the configured Mac runner after the command hook blocked local Docker.
 - [Phase 54.8]: Used the successful host gate invocation for its identical automated tracer verification.
+- [Phase 54.8]: Operator denniyahh selected require_archive_event in 18e1a5cff1877ee9. A retained capture requires an exact marker with unambiguous launch ownership to supply a hint or logs output.
 
 ## Roadmap Evolution
 
@@ -1732,11 +1733,12 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 54.8 P47 | 23 min | 3 tasks | 5 files |
 | Phase 54.8 P48 | 36min | 2 tasks | 0 files |
 | Phase 54.8 P49 | 10 min | 2 tasks | 5 files |
+| Phase 54.8 P50 | 9min | 2 tasks | 3 files |
 
 ## Session
 
-**Last session:** 2026-12-13T00:06:49.481Z
-**Stopped at:** Completed 54.8-49-PLAN.md
+**Last session:** 2026-12-13T00:20:40.701Z
+**Stopped at:** Completed 54.8-50-PLAN.md
 **Resume file:** None
 
 ## Operator Next Steps
