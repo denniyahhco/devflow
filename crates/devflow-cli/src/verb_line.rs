@@ -293,6 +293,54 @@ mod tests {
         );
     }
 
+    /// #554: the question's server finishes its waiter and removes the claim before it
+    /// records `question_answered`; an event that lands within the post-write check's
+    /// bound is still this answer's pickup.
+    #[test]
+    fn a_question_answered_just_after_the_post_write_check_starts_reads_as_taken() {
+        let (dir, phase, gate) = answered_gate_with_no_waiter();
+        let root = dir.path().to_path_buf();
+        let late = gate.clone();
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            events::emit(
+                &root,
+                phase,
+                events::QUESTION_ANSWERED,
+                serde_json::json!({ "stage": "code", "gate_id": late.as_str() }),
+            );
+        });
+        let pickup = pickup_after_write(dir.path(), phase, Stage::Code, &gate);
+        writer.join().expect("the event writer");
+        assert_eq!(
+            pickup,
+            Pickup::Live,
+            "a question_answered that landed 200 ms into the check was read as no waiter"
+        );
+    }
+
+    /// #554: a line of the event log that is not UTF-8 does not hide the event that
+    /// took this gate's answer.
+    #[test]
+    fn a_non_utf8_log_line_does_not_hide_this_gates_question_answered() {
+        let (dir, phase, gate) = answered_gate_with_no_waiter();
+        let log = events::events_path(dir.path());
+        let mut bytes = std::fs::read(&log).unwrap_or_default();
+        bytes.extend_from_slice(b"\xff\xfe torn\n");
+        std::fs::write(&log, bytes).expect("write a torn line");
+        events::emit(
+            dir.path(),
+            phase,
+            events::QUESTION_ANSWERED,
+            serde_json::json!({ "stage": "code", "gate_id": gate.as_str() }),
+        );
+        assert_eq!(
+            pickup_after_write(dir.path(), phase, Stage::Code, &gate),
+            Pickup::Live,
+            "a non-UTF-8 line hid the question_answered that took this gate's answer"
+        );
+    }
+
     /// #554 control: `question_answered` for another gate is not this answer's pickup.
     #[test]
     fn a_question_answered_for_another_gate_reads_as_no_waiter() {
