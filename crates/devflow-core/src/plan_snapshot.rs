@@ -953,6 +953,50 @@ mod tests {
         assert!(!read.any_unexecuted(), "{read:?}");
     }
 
+    /// #555: a SUMMARY that pairs with no live plan is never read, so a missing
+    /// one is not a reader failure.
+    #[test]
+    fn a_missing_summary_of_a_superseded_plan_is_not_read() {
+        let dir = tempfile::tempdir().unwrap();
+        write_plan(
+            dir.path(),
+            "92-02-SUMMARY.md",
+            "---\nstatus: complete\n---\n",
+        );
+        let reply = serde_json::json!({
+            "phase_found": true,
+            "phase_dir": ".planning/phases/92-probe",
+            "plans": ["92-02-PLAN.md"],
+            "summaries": ["92-01-SUMMARY.md", "92-02-SUMMARY.md"],
+            "incomplete_plans": []
+        });
+
+        let read = read_progress_answering(dir.path(), &reply)
+            .expect("a superseded plan's missing SUMMARY is not a reader failure");
+
+        assert!(!read.any_unexecuted(), "{read:?}");
+    }
+
+    /// #555 control: a missing SUMMARY that pairs with a live plan still fails.
+    #[test]
+    fn a_missing_summary_of_a_live_plan_is_a_reader_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let reply = serde_json::json!({
+            "phase_found": true,
+            "phase_dir": ".planning/phases/92-probe",
+            "plans": ["92-02-PLAN.md"],
+            "summaries": ["92-02-SUMMARY.md"],
+            "incomplete_plans": []
+        });
+
+        let read = read_progress_answering(dir.path(), &reply);
+
+        assert!(
+            matches!(read, Err(ReaderFailure::SummaryStatus { ref summary, .. }) if summary == "92-02-SUMMARY.md"),
+            "{read:?}"
+        );
+    }
+
     /// A reply without `summaries` cannot say which SUMMARY is blocked, so it
     /// is a reader failure.
     #[test]
