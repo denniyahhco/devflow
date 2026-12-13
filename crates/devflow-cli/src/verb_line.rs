@@ -235,6 +235,42 @@ mod tests {
         );
     }
 
+    /// #554: a question's server finishes its waiter, closes the gate and records
+    /// `question_answered`, never `gate_resolved`; an answer it took before the
+    /// post-write check is taken.
+    #[test]
+    fn a_question_answered_before_the_post_write_check_reads_as_taken() {
+        let (dir, phase, gate) = answered_gate_with_no_waiter();
+        events::emit(
+            dir.path(),
+            phase,
+            events::QUESTION_ANSWERED,
+            serde_json::json!({ "stage": "code", "gate_id": gate.as_str() }),
+        );
+        assert_eq!(
+            pickup_after_write(dir.path(), phase, Stage::Code, &gate),
+            Pickup::Live,
+            "a question its server answered, with no claim file and its waiter gone, was read as no waiter"
+        );
+    }
+
+    /// #554 control: `question_answered` for another gate is not this answer's pickup.
+    #[test]
+    fn a_question_answered_for_another_gate_reads_as_no_waiter() {
+        let (dir, phase, gate) = answered_gate_with_no_waiter();
+        events::emit(
+            dir.path(),
+            phase,
+            events::QUESTION_ANSWERED,
+            serde_json::json!({ "stage": "code", "gate_id": "another-gate" }),
+        );
+        assert_eq!(
+            pickup_after_write(dir.path(), phase, Stage::Code, &gate),
+            Pickup::NoWaiter,
+            "another gate's question_answered read as this answer's pickup"
+        );
+    }
+
     #[test]
     fn an_answer_nobody_claimed_with_no_waiter_reads_as_no_waiter() {
         let (dir, phase, gate) = answered_gate_with_no_waiter();
