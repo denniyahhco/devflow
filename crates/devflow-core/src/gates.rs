@@ -11,6 +11,9 @@
 //!   [`GateAnswer`], whose body names the same id).
 //! - `NN-{stage}.{gate_id}.ack.json` — the consumption claim (a [`GateAck`]); the
 //!   first process to publish it consumes the answer.
+//! - `NN-{stage}.{gate_id}.taken.json` — a question server's pickup receipt, written
+//!   and removed by the CLI's `ask_server` around its close of a question whose answer
+//!   it took (#557). Nothing in this module reads, writes or removes it.
 //! - `NN-{stage}.{gate_id}.waiter` — the waiter's registration: a file whose held
 //!   lock says something still waits on that gate ([`Gates::register_waiter`]).
 //!

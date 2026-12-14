@@ -93,6 +93,28 @@ pub(crate) fn recorded_branch(phase: PhaseId) -> String {
     )
 }
 
+/// What [`sweep_recorded_merged_branches`] did, for cleanup's summary line and exit
+/// code (#561). A branch it passed over without taking the phase's guard (absent,
+/// checked out, unmerged, or of a phase the per-phase pass kept) is in none of them.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct SweepReport {
+    /// Merged branches deleted.
+    pub(crate) deleted: usize,
+    /// Merged branches kept because their phase's run is live: a keep, not a failure.
+    pub(crate) kept_live: usize,
+    /// Merged branches kept because liveness did not settle, the holder was not
+    /// claimed, the checkouts did not read, or the delete failed: cleanup exits
+    /// non-zero for each.
+    pub(crate) failed: usize,
+}
+
+impl SweepReport {
+    /// Every merged branch the sweep kept and named on stderr.
+    pub(crate) fn kept(&self) -> usize {
+        self.kept_live + self.failed
+    }
+}
+
 /// Delete the merged derived branch of each phase in `recorded` whose state file is gone
 /// after `cleanup`'s per-phase pass (#177, D-05). A branch is skipped when it does not
 /// exist, when any checkout has it checked out, or when it has a commit not in `git`'s
@@ -101,16 +123,17 @@ pub(crate) fn recorded_branch(phase: PhaseId) -> String {
 /// merge state. A phase in `kept` (one cleanup's per-phase pass kept) is passed over,
 /// and every other phase is deleted only under `guard` (its foreground holder, after a
 /// liveness check, #553): a live run is passed over, and a guard that cannot settle
-/// liveness or claim the holder keeps the branch as a failure. Returns how many
-/// branches failed, each named on stderr, so cleanup exits non-zero for them (#552).
+/// liveness or claim the holder keeps the branch as a failure. Returns what it did
+/// ([`SweepReport`]): each kept branch is named on stderr, and cleanup exits non-zero
+/// for the failed ones (#552).
 pub(crate) fn sweep_recorded_merged_branches<H>(
     project_root: &Path,
     git: &GitFlow,
     recorded: &BTreeSet<PhaseId>,
     kept: &BTreeSet<PhaseId>,
     guard: impl Fn(PhaseId) -> Result<H, LivenessKeep>,
-) -> Result<usize, CliError> {
-    let mut failed = 0;
+) -> Result<SweepReport, CliError> {
+    let mut report = SweepReport::default();
     let checkouts = worktree::list(project_root)?;
     for &phase in recorded {
         if kept.contains(&phase) || workflow::state_path(project_root, phase).exists() {
@@ -134,11 +157,12 @@ pub(crate) fn sweep_recorded_merged_branches<H>(
             Ok(hold) => hold,
             Err(LivenessKeep::Live(why)) => {
                 eprintln!("keeping merged branch {branch} of phase {phase}: {why}");
+                report.kept_live += 1;
                 continue;
             }
             Err(LivenessKeep::Unsettled(why)) => {
                 eprintln!("keeping merged branch {branch} of phase {phase}: {why}");
-                failed += 1;
+                report.failed += 1;
                 continue;
             }
         };
@@ -150,7 +174,7 @@ pub(crate) fn sweep_recorded_merged_branches<H>(
                 eprintln!(
                     "keeping merged branch {branch} of phase {phase}: the checkouts did not read: {err}"
                 );
-                failed += 1;
+                report.failed += 1;
                 continue;
             }
         };
@@ -158,14 +182,17 @@ pub(crate) fn sweep_recorded_merged_branches<H>(
             continue;
         }
         match git.delete_branch(&branch, true) {
-            Ok(()) => println!("deleted merged branch {branch}"),
+            Ok(()) => {
+                println!("deleted merged branch {branch}");
+                report.deleted += 1;
+            }
             Err(err) => {
                 eprintln!("warning: could not delete merged branch {branch}: {err}");
-                failed += 1;
+                report.failed += 1;
             }
         }
     }
-    Ok(failed)
+    Ok(report)
 }
 
 /// Whether two paths name the same place: their canonical forms are compared, and a
@@ -482,5 +509,56 @@ mod tests {
                 .any(|line| line.contains("devflow discard --phase 5805")),
             "{lines:?}"
         );
+    }
+
+    /// #560: the sweep reads the checkouts once before a phase's guard and again under
+    /// it. A branch another checkout takes in between (here, while the guard runs) is
+    /// passed over: not deleted, and not a failure, since nothing was attempted.
+    /// Control: with nothing changed in between, the same branch is deleted.
+    #[test]
+    fn the_sweep_passes_over_a_branch_checked_out_between_its_two_reads() {
+        for checked_out_under_the_guard in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let elsewhere = tempfile::tempdir().unwrap();
+            let (root, phase) = (dir.path(), PhaseId::new(5806));
+            crate::test_support::init_repo(root);
+            let branch = phase_branch(phase);
+            git_out(root, &["branch", &branch, "develop"]);
+            let late_checkout = elsewhere.path().join("late");
+            let guards = std::cell::Cell::new(0);
+
+            let report = sweep_recorded_merged_branches(
+                root,
+                &GitFlow::new(root),
+                &BTreeSet::from([phase]),
+                &BTreeSet::new(),
+                |_| {
+                    guards.set(guards.get() + 1);
+                    if checked_out_under_the_guard {
+                        let late = late_checkout.to_str().unwrap();
+                        git_out(root, &["worktree", "add", "-q", late, &branch]);
+                    }
+                    Ok::<(), LivenessKeep>(())
+                },
+            )
+            .unwrap();
+
+            let exists = GitFlow::new(root).branch_exists(&branch);
+            let deleted = usize::from(!checked_out_under_the_guard);
+            assert_eq!(
+                (guards.get(), report, exists),
+                (
+                    1,
+                    SweepReport {
+                        deleted,
+                        ..SweepReport::default()
+                    },
+                    checked_out_under_the_guard
+                ),
+                "checked out under the guard: {checked_out_under_the_guard}: (guards taken, \
+                 report, branch exists); the first read must find the branch eligible, and \
+                 the re-read alone decides"
+            );
+        }
     }
 }
