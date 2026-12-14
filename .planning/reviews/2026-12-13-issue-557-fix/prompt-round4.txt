@@ -1,0 +1,13 @@
+You are a skeptical reviewer. Challenge the following diff. Do not summarize or praise it.
+
+The repository snapshot in the current directory is DevFlow (a Rust workspace). This is round 4 of a review of a fix branch. Review only the newest delta: REVIEW-DELTA.patch at the snapshot root (one small commit). REVIEW-DIFF.patch is the whole branch against develop, for context only.
+
+What the delta claims:
+1. "devflow discard"'s leftover check for gate files reads exists() again (as on develop) instead of symlink_metadata, so a dangling symlink among ordinary gate files no longer fails a discard that used to succeed.
+2. write_pickup_receipt reports a failed cleanup unlink only when a non-directory file is still at the path.
+3. The receipt-name test gains a name that parses but does not rebuild exactly (13-CODE.00000000000000a1.taken.json).
+4. OPERATIONS.md and ARCHITECTURE.md name the part-written case and the unprobeable ask lock.
+
+Find, with the exact file and line or quoted text: any of 1-4 that is wrong or not done; any regression this delta introduces relative to the previous commit; any contradiction between this delta's code and its doc text. Do not report issues outside this delta, and do not report these accepted residual risks: races between discard's scan and a closing question server; a FIFO or other special file at a lock path; exists() treating an unreadable path as absent (unchanged from develop); test-strength gaps in tests this delta does not touch.
+
+If you find nothing, say so in one line. Label speculation as speculation. Do not modify any file. Output two sections: "## CONFIRMED" and "## SUSPECTED".

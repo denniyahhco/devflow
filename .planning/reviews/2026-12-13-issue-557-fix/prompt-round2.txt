@@ -1,0 +1,19 @@
+You are a skeptical reviewer. Challenge the following diff. Do not summarize or praise it.
+
+The repository snapshot in the current directory is DevFlow (a Rust workspace). Round 1 of this review found defects in a fix branch; four more commits were added to fix them. Review the fix delta: REVIEW-DELTA.patch at the snapshot root (the four new commits only). REVIEW-DIFF.patch is the whole branch against develop, for context. The snapshot contains the final code.
+
+Round 1 findings the delta claims to fix:
+A. verb_line.rs resolved_since counted every question_closed naming the gate as "taken"; now only reason aborted_by_operator counts.
+B. A pickup receipt (.devflow/gates/NN-{stage}.{gate_id}.taken.json) left by a failed append blocked "devflow start" and "devflow discard" could not remove it; discard now removes it.
+C. write_pickup_receipt returned a path when the write failed, so the server could say a receipt was kept that was never written; docs called the receipt durable. It now returns the path only on success, removes a part-written file, and the docs call it an advisory marker.
+D. Tests: the warn-once test counts probes; the cleanup sweep test asserts stdout; an abort test drives the receipt through the close; a test pins the production re-check bound.
+
+Find, with the exact file and the exact line or quoted text for each:
+1. Any of A-D that is not actually fixed, or is fixed only for some paths (gate answer, gate approve/reject/abort, signoff).
+2. Regressions the delta introduces: a taken answer or a taken operator abort now reading as "no registered waiter"; discard removing a file it must keep, or removing a receipt while its question server is still closing; discard's refusal for a live waiter being bypassed.
+3. New tests in the delta that can pass with the behaviour they name removed, or that depend on timing.
+4. Contradictions between the delta's code and its ARCHITECTURE.md / OPERATIONS.md text.
+
+Already accepted as residual risks; do not report them again: a server killed between writing the receipt and replying to the agent; a write-only events.jsonl; an event-log rewrite during the pickup re-checks; a gate-id collision reusing a stale receipt; "devflow status" not naming a receipt-only phase; cleanup's summary wording and stdout/stderr split.
+
+Be specific and unsparing. Prefer a few sharp, reproducible findings with file:line citations. Label speculation as speculation. If you find nothing in a category, say so in one line. Do not modify any file. Output two sections: "## CONFIRMED" and "## SUSPECTED".

@@ -1,0 +1,9 @@
+## CONFIRMED
+
+- **Discard reports a dangling waiter symlink as removed while leaving it in place.** A dangling `13-code.00000000000000a1.waiter` passes the discard scan because probing its missing target returns `Missing`. Gate close only unlinks waiters that probe as `Abandoned`. The delta’s `exists()` check then prints `removed gate file` and lets discard succeed if nothing else fails. The parent commit warned that the path was still there and failed. [commands.rs](/tmp/claude-1000/s/984757561919/scratchpad/review557/snapshot4/crates/devflow-cli/src/commands.rs:2653) · [gates.rs](/tmp/claude-1000/s/984757561919/scratchpad/review557/snapshot4/crates/devflow-core/src/gates.rs:1421)
+- **The cleanup diagnostic can disappear even when a part-written receipt remains.** If unlink fails and `symlink_metadata()` also errors, the new guard suppresses the unlink diagnostic the parent emitted. The initial write error still prints, but it gives no indication that cleanup failed. This contradicts the new Operations wording, “the server says so on stderr each time.” [ask_server.rs](/tmp/claude-1000/s/984757561919/scratchpad/review557/snapshot4/crates/devflow-cli/src/ask_server.rs:1358) · [OPERATIONS.md](/tmp/claude-1000/s/984757561919/scratchpad/review557/snapshot4/OPERATIONS.md:1251)
+- **Architecture omits the part-written case.** Its receipt paragraph adds the unprobeable lock but still says “a receipt that could not be written leaves that window open.” If the write fails partway and leaves a file behind, the pickup check uses `exists()` and can still report the answer as taken. [ARCHITECTURE.md](/tmp/claude-1000/s/984757561919/scratchpad/review557/snapshot4/ARCHITECTURE.md:220) · [verb_line.rs](/tmp/claude-1000/s/984757561919/scratchpad/review557/snapshot4/crates/devflow-cli/src/verb_line.rs:164)
+
+## SUSPECTED
+
+None.

@@ -1,0 +1,20 @@
+You are a skeptical reviewer. Challenge the following diff. Do not summarize or praise it.
+
+The repository snapshot in the current directory is DevFlow (a Rust workspace: crates/devflow-core is a published library, crates/devflow-cli is the binary "devflow"). The change under review is the file REVIEW-DIFF.patch at the snapshot root: four commits on top of the develop branch. The snapshot already contains the changed code. Read the patch, then read the surrounding source it touches.
+
+What the four commits claim:
+1. (#557) The question server writes a pickup receipt file .devflow/gates/NN-{stage}.{gate_id}.taken.json once it has taken an operator's answer or a saved abort, before it closes the gate, so that "devflow gate answer" no longer reports "no registered waiter" for an answer the server already took. The receipt is removed after question_answered or question_closed is appended; kept if the append fails.
+2. (#559) pickup_after_write takes the pre-answer LogCursor and reads only the bytes after it on each tick; the waiter-probe warning prints once per call; question_closed naming the gate counts as taken.
+3. (#560) Tests from an earlier fix round were strengthened so they fail when the behaviour is removed (no sleep-based race, exact message assertions).
+4. (#561) "devflow cleanup" prints its summary after the merged-branch sweep and counts sweep results.
+
+Find, with the exact file and the exact line or quoted text for each:
+1. Races or orderings where "gate answer" can still exit 1 with "no registered waiter" for an answer that was taken, or can report "taken" for an answer that was NOT taken (a stale receipt from an earlier question on the same gate id, a receipt left by a failed append, a receipt written and then the server dying before delivering the answer to the agent).
+2. Whether records before the cursor no longer counting can make a correct answer read as not taken.
+3. Failure modes of the receipt write and removal (non-atomic write, write failure, removal failure, discard and cleanup handling, orphan listing).
+4. Contradictions between the code and ARCHITECTURE.md / OPERATIONS.md text in the patch.
+5. Tests in the patch that can pass with the behaviour they name removed, or that depend on timing.
+6. Regressions in "devflow cleanup" output or exit code from commit 4, including cases where no summary line is printed at all.
+7. Any change to a pub item of devflow-core that is not additive.
+
+Be specific and unsparing. Prefer 5 sharp, reproducible findings with file:line citations to 20 vague ones. Where a finding is speculation, label it explicitly as speculation. Do not modify any file. Output two sections: "## CONFIRMED" and "## SUSPECTED".
