@@ -8,7 +8,8 @@
 //! never parses the report, never recomputes a digest (D-45 rule 3) and never
 //! routes on GSD's runtime-projected `next_command`. It runs GSD's own readers
 //! — `query verification status`, `query frontmatter get`,
-//! `runtime-identity` — and reads their JSON (D-08).
+//! `query init.execute-phase` ([`init_execute_phase`]), `runtime-identity` —
+//! and reads their JSON (D-08).
 //!
 //! Three properties follow, and each is pinned by a stub-launcher test rather
 //! than left to inspection (CI has no `node`, so no test runs the real GSD):
@@ -184,6 +185,15 @@ pub enum ReaderFailure {
         /// GSD's error text.
         message: String,
     },
+    /// A SUMMARY GSD listed could not be read, or its blocked status could
+    /// not be tied to a plan, so whether that plan is executed is unknown.
+    #[error("the status of {summary} is not established: {message}")]
+    SummaryStatus {
+        /// The SUMMARY file name.
+        summary: String,
+        /// Why the status is not established.
+        message: String,
+    },
 }
 
 impl ReaderFailure {
@@ -203,6 +213,7 @@ impl ReaderFailure {
             Self::Indeterminate => "gsd_stale_check_indeterminate",
             Self::MissingField { .. } => "gsd_reader_missing_field",
             Self::GsdError { .. } => "gsd_reader_error",
+            Self::SummaryStatus { .. } => "gsd_summary_status_unknown",
         }
     }
 }
@@ -596,6 +607,27 @@ pub fn verification_status(
     verification_status_within(home, evidence_root, phase_dir, GSD_READER_TIMEOUT)
 }
 
+/// GSD's `query init.execute-phase <phase>` result, read in `evidence_root`
+/// through the launcher under `home`.
+///
+/// The JSON is returned whole; [`crate::plan_snapshot::PlanProgress`] decides
+/// what in it is required. An `error` key is a failure even at exit 0.
+pub fn init_execute_phase(
+    home: &Path,
+    evidence_root: &Path,
+    phase: PhaseId,
+) -> Result<Value, ReaderFailure> {
+    let phase = phase.to_string();
+    let args = [
+        OsStr::new("query"),
+        OsStr::new("init.execute-phase"),
+        OsStr::new(&phase),
+    ];
+    let value = read_json(home, evidence_root, &args, GSD_READER_TIMEOUT)?;
+    refuse_gsd_error(&value)?;
+    Ok(value)
+}
+
 /// [`verification_status`] with the deadline as a parameter, so a test can
 /// use a short one.
 fn verification_status_within(
@@ -709,6 +741,37 @@ pub fn phase_complete(
     Ok(value)
 }
 
+/// Set `phase`'s `## Progress` row in ROADMAP.md through GSD's own writer,
+/// `query roadmap.update-plan-progress <phase> --json-errors` (#381): GSD
+/// counts the phase's plans and summaries and writes the row, Complete with
+/// its date once the phase is complete. `phase.complete` can leave that row
+/// unedited (commit 07a031f), so the completion step runs this before its
+/// commit. DevFlow edits no planning file itself.
+///
+/// Returns GSD's `updated`: `true` when it rewrote ROADMAP.md. A decline exits
+/// 0 with `updated: false`; a reply whose `updated` is not a JSON boolean is a
+/// failure.
+pub fn update_plan_progress(
+    home: &Path,
+    evidence_root: &Path,
+    phase: PhaseId,
+) -> Result<bool, ReaderFailure> {
+    let phase = phase.to_string();
+    let args = [
+        OsStr::new("query"),
+        OsStr::new("roadmap.update-plan-progress"),
+        OsStr::new(&phase),
+        OsStr::new("--json-errors"),
+    ];
+    let value = read_json(home, evidence_root, &args, GSD_READER_TIMEOUT)?;
+    refuse_gsd_error(&value)?;
+    value["updated"]
+        .as_bool()
+        .ok_or_else(|| ReaderFailure::MissingField {
+            key: "updated".to_owned(),
+        })
+}
+
 /// Commit `files` with `message` through GSD's own
 /// `query commit <message> --json-errors --files <files…>` (the operator's
 /// plan-phase answer, 2026-11-20: after `phase.complete`, GSD commits what it
@@ -746,6 +809,23 @@ pub fn commit_files(
 mod tests {
     use super::*;
     use crate::git::{ALSO_REDIRECTING_GIT_VARS, REPO_LOCAL_GIT_VARS};
+
+    #[test]
+    fn init_execute_phase_reads_out_of_band_and_keeps_the_status_replies() {
+        let fixture = Fixture::new();
+        crate::test_support::plant_gsd_run_stub(&fixture.home, &[PASSED_JSON], &fixture.logs);
+        let scripted =
+            r#"{"phase_found":true,"phase_dir":"p","incomplete_plans":["07-02-PLAN.md"]}"#;
+        std::fs::write(fixture.logs.join("gsd-init-execute-phase"), scripted).unwrap();
+
+        let init = init_execute_phase(&fixture.home, &fixture.root, PhaseId::new(7)).unwrap();
+        assert_eq!(init["incomplete_plans"][0], "07-02-PLAN.md");
+
+        let status = verification_status(&fixture.home, &fixture.root, &fixture.phase()).unwrap();
+        assert_eq!(status.status, GsdStatus::Passed, "reply 1 is still unread");
+        let calls = crate::test_support::gsd_run_calls(&fixture.logs);
+        assert_eq!(calls[0].1, "query init.execute-phase 7");
+    }
 
     /// The recorded gsd-core 1.20.1 `passed` result (keys from
     /// `routeResult`, values from the probe table and `VERIFICATION_ROUTES`).
@@ -843,6 +923,49 @@ mod tests {
             fx.cwd(),
             fx.root.canonicalize().unwrap(),
             "in the evidence root"
+        );
+    }
+
+    #[test]
+    fn update_plan_progress_runs_gsds_writer_by_argv() {
+        let fx = Fixture::new();
+        fx.plant_printing(
+            r#"{"updated":true,"phase":"53.1","status":"Complete","complete":true}"#,
+            0,
+        );
+
+        let updated = update_plan_progress(&fx.home, &fx.root, PhaseId::with_minor(53, 1))
+            .expect("an update reply");
+
+        assert!(updated, "GSD reported it updated ROADMAP.md");
+        assert_eq!(
+            fx.argv(),
+            vec![
+                "query",
+                "roadmap.update-plan-progress",
+                "53.1",
+                "--json-errors"
+            ],
+            "GSD's Progress-row writer by argv"
+        );
+        assert_eq!(
+            fx.cwd(),
+            fx.root.canonicalize().unwrap(),
+            "in the evidence root"
+        );
+    }
+
+    #[test]
+    fn an_update_plan_progress_reply_without_a_boolean_updated_is_a_failure() {
+        let fx = Fixture::new();
+        fx.plant_printing(r#"{"updated":"yes"}"#, 0);
+
+        let failure = update_plan_progress(&fx.home, &fx.root, PhaseId::with_minor(53, 1))
+            .expect_err("a non-boolean updated is a failure");
+
+        assert!(
+            matches!(&failure, ReaderFailure::MissingField { key } if key == "updated"),
+            "{failure:?}"
         );
     }
 
@@ -1391,6 +1514,10 @@ mod tests {
             ReaderFailure::GsdError {
                 message: path.to_owned(),
             },
+            ReaderFailure::SummaryStatus {
+                summary: path.to_owned(),
+                message: path.to_owned(),
+            },
         ];
         for failure in &all {
             match failure {
@@ -1405,7 +1532,8 @@ mod tests {
                 | ReaderFailure::Unparseable { .. }
                 | ReaderFailure::Indeterminate
                 | ReaderFailure::MissingField { .. }
-                | ReaderFailure::GsdError { .. } => {}
+                | ReaderFailure::GsdError { .. }
+                | ReaderFailure::SummaryStatus { .. } => {}
             }
         }
         all

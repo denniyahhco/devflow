@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::phase_id::PhaseId;
-use crate::{agent_result, events, gates::Gates, workflow};
+use crate::{agent_result, calibration, events, gates::Gates, workflow};
 
 const SCOPED_DOCS: &[&str] = &[
     "README.md",
@@ -13,7 +13,7 @@ const SCOPED_DOCS: &[&str] = &[
 ];
 
 #[derive(Debug, Default, serde::Deserialize)]
-struct Allowlist {
+pub(crate) struct Allowlist {
     #[serde(default)]
     exceptions: Vec<AllowlistEntry>,
 }
@@ -37,7 +37,7 @@ fn validate_allowlist(allowlist: &Allowlist) -> Result<(), String> {
     Ok(())
 }
 
-fn load_allowlist() -> Allowlist {
+pub(crate) fn load_allowlist() -> Allowlist {
     let contents = std::fs::read_to_string(workspace_root().join("doc-check-allowlist.toml"))
         .expect("doc-check-allowlist.toml must be readable");
     let allowlist: Allowlist = toml::from_str(&contents).expect("allowlist must be valid TOML");
@@ -50,6 +50,16 @@ fn is_allowlisted(allowlist: &Allowlist, kind: &str, token: &str) -> bool {
         .exceptions
         .iter()
         .any(|entry| entry.kind == kind && entry.token == token)
+}
+
+/// The token of every allowlist entry of `kind`.
+pub(crate) fn allowlisted_tokens<'a>(allowlist: &'a Allowlist, kind: &str) -> Vec<&'a str> {
+    allowlist
+        .exceptions
+        .iter()
+        .filter(|entry| entry.kind == kind)
+        .map(|entry| entry.token.as_str())
+        .collect()
 }
 
 fn scoped_doc_paths() -> Vec<PathBuf> {
@@ -83,7 +93,7 @@ fn rust_source() -> String {
 
 /// Every `.rs` file under `<workspace>/crates`, both crates, src and tests,
 /// in sorted order.
-fn rust_file_paths() -> Vec<PathBuf> {
+pub(crate) fn rust_file_paths() -> Vec<PathBuf> {
     fn visit(dir: &Path, files: &mut Vec<PathBuf>) {
         let Ok(entries) = std::fs::read_dir(dir) else {
             return;
@@ -241,7 +251,7 @@ fn source_contains_path_shape(source: &str, token: &str) -> bool {
     !fragments.is_empty() && fragments.iter().all(|fragment| source.contains(fragment))
 }
 
-fn workspace_root() -> PathBuf {
+pub(crate) fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .and_then(Path::parent)
@@ -320,6 +330,14 @@ fn gitignore_covers_all_devflow_paths() {
             workflow::state_path(root, PhaseId::new(16)),
         ),
         ("Gates::dir", Gates::dir(root)),
+        (
+            "calibration::calibration_path",
+            calibration::calibration_path(root),
+        ),
+        (
+            "calibration::calibration_lock_path",
+            calibration::calibration_lock_path(root),
+        ),
     ];
     let ignore = std::fs::read_to_string(workspace_root().join(".gitignore"))
         .expect("workspace .gitignore must be readable");
@@ -552,7 +570,7 @@ const REMOVED_STATE_FIELD: &str = concat!("monitor", "_pid");
 
 /// Lines that survive comment stripping, numbered from 1: a line whose trimmed
 /// start is `//` (doc comments included) is dropped.
-fn uncommented_lines(text: &str) -> impl Iterator<Item = (usize, &str)> {
+pub(crate) fn uncommented_lines(text: &str) -> impl Iterator<Item = (usize, &str)> {
     text.lines()
         .enumerate()
         .filter(|(_, line)| !line.trim_start().starts_with("//"))
@@ -1544,18 +1562,6 @@ fn removed_verb_findings(cli_files: &[(PathBuf, String)]) -> Vec<String> {
     findings
 }
 
-/// The contents of `value` when it is one whole string literal (`"…"` or a
-/// raw `r#"…"#`), else `None`.
-fn string_literal_value(value: &str) -> Option<&str> {
-    let unprefixed = value.strip_prefix('r').unwrap_or(value);
-    let hashes = unprefixed.len() - unprefixed.trim_start_matches('#').len();
-    let closing = "#".repeat(hashes);
-    unprefixed[hashes..]
-        .strip_suffix(closing.as_str())?
-        .strip_prefix('"')?
-        .strip_suffix('"')
-}
-
 /// The byte index just past `#[command(` when one opens at `mask[start]`,
 /// whitespace tolerated between the tokens.
 fn command_attribute_body_start(mask: &str, start: usize) -> Option<usize> {
@@ -1571,7 +1577,7 @@ fn command_attribute_body_start(mask: &str, start: usize) -> Option<usize> {
 
 /// Every `#[command(...)]` attribute whose `name` or alias value equals a
 /// removed spelling: a string value, or one element of a bracketed list,
-/// compared whole after unquoting, never by substring. The body may span
+/// compared whole after decoding Rust string escapes. The body may span
 /// lines; the finding names the line the attribute opens on. `#[arg(...)]`
 /// is not a command name and is not read.
 fn removed_verb_attr_findings(cli_files: &[(PathBuf, String)]) -> Vec<String> {
@@ -1607,11 +1613,13 @@ fn removed_verb_attr_findings(cli_files: &[(PathBuf, String)]) -> Vec<String> {
                     vec![(value_start, value_end)]
                 };
                 for (element_start, element_end) in elements {
-                    let Some(value) = string_literal_value(code[element_start..element_end].trim())
+                    let Ok(literal) =
+                        syn::parse_str::<syn::LitStr>(code[element_start..element_end].trim())
                     else {
                         continue;
                     };
-                    if REMOVED_VERB_SPELLINGS.contains(&value) {
+                    let value = literal.value();
+                    if REMOVED_VERB_SPELLINGS.contains(&value.as_str()) {
                         findings.push(format!(
                             "{}:{}: `#[command({key} = …)]` names removed verb `{value}`",
                             path.display(),
@@ -1635,6 +1643,25 @@ fn removed_handoff_findings(
     findings.extend(removed_verb_findings(cli_files));
     findings.extend(removed_verb_attr_findings(cli_files));
     findings
+}
+
+#[test]
+fn removed_verb_guard_compares_decoded_rust_literals() {
+    for (source, expected) in [
+        (r##"#[command(alias = "\x6e")]"##, true),
+        (r##"#[command(alias = "\u{006e}")]"##, true),
+        ("#[command(alias = \"\\\n    n\")]", true),
+        (r##"#[command(alias = r#"n"#)]"##, true),
+        (r##"#[command(alias = r#"\x6e"#)]"##, false),
+        (r##"#[command(alias = "\\x6e")]"##, false),
+        (r##"#[command(alias = "\x6ex")]"##, false),
+    ] {
+        let files = [(PathBuf::from("planted.rs"), source.to_owned())];
+        let findings = removed_verb_attr_findings(&files);
+        let expected =
+            expected.then_some("planted.rs:1: `#[command(alias = …)]` names removed verb `n`");
+        assert_eq!(findings.as_slice(), expected.as_slice(), "{source}");
+    }
 }
 
 /// Criterion 4 (D-14): the rebase handoff removed from issue #180 stays dead.
@@ -2133,11 +2160,12 @@ fn strip_notify_env_doc_names_exactly_its_call_sites() {
     );
 }
 
-/// The tests `gate_notify_cmd`'s doc comment must cite: they pin the `resume`
-/// and `advance` arms that keep the saved command when the variable is unset.
+/// The tests `gate_notify_cmd`'s doc comment must cite: they pin the field
+/// never being run (#321, D-12), end to end through a real runner and at the
+/// runner's gate entry.
 const GATE_NOTIFY_CMD_PINNING_TESTS: &[&str] = &[
-    "resume_with_the_variable_unset_keeps_the_saved_command",
-    "advance_gate_runs_the_persisted_command_when_the_variable_is_unset",
+    "a_command_in_the_state_file_is_never_run_when_the_variable_is_unset",
+    "a_notify_command_in_the_state_file_is_never_run",
 ];
 
 /// For each of `required`, whether the `///` comment above `pub gate_notify_cmd:`
@@ -2166,9 +2194,9 @@ fn gate_notify_cmd_citation_findings(
     findings
 }
 
-/// `gate_notify_cmd`'s doc comment cites the tests that pin its unset-keeps
-/// arms for `resume` and `advance`, and each cited test exists, so a renamed
-/// or deleted pinning test fails here until the comment follows it.
+/// `gate_notify_cmd`'s doc comment cites the tests that pin the field never
+/// being run, and each cited test exists, so a renamed or deleted pinning test
+/// fails here until the comment follows it.
 #[test]
 fn gate_notify_cmd_doc_cites_the_tests_that_pin_it() {
     let declaration = "    pub gate_notify_cmd: Option<String>,\n";
@@ -2228,6 +2256,232 @@ fn gate_notify_cmd_doc_cites_the_tests_that_pin_it() {
         found.is_empty(),
         "gate_notify_cmd's doc comment and its pinning tests disagree:\n{}",
         found.join("\n")
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 54.3-11 (#321, D-12): no production code in either crate reads the run
+// state's notify command. The hook command comes only from the runner's
+// environment; devflow-core's pub notify helpers stay for semver, and every
+// caller passes `None` as their fallback.
+// ---------------------------------------------------------------------------
+
+/// The `devflow-core/src` files compiled only for tests, which the notify
+/// command scan skips. `doc_check.rs` plants a read as its own fixture and has
+/// no inner test module to strip. Each must carry a test cfg on its `mod`
+/// line in `lib.rs`, which `the_notify_scan_excludes_only_test_only_files`
+/// checks, so no file is skipped without one.
+const NOTIFY_SCAN_TEST_ONLY_FILES: &[&str] = &["doc_check.rs", "test_support.rs"];
+
+/// An access of the run state's notify command field.
+const STATE_NOTIFY_FIELD: &str = ".gate_notify_cmd";
+
+/// A planted read of the field, for the scan's controls.
+const PLANTED_NOTIFY_READ: &str = "    let cmd = state.gate_notify_cmd.as_deref();\n";
+
+/// The `.rs` files under `crates/devflow-cli/src` and
+/// `crates/devflow-core/src`, less [`NOTIFY_SCAN_TEST_ONLY_FILES`].
+fn notify_scan_paths() -> Vec<PathBuf> {
+    let root = workspace_root();
+    let core_src = root.join("crates/devflow-core/src");
+    let cli_src = root.join("crates/devflow-cli/src");
+    let skipped: Vec<PathBuf> = NOTIFY_SCAN_TEST_ONLY_FILES
+        .iter()
+        .map(|name| core_src.join(name))
+        .collect();
+    rust_file_paths()
+        .into_iter()
+        .filter(|path| path.starts_with(&core_src) || path.starts_with(&cli_src))
+        .filter(|path| !skipped.contains(path))
+        .collect()
+}
+
+/// `path:line` of every [`STATE_NOTIFY_FIELD`] access in `files`, with
+/// comments, literal contents and `#[cfg(test)]` items removed.
+fn state_notify_reads(files: &[(PathBuf, String)]) -> Vec<String> {
+    let mut findings = Vec::new();
+    for (path, text) in files {
+        let code = blank_test_cfg_items(&strip_rust_comments(text));
+        let mask = strip_string_literal_contents(&code);
+        for (start, _) in mask.match_indices(STATE_NOTIFY_FIELD) {
+            let after = mask[start + STATE_NOTIFY_FIELD.len()..].chars().next();
+            if after.is_none_or(|ch| !is_identifier_char(ch)) {
+                findings.push(format!("{}:{}", path.display(), line_at(&mask, start)));
+            }
+        }
+    }
+    findings
+}
+
+/// Comment-free `code` with every item under `#[cfg(test)]` blanked, from
+/// the attribute to the item's end (see [`test_cfg_item_end`]), newlines
+/// kept so line numbers still match.
+fn blank_test_cfg_items(code: &str) -> String {
+    const TEST_CFG: &str = "#[cfg(test)]";
+    let mask = strip_string_literal_contents(code);
+    let mask = mask.as_bytes();
+    let mut out = code.as_bytes().to_vec();
+    let mut from = 0;
+    while let Some(offset) = code[from..].find(TEST_CFG) {
+        let start = from + offset;
+        let end = test_cfg_item_end(mask, start + TEST_CFG.len());
+        for byte in &mut out[start..=end] {
+            if *byte != b'\n' {
+                *byte = b' ';
+            }
+        }
+        from = end + 1;
+    }
+    String::from_utf8(out).expect("blanking ASCII-bounded spans keeps UTF-8")
+}
+
+/// The last byte of the item that starts at `after` in `mask`: the `}`
+/// closing its body, its `;`, or, for a struct field or struct-literal
+/// entry, its `,` or the byte before the `}` that closes the enclosing
+/// braces. Only brackets outside the item's own nesting end it.
+fn test_cfg_item_end(mask: &[u8], after: usize) -> usize {
+    let mut depth = 0_usize;
+    for (index, &byte) in mask.iter().enumerate().skip(after) {
+        match byte {
+            b'{' if depth == 0 => return matching_close(mask, index).unwrap_or(mask.len() - 1),
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' if depth == 0 => return index - 1,
+            b')' | b']' | b'}' => depth -= 1,
+            b',' | b';' if depth == 0 => return index,
+            _ => {}
+        }
+    }
+    mask.len() - 1
+}
+
+/// Each of `files` whose `mod` line in `lib_rs` is not directly preceded by a
+/// `#[cfg(..)]` attribute naming `test`.
+fn exclusions_without_test_cfg(lib_rs: &str, files: &[&str]) -> Vec<String> {
+    let mask = strip_string_literal_contents(&strip_rust_comments(lib_rs));
+    let lines: Vec<&str> = mask.lines().map(str::trim).collect();
+    let names_test = |line: &str| {
+        line.starts_with("#[cfg(") && line.ends_with(")]") && holds_bounded_token(line, "test")
+    };
+    files
+        .iter()
+        .filter(|name| {
+            let stem = name.trim_end_matches(".rs");
+            let declared = |line: &&str| {
+                let item = line
+                    .strip_prefix("pub(crate) ")
+                    .or_else(|| line.strip_prefix("pub "))
+                    .unwrap_or(line);
+                item == format!("mod {stem};")
+            };
+            let at = lines.iter().position(&declared);
+            !at.is_some_and(|at| at > 0 && names_test(lines[at - 1]))
+        })
+        .map(|name| (*name).to_string())
+        .collect()
+}
+
+/// No production code in either crate reads `gate_notify_cmd`, so no caller
+/// can pass the state's value to a notify helper (#321, D-12).
+#[test]
+fn no_production_code_reads_the_state_notify_command() {
+    let files = read_labelled(notify_scan_paths());
+    let holds = |suffix: &str| files.iter().any(|(path, _)| path.ends_with(suffix));
+    assert!(
+        holds("devflow-cli/src/ask_server.rs"),
+        "the CLI crate is read"
+    );
+    assert!(holds("devflow-core/src/state.rs"), "the core crate is read");
+    assert!(
+        files
+            .iter()
+            .any(|(_, text)| text.contains(STATE_NOTIFY_FIELD)),
+        "the scanned files hold test-module accesses for the scan to strip"
+    );
+    let found = state_notify_reads(&files);
+    assert!(
+        found.is_empty(),
+        "production code reads the run state's notify command (#321, D-12):\n{}",
+        found.join("\n")
+    );
+}
+
+/// The scan reports a planted read outside test code, and only there.
+#[test]
+fn the_notify_command_scan_finds_a_planted_read() {
+    let scan = |text: String| state_notify_reads(&[(PathBuf::from("planted.rs"), text)]);
+    let in_fn = format!("fn run(state: &State) {{\n{PLANTED_NOTIFY_READ}}}\n");
+    assert_eq!(scan(in_fn), ["planted.rs:2"]);
+
+    // Negative controls: the same line in a test module or a comment.
+    let in_test_module = format!(
+        "#[cfg(test)]\nmod tests {{\n    fn t(state: &State) {{\n{PLANTED_NOTIFY_READ}    }}\n}}\n"
+    );
+    assert_eq!(scan(in_test_module), Vec::<String>::new());
+    let commented = format!("// {}", PLANTED_NOTIFY_READ.trim_start());
+    assert_eq!(scan(commented), Vec::<String>::new());
+
+    // Code after a test module is still read.
+    let after_test_module = format!(
+        "#[cfg(test)]\nmod tests {{\n}}\nfn run(state: &State) {{\n{PLANTED_NOTIFY_READ}}}\n"
+    );
+    assert_eq!(scan(after_test_module), ["planted.rs:5"]);
+}
+
+/// A `#[cfg(test)]` struct field hides only that field: a read in the `impl`
+/// after the struct is still reported.
+#[test]
+fn the_notify_command_scan_reads_past_a_test_only_field() {
+    let scan = |text: String| state_notify_reads(&[(PathBuf::from("planted.rs"), text)]);
+    let after_test_field = format!(
+        "struct Watch {{\n    stop: bool,\n    #[cfg(test)]\n    x: u8,\n}}\n\
+         impl Watch {{\n    fn engage(state: &State) {{\n{PLANTED_NOTIFY_READ}    }}\n}}\n"
+    );
+    assert_eq!(scan(after_test_field), ["planted.rs:8"]);
+}
+
+/// The scan skips exactly [`NOTIFY_SCAN_TEST_ONLY_FILES`], and each is
+/// declared in `lib.rs` under a cfg naming `test`.
+#[test]
+fn the_notify_scan_excludes_only_test_only_files() {
+    let root = workspace_root();
+    let scanned = notify_scan_paths();
+    let skipped: Vec<String> = rust_file_paths()
+        .into_iter()
+        .filter(|path| {
+            path.starts_with(root.join("crates/devflow-core/src"))
+                || path.starts_with(root.join("crates/devflow-cli/src"))
+        })
+        .filter(|path| !scanned.contains(path))
+        .map(|path| path.strip_prefix(&root).unwrap().display().to_string())
+        .collect();
+    assert_eq!(
+        skipped,
+        [
+            "crates/devflow-core/src/doc_check.rs",
+            "crates/devflow-core/src/test_support.rs"
+        ]
+    );
+
+    let lib_rs = std::fs::read_to_string(root.join("crates/devflow-core/src/lib.rs"))
+        .expect("lib.rs must be readable");
+    let found = exclusions_without_test_cfg(&lib_rs, NOTIFY_SCAN_TEST_ONLY_FILES);
+    assert!(found.is_empty(), "skipped without a test cfg: {found:?}");
+
+    // Negative controls: an attribute-less declaration, and a cfg that does
+    // not name `test`.
+    let test_support_cfg = "#[cfg(any(test, feature = \"test-support\"))]\n";
+    let declaration = "pub mod test_support;";
+    let planted = lib_rs.replace(&format!("{test_support_cfg}{declaration}"), declaration);
+    assert_ne!(planted, lib_rs, "the attribute-less control applies");
+    assert_eq!(
+        exclusions_without_test_cfg(&planted, NOTIFY_SCAN_TEST_ONLY_FILES),
+        ["test_support.rs"]
+    );
+    let feature_only = lib_rs.replace(test_support_cfg, "#[cfg(feature = \"test-support\")]\n");
+    assert_ne!(feature_only, lib_rs, "the feature-only control applies");
+    assert_eq!(
+        exclusions_without_test_cfg(&feature_only, NOTIFY_SCAN_TEST_ONLY_FILES),
+        ["test_support.rs"]
     );
 }
 

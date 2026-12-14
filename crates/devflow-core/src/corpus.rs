@@ -16,13 +16,13 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::auto_answer::{
+    self, AutoAnswerConfig, JevScores, Precedent, PrecedentAnswer, precedent_state,
+    strip_recommendation, strip_recommended_marker,
+};
 use crate::events;
 use crate::phase_id::PhaseId;
 use crate::question::{AnswererKind, QuestionKind, QuestionOption, QuestionSpec, answerer_kind};
-use crate::triage::{
-    self, JevScores, Precedent, PrecedentAnswer, TriageConfig, precedent_state,
-    strip_recommended_marker,
-};
 
 /// The most precedents one question is sent with (Pitfall 9).
 pub const MAX_PRECEDENTS: usize = 8;
@@ -70,8 +70,9 @@ pub struct CorpusEntry {
     pub kind: QuestionKind,
     /// The question.
     pub question: String,
-    /// The options it offered, recommendation markers stripped from log
-    /// labels.
+    /// The options it offered, labels and descriptions as the log wrote
+    /// them; the Jev request strips the recommendation
+    /// (`auto_answer::strip_recommendation` through `precedent_state`).
     pub options: Vec<QuestionOption>,
     /// Context given with the question, if any.
     pub context: Option<String>,
@@ -136,12 +137,19 @@ pub fn mine_project(
     report
 }
 
-/// The event log's v1 lines in `(ts, line index)` order, and how many lines
-/// were not a JSON object (a torn last line while another process appends,
-/// or garbage). Blank lines are neither.
-fn read_events(project_root: &Path) -> (Vec<Value>, usize) {
-    let text = std::fs::read_to_string(events::events_path(project_root)).unwrap_or_default();
-    let mut unreadable = 0;
+/// The event log's v1 lines in `(ts, line index)` order, and the 1-based
+/// numbers of the lines that were not a JSON object (a torn last line while another process appends,
+/// or garbage). Blank lines are neither. A missing log is an empty one; any
+/// other read error is returned. For readers whose wrong answer on an
+/// unreadable log would loosen or revive a calibration: the calibration
+/// window here, and the epoch, status and approval that read through it.
+pub(crate) fn read_events_strict(project_root: &Path) -> std::io::Result<(Vec<Value>, Vec<usize>)> {
+    let text = match std::fs::read_to_string(events::events_path(project_root)) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => return Err(error),
+    };
+    let mut unreadable = Vec::new();
     let mut indexed: Vec<(u64, usize, Value)> = Vec::new();
     for (index, line) in text.lines().enumerate() {
         if line.trim().is_empty() {
@@ -154,23 +162,31 @@ fn read_events(project_root: &Path) -> (Vec<Value>, usize) {
                     indexed.push((ts, index, event));
                 }
             }
-            _ => unreadable += 1,
+            _ => unreadable.push(index + 1),
         }
     }
     indexed.sort_by_key(|(ts, index, _)| (*ts, *index));
     let events = indexed.into_iter().map(|(_, _, event)| event).collect();
-    (events, unreadable)
+    Ok((events, unreadable))
+}
+
+/// [`read_events_strict`] with an unreadable log read as an empty one: the
+/// corpus miner's reader, whose result an unreadable log only shrinks.
+pub(crate) fn read_events(project_root: &Path) -> (Vec<Value>, usize) {
+    read_events_strict(project_root)
+        .map(|(events, unreadable)| (events, unreadable.len()))
+        .unwrap_or_default()
 }
 
 /// Whether the answerer an event field names is the operator (D-13). An
 /// absent field is not.
-fn is_operator(answerer: Option<&Value>) -> bool {
+pub(crate) fn is_operator(answerer: Option<&Value>) -> bool {
     let name = answerer.and_then(Value::as_str).unwrap_or_default();
     answerer_kind(name) == AnswererKind::Operator
 }
 
 /// Who gave a question's current answer.
-enum EventLabel<'a> {
+pub(crate) enum EventLabel<'a> {
     /// The operator; the `answer` field it gave.
     Operator(Option<&'a Value>),
     /// An agent, triage or nobody recorded, with no operator override.
@@ -181,7 +197,7 @@ enum EventLabel<'a> {
 
 /// The label a question's answer and its last operator override give: the
 /// override wins (D-18), else the answer when the operator gave it.
-fn event_label<'a>(
+pub(crate) fn event_label<'a>(
     answered: Option<&'a Value>,
     operator_override: Option<&'a Value>,
 ) -> EventLabel<'a> {
@@ -197,9 +213,10 @@ fn event_label<'a>(
     }
 }
 
-/// Pair each `question_asked` with its first answer and its last operator
+/// Pair each question's ask with its first answer and its last operator
 /// override by `question_id`, keeping operator labels outside
-/// `exclude_phases`. As in the ledger, only a question's first
+/// `exclude_phases`. As in the ledger, a question asked twice is mined once:
+/// its last `question_asked` is kept, in the place of its first. As in the ledger, only a question's first
 /// `question_answered` or `question_closed` counts: a question first closed
 /// is unanswered, whatever answer follows.
 /// Returns the phases holding an operator-answered `discuss` question: their
@@ -213,6 +230,7 @@ fn mine_events(
     let (log, unreadable) = read_events(project_root);
     report.excluded.unreadable_event_lines += unreadable;
     let mut asked: Vec<&Value> = Vec::new();
+    let mut asked_at: HashMap<&str, usize> = HashMap::new();
     let mut resolutions: HashMap<&str, &Value> = HashMap::new();
     let mut overrides: HashMap<&str, &Value> = HashMap::new();
     for event in &log {
@@ -220,7 +238,13 @@ fn mine_events(
             continue;
         };
         match event.get("event").and_then(Value::as_str) {
-            Some(events::QUESTION_ASKED) => asked.push(event),
+            Some(events::QUESTION_ASKED) => match asked_at.get(qid) {
+                Some(&first) => asked[first] = event,
+                None => {
+                    asked_at.insert(qid, asked.len());
+                    asked.push(event);
+                }
+            },
             Some(events::QUESTION_ANSWERED | events::QUESTION_CLOSED) => {
                 resolutions.entry(qid).or_insert(event);
             }
@@ -267,7 +291,7 @@ fn mine_events(
 }
 
 /// An event's `answer` (`{option_id}` or `{text}`) as a precedent answer.
-fn precedent_answer(answer: Option<&Value>) -> Option<PrecedentAnswer> {
+pub(crate) fn precedent_answer(answer: Option<&Value>) -> Option<PrecedentAnswer> {
     let answer = answer?;
     if let Some(option_id) = answer.get("option_id").and_then(Value::as_str) {
         return Some(PrecedentAnswer::Option {
@@ -282,7 +306,7 @@ fn precedent_answer(answer: Option<&Value>) -> Option<PrecedentAnswer> {
 
 /// The entry a `question_asked` event and its label make, or `None` when
 /// the event lacks a readable kind, question or options.
-fn event_entry(
+pub(crate) fn event_entry(
     question: &Value,
     qid: &str,
     project: &str,
@@ -627,14 +651,24 @@ fn classify_block(block: &LogBlock, options: &[QuestionOption]) -> LogOutcome {
     if said.is_empty() {
         return LogOutcome::Unparsed;
     }
-    if is_delegation(&said) {
+    // The delegation check reads a chosen label as Jev reads it, without its
+    // recommendation parenthetical (#486 item 8); own words stay as written,
+    // as `precedent_state` sends them.
+    let delegation_text = match &answer {
+        PrecedentAnswer::Option { .. } => strip_recommendation(&said),
+        _ => said,
+    };
+    if is_delegation(&delegation_text) {
         return LogOutcome::Delegation;
     }
     LogOutcome::Label(answer)
 }
 
-/// The options a block's rows offer, ids `a`, `b`, `c`… in order, markers
-/// stripped, and the id of the first option marked recommended (D-10).
+/// The options a block's rows offer, ids `a`, `b`, `c`… in order, labels and
+/// descriptions as the log wrote them, and the id of the first option marked
+/// recommended (D-10). The marker stays: the Jev request's stripper
+/// (`auto_answer::strip_recommendation` through `precedent_state`) removes a
+/// recommended parenthetical (D-01, operator decision 2026-12-08).
 fn block_options(block: &LogBlock) -> (Vec<QuestionOption>, Option<String>) {
     let mut recommended = None;
     let options = block
@@ -646,8 +680,8 @@ fn block_options(block: &LogBlock) -> (Vec<QuestionOption>, Option<String>) {
                 Ok(offset) if offset < 26 => char::from(b'a' + offset).to_string(),
                 _ => format!("option-{}", index + 1),
             };
-            let (label, label_marked) = strip_recommended_marker(label);
-            let (description, description_marked) = strip_recommended_marker(description);
+            let (_, label_marked) = strip_recommended_marker(label);
+            let (_, description_marked) = strip_recommended_marker(description);
             if (label_marked || description_marked) && recommended.is_none() {
                 recommended = Some(id.clone());
             }
@@ -786,7 +820,10 @@ pub fn select_precedent_entries<'a>(
     let target = question_words(&spec.question, &spec.options);
     let mut ranked: Vec<(f64, &CorpusEntry)> = entries
         .iter()
-        .filter(|entry| Some(entry.id.as_str()) != exclude_entry_id)
+        .filter(|entry| {
+            Some(entry.id.as_str()) != exclude_entry_id
+                && crate::auto_answer::precedent_sendable(&entry.precedent())
+        })
         .map(|entry| {
             (
                 jaccard(&target, &question_words(&entry.question, &entry.options)),
@@ -859,7 +896,7 @@ fn jaccard(left: &HashSet<String>, right: &HashSet<String>) -> f64 {
 /// with `config`'s excluded phases left out.
 pub fn precedents_for(
     project_root: &Path,
-    config: &TriageConfig,
+    config: &AutoAnswerConfig,
     spec: &QuestionSpec,
 ) -> Vec<Precedent> {
     let report = mine_project(project_root, "", &config.exclude_label_phases);
@@ -923,6 +960,16 @@ pub struct ScoredEntry {
     pub error: Option<String>,
     /// The input tokens the response reported, if any.
     pub input_tokens: Option<u64>,
+    /// Whether the entry was sent to Jev: false for a `blocking-human` or a
+    /// not-sendable entry (D-02). A line written before this field existed
+    /// reads as true.
+    #[serde(default = "sent_by_default")]
+    pub sent: bool,
+}
+
+/// `ScoredEntry::sent` for a `scores.jsonl` line without the key.
+fn sent_by_default() -> bool {
+    true
 }
 
 impl ScoredEntry {
@@ -951,7 +998,19 @@ impl ScoredEntry {
 
     /// A `blocking-human` `entry`, never sent to Jev (D-08).
     pub fn skipped(entry: &CorpusEntry) -> Self {
-        Self::unscored(entry, Vec::new(), None)
+        Self {
+            sent: false,
+            ..Self::unscored(entry, Vec::new(), None)
+        }
+    }
+
+    /// An `entry` that is not [`crate::auto_answer::sendable`], never sent to
+    /// Jev (D-02).
+    pub fn not_sendable(entry: &CorpusEntry) -> Self {
+        Self {
+            sent: false,
+            ..Self::unscored(entry, Vec::new(), None)
+        }
     }
 
     fn unscored(entry: &CorpusEntry, precedent_ids: Vec<String>, error: Option<String>) -> Self {
@@ -969,6 +1028,7 @@ impl ScoredEntry {
             picked_recommended: picked(&entry.answer, entry.recommended.as_deref()),
             error,
             input_tokens: None,
+            sent: true,
         }
     }
 
@@ -997,7 +1057,7 @@ impl ScoredEntry {
     /// Whether both thresholds would answer this entry (D-24's `>=`).
     fn answered_at(&self, pre_check: f64, option: f64) -> bool {
         self.scores().is_some_and(|(accept, top)| {
-            triage::reaches(accept, pre_check) && triage::reaches(top, option)
+            auto_answer::reaches(accept, pre_check) && auto_answer::reaches(top, option)
         })
     }
 }
@@ -1043,7 +1103,7 @@ impl ThresholdChoice {
 
 /// The distinct finite scores of `points`, ascending: the only candidate
 /// thresholds, so none lies below the lowest observed score.
-fn threshold_candidates(points: &[(f64, bool)]) -> Vec<f64> {
+pub(crate) fn threshold_candidates(points: &[(f64, bool)]) -> Vec<f64> {
     let mut candidates: Vec<f64> = points
         .iter()
         .map(|(score, _)| *score)
@@ -1054,20 +1114,32 @@ fn threshold_candidates(points: &[(f64, bool)]) -> Vec<f64> {
     candidates
 }
 
+/// Whether `answered` points, `agreeing` of them, meet the rule (D-07): at
+/// least [`MIN_ANSWERED`] answered and at least [`MIN_AGREEMENT_PERCENT`]
+/// percent agreeing, decided in integers. The condition's one home.
+pub(crate) fn meets_rule(answered: usize, agreeing: usize) -> bool {
+    answered >= MIN_ANSWERED && agreeing * 100 >= MIN_AGREEMENT_PERCENT * answered
+}
+
+/// The points scoring `>= threshold` (D-24) and how many of them agree.
+fn counts_reaching(points: &[(f64, bool)], threshold: f64) -> (usize, usize) {
+    let answered: Vec<bool> = points
+        .iter()
+        .filter(|(score, _)| auto_answer::reaches(*score, threshold))
+        .map(|(_, agrees)| *agrees)
+        .collect();
+    let agreeing = answered.iter().filter(|agrees| **agrees).count();
+    (answered.len(), agreeing)
+}
+
 /// [`lowest_qualifying_threshold`] with the counts at the threshold.
-fn threshold_rule(points: &[(f64, bool)]) -> ThresholdChoice {
+pub(crate) fn threshold_rule(points: &[(f64, bool)]) -> ThresholdChoice {
     for threshold in threshold_candidates(points) {
-        let answered: Vec<bool> = points
-            .iter()
-            .filter(|(score, _)| triage::reaches(*score, threshold))
-            .map(|(_, agrees)| *agrees)
-            .collect();
-        let n = answered.len();
-        let agreeing = answered.iter().filter(|agrees| **agrees).count();
-        if n >= MIN_ANSWERED && agreeing * 100 >= MIN_AGREEMENT_PERCENT * n {
+        let (answered, agreeing) = counts_reaching(points, threshold);
+        if meets_rule(answered, agreeing) {
             return ThresholdChoice::Chosen {
                 threshold,
-                answered: n,
+                answered,
                 agreeing,
             };
         }
@@ -1105,6 +1177,59 @@ impl ChosenThresholds {
     }
 }
 
+/// The eligible entries' pre-check points: `(accept, answered with an
+/// option)`. `blocking-human` entries and failed requests are left out.
+pub(crate) fn pre_check_points(scores: &[ScoredEntry]) -> Vec<(f64, bool)> {
+    scores
+        .iter()
+        .filter_map(|entry| {
+            let (accept, _) = entry.scores()?;
+            Some((accept, entry.answered_with_option()))
+        })
+        .collect()
+}
+
+/// The option points `(top probability, Jev's pick chosen)` of the eligible
+/// entries whose `accept` reaches `pre_check`.
+pub(crate) fn option_points(scores: &[ScoredEntry], pre_check: f64) -> Vec<(f64, bool)> {
+    scores
+        .iter()
+        .filter_map(|entry| {
+            let (accept, top) = entry.scores()?;
+            auto_answer::reaches(accept, pre_check).then(|| (top, entry.option_hit()))
+        })
+        .collect()
+}
+
+/// The counts at one threshold pair, as [`choose_thresholds`] counts them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PairCounts {
+    /// Eligible entries whose `accept` reaches the pre-check threshold.
+    pub(crate) pre_check_answered: usize,
+    /// Of those, the entries answered with an option.
+    pub(crate) pre_check_agreeing: usize,
+    /// Of those, the entries whose top probability reaches the option
+    /// threshold.
+    pub(crate) option_answered: usize,
+    /// Of those, the entries answered with Jev's pick.
+    pub(crate) option_agreeing: usize,
+}
+
+/// The counts at `(pre_check, option)`, counted exactly as
+/// [`choose_thresholds`] counts them at its own pair.
+pub(crate) fn counts_at(scores: &[ScoredEntry], pre_check: f64, option: f64) -> PairCounts {
+    let (pre_check_answered, pre_check_agreeing) =
+        counts_reaching(&pre_check_points(scores), pre_check);
+    let (option_answered, option_agreeing) =
+        counts_reaching(&option_points(scores, pre_check), option);
+    PairCounts {
+        pre_check_answered,
+        pre_check_agreeing,
+        option_answered,
+        option_agreeing,
+    }
+}
+
 /// Choose the pre-check threshold, then the option threshold on the entries
 /// that pass it (D-24 order, D-07 rule). `blocking-human` entries and failed
 /// requests are left out and counted.
@@ -1117,25 +1242,10 @@ pub fn choose_thresholds(scores: &[ScoredEntry]) -> ChosenThresholds {
         .iter()
         .filter(|entry| entry.kind != QuestionKind::BlockingHuman && entry.error.is_some())
         .count();
-    let eligible: Vec<(f64, f64, &ScoredEntry)> = scores
-        .iter()
-        .filter_map(|entry| entry.scores().map(|(accept, top)| (accept, top, entry)))
-        .collect();
-    let pre_points: Vec<(f64, bool)> = eligible
-        .iter()
-        .map(|(accept, _, entry)| (*accept, entry.answered_with_option()))
-        .collect();
-    let pre_check = threshold_rule(&pre_points);
+    let pre_check = threshold_rule(&pre_check_points(scores));
     let option = match pre_check.threshold() {
         None => ThresholdChoice::NotComputed,
-        Some(pre_threshold) => {
-            let option_points: Vec<(f64, bool)> = eligible
-                .iter()
-                .filter(|(accept, _, _)| triage::reaches(*accept, pre_threshold))
-                .map(|(_, top, entry)| (*top, entry.option_hit()))
-                .collect();
-            threshold_rule(&option_points)
-        }
+        Some(pre_threshold) => threshold_rule(&option_points(scores, pre_threshold)),
     };
     ChosenThresholds {
         pre_check,
@@ -1226,7 +1336,7 @@ pub struct MeasurementReport {
     pub projects: Vec<ProjectCounts>,
     /// Entries answered in the operator's own words (D-11).
     pub free_text: usize,
-    /// Requests sent: every entry but `blocking-human` ones.
+    /// Requests sent: every entry but `blocking-human` and not-sendable ones.
     pub requests: usize,
     /// Failed requests by reason.
     pub errors: BTreeMap<String, usize>,
@@ -1250,7 +1360,7 @@ impl MeasurementReport {
     pub fn new(model: &str, projects: Vec<ProjectCounts>, scores: &[ScoredEntry]) -> Self {
         let sent: Vec<&ScoredEntry> = scores
             .iter()
-            .filter(|entry| entry.kind != QuestionKind::BlockingHuman)
+            .filter(|entry| entry.kind != QuestionKind::BlockingHuman && entry.sent)
             .collect();
         let mut errors = BTreeMap::new();
         for reason in sent.iter().filter_map(|entry| entry.error.as_deref()) {
@@ -1520,7 +1630,7 @@ mod tests {
                 ),
             ]),
         );
-        let config = TriageConfig::default();
+        let config = AutoAnswerConfig::default();
         let new_question = spec(
             "Which retry budget should the deploy step use",
             &[("a", "Thirty seconds"), ("b", "Sixty seconds")],
@@ -1547,6 +1657,36 @@ mod tests {
         assert_eq!(
             select_precedents(&report.entries, &same_text, None).len(),
             2
+        );
+    }
+
+    #[test]
+    fn a_question_asked_twice_is_mined_once() {
+        let (_dir, root) = project();
+        let mut rule_answer_ask = asked("q1", json!(54), "decision", "Pick a budget", 1);
+        rule_answer_ask["standing_answer"] = json!({"name": "research-first", "option_id": "a"});
+        rule_answer_ask.as_object_mut().unwrap().remove("gate_id");
+        write_events(
+            &root,
+            &lines(&[
+                rule_answer_ask,
+                asked("q1", json!(54), "decision", "Pick a budget", 2),
+                answered("q1", json!(54), json!({"option_id": "a"}), "op", 3),
+                asked("q2", json!(54), "decision", "Pick a policy", 4),
+                answered("q2", json!(54), json!({"option_id": "b"}), "op", 5),
+            ]),
+        );
+
+        let report = mine_project(&root, "p", &[]);
+        let ids: Vec<&str> = report
+            .entries
+            .iter()
+            .map(|entry| entry.id.as_str())
+            .collect();
+        assert_eq!(ids, ["events:q1", "events:q2"]);
+        assert_eq!(
+            report.entries[0].order, 2,
+            "a re-asked question must keep its later ask (first-ask-wins keeps ts 1)"
         );
     }
 
@@ -1610,7 +1750,7 @@ mod tests {
     /// The characters `precedents` take in the Jev request, measured from
     /// the request itself.
     fn wire_chars(spec: &QuestionSpec, precedents: &[Precedent]) -> usize {
-        let request = crate::triage::jev_request(spec, precedents, "m");
+        let request = crate::auto_answer::jev_request(spec, precedents, "m");
         request["state"]["precedents"]
             .as_array()
             .unwrap()
@@ -1619,14 +1759,132 @@ mod tests {
             .sum()
     }
 
+    /// The ids `select_precedent_entries` picks for `spec` from `entries`.
+    fn selected_ids(entries: &[CorpusEntry], spec: &QuestionSpec) -> Vec<String> {
+        select_precedent_entries(entries, spec, None)
+            .into_iter()
+            .map(|entry| entry.id.clone())
+            .collect()
+    }
+
+    /// One entry like the poll question that carries `input` on `surface`.
+    fn carrying(input: &str, surface: &str) -> CorpusEntry {
+        let mut bad = entry(
+            "bad",
+            CorpusSource::Events,
+            2,
+            "How long should the poll wait?",
+        );
+        match surface {
+            "option id" => bad.options = options(&[("a", "Thirty seconds"), (input, "One minute")]),
+            "answer id" => {
+                bad.answer = PrecedentAnswer::Option {
+                    option_id: input.to_string(),
+                }
+            }
+            "question" => bad.question = input.to_string(),
+            "label" => bad.options = options(&[("a", input)]),
+            other => panic!("unknown surface {other}"),
+        }
+        bad
+    }
+
+    #[test]
+    fn a_precedent_that_is_not_sendable_is_never_selected() {
+        let question = spec("How long should the poll wait?", &[("a", "Thirty seconds")]);
+        let mut cases: Vec<(String, &str)> = Vec::new();
+        for &(input, kept) in crate::auto_answer::RECOMMENDATION_CASES {
+            cases.push((input.to_string(), "option id"));
+            cases.push((input.to_string(), "answer id"));
+            if kept.is_empty() {
+                cases.push((input.to_string(), "question"));
+                cases.push((input.to_string(), "label"));
+            }
+        }
+        cases.push(("(Recommended)".to_string(), "label"));
+        for id in ["(Recommended)", "recommended-a"] {
+            cases.push((id.to_string(), "option id"));
+            cases.push((id.to_string(), "answer id"));
+        }
+        for (input, surface) in cases {
+            let entries = vec![
+                carrying(&input, surface),
+                entry("neutral", CorpusSource::Events, 1, "Pick a poll budget"),
+            ];
+            assert_eq!(
+                selected_ids(&entries, &question),
+                vec!["neutral".to_string()],
+                "input {input:?} as the precedent {surface} was selected"
+            );
+            let precedents: Vec<Precedent> = select_precedent_entries(&entries, &question, None)
+                .into_iter()
+                .map(CorpusEntry::precedent)
+                .collect();
+            let body = crate::auto_answer::jev_request(&question, &precedents, "m")
+                .to_string()
+                .to_ascii_lowercase();
+            assert!(
+                !body.contains("recommend"),
+                "input {input:?} as the precedent {surface} reached Jev: {body}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_dropped_precedent_does_not_use_the_budget() {
+        let question = spec("How long should the poll wait?", &[("a", "Thirty seconds")]);
+        let mut entries = vec![carrying("recommended-a", "answer id")];
+        for index in 0..MAX_PRECEDENTS {
+            entries.push(entry(
+                &format!("neutral{index}"),
+                CorpusSource::Events,
+                index as u64,
+                "How long should the build wait?",
+            ));
+        }
+        let ids = selected_ids(&entries, &question);
+        assert_eq!(ids.len(), MAX_PRECEDENTS, "{ids:?}");
+        assert!(!ids.contains(&"bad".to_string()), "{ids:?}");
+    }
+
+    #[test]
+    fn a_precedent_with_a_marker_in_its_question_is_sent_stripped() {
+        let question = spec("Which layout?", &[("a", "Thirty seconds")]);
+        let marked = entry(
+            "marked",
+            CorpusSource::Events,
+            1,
+            "Which layout? (Recommended: b)",
+        );
+        let entries = vec![marked];
+        assert_eq!(
+            selected_ids(&entries, &question),
+            vec!["marked".to_string()]
+        );
+        let precedents: Vec<Precedent> = select_precedent_entries(&entries, &question, None)
+            .into_iter()
+            .map(CorpusEntry::precedent)
+            .collect();
+        let request = crate::auto_answer::jev_request(&question, &precedents, "m");
+        assert_eq!(
+            request["state"]["precedents"][0]["question"],
+            "Which layout?"
+        );
+    }
+
     #[test]
     fn only_operator_answers_are_labels() {
         let (_dir, root) = project();
         let mut events = Vec::new();
-        for (index, by) in ["op", "agent:claude", "triage:jev", "unknown"]
-            .iter()
-            .enumerate()
-        {
+        let answerers = [
+            "op",
+            "agent:claude",
+            "triage:jev",
+            "auto:jev",
+            "rule:research-first",
+            "unknown",
+        ];
+        for (index, by) in answerers.iter().enumerate() {
             let qid = format!("q{index}");
             let ts = 10 * index as u64;
             events.push(asked(&qid, json!(54), "decision", "Pick a budget", ts));
@@ -1643,7 +1901,8 @@ mod tests {
         let report = mine_project(&root, "p", &[]);
         assert_eq!(report.entries.len(), 1, "{:?}", report.entries);
         assert_eq!(report.entries[0].id, "events:q0");
-        assert_eq!(report.excluded.non_operator, 3);
+        // Every answerer but the one operator, `op`, is non-operator.
+        assert_eq!(report.excluded.non_operator, answerers.len() - 1);
         assert_eq!(report.excluded.unanswered, 0);
     }
 
@@ -1751,6 +2010,29 @@ mod tests {
     }
 
     #[test]
+    fn a_rule_answer_overridden_by_the_operator_is_a_label() {
+        let (_dir, root) = project();
+        let rule = "rule:research-first";
+        write_events(
+            &root,
+            &lines(&[
+                asked("q1", json!(54), "decision", "Research before planning?", 1),
+                answered("q1", json!(54), json!({"option_id": "a"}), rule, 2),
+                overridden("q1", json!(54), json!({"option_id": "b"}), "op", 3),
+                asked("q2", json!(54), "decision", "Research before planning?", 4),
+                answered("q2", json!(54), json!({"option_id": "a"}), rule, 5),
+                overridden("q2", json!(54), json!({"option_id": "b"}), "agent:pi", 6),
+            ]),
+        );
+
+        let report = mine_project(&root, "p", &[]);
+        assert_eq!(report.entries.len(), 1, "{:?}", report.entries);
+        assert_eq!(report.entries[0].id, "events:q1");
+        assert_eq!(report.entries[0].answer, option("b"));
+        assert_eq!(report.excluded.non_operator, 1);
+    }
+
+    #[test]
     fn a_text_answer_is_kept_as_own_words() {
         let (_dir, root) = project();
         write_events(
@@ -1845,7 +2127,7 @@ mod tests {
             ]),
         );
         let target = spec("Pick a budget", &[("a", "Thirty seconds")]);
-        let config = TriageConfig::default();
+        let config = AutoAnswerConfig::default();
 
         assert_eq!(precedents_for(&sibling, &config, &target).len(), 1);
         assert!(precedents_for(&this, &config, &target).is_empty());
@@ -1856,7 +2138,7 @@ mod tests {
         let (_dir, root) = project();
         let target = spec("Pick a budget", &[("a", "Thirty seconds")]);
 
-        assert!(precedents_for(&root, &TriageConfig::default(), &target).is_empty());
+        assert!(precedents_for(&root, &AutoAnswerConfig::default(), &target).is_empty());
         assert_eq!(mine_project(&root, "p", &[]), MiningReport::default());
     }
 
@@ -1962,6 +2244,38 @@ mod tests {
             .map(|e| e.question.as_str())
             .collect();
         assert_eq!(questions, ["Chosen"]);
+        assert_eq!(report.excluded.delegation, 1);
+    }
+
+    /// #486 item 8: the delegation check reads the label without its
+    /// recommendation parenthetical, the text Jev reads; a delegation phrase
+    /// outside the parenthetical still classifies the block (control).
+    #[test]
+    fn delegation_words_inside_a_recommended_parenthetical_do_not_classify_the_block() {
+        let (_dir, root) = project();
+        let text = log_file(&[
+            area(
+                "Inside",
+                &[
+                    ("Keep it (Recommended over your call)", "✓"),
+                    ("Drop it", ""),
+                ],
+                "",
+            ),
+            area(
+                "Outside",
+                &[("Keep it, your call (Recommended)", "✓"), ("Drop it", "")],
+                "",
+            ),
+        ]);
+        write_log(&root, ".planning/phases/60-x/60-DISCUSSION-LOG.md", &text);
+
+        let report = mine_project(&root, "p", &[]);
+        let questions: Vec<&str> = log_entries(&report)
+            .iter()
+            .map(|e| e.question.as_str())
+            .collect();
+        assert_eq!(questions, ["Inside"]);
         assert_eq!(report.excluded.delegation, 1);
     }
 
@@ -2150,7 +2464,7 @@ mod tests {
     }
 
     #[test]
-    fn a_log_recommended_marker_is_stripped_and_kept_for_the_baseline() {
+    fn a_log_recommended_marker_is_kept_for_the_jev_stripper_and_the_baseline() {
         let (_dir, root) = project();
         let text = log_file(&[area(
             "Keep",
@@ -2162,9 +2476,43 @@ mod tests {
         let report = mine_project(&root, "p", &[]);
         let entries = log_entries(&report);
         assert_eq!(entries.len(), 1, "{:?}", report.excluded);
-        assert_eq!(entries[0].options[1].label, "Keep it");
+        assert_eq!(entries[0].options[1].label, "Keep it (Recommended)");
+        let body = precedent_state(&entries[0].precedent());
+        assert_eq!(body["options"][1]["label"], "Keep it", "{body}");
         assert_eq!(entries[0].recommended.as_deref(), Some("b"));
         assert_eq!(entries[0].answer, option("b"));
+    }
+
+    /// Only the recommended parenthetical is cut; the text after it on the
+    /// line is kept (D-01 rules 1 and 2, operator decision 2026-12-08,
+    /// paren-only).
+    #[test]
+    fn a_mined_label_reaches_jev_without_its_recommended_parenthetical() {
+        let (_dir, root) = project();
+        let text = log_file(&[area(
+            "Store",
+            &[
+                (
+                    "Use SQLite (Recommended) because PostgreSQL is overkill",
+                    "✓",
+                ),
+                ("Use PostgreSQL", ""),
+            ],
+            "",
+        )]);
+        write_log(&root, ".planning/phases/60-x/60-DISCUSSION-LOG.md", &text);
+
+        let report = mine_project(&root, "p", &[]);
+        let entries = log_entries(&report);
+        assert_eq!(entries.len(), 1, "{:?}", report.excluded);
+        let body = precedent_state(&entries[0].precedent());
+        let serialised = body.to_string().to_lowercase();
+        assert!(!serialised.contains("recommend"), "{serialised}");
+        assert_eq!(
+            body["options"][0]["label"], "Use SQLite because PostgreSQL is overkill",
+            "{body}"
+        );
+        assert_eq!(entries[0].recommended.as_deref(), Some("a"));
     }
 
     #[test]
@@ -2206,6 +2554,7 @@ mod tests {
             picked_recommended: false,
             error: None,
             input_tokens: None,
+            sent: true,
         }
     }
 
@@ -2273,6 +2622,29 @@ mod tests {
                 agreeing: 20
             }
         );
+    }
+
+    #[test]
+    fn a_not_sendable_entry_is_not_counted_as_sent() {
+        let mut recommended = entry("events:bad", CorpusSource::Events, 1, "Recommended: b");
+        recommended.recommended = Some("a".to_string());
+        let mut sent = agreeing(0.9, 0.9);
+        sent.recommended_known = true;
+        let scores = vec![sent, ScoredEntry::not_sendable(&recommended)];
+        let report = MeasurementReport::new("m", Vec::new(), &scores);
+        assert_eq!(report.requests, 1, "{report:?}");
+        assert_eq!(report.baseline_overall.known, 1, "{report:?}");
+    }
+
+    #[test]
+    fn an_old_scores_line_without_sent_reads_as_sent() {
+        let mut line = serde_json::to_value(agreeing(0.9, 0.9)).expect("serialize");
+        line.as_object_mut()
+            .expect("an object")
+            .remove("sent")
+            .expect("the line carries sent");
+        let read: ScoredEntry = serde_json::from_value(line).expect("deserialize");
+        assert!(read.sent, "{read:?}");
     }
 
     #[test]

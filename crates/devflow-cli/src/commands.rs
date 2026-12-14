@@ -8,24 +8,35 @@
 //! per-subcommand directory buys zero measured wave reduction — and it
 //! tends to re-centralise the shared display helpers this file already
 //! keeps flat into a `common.rs`, recreating exactly the contention the
-//! split is meant to remove.
+//! split is meant to remove. New self-contained logic may still live in a
+//! child module (54.8 D-00f, like `pipeline_launch/orphan_check.rs`):
+//! `rate_limit_view` renders a rate-limit gate's reset when printed (#505).
 
 use crate::CliError;
 use crate::config_parse;
 use crate::config_parse::GATE_ESCALATION_THRESHOLD_SECS;
+use crate::log_collapse::{Collapsing, HeartbeatCollapse, WaitEnd};
 use crate::phase_worktree::{ensure_phase_worktree, leftover_refusal, unmerged_commits};
 use crate::pipeline_gate::print_dry_run;
 use crate::pipeline_launch::single_active_phase;
 use crate::pipeline_outcomes::render_gate_context;
 use crate::preflight::{
     agent_program, ensure_agent_binary, ensure_base_ref_current, ensure_phase_reachable_on_base,
-    print_fallback_notice, validate_fallback_agent,
+    print_fallback_notice_to, validate_fallback_agent, validate_fallback_agent_from_config,
 };
-use crate::staleness::{enforce_build_staleness, run_git_stdout};
+use crate::run_ownership::{LivenessKeep, same_path};
+use crate::staleness::{enforce_this_build_staleness, run_git_stdout};
+use crate::verb_line::{Confirmation, Pickup, answer_taken};
 use devflow_core::agent;
 use devflow_core::agent_result;
 use devflow_core::agents;
+use devflow_core::auto_answer::{AutoAnswerConfig, ThresholdSource, UNAVAILABLE_CONFIG_ERROR};
+use devflow_core::calibration::{
+    self, Assessment, CalibrationHistory, InForce, Proposal, ProposedThresholds, TRIGGER_LABELS,
+    Window,
+};
 use devflow_core::config::{self, DEVELOP, FEATURE_PREFIX, MAIN};
+use devflow_core::corpus::{MIN_AGREEMENT_PERCENT, MIN_ANSWERED};
 use devflow_core::events;
 use devflow_core::gates::{
     AnswerRead, GateError, GateFile, GateId, GateKind, GateResponse, Gates, OpenGate,
@@ -40,12 +51,13 @@ use devflow_core::question::QuestionChoice;
 use devflow_core::registry;
 use devflow_core::stage::Stage;
 use devflow_core::state::{AgentKind, State};
-use devflow_core::triage::TriageConfig;
 use devflow_core::workflow;
 use devflow_core::worktree;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+pub(crate) mod rate_limit_view;
 
 // ---------------------------------------------------------------------------
 // start / pipeline driving
@@ -228,6 +240,7 @@ pub(crate) fn ensure_base_is_a_local_branch(
 ///    Validate (operator decision, 2026-11-11). A stopped run that did not
 ///    finish still carries its total.
 pub(crate) fn fresh_state_carrying_phase_failures(
+    out: &mut dyn std::io::Write,
     project_root: &Path,
     phase: PhaseId,
     agent: AgentKind,
@@ -237,10 +250,25 @@ pub(crate) fn fresh_state_carrying_phase_failures(
     let loaded = workflow::load_state(project_root, phase);
     let (carried, warning) = carried_phase_failures(phase, loaded);
     state.phase_validate_failures = carried;
+    // 54.3 R2-C1: each start is its own launch.
+    state.launch_id = Some(devflow_core::liveness::new_launch_id());
     if let Some(warning) = warning {
-        println!("{warning}");
+        let _ = writeln!(out, "{warning}");
     }
     state
+}
+
+/// The stream for the lines `start` writes before its dry-run branch (the
+/// carried-failures warning, the fallback notice and its devflow.toml note), chosen
+/// once (D-04 as confirmed by operator decision 4, R3-C5): stdout for a dry run, whose
+/// output is unchanged because it does not follow, and stderr for a start that
+/// launches, whose stdout is left to the follow's one line.
+fn pre_follow_out(dry_run: bool) -> Box<dyn std::io::Write> {
+    if dry_run {
+        Box::new(std::io::stdout())
+    } else {
+        Box::new(std::io::stderr())
+    }
 }
 
 /// The three-way carry-forward decision, split from its I/O so each case can
@@ -332,8 +360,8 @@ pub(crate) fn start(
     until: Option<Stage>,
     reviews: bool,
     fallback: FallbackSource,
-    no_triage: bool,
-) -> Result<(), CliError> {
+    no_auto_answer: bool,
+) -> Result<Option<crate::wait::WaitFrom>, CliError> {
     // 999.229: said first, before any other output, a refusal or the dry-run
     // return. The detached supervisor that reads the value has no foreground.
     if let Some(warning) = config::external_verify_env_warning_now() {
@@ -343,15 +371,11 @@ pub(crate) fn start(
     // 999.78/A-11: NOT a bare `State::new`. See
     // `fresh_state_carrying_phase_failures` for why one field survives a
     // forced restart and every other counter does not.
-    let mut state = fresh_state_carrying_phase_failures(project_root, phase, agent, mode);
+    let mut out = pre_follow_out(dry_run);
+    let mut state =
+        fresh_state_carrying_phase_failures(&mut *out, project_root, phase, agent, mode);
     state.stop_until = until;
     state.reviews_pass = reviews;
-    // Persist the operator's gate notify hook for the processes that outlive
-    // this one (monitor chain, rate-limit resume), on the same "before
-    // `create_run_state`" idiom. Captured here rather than in `State::new`
-    // so constructing a state never reads the environment (49-REVIEW.md
-    // WR-01); `resume` and `advance` apply the same rule (CR-03).
-    state.gate_notify_cmd = devflow_core::gates::apply_notify_env(state.gate_notify_cmd.take());
 
     // R-3: `devflow.toml`'s `fallback_agent` key, combined with the flag: the
     // flag wins when given, the key applies when it is absent. Resolved
@@ -376,23 +400,18 @@ pub(crate) fn start(
     if let Some(fallback) = fallback_agent {
         // D-02 and D-03 apply to the key's value exactly as to the flag's; a refusal
         // of a key-supplied fallback also names the key and how to override it.
-        validate_fallback_agent(&state, fallback).map_err(|refusal| {
-            if from_config {
-                CliError::Message(format!(
-                    "devflow.toml's fallback_agent ({fallback}) is refused: {refusal}\npass \
-                     --fallback-agent <other> to choose another fallback, or remove \
-                     fallback_agent from devflow.toml"
-                ))
-            } else {
-                refusal
-            }
-        })?;
+        if from_config {
+            validate_fallback_agent_from_config(&state, fallback)?;
+        } else {
+            validate_fallback_agent(&state, fallback)?;
+        }
         state.fallback_agent = Some(fallback);
-        print_fallback_notice(fallback, state.agent);
+        print_fallback_notice_to(&mut *out, fallback, state.agent);
         // A standing default is never a silent one: name the key when it alone
         // supplied the fallback.
         if from_config {
-            println!(
+            let _ = writeln!(
+                out,
                 "note: fallback agent {fallback} set by devflow.toml (fallback_agent) — pass \
                  --fallback-agent to choose another"
             );
@@ -401,13 +420,15 @@ pub(crate) fn start(
 
     // D-09: judged with the other refusals before `dry_run`, so a dry run prints it too.
     // D-09: judged with the other refusals before `dry_run`, so a dry run prints it too.
-    if no_triage && let Some(refusal) = no_triage_refusal(LaunchVerb::Start, project_root, false) {
+    if no_auto_answer
+        && let Some(refusal) = no_auto_answer_refusal(LaunchVerb::Start, project_root, false)
+    {
         return Err(refusal);
     }
-    state.triage_off = no_triage;
+    state.auto_answer_off = no_auto_answer;
 
     if dry_run {
-        return start_dry_run(project_root, &state);
+        return start_dry_run(project_root, &state).map(|()| None);
     }
 
     // D-03: no launch without an answering user manager, and no fallback launch.
@@ -426,9 +447,19 @@ pub(crate) fn start(
     let mut created = reserved.created;
     #[cfg(test)]
     crate::pipeline_launch::launch_test_hold("holder_claimed");
-    let result = start_reserved(project_root, state, worktree, &mut created);
+    // D-05, R2-C1: the follow watches this launch, by the id the fresh state carries.
+    let launch = state.launch_id.clone();
+    // #370, #349 (D-09, D-33): what this call created before it failed is undone from
+    // its own record, so the next start is not refused as a leftover.
+    let mut fork = crate::run_ownership::StartCreated::default();
+    let result = start_reserved(project_root, state, worktree, &mut created, &mut fork);
+    if result.is_err() {
+        for line in crate::run_ownership::undo_refused_start(project_root, phase, &fork) {
+            eprintln!("{line}");
+        }
+    }
     crate::pipeline_launch::abandon_reservation(project_root, phase, created);
-    let mode = result?;
+    result?;
     // #258 (D-11): the state as `create_run_state` wrote it, read back from disk, so a
     // timed-out launch can tell a run that progressed from one that never ran.
     let written = workflow::load_state(project_root, phase)
@@ -438,15 +469,18 @@ pub(crate) fn start(
     // logged a launch and wrote no state is not read as one that never ran.
     let launched_before =
         devflow_core::events::last_event_of_kind_for_phase(project_root, phase, "stage_launched");
+    // D-05, M2: the follow reads from here, before the launch, so a stop the runner
+    // reaches before the follow starts is still reported.
+    let follow = crate::wait::WaitFrom::After {
+        cursor: crate::wait::LogCursor::at_end(project_root),
+        launch,
+        answered: None,
+    };
     match crate::service::launch_runner_unit(project_root, phase) {
-        Ok(unit) => {
+        Ok(_unit) => {
             drop(phase_holder);
-            print_runner_launched(
-                phase,
-                &format!("started phase {phase} in {mode} mode"),
-                &unit,
-            );
-            Ok(())
+            warn_if_lingering_is_off();
+            Ok(Some(follow))
         }
         Err(crate::service::LaunchError::Failed(why)) => Err(clear_after_failed_launch(
             project_root,
@@ -457,17 +491,13 @@ pub(crate) fn start(
         // 999.244: systemd-run was killed at its bound, so the manager may have accepted
         // the unit. The runner takes only its runner lock, never the phase holder, so it
         // is read once under the holder, as the guards read it (D-07a).
-        Err(crate::service::LaunchError::Unknown { unit, why }) => {
+        Err(crate::service::LaunchError::Unknown { unit: _, why }) => {
             match read_timed_out_launch(project_root, phase) {
                 TimedOutLaunch::Live => {
                     drop(phase_holder);
-                    print_runner_launched(
-                        phase,
-                        &format!("started phase {phase} in {mode} mode"),
-                        &unit,
-                    );
+                    warn_if_lingering_is_off();
                     print_timed_out_live_note(&why);
-                    Ok(())
+                    Ok(Some(follow))
                 }
                 TimedOutLaunch::NotLive => Err(not_live_after_timed_out_launch(
                     project_root,
@@ -695,7 +725,7 @@ pub(crate) fn read_timed_out_launch(project_root: &Path, phase: PhaseId) -> Time
 
 /// The note `start` and `resume` print on stderr when the launch timed out but the
 /// runner is live. Written to the stream, not through `eprintln!`, as
-/// [`crate::preflight::print_fallback_notice`] is, so a test's child shows it.
+/// [`crate::preflight::print_fallback_notice_to`] is, so a test's child shows it.
 pub(crate) fn print_timed_out_live_note(why: &str) {
     use std::io::Write as _;
     let _ = writeln!(
@@ -788,24 +818,24 @@ fn dry_run_not_checked_line(phase: PhaseId, base: &str, reviews: bool) -> String
     )
 }
 
-/// D-09, restrictive verbs: `--no-triage` has one job, turning decision triage off for
-/// this run, so it is refused where it would change nothing: on a project whose
-/// devflow.toml does not enable triage, and on a run that already has triage off.
-pub(crate) fn no_triage_refusal(
+/// D-09, restrictive verbs: `--no-auto-answer` has one job, turning auto-answer off
+/// for this run, so it is refused where it would change nothing: on a project whose
+/// devflow.toml does not enable auto-answer, and on a run that already has it off.
+pub(crate) fn no_auto_answer_refusal(
     verb: LaunchVerb,
     project_root: &Path,
     already_off: bool,
 ) -> Option<CliError> {
     let verb = verb.label();
-    let reason = if !config::triage_config(project_root).enabled {
-        "devflow.toml's [triage] enabled is not true, so triage does not run for this project"
+    let reason = if !config::auto_answer_config(project_root).enabled {
+        "devflow.toml's [auto_answer] enabled is not true, so auto-answer does not run for this project"
     } else if already_off {
-        "triage is already off for this run"
+        "auto-answer is already off for this run"
     } else {
         return None;
     };
     Some(CliError::Message(format!(
-        "{verb}: --no-triage is refused: {reason}; {verb} without --no-triage"
+        "{verb}: --no-auto-answer is refused: {reason}; {verb} without --no-auto-answer"
     )))
 }
 
@@ -969,12 +999,10 @@ pub(crate) fn wait_out_a_stopping_unit(
     }
 }
 
-/// What `start` and `resume` print once systemd-run started the runner's unit (D-01),
-/// plus the logout warning when lingering is off (D-04c).
-pub(crate) fn print_runner_launched(phase: PhaseId, headline: &str, unit: &str) {
-    println!("{headline} as user service {unit}");
-    println!("  status:     devflow status");
-    println!("  watch live: devflow logs --phase {phase} -f");
+/// The logout warning `start` and `resume` print on stderr once systemd-run started
+/// the runner's unit, when lingering is off (D-04c). The launch itself is reported by
+/// the follow's one stdout line (#376, D-04, operator decision 4).
+pub(crate) fn warn_if_lingering_is_off() {
     match crate::service::lingering_enabled() {
         Ok(true) => {}
         Ok(false) => eprintln!(
@@ -999,8 +1027,9 @@ fn start_reserved(
     mut state: State,
     worktree: bool,
     created: &mut bool,
-) -> Result<Mode, CliError> {
-    let (phase, agent, mode) = (state.phase, state.agent, state.mode);
+    fork: &mut crate::run_ownership::StartCreated,
+) -> Result<(), CliError> {
+    let (phase, agent) = (state.phase, state.agent);
     set_aside_leftover_gates(project_root, phase, &mut std::io::stderr());
 
     // 14-CR-05: fail on a missing agent binary BEFORE any branch/worktree is
@@ -1016,6 +1045,7 @@ fn start_reserved(
     // that is not one would be forwarded raw to `git worktree add` (46-02, D-07).
     let resolved_base = crate::preflight::resolve_start_base(project_root)?;
     let base = resolved_base.value.as_str();
+    fork.base = resolved_base.value.clone();
     // CR-02 (45-REVIEW.md): persist the resolved trunk before
     // `create_run_state`, because `advance`, `resume` and the checkout hooks
     // that merge this phase branch all run in SEPARATE processes whose
@@ -1031,7 +1061,7 @@ fn start_reserved(
             config::BaseBranchSource::ConfigFile => "devflow.toml (base_branch)",
             config::BaseBranchSource::Default => "built-in default",
         };
-        println!(
+        eprintln!(
             "note: base branch is `{base}` (from {source}) — phase worktrees fork from it \
              and phase work merges back into it (D-01, 45-CONTEXT.md)"
         );
@@ -1097,7 +1127,7 @@ fn start_reserved(
     if driver.interactivity_mode(Stage::Plan) == agents::InteractivityMode::RequiresExistingArtifact
         && !phase_artifact_on_base(project_root, phase, "-PLAN.md", base)
     {
-        println!(
+        eprintln!(
             "warning: phase {phase} has no PLAN.md on `{base}` — headless {} \
              planning is untested and may need input; pre-writing plans is safer",
             driver.name()
@@ -1116,7 +1146,12 @@ fn start_reserved(
 
     if worktree {
         let wt = ensure_phase_worktree(project_root, phase, base)?;
-        println!(
+        fork.worktree = Some(wt.clone());
+        fork.branch = Some(format!(
+            "{FEATURE_PREFIX}phase-{padded}",
+            padded = phase.padded()
+        ));
+        eprintln!(
             "created worktree: {} (branch {FEATURE_PREFIX}phase-{padded})",
             wt.display(),
             padded = phase.padded(),
@@ -1136,9 +1171,61 @@ fn start_reserved(
         if git.branch_exists(&branch) {
             return Err(leftover_refusal(phase, &format!("branch `{branch}`"), base));
         }
+        // #370, #349 (D-09): `feature_start` switches the primary checkout; a refused
+        // start puts it back where it found it (`run_ownership::undo_refused_start`).
+        fork.prior_checkout = crate::run_ownership::current_checkout(project_root);
         let branch = git.feature_start(phase)?;
-        println!("created feature branch: {branch}");
+        fork.branch = Some(branch.clone());
+        eprintln!("created feature branch: {branch}");
     }
+
+    // 25b (D-03): the self-dogfood build-staleness gate, hoisted here from
+    // `pipeline_launch::launch_stage_inner` (17d originally placed it there,
+    // re-running it before every stage launch — which meant a phase that
+    // modified DevFlow's own source could never progress past the first
+    // stage boundary once its own diff tripped the guard). Adjudicated
+    // exactly once per run, here, so it evaluates once and the rest of the
+    // pipeline never re-asks the question.
+    //
+    // Placement is load-bearing: this call sits AFTER `state.worktree_path`
+    // is set by the `if worktree { ... }` branch above, so
+    // `enforce_build_staleness` evaluates against the phase's own worktree
+    // HEAD — not the main checkout, which is what would happen if this ran
+    // any earlier. The block message explicitly promises the operator the
+    // check runs against "this phase's WORKTREE HEAD, not the main
+    // checkout"; placing the call above the worktree fork would silently
+    // break that promise.
+    //
+    // Placement is also deliberately BEFORE `create_run_state` below: a
+    // refusal here must never leave persisted state behind for a run that
+    // is not going to start (mirroring the same "don't persist a run that
+    // will never launch" reasoning `ensure_agent_binary` and
+    // `ensure_phase_reachable_on_base` already follow earlier in this
+    // function).
+    //
+    // D-04 (accepted trade, recorded here rather than hidden): this hoist
+    // means `pipeline_launch::resume` (used after a rate-limit or infra
+    // pause) no longer re-adjudicates staleness mid-run — a *different*
+    // binary resuming a phase is never re-checked. This is accepted because
+    // the scenario is already forbidden by 999.48's rejected alternatives
+    // and the operator's standing 2026-07-27 position that only validated,
+    // pushed code should ever drive a run. If this trade proves wrong, the
+    // reversal path is a persisted `staleness_pin` field on `State`,
+    // re-checked at resume — not reintroduced here.
+    //
+    // D-05 (not weakened): the check itself is relocated, not removed or
+    // softened. `is_self_dogfood_workspace` still gates the whole module on
+    // this repository's exact workspace shape and is unmodified by this
+    // plan. Neither of 999.48's rejected alternatives — rebuilding the
+    // driving binary mid-run, or a dogfood bypass flag — is introduced here
+    // or anywhere else in this plan's diff.
+    //
+    // #370, #349 (D-09, D-42.1): it now also precedes the GSD-derived-paths warning
+    // and the auto-chain repair below. Neither refuses, and the repair can commit into
+    // the branch this call created, which the undo of a refused start would then have
+    // to keep (it deletes a created branch only at zero commits beyond the base).
+    enforce_this_build_staleness(project_root, &state)?;
+
     // #285 (D-13): a warning, never a refusal, after every refusal above so a refused start
     // prints none, and read from the tree the run forks from the base: its worktree, or the
     // primary checkout the feature branch is now checked out in.
@@ -1183,53 +1270,6 @@ fn start_reserved(
     // Persisted by `create_run_state` below rather than by a second write.
     state.verification_baseline_captured = true;
 
-    // 25b (D-03): the self-dogfood build-staleness gate, hoisted here from
-    // `pipeline_launch::launch_stage_inner` (17d originally placed it there,
-    // re-running it before every stage launch — which meant a phase that
-    // modified DevFlow's own source could never progress past the first
-    // stage boundary once its own diff tripped the guard). Adjudicated
-    // exactly once per run, here, so it evaluates once and the rest of the
-    // pipeline never re-asks the question.
-    //
-    // Placement is load-bearing: this call sits AFTER `state.worktree_path`
-    // is set by the `if worktree { ... }` branch above, so
-    // `enforce_build_staleness` evaluates against the phase's own worktree
-    // HEAD — not the main checkout, which is what would happen if this ran
-    // any earlier. The block message explicitly promises the operator the
-    // check runs against "this phase's WORKTREE HEAD, not the main
-    // checkout"; placing the call above the worktree fork would silently
-    // break that promise.
-    //
-    // Placement is also deliberately BEFORE `create_run_state` below: a
-    // refusal here must never leave persisted state behind for a run that
-    // is not going to start (mirroring the same "don't persist a run that
-    // will never launch" reasoning `ensure_agent_binary` and
-    // `ensure_phase_reachable_on_base` already follow earlier in this
-    // function).
-    //
-    // D-04 (accepted trade, recorded here rather than hidden): this hoist
-    // means `pipeline_launch::resume` (used after a rate-limit or infra
-    // pause) no longer re-adjudicates staleness mid-run — a *different*
-    // binary resuming a phase is never re-checked. This is accepted because
-    // the scenario is already forbidden by 999.48's rejected alternatives
-    // and the operator's standing 2026-07-27 position that only validated,
-    // pushed code should ever drive a run. If this trade proves wrong, the
-    // reversal path is a persisted `staleness_pin` field on `State`,
-    // re-checked at resume — not reintroduced here.
-    //
-    // D-05 (not weakened): the check itself is relocated, not removed or
-    // softened. `is_self_dogfood_workspace` still gates the whole module on
-    // this repository's exact workspace shape and is unmodified by this
-    // plan. Neither of 999.48's rejected alternatives — rebuilding the
-    // driving binary mid-run, or a dogfood bypass flag — is introduced here
-    // or anywhere else in this plan's diff.
-    enforce_build_staleness(
-        project_root,
-        &state,
-        env!("DEVFLOW_BUILD_COMMIT"),
-        env!("DEVFLOW_BUILD_DIRTY") == "true",
-    )?;
-
     // WR-11 (13-REVIEW.md), revised: the state is on disk before the runner unit
     // exists, because the runner's first step loads it. If the launch then fails,
     // `start` clears it, so `devflow status` reports no phantom run.
@@ -1245,7 +1285,7 @@ fn start_reserved(
     crate::pipeline_outcomes::record_gsd_runtime(project_root, phase);
     // 52-27 (pi S3): `--until validate` halts nothing in v4, so say so once.
     if state.stop_until == Some(Stage::Validate) {
-        println!("{UNTIL_VALIDATE_NOTICE}");
+        eprintln!("{UNTIL_VALIDATE_NOTICE}");
         events::emit(
             project_root,
             phase,
@@ -1253,7 +1293,7 @@ fn start_reserved(
             serde_json::json!({ "until": Stage::Validate.to_string() }),
         );
     }
-    Ok(mode)
+    Ok(())
 }
 
 /// Whether `start` must find the phase's CONTEXT.md on the base before launching `driver`:
@@ -1644,57 +1684,6 @@ fn workflow_started_payload(state: &State) -> serde_json::Value {
 // cleanup / status / recover
 // ---------------------------------------------------------------------------
 
-/// Parse the phase number encoded in a `.worktrees/phase-NN[-agent]` path.
-/// Used only as a fallback join key when no persisted `State.worktree_path`
-/// matches the worktree entry (review: Codex MEDIUM — worktree->phase join).
-/// Returns `None` for paths that don't follow this naming, which excludes
-/// them from the liveness guard: such a worktree has no owning phase/agent to
-/// be alive.
-fn phase_from_worktree_path(worktrees_dir: &Path, path: &Path) -> Option<PhaseId> {
-    let name = path.strip_prefix(worktrees_dir).ok()?.to_str()?;
-    let rest = name.strip_prefix("phase-")?;
-    // A dot is part of the identifier (`phase-35.1`), so it must be consumed
-    // here; stopping at the first non-digit would read `phase-35.1` as phase
-    // 35 and join a decimal phase's worktree to its integer sibling's state.
-    // The agent suffix (`phase-07-claude`) still terminates the run.
-    let label: String = rest
-        .chars()
-        .take_while(|c| c.is_ascii_digit() || *c == '.')
-        .collect();
-    label.parse().ok()
-}
-
-/// Join a `git worktree list` entry to its owning phase `State`, preferring
-/// the persisted `worktree_path` (set by `start`) and falling back
-/// to worktree-directory-name or branch-name matching only when no
-/// `worktree_path` match exists (review: Codex MEDIUM). Returns `None` when
-/// no owning state can be found at all (e.g. the phase already shipped and
-/// its state was cleared) — callers treat that as "no liveness signal",
-/// not as an implicit "safe to remove."
-fn state_for_worktree<'a>(
-    states: &'a [State],
-    worktrees_dir: &Path,
-    wt: &worktree::WorktreeInfo,
-) -> Option<&'a State> {
-    if let Some(state) = states
-        .iter()
-        .find(|s| s.worktree_path.as_deref() == Some(wt.path.as_path()))
-    {
-        return Some(state);
-    }
-    if let Some(phase) = phase_from_worktree_path(worktrees_dir, &wt.path)
-        && let Some(state) = states.iter().find(|s| s.phase == phase)
-    {
-        return Some(state);
-    }
-    if let Some(branch) = &wt.branch {
-        return states
-            .iter()
-            .find(|s| *branch == format!("{FEATURE_PREFIX}phase-{}", s.phase.padded()));
-    }
-    None
-}
-
 /// Bounded-backoff retry around `worktree::remove`, absorbing the transient
 /// `Directory not empty` race that can occur even after a phase is confirmed
 /// dead (a lingering fd/writer from the just-exited agent). NOT a substitute
@@ -1736,23 +1725,42 @@ enum CleanupOutcome {
     /// Kept because a live run could not be ruled out or a removal failed: a line on
     /// stderr says why, and cleanup exits non-zero at the end.
     Unsettled,
+    /// The worktree was removed, but its branch or state removal failed (#552): a line
+    /// on stderr names it, and cleanup exits non-zero at the end.
+    PartlyRemoved,
     /// Nothing exists for the phase.
     Untouched,
 }
 
 /// Remove what is provably safe to remove, phase by phase (52.1 D-09.5, amended):
-/// a finished run's worktree and state, a dead start's reservation, and a worktree with
-/// no or unloadable state, each only when its branch is merged into the base, its
-/// worktree is clean and no run is live. An incomplete run is kept whatever its branch,
+/// a finished run's recorded worktree and state, and a dead start's reservation, each
+/// only when its branch is merged into the base, its worktree is clean and no run is
+/// live. An incomplete run is kept whatever its branch,
 /// naming `devflow resume` and `devflow discard`. Everything kept prints why, and the
 /// verb that removes it. No path deletes a branch with commits not merged into the base
 /// (52.1 D-10).
 ///
-/// The pass is driven by `worktree::list`, so a worktree with no state is still seen,
-/// then by `workflow::state_file_phases` for each phase no worktree resolved to. Each
+/// #177, D-05: cleanup removes only what a run record names (a `.devflow/state-NN.json`
+/// file, or a registry entry for this project), never a ref chosen by its name prefix or
+/// its ancestry. The merged-branch sweep deletes only the merged derived
+/// `feature/phase-NN` of a recorded phase whose run state is gone after the per-phase
+/// pass ([`crate::run_ownership::sweep_recorded_merged_branches`]); a recovery ref or a
+/// hand-made branch survives whatever its merge state. A worktree is removed only at the
+/// exact path a loaded run state recorded ([`crate::run_ownership::recorded_worktree_phase`]),
+/// and takes only its phase's derived branch with it. Every other worktree is kept and
+/// named, with `devflow discard --phase N` when it is the phase's derived worktree on its
+/// derived branch, else `git worktree remove`: a worktree left after `gate abort`, one
+/// whose state does not load, and a phase worktree made outside DevFlow included.
+///
+/// The pass is driven by `worktree::list`, so a worktree with no state is still seen and
+/// named, then by `workflow::state_file_phases` for each phase no recorded worktree
+/// resolved to, then by `workflow::state_temp_phases` for a phase whose only state
+/// artifact is an orphaned write temp (#291; only its temps are removed). Each
 /// phase is handled under its foreground holder, after [`cleanup_liveness`] (D-07,
-/// D-07a). A phase whose run may be live, or whose liveness cannot be read, is kept
-/// and named on stderr, the pass goes on, and cleanup exits non-zero at the end.
+/// D-07a). A phase whose run is live (its runner lock held) is kept and named on stderr
+/// with `devflow stop --phase N`, and is not a failure (#497, D-14). A phase whose
+/// liveness cannot be read, that another verb holds, or whose removal fails is kept and
+/// named on stderr, the pass goes on, and cleanup exits non-zero at the end.
 pub(crate) fn cleanup(project_root: &Path) -> Result<(), CliError> {
     // Project-resolved (45-01): the merged-branch sweep counts "merged" relative to the
     // trunk and treats it as protected, so it must be the configured one.
@@ -1760,55 +1768,124 @@ pub(crate) fn cleanup(project_root: &Path) -> Result<(), CliError> {
     let git = GitFlow::with_config(project_root, flow);
     let worktrees_dir = worktree::worktrees_dir(project_root);
     let states = workflow::list_states(project_root);
+    // #177, D-05: what the run records name, read before the per-phase pass removes any
+    // state, so the merged-branch sweep can still name a branch whose state it removed.
+    let recorded = crate::run_ownership::recorded_phases(project_root);
 
     let mut outcomes = Vec::new();
     let mut seen = Vec::new();
-    for wt in worktree::list(project_root)?
+    // #553: the phases the per-phase pass did not settle as removed or absent; the
+    // merged-branch sweep passes over each of them.
+    let mut kept_phases = BTreeSet::new();
+    let mut record = |phase: PhaseId, outcome: CleanupOutcome| {
+        if !matches!(outcome, CleanupOutcome::Removed | CleanupOutcome::Untouched) {
+            kept_phases.insert(phase);
+        }
+        outcome
+    };
+    let worktrees = worktree::list(project_root)?;
+    for wt in worktrees
         .iter()
         .filter(|wt| wt.path.starts_with(&worktrees_dir))
     {
-        let phase = state_for_worktree(&states, &worktrees_dir, wt)
-            .map(|s| s.phase)
-            .or_else(|| phase_from_worktree_path(&worktrees_dir, &wt.path));
-        outcomes.push(match phase {
+        // #177, D-05, review finding 1: a worktree is removed only at the exact path a
+        // loaded run state recorded. Any other worktree is kept and named, and marks no
+        // phase seen, so a recorded phase's state is still handled by the state-only pass.
+        match crate::run_ownership::recorded_worktree_phase(&states, &wt.path) {
             Some(phase) => {
                 seen.push(phase);
-                cleanup_phase(project_root, phase, Some(wt))
+                outcomes.push(record(
+                    phase,
+                    cleanup_phase(project_root, phase, Some(wt), &worktrees),
+                ));
             }
-            None => cleanup_unowned_worktree(project_root, &git, wt),
-        });
+            None => {
+                println!(
+                    "{}",
+                    crate::run_ownership::unrecorded_worktree_keep_line(
+                        &wt.path,
+                        crate::run_ownership::derived_worktree_phase(project_root, wt),
+                    )
+                );
+                outcomes.push(CleanupOutcome::Kept);
+            }
+        }
     }
     for phase in workflow::state_file_phases(project_root) {
         if !seen.contains(&phase) {
             seen.push(phase);
-            outcomes.push(cleanup_phase(project_root, phase, None));
+            outcomes.push(record(
+                phase,
+                cleanup_phase(project_root, phase, None, &worktrees),
+            ));
+        }
+    }
+    // #291 R-7: a phase whose only state artifact is an orphaned write temp has no state
+    // file to name it, so it is reached by its temps' names.
+    for phase in workflow::state_temp_phases(project_root) {
+        if !seen.contains(&phase) {
+            seen.push(phase);
+            outcomes.push(record(phase, cleanup_state_temps(project_root, phase)));
         }
     }
     // D-07: a held runner lock is a live run whether or not a state names it, so its
-    // phase is kept and makes the exit non-zero rather than being passed over.
+    // phase is kept rather than passed over (a keep, #497 D-14); a runner lock whose
+    // probe fails is kept too and makes the exit non-zero.
     for phase in runner_lock_phases_not_free(project_root) {
         if !seen.contains(&phase) {
-            outcomes.push(cleanup_phase(project_root, phase, None));
+            outcomes.push(record(
+                phase,
+                cleanup_phase(project_root, phase, None, &worktrees),
+            ));
         }
     }
 
     worktree::prune(project_root)?;
-    if !outcomes.contains(&CleanupOutcome::Removed) {
+    // #553: the sweep passes over every phase the per-phase pass kept, and takes each
+    // other phase's holder and liveness check before it deletes that phase's branch.
+    let sweep = crate::run_ownership::sweep_recorded_merged_branches(
+        project_root,
+        &git,
+        &recorded,
+        &kept_phases,
+        |phase| {
+            let hold = claim_foreground_holder(project_root, phase)
+                .map_err(|err| LivenessKeep::Unsettled(err.to_string()))?;
+            cleanup_liveness(project_root, phase)?;
+            Ok(hold)
+        },
+    )?;
+    // #561: the summary follows the sweep and counts it, so a run whose only work was
+    // the sweep is never summed up as "no worktrees to clean up".
+    let removed_any = sweep.deleted > 0
+        || outcomes.iter().any(|outcome| {
+            matches!(
+                outcome,
+                CleanupOutcome::Removed | CleanupOutcome::PartlyRemoved
+            )
+        });
+    if !removed_any {
         let kept = outcomes
             .iter()
             .filter(|outcome| matches!(outcome, CleanupOutcome::Kept | CleanupOutcome::Unsettled))
-            .count();
+            .count()
+            + sweep.kept();
         if kept == 0 {
             println!("no worktrees to clean up");
         } else {
             println!("removed nothing; kept {kept} (each listed above with its reason)");
         }
     }
-    sweep_merged_branches(project_root, &git)?;
     let unsettled = outcomes
         .iter()
-        .filter(|outcome| **outcome == CleanupOutcome::Unsettled)
-        .count();
+        .filter(|outcome| {
+            matches!(
+                outcome,
+                CleanupOutcome::Unsettled | CleanupOutcome::PartlyRemoved
+            )
+        })
+        .count()
+        + sweep.failed;
     if unsettled > 0 {
         return Err(CliError::Message(format!(
             "cleanup kept {unsettled} item(s) whose run may still be live or that could not be \
@@ -1845,70 +1922,13 @@ fn runner_lock_phases_not_free(project_root: &Path) -> Vec<PhaseId> {
     phases
 }
 
-/// Delete the branches merged into the trunk. A merged branch that a kept worktree (or
-/// any other checkout) still has checked out is skipped, not left to git to refuse, and
-/// so is the derived branch of every phase whose state file is still on disk after the
-/// per-phase pass: a kept run, or a state that does not load.
-fn sweep_merged_branches(project_root: &Path, git: &GitFlow) -> Result<(), CliError> {
-    let mut keep: Vec<String> = worktree::list(project_root)?
-        .into_iter()
-        .filter_map(|wt| wt.branch)
-        .collect();
-    keep.extend(
-        workflow::state_file_phases(project_root)
-            .into_iter()
-            .map(phase_branch),
-    );
-    match git.cleanup_merged_keeping(&keep) {
-        Ok(merged) => {
-            for branch in merged {
-                println!("deleted merged branch {branch}");
-            }
-        }
-        Err(err) => println!("warning: could not prune merged branches: {err}"),
-    }
-    Ok(())
-}
-
-/// The derived `feature/phase-NN` of `phase`.
-fn phase_branch(phase: PhaseId) -> String {
-    format!("{FEATURE_PREFIX}phase-{padded}", padded = phase.padded())
-}
-
-/// A `.worktrees/` entry no phase owns: removed as before 52.1 D-09.5, through
-/// `git worktree remove` (which refuses a dirty worktree) and `git branch -d` (which
-/// refuses an unmerged branch).
-fn cleanup_unowned_worktree(
-    project_root: &Path,
-    git: &GitFlow,
-    wt: &worktree::WorktreeInfo,
-) -> CleanupOutcome {
-    if let Err(err) = remove_worktree_with_retry(project_root, &wt.path, false) {
-        println!(
-            "warning: could not remove worktree {} after retrying — manually delete this directory: {err}",
-            wt.path.display()
-        );
-        return CleanupOutcome::Kept;
-    }
-    print!("removed worktree {}", wt.path.display());
-    match &wt.branch {
-        Some(branch) if branch.starts_with(FEATURE_PREFIX) => {
-            match git.delete_branch(branch, false) {
-                Ok(()) => println!(" + deleted branch {branch}"),
-                Err(err) => println!(" (branch {branch} kept: {err})"),
-            }
-        }
-        _ => println!(),
-    }
-    CleanupOutcome::Removed
-}
-
 /// One phase of [`cleanup`], under its foreground holder: its worktree `wt` when one
 /// resolved to it, else its state file alone.
 fn cleanup_phase(
     project_root: &Path,
     phase: PhaseId,
     wt: Option<&worktree::WorktreeInfo>,
+    worktrees: &[worktree::WorktreeInfo],
 ) -> CleanupOutcome {
     let state_file = workflow::state_path(project_root, phase);
     let what = match wt {
@@ -1936,27 +1956,93 @@ fn cleanup_phase(
         Ok(existing) => existing,
         Err(err) => return unsettled(format!("its run state could not be read ({err})")),
     };
-    if let Err(why) = cleanup_liveness(project_root, phase) {
-        return unsettled(why);
+    match cleanup_liveness(project_root, phase) {
+        Ok(()) => {}
+        // #497, D-14: a run confirmed live is kept, which is the correct outcome, so it
+        // does not make cleanup exit non-zero.
+        Err(LivenessKeep::Live(why)) => {
+            eprintln!("keeping phase {phase} ({what}): {why}");
+            return CleanupOutcome::Kept;
+        }
+        Err(LivenessKeep::Unsettled(why)) => return unsettled(why),
     }
     if wt.is_none() && matches!(existing, workflow::Existing::Missing) {
         return CleanupOutcome::Untouched;
     }
     match wt {
         Some(wt) => cleanup_phase_worktree(project_root, phase, wt, &existing),
-        None => cleanup_state_only(project_root, phase, &existing),
+        None => cleanup_state_only(project_root, phase, &existing, worktrees),
+    }
+}
+
+/// #291 R-7: one phase of [`cleanup`] with orphaned state write temps and no state file,
+/// under its foreground holder and after [`cleanup_liveness`], as [`cleanup_phase`]: a run
+/// confirmed live is kept (#497, D-14), and a phase another verb holds or whose liveness
+/// does not read is kept and unsettled. The temps go through
+/// [`workflow::clear_orphaned_state_temps`], which removes nothing when a state file
+/// appeared after the scan (the next cleanup reads that state); never through
+/// `clear_state` or [`cleanup_phase`], both of which remove a state file.
+fn cleanup_state_temps(project_root: &Path, phase: PhaseId) -> CleanupOutcome {
+    let what = format!(
+        "orphaned state write temps of {}",
+        workflow::state_path(project_root, phase).display()
+    );
+    let unsettled = |why: String| {
+        eprintln!("keeping phase {phase} ({what}): {why}");
+        CleanupOutcome::Unsettled
+    };
+    let _holder = match claim_foreground_holder(project_root, phase) {
+        Ok(holder) => holder,
+        Err(err) => return unsettled(err.to_string()),
+    };
+    match cleanup_liveness(project_root, phase) {
+        Ok(()) => {}
+        Err(LivenessKeep::Live(why)) => {
+            eprintln!("keeping phase {phase} ({what}): {why}");
+            return CleanupOutcome::Kept;
+        }
+        Err(LivenessKeep::Unsettled(why)) => return unsettled(why),
+    }
+    match workflow::clear_orphaned_state_temps(
+        project_root,
+        phase,
+        workflow::WRITE_LOCK_REPAIR_WAIT,
+    ) {
+        Ok(Some(removed)) if !removed.is_empty() => {
+            let names: Vec<String> = removed
+                .iter()
+                .map(|temp| {
+                    temp.file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned()
+                })
+                .collect();
+            let noun = if names.len() == 1 { "temp" } else { "temps" };
+            println!(
+                "removed the orphaned state write {noun} of phase {phase} ({}): it has no state \
+                 file and no run is live",
+                names.join(", ")
+            );
+            CleanupOutcome::Removed
+        }
+        Ok(_) => CleanupOutcome::Untouched,
+        Err(err) => unsettled(format!(
+            "its orphaned state write temps were not removed ({err})"
+        )),
     }
 }
 
 /// D-07, D-07a: `Ok` when no run of `phase` is live, as [`runner_liveness`] reads it. A
 /// unit that is still stopping is waited on for [`crate::service::UNIT_STOP_WAIT`], as
 /// `discard` waits, and then read again. Otherwise the reason to keep the phase: a held
-/// runner lock, a unit that does not stop, or a read that failed (systemctl's stderr
-/// included).
-fn cleanup_liveness(project_root: &Path, phase: PhaseId) -> Result<(), String> {
+/// runner lock is [`LivenessKeep::Live`] (#497, D-14); a unit that does not stop or a
+/// read that failed (systemctl's stderr included) is [`LivenessKeep::Unsettled`].
+fn cleanup_liveness(project_root: &Path, phase: PhaseId) -> Result<(), LivenessKeep> {
     let read = || {
-        runner_liveness(project_root, phase)
-            .map_err(|why| format!("{why}, so a live runner cannot be ruled out"))
+        runner_liveness(project_root, phase).map_err(|why| {
+            LivenessKeep::Unsettled(format!("{why}, so a live runner cannot be ruled out"))
+        })
     };
     let answer = match read()? {
         RunnerLiveness::Stopping { unit, state } => {
@@ -1967,10 +2053,10 @@ fn cleanup_liveness(project_root: &Path, phase: PhaseId) -> Result<(), String> {
             );
             crate::service::wait_unit_inactive(&unit, crate::service::UNIT_STOP_WAIT).map_err(
                 |why| {
-                    format!(
+                    LivenessKeep::Unsettled(format!(
                         "its unit {unit} did not read inactive ({why}); run `devflow stop --phase \
                          {phase}` or wait for it to finish"
-                    )
+                    ))
                 },
             )?;
             read()?
@@ -1979,15 +2065,15 @@ fn cleanup_liveness(project_root: &Path, phase: PhaseId) -> Result<(), String> {
     };
     match answer {
         RunnerLiveness::NotLive => Ok(()),
-        RunnerLiveness::Live { pid } => Err(format!(
+        RunnerLiveness::Live { pid } => Err(LivenessKeep::Live(format!(
             "its runner holds the runner lock{}; run `devflow stop --phase {phase}` or wait for \
              it to finish",
             runner_pid_note(pid)
-        )),
-        RunnerLiveness::Stopping { unit, state } => Err(format!(
+        ))),
+        RunnerLiveness::Stopping { unit, state } => Err(LivenessKeep::Unsettled(format!(
             "its unit {unit} reads {state} again after it read inactive; run `devflow stop \
              --phase {phase}` or wait for it to finish"
-        )),
+        ))),
     }
 }
 
@@ -2022,6 +2108,15 @@ fn cleanup_phase_worktree(
         );
         return CleanupOutcome::Kept;
     }
+    // #552: whether the loaded state records this worktree is judged while the worktree
+    // exists, so a recorded path that reaches it through a symlink still matches.
+    let state_owns_worktree = match existing {
+        workflow::Existing::Loaded(state) => state
+            .worktree_path
+            .as_deref()
+            .is_none_or(|recorded| crate::run_ownership::same_path(recorded, &wt.path)),
+        workflow::Existing::Unloadable(_) | workflow::Existing::Missing => true,
+    };
     if let Err(err) = remove_worktree_with_retry(project_root, &wt.path, false) {
         eprintln!(
             "warning: could not remove worktree {} after retrying: {err}",
@@ -2031,23 +2126,54 @@ fn cleanup_phase_worktree(
     }
     print!("removed worktree {}", wt.path.display());
     let (_, git) = discard_base(project_root, existing);
-    match &wt.branch {
+    // #552: a branch or state removal that fails leaves the phase part-removed, which
+    // is unsettled (named, and cleanup exits non-zero), never Removed.
+    let branch_removed = match &wt.branch {
+        // #177, D-05: only the phase's derived branch goes with its recorded worktree.
         // Every commit of it is in the base: just measured, under the holder.
-        Some(branch) if branch.starts_with(FEATURE_PREFIX) => match git.delete_branch(branch, true)
-        {
-            Ok(()) => println!(" + deleted branch {branch}"),
-            Err(err) => println!(" (branch {branch} kept: {err})"),
-        },
-        _ => println!(),
-    }
-    match existing {
-        workflow::Existing::Loaded(state) => {
-            remove_run_state_with_worktree(project_root, state, &wt.path);
+        Some(branch) if *branch == crate::run_ownership::recorded_branch(phase) => {
+            match git.delete_branch(branch, true) {
+                Ok(()) => {
+                    println!(" + deleted branch {branch}");
+                    true
+                }
+                Err(err) => {
+                    println!();
+                    eprintln!(
+                        "keeping phase {phase}'s branch {branch}: it could not be deleted: {err}"
+                    );
+                    false
+                }
+            }
         }
-        workflow::Existing::Unloadable(_) => clear_run_state(project_root, phase),
-        workflow::Existing::Missing => {}
+        _ => {
+            println!();
+            true
+        }
+    };
+    // #552: a kept branch keeps the run state too, so `devflow discard --phase N` still
+    // reads the run's recorded base for it. A state that records another worktree still
+    // owns that one and is kept (OPS-02, 999.213).
+    let state_removed = match existing {
+        workflow::Existing::Missing => true,
+        workflow::Existing::Loaded(_) if !state_owns_worktree => true,
+        workflow::Existing::Loaded(_) | workflow::Existing::Unloadable(_) if !branch_removed => {
+            eprintln!(
+                "keeping run state {} for phase {phase}: its branch was not deleted; run \
+                 `devflow discard --phase {phase}` once the branch can be deleted",
+                workflow::state_path(project_root, phase).display()
+            );
+            false
+        }
+        workflow::Existing::Loaded(_) | workflow::Existing::Unloadable(_) => {
+            clear_run_state(project_root, phase)
+        }
+    };
+    if branch_removed && state_removed {
+        CleanupOutcome::Removed
+    } else {
+        CleanupOutcome::PartlyRemoved
     }
-    CleanupOutcome::Removed
 }
 
 /// Why the worktree `wt` of a run that is not live is not yet safe to remove: its branch
@@ -2088,13 +2214,17 @@ fn cleanup_worktree_holds(
     held
 }
 
-/// D-09.5 for a phase with a state file and no worktree, whose run is not live: a dead
-/// start's reservation ([`run_never_prepared`]) has only its state removed; every other
-/// state is kept, naming the verb that removes it.
+/// D-09.5 for a phase with a state file and no recorded worktree, whose run is not
+/// live. Its derived worktree may still be on disk (#177). A dead start's reservation
+/// has only its state removed. Every other state is kept, naming the verb that
+/// removes it. The [removal line](crate::run_ownership::dead_reservation_removed_line)
+/// and the [keep reason](crate::run_ownership::kept_state_keep_reason) for a finished
+/// or unloadable state describe a derived worktree when it is on disk (WR-01).
 fn cleanup_state_only(
     project_root: &Path,
     phase: PhaseId,
     existing: &workflow::Existing,
+    worktrees: &[worktree::WorktreeInfo],
 ) -> CleanupOutcome {
     let path = workflow::state_path(project_root, phase);
     let keep = match existing {
@@ -2103,9 +2233,12 @@ fn cleanup_state_only(
             return match workflow::clear_state(project_root, phase) {
                 Ok(true) => {
                     println!(
-                        "removed run state {} for phase {phase}: the start that reserved it never \
-                         prepared its run, and it has no worktree",
-                        path.display()
+                        "{}",
+                        crate::run_ownership::dead_reservation_removed_line(
+                            project_root,
+                            phase,
+                            worktrees
+                        )
                     );
                     CleanupOutcome::Removed
                 }
@@ -2120,12 +2253,14 @@ fn cleanup_state_only(
             };
         }
         workflow::Existing::Loaded(state) if incomplete_run(state) => incomplete_run_keep(state),
-        workflow::Existing::Loaded(_) | workflow::Existing::Unloadable(_) => format!(
-            "{}, with no worktree; run `devflow discard --phase {phase}` to remove the run's \
-             state and the branch (discard refuses a branch with commits not merged into the \
-             base unless you name it)",
-            run_description(existing)
-        ),
+        workflow::Existing::Loaded(_) | workflow::Existing::Unloadable(_) => {
+            crate::run_ownership::kept_state_keep_reason(
+                project_root,
+                phase,
+                worktrees,
+                &run_description(existing),
+            )
+        }
     };
     println!(
         "keeping run state {} for phase {phase}: {keep}",
@@ -2178,31 +2313,23 @@ fn run_description(existing: &workflow::Existing) -> String {
     }
 }
 
-/// Remove the run's state file once its worktree is gone (OPS-02, 999.213), so nothing
-/// of the run is left behind. Only a state that records this worktree, or none, is
-/// removed: a state joined by name whose recorded worktree is another path still owns
-/// that one.
-fn remove_run_state_with_worktree(project_root: &Path, state: &State, removed: &Path) {
-    if state
-        .worktree_path
-        .as_deref()
-        .is_some_and(|recorded| recorded != removed)
-    {
-        return;
-    }
-    clear_run_state(project_root, state.phase);
-}
-
-/// Remove `phase`'s state file, printing what happened.
-fn clear_run_state(project_root: &Path, phase: PhaseId) {
+/// Remove `phase`'s state file, printing what happened; false when the removal failed
+/// (#552), which the failure line on stderr names.
+fn clear_run_state(project_root: &Path, phase: PhaseId) -> bool {
     let path = workflow::state_path(project_root, phase);
     match workflow::clear_state(project_root, phase) {
-        Ok(true) => println!("removed run state {}", path.display()),
-        Ok(false) => {}
-        Err(err) => println!(
-            "warning: could not remove the run state {} for phase {phase}: {err}",
-            path.display()
-        ),
+        Ok(true) => {
+            println!("removed run state {}", path.display());
+            true
+        }
+        Ok(false) => true,
+        Err(err) => {
+            eprintln!(
+                "warning: could not remove the run state {} for phase {phase}: {err}",
+                path.display()
+            );
+            false
+        }
     }
 }
 
@@ -2215,6 +2342,12 @@ fn clear_run_state(project_root: &Path, phase: PhaseId) {
 /// derived `feature/phase-NN`. The phase's foreground holder is held from the first
 /// check to the last removal, so a `start` cannot begin in between. The lock files
 /// `.holder-NN` and `.runner-NN` are never removed.
+///
+/// D-05 as amended 2026-12-11 (#177, review finding 15): discard is an explicit operator
+/// verb naming a phase, so it may remove that phase's derived worktree, branch and state
+/// whether or not a run record names them. The unattended `cleanup` may not: it removes
+/// only the worktree path a run record names, and names `devflow discard --phase N` for a
+/// derived phase worktree it keeps.
 ///
 /// Every refusal comes before the first removal: a run that is live or may be
 /// ([`phase_run_liveness`]), whatever [`discard_items`] cannot account for, a gate
@@ -2242,11 +2375,12 @@ pub(crate) fn discard(
     if items.worktree.is_none()
         && items.state.is_none()
         && items.unmerged.is_none()
+        && items.registry.is_none()
         && debris.is_empty()
     {
         return Err(CliError::Message(format!(
-            "discard refused: phase {phase} has no run state, worktree or branch, and no gate \
-             file or hold temp; nothing to discard"
+            "discard refused: phase {phase} has no run state, worktree or branch, no gate file \
+             or hold temp, and no roots registry entry; nothing to discard"
         )));
     }
     print_discard_listing(phase, &items, &debris);
@@ -2324,7 +2458,8 @@ impl DiscardDebris {
 
 /// Read the phase's gate files and hold temps, removing nothing. Refuses a gate whose
 /// waiter registration is held, or cannot be probed: something may still wait on it
-/// (T-52.2-22). The lock files `.holder-NN` and `.runner-NN` are never listed.
+/// (T-52.2-22). Refuses a pickup receipt whose stage's ask lock is held, or cannot be
+/// probed: its question server may still be closing (#557). The lock files `.holder-NN` and `.runner-NN` are never listed.
 fn discard_debris(project_root: &Path, phase: PhaseId) -> Result<DiscardDebris, CliError> {
     let gates = Gates::dir(project_root);
     let gate_prefix = format!("{}-", phase.padded());
@@ -2342,6 +2477,9 @@ fn discard_debris(project_root: &Path, phase: PhaseId) -> Result<DiscardDebris, 
         };
         if name.ends_with(GATE_WAITER_SUFFIX) {
             refuse_discard_of_a_live_waiter(phase, stage, &path)?;
+        }
+        if let Some(stage) = crate::ask_server::pickup_receipt_stage(project_root, phase, &path) {
+            refuse_discard_of_a_closing_question(project_root, phase, stage, &path)?;
         }
         if !debris.gate_stages.contains(&stage) {
             debris.gate_stages.push(stage);
@@ -2433,6 +2571,32 @@ fn refuse_discard_of_a_live_waiter(
     )))
 }
 
+/// Refuse discard when the pickup receipt at `receipt` may belong to a question server
+/// still closing its question (#557): that server has finished its waiter registration,
+/// so [`refuse_discard_of_a_live_waiter`] no longer sees it, but it holds `stage`'s ask
+/// lock until its close is done. A held ask lock, or one that cannot be probed, refuses.
+fn refuse_discard_of_a_closing_question(
+    project_root: &Path,
+    phase: PhaseId,
+    stage: Stage,
+    receipt: &Path,
+) -> Result<(), CliError> {
+    let lock = liveness::ask_lock_path(project_root, phase, stage);
+    let why = match liveness::probe(&lock) {
+        Ok(liveness::Held::Live) => "is held".to_string(),
+        Ok(liveness::Held::Abandoned | liveness::Held::Missing) => return Ok(()),
+        Err(error) => format!("could not be probed ({error})"),
+    };
+    Err(CliError::Message(format!(
+        "refusing to discard phase {phase} — its {stage} stage has a pickup receipt ({}) and \
+         that stage's ask lock ({}) {why}, so a question server may still be closing the \
+         question it answered; run `devflow status` to see the run and end it, then run \
+         `devflow discard --phase {phase}` again; nothing was removed",
+        receipt.display(),
+        lock.display()
+    )))
+}
+
 /// Remove what [`discard_debris`] found: each stage's gate files through
 /// [`Gates::close`], then the hold temps whose creator died through
 /// [`liveness::remove_orphan_hold_temps`]. A `removed` line for each file gone, a
@@ -2463,7 +2627,29 @@ fn remove_discarded_debris(
             }
         }
     }
+    // #557: a question server's pickup receipt is the CLI's own file, which no gate
+    // close removes; one its server left behind goes here. A removal that fails is a
+    // failure with its own warning, whatever the path then reads as.
+    let mut unremoved_receipts = Vec::new();
     for path in &debris.gate_files {
+        let is_receipt =
+            crate::ask_server::pickup_receipt_stage(project_root, phase, path).is_some();
+        if is_receipt
+            && let Err(err) = std::fs::remove_file(path)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            failed = true;
+            println!(
+                "warning: could not remove the pickup receipt {}: {err}",
+                path.display()
+            );
+            unremoved_receipts.push(path);
+        }
+    }
+    for path in &debris.gate_files {
+        if unremoved_receipts.contains(&path) {
+            continue;
+        }
         if path.exists() {
             failed = true;
             println!("warning: the gate file {} is still there", path.display());
@@ -2629,7 +2815,8 @@ pub(crate) enum RunnerLiveness {
 /// the user manager answers ([`crate::service::manager_available`]), then the phase's
 /// unit. An Absent manager prints the runner-lock-only note and reads no unit;
 /// Unreachable and Failed are errors. Only [`RunnerLiveness::Live`] is a live-run refusal (D-12 as
-/// corrected): a stopping unit is waited on, never refused before the wait.
+/// corrected): a stopping unit is waited on, never refused before the wait. Each of the
+/// two systemctl calls gets its own [`crate::service::SYSTEMCTL_CALL_BOUND`] (R2-C5).
 ///
 /// # Errors
 /// The lock could not be probed, or the unit's state could not be read: text naming
@@ -2638,46 +2825,249 @@ pub(crate) fn runner_liveness(
     project_root: &Path,
     phase: PhaseId,
 ) -> Result<RunnerLiveness, String> {
+    let (liveness, note) = runner_liveness_within(project_root, phase, &mut || {
+        Some(crate::service::SYSTEMCTL_CALL_BOUND)
+    });
+    if let Some(note) = note {
+        eprintln!("{note}");
+    }
+    liveness.map_err(LivenessError::into_text)
+}
+
+/// Why [`runner_liveness_within`] gave no answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum LivenessError {
+    /// A systemctl call ran out of time, or no time was left to make it: the manager
+    /// did not answer, which is not an answer that it failed (R2-C5).
+    OutOfTime(String),
+    /// The lock could not be probed, or the manager or the unit answered with an error.
+    Failed(String),
+}
+
+impl LivenessError {
+    /// The description either way.
+    pub(crate) fn into_text(self) -> String {
+        match self {
+            LivenessError::OutOfTime(text) | LivenessError::Failed(text) => text,
+        }
+    }
+}
+
+/// [`runner_liveness`]'s quiet core: `next_bound` answers the bound of each systemctl
+/// call before it is made (`None`: no time is left, [`LivenessError::OutOfTime`]), and
+/// the Absent-manager note is returned beside the answer instead of printed.
+pub(crate) fn runner_liveness_within(
+    project_root: &Path,
+    phase: PhaseId,
+    next_bound: &mut dyn FnMut() -> Option<std::time::Duration>,
+) -> (Result<RunnerLiveness, LivenessError>, Option<String>) {
+    use crate::service::{ManagerProbeError, UnitStateError};
     let lock = liveness::runner_lock_path(project_root, phase);
     match liveness::probe(&lock) {
         Err(error) => {
-            return Err(format!(
-                "its runner lock {} could not be probed ({error})",
-                lock.display()
-            ));
+            return (
+                Err(LivenessError::Failed(format!(
+                    "its runner lock {} could not be probed ({error})",
+                    lock.display()
+                ))),
+                None,
+            );
         }
         Ok(liveness::Held::Live) => {
             let pid = liveness::live_holder(&lock)
                 .ok()
                 .flatten()
                 .map(|(pid, _)| pid);
-            return Ok(RunnerLiveness::Live { pid });
+            return (Ok(RunnerLiveness::Live { pid }), None);
         }
         Ok(liveness::Held::Abandoned | liveness::Held::Missing) => {}
     }
+    let out_of_time =
+        || LivenessError::OutOfTime("no time was left to ask the systemd user manager".to_string());
     // D-03, agy-2: with no manager there is no unit to read; only positive evidence
     // of that (Absent) lets the lock answer alone, and the verb says so.
-    match crate::service::manager_available() {
+    let Some(bound) = next_bound() else {
+        return (Err(out_of_time()), None);
+    };
+    match crate::service::manager_available_within(bound) {
         Ok(_) => {}
-        Err(unavailable) if unavailable.kind == crate::service::ManagerUnavailableKind::Absent => {
-            eprintln!("{}", unavailable.describe(phase));
-            return Ok(RunnerLiveness::NotLive);
+        Err(ManagerProbeError::Unavailable(unavailable))
+            if unavailable.kind == crate::service::ManagerUnavailableKind::Absent =>
+        {
+            return (
+                Ok(RunnerLiveness::NotLive),
+                Some(unavailable.describe(phase)),
+            );
         }
-        Err(unavailable) => return Err(unavailable.describe(phase)),
+        Err(ManagerProbeError::Unavailable(unavailable)) => {
+            return (
+                Err(LivenessError::Failed(unavailable.describe(phase))),
+                None,
+            );
+        }
+        Err(ManagerProbeError::TimedOut(unavailable)) => {
+            return (
+                Err(LivenessError::OutOfTime(unavailable.describe(phase))),
+                None,
+            );
+        }
     }
-    let unit = crate::service::unit_name(project_root, phase)
-        .map_err(|error| format!("its unit name could not be derived ({error})"))?;
-    let state = crate::service::unit_active_state(&unit, crate::service::SYSTEMCTL_CALL_BOUND)
-        .map_err(|why| format!("the systemd user manager could not read unit {unit}: {why}"))?;
-    Ok(match state.as_str() {
-        "inactive" | "failed" => RunnerLiveness::NotLive,
-        _ => RunnerLiveness::Stopping { unit, state },
-    })
+    let unit = match crate::service::unit_name(project_root, phase) {
+        Ok(unit) => unit,
+        Err(error) => {
+            return (
+                Err(LivenessError::Failed(format!(
+                    "its unit name could not be derived ({error})"
+                ))),
+                None,
+            );
+        }
+    };
+    let Some(bound) = next_bound() else {
+        return (Err(out_of_time()), None);
+    };
+    let unread =
+        |why: String| format!("the systemd user manager could not read unit {unit}: {why}");
+    let state = match crate::service::unit_active_state_within(&unit, bound) {
+        Ok(state) => state,
+        Err(UnitStateError::TimedOut(why)) => {
+            return (Err(LivenessError::OutOfTime(unread(why))), None);
+        }
+        Err(UnitStateError::Failed(why)) => {
+            return (Err(LivenessError::Failed(unread(why))), None);
+        }
+    };
+    (
+        Ok(match state.as_str() {
+            "inactive" | "failed" => RunnerLiveness::NotLive,
+            _ => RunnerLiveness::Stopping { unit, state },
+        }),
+        None,
+    )
 }
 
 /// ` (pid N)` for a runner whose record reads, else nothing.
 fn runner_pid_note(pid: Option<u32>) -> String {
     pid.map(|pid| format!(" (pid {pid})")).unwrap_or_default()
+}
+
+/// The gate a live run with `gate_pending` waits at, as its gate file reads (D-11).
+/// Named apart from [`OpenGate`], the gate directory's listing entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PendingGate {
+    /// The gate file reads: its stage, its recorded kind and its id.
+    Read {
+        /// The stage whose gate file this is.
+        stage: Stage,
+        /// The gate's recorded kind; `None` for a kindless file.
+        kind: Option<GateKind>,
+        /// The gate's id as its file records it.
+        gate_id: String,
+    },
+    /// The one read of the gate file found it and it does not parse, or the read
+    /// failed other than as not found, so no answer can be written to it.
+    Unreadable,
+    /// The state records the gate and the one read of its file found none.
+    NotWritten,
+    /// No stage is known, so no gate file can be looked up.
+    StageUnknown,
+}
+
+/// The gate `phase` waits at, read from its gate file at `stage` (D-11).
+pub(crate) fn read_pending_gate(
+    project_root: &Path,
+    phase: PhaseId,
+    stage: Option<Stage>,
+) -> PendingGate {
+    let Some(stage) = stage else {
+        return PendingGate::StageUnknown;
+    };
+    pending_gate_from_read(
+        &Gates::gate_path(project_root, phase, stage),
+        stage,
+        |path: &Path| std::fs::read_to_string(path),
+    )
+}
+
+/// The pending gate at `path`, classified from the one read `read` makes of it (#414,
+/// D-20): no file is not written; a file that does not parse, or a read that fails any
+/// other way, is unreadable. The path is never looked at a second time, so a gate
+/// published after the read reads as not written, never as unreadable.
+fn pending_gate_from_read(
+    path: &Path,
+    stage: Stage,
+    read: impl FnOnce(&Path) -> std::io::Result<String>,
+) -> PendingGate {
+    match read(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => PendingGate::NotWritten,
+        Err(_) => PendingGate::Unreadable,
+        Ok(text) => match crate::pipeline_gate::parse_gate_file(&text) {
+            Some(gate) => PendingGate::Read {
+                stage,
+                kind: gate.gate_kind,
+                gate_id: gate.gate_id,
+            },
+            None => PendingGate::Unreadable,
+        },
+    }
+}
+
+/// D-11, D-15: the answers `gate` accepts and the ways to end the run, each a command
+/// that names the gate's stage and id, so it answers that gate and no other. The verbs
+/// come from the routers the answer verbs enforce; the gate's context is never printed.
+pub(crate) fn gate_answer_clause(gate: &PendingGate, phase: PhaseId) -> String {
+    use crate::pipeline_outcomes::{
+        ApproveRoute, RejectRoute, approve_route_by_kind, reject_route_by_kind, unread_evidence,
+    };
+    let stop = format!("`devflow stop --phase {phase}`");
+    let (stage, kind, gate_id) = match gate {
+        PendingGate::Read {
+            stage,
+            kind,
+            gate_id,
+        } => (stage, *kind, gate_id),
+        PendingGate::Unreadable => {
+            return format!(
+                "its gate file could not be read, so no answer can be written to it; end it \
+                 with {stop}"
+            );
+        }
+        PendingGate::NotWritten => {
+            return format!(
+                "its gate is still opening and takes no answer yet; end it with {stop}"
+            );
+        }
+        PendingGate::StageUnknown => {
+            return format!(
+                "its stage could not be read, so its gate cannot be named; end it with {stop}"
+            );
+        }
+    };
+    let target = format!("{phase} --stage {stage} --gate-id {gate_id}");
+    let mut answers = Vec::new();
+    if !matches!(
+        approve_route_by_kind(kind, None, unread_evidence),
+        ApproveRoute::Refused(_)
+    ) {
+        answers.push(format!("`devflow gate approve {target}`"));
+    }
+    if !matches!(
+        reject_route_by_kind(kind, None, "<reason>"),
+        RejectRoute::Refused(_)
+    ) {
+        answers.push(format!("`devflow gate reject {target} --note <reason>`"));
+    }
+    if crate::gate_signoff::signoff_listed_for(kind) {
+        answers.push(format!(
+            "`devflow gate signoff {target} --note <sign-offs>`"
+        ));
+    }
+    let end = format!("end it with `devflow gate abort {target}` or {stop}");
+    if answers.is_empty() {
+        end
+    } else {
+        format!("answer it with {}; {end}", answers.join(" or "))
+    }
 }
 
 /// D-09: a phase's run as `status` and `logs -f` name it, one word and the verb that
@@ -2693,6 +3083,9 @@ pub(crate) enum RunStatus {
         stage: Option<Stage>,
         /// Whether the state records a gate the runner is waiting on.
         gate_pending: bool,
+        /// The gate the runner waits at, read from its file (D-11); `None` when no gate
+        /// is pending.
+        gate: Option<PendingGate>,
         /// The question gate open at the state's stage, which the `__ask` server opens
         /// with `gate_pending` false (F12); `None` with no state or no question.
         question: Option<GateId>,
@@ -2759,26 +3152,26 @@ impl RunStatus {
             RunStatus::Live {
                 pid,
                 stage,
-                gate_pending: true,
+                gate: Some(gate),
                 ..
             } => format!(
-                "{word}{runner}, waiting at its {stage} gate — answer it with `devflow gate \
-                 approve {phase}` or `devflow gate reject {phase} --note <reason>`; end it with \
-                 {stop}",
+                "{word}{runner}, waiting at its {stage} gate — {clause}",
                 runner = runner_note(*pid),
                 stage = stage.map_or_else(|| "pending".to_string(), |stage| stage.to_string()),
+                clause = gate_answer_clause(gate, phase),
             ),
+            // `run_status` reads a question only at the state's stage, so a question is
+            // never carried without one.
             RunStatus::Live {
                 pid,
-                stage,
+                stage: Some(stage),
                 question: Some(gate_id),
                 ..
             } => format!(
                 "{word}{runner}, waiting at its {stage} question gate {gate_id} — answer it with \
                  `{answer}`; end it with {stop}",
                 runner = runner_note(*pid),
-                stage = stage.map_or_else(|| "pending".to_string(), |stage| stage.to_string()),
-                answer = question_answer_line(phase, gate_id),
+                answer = question_answer_line(phase, *stage, gate_id),
             ),
             RunStatus::Live { pid, stage, .. } => format!(
                 "{word}{runner}{at} — watch it with `devflow logs --phase {phase} -f`; end it \
@@ -2840,7 +3233,7 @@ fn runner_note(pid: Option<u32>) -> String {
 /// its recorded delivery canary refuses the agent, as `resume` judges it
 /// ([`recorded_canary_refusal`](crate::pipeline_launch::recorded_canary_refusal)), since
 /// only a handoff clears that canary.
-fn resume_verb(state: &State) -> String {
+pub(crate) fn resume_verb(state: &State) -> String {
     let phase = state.phase;
     if crate::pipeline_launch::recorded_canary_refusal(state).is_some() {
         format!("devflow resume --phase {phase} --agent <other>")
@@ -2864,10 +3257,13 @@ pub(crate) fn run_status(
     match runner_liveness(project_root, phase) {
         Err(why) => return Some(RunStatus::Error(why)),
         Ok(RunnerLiveness::Live { pid }) => {
+            let gate_pending = loaded.is_some_and(|state| state.gate_pending);
+            let stage = loaded.map(|state| state.stage);
             return Some(RunStatus::Live {
                 pid,
-                stage: loaded.map(|state| state.stage),
-                gate_pending: loaded.is_some_and(|state| state.gate_pending),
+                stage,
+                gate_pending,
+                gate: gate_pending.then(|| read_pending_gate(project_root, phase, stage)),
                 question: loaded.and_then(|state| open_question_of(project_root, state)),
             });
         }
@@ -2876,6 +3272,17 @@ pub(crate) fn run_status(
         }
         Ok(RunnerLiveness::NotLive) => {}
     }
+    not_live_status(project_root, phase, existing)
+}
+
+/// D-09, D-20: the [`RunStatus`] of a run whose runner is not live, from `existing`
+/// alone; `None` when nothing says there is or was a run. It probes no liveness and
+/// takes no lock, so a caller that has already read [`runner_liveness`] reads it once.
+fn not_live_status(
+    project_root: &Path,
+    phase: PhaseId,
+    existing: &workflow::Existing,
+) -> Option<RunStatus> {
     Some(match existing {
         workflow::Existing::Missing => {
             if !Gates::phases_on_disk(project_root).contains(&phase) {
@@ -2951,6 +3358,8 @@ struct DiscardItems {
     /// A checkout other than the phase worktree that has `branch` checked out, and
     /// whether it is the primary checkout. git deletes no branch a checkout holds.
     checked_out_elsewhere: Option<(PathBuf, bool)>,
+    /// The phase's machine-global roots registry entry, when one is there (#421).
+    registry: Option<PathBuf>,
 }
 
 /// Read what discard would remove for `phase`, removing nothing. `git`'s trunk is
@@ -2963,7 +3372,7 @@ fn discard_items(
     git: &GitFlow,
     base: String,
 ) -> Result<DiscardItems, CliError> {
-    let branch = phase_branch(phase);
+    let branch = crate::run_ownership::recorded_branch(phase);
     let worktrees = worktree::list(project_root).map_err(|err| {
         CliError::Message(format!(
             "discard refused: this repository's worktrees could not be listed ({err}); \
@@ -2993,6 +3402,19 @@ fn discard_items(
     } else {
         None
     };
+    // #421, review finding 10: only a NotFound reads as no entry; anything else that
+    // keeps the entry from being read is refused here, before any removal.
+    let registry = crate::discard_registry::entry(
+        registry::cache_dir().as_deref(),
+        project_root,
+        phase,
+    )
+    .map_err(|error| {
+        CliError::Message(format!(
+            "discard refused: {error}; nothing was removed. Fix it or remove it yourself, then \
+             run `devflow discard --phase {phase}` again"
+        ))
+    })?;
     Ok(DiscardItems {
         worktree,
         state,
@@ -3000,6 +3422,7 @@ fn discard_items(
         unmerged,
         base,
         checked_out_elsewhere,
+        registry,
     })
 }
 
@@ -3052,13 +3475,6 @@ fn discard_worktree(
     Ok(Some((path, uncommitted)))
 }
 
-/// Whether two paths name the same place: their canonical forms are compared, and a
-/// path that does not resolve is compared as written.
-fn same_path(left: &Path, right: &Path) -> bool {
-    let canonical = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    canonical(left) == canonical(right)
-}
-
 /// Discard's listing of what it will remove (D-09.2), printed before any removal.
 fn print_discard_listing(phase: PhaseId, items: &DiscardItems, debris: &DiscardDebris) {
     println!("discard: phase {phase} — to be removed:");
@@ -3094,6 +3510,9 @@ fn print_discard_listing(phase: PhaseId, items: &DiscardItems, debris: &DiscardD
     }
     for path in &debris.ask_registrations {
         println!("  devflow_ask registration {}", path.display());
+    }
+    if let Some(path) = &items.registry {
+        println!("  roots registry entry {}", path.display());
     }
 }
 
@@ -3173,6 +3592,7 @@ fn remove_discarded(
             }
         }
     }
+    let mut state_gone = true;
     if let Some(path) = &items.state {
         match workflow::clear_state(project_root, phase) {
             Ok(true) => println!("removed run state {}", path.display()),
@@ -3180,12 +3600,31 @@ fn remove_discarded(
             Ok(false) => {}
             Err(err) => {
                 failed = true;
+                state_gone = false;
                 println!(
                     "warning: could not remove the run state {}: {err}",
                     path.display()
                 );
             }
         }
+    }
+    // #421 (D-10): the entry goes only with the state, and a failed removal fails the
+    // discard; a rerun lists the entry and removes it.
+    if state_gone && let Some(path) = &items.registry {
+        match crate::discard_registry::remove(registry::cache_dir().as_deref(), project_root, phase)
+        {
+            Ok(()) => println!("removed roots registry entry {}", path.display()),
+            Err(error) => {
+                failed = true;
+                println!("warning: {error}");
+            }
+        }
+    }
+    if !state_gone && let Some(path) = &items.registry {
+        println!(
+            "kept the roots registry entry {}: the run state is still there",
+            path.display()
+        );
     }
     if items.unmerged.is_some() {
         match git.delete_branch(&items.branch, true) {
@@ -3265,7 +3704,7 @@ fn format_local_iso8601(secs: i64, offset_secs: i64) -> String {
 
 /// The proleptic Gregorian (year, month, day) of `days` since 1970-01-01, by
 /// the era arithmetic of Howard Hinnant's `civil_from_days`.
-fn civil_from_days(days: i64) -> (i64, i64, i64) {
+pub(crate) fn civil_from_days(days: i64) -> (i64, i64, i64) {
     const DAYS_PER_ERA: i64 = 146_097;
     let shifted = days + 719_468;
     let era = shifted.div_euclid(DAYS_PER_ERA);
@@ -3441,7 +3880,7 @@ fn status_run_lines(state: &State) -> Vec<String> {
     lines
 }
 
-/// One run's triage fallbacks: how many, and the last one's reason and detail.
+/// One run's auto-answer fallbacks: how many, and the last one's reason and detail.
 #[derive(Debug, Clone, Default, PartialEq)]
 struct FallbackTally {
     count: usize,
@@ -3449,22 +3888,22 @@ struct FallbackTally {
     last_detail: String,
 }
 
-/// Every run's triage fallbacks, keyed by phase and the run's `started_at`
-/// (a `triage_fallback` event's `run_started_at`, matched by value), from
+/// Every run's auto-answer fallbacks, keyed by phase and the run's `started_at`
+/// (an `auto_answer_fallback` event's `run_started_at`, matched by value), from
 /// one read of events.jsonl. A missing log is no fallbacks.
-fn triage_fallback_tallies(project_root: &Path) -> HashMap<(PhaseId, String), FallbackTally> {
+fn auto_answer_fallback_tallies(project_root: &Path) -> HashMap<(PhaseId, String), FallbackTally> {
     std::fs::read_to_string(events::events_path(project_root))
         .map(|contents| fallback_tallies_from(&contents))
         .unwrap_or_default()
 }
 
-/// [`triage_fallback_tallies`] over the text of events.jsonl.
+/// [`auto_answer_fallback_tallies`] over the text of events.jsonl.
 fn fallback_tallies_from(contents: &str) -> HashMap<(PhaseId, String), FallbackTally> {
     let mut tallies: HashMap<(PhaseId, String), FallbackTally> = HashMap::new();
     for event in contents
         .lines()
         .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-        .filter(|event| event["event"] == events::TRIAGE_FALLBACK)
+        .filter(events::is_auto_answer_fallback)
     {
         let (Some(phase), Some(run)) = (
             PhaseId::from_json(event.get("phase")),
@@ -3481,15 +3920,86 @@ fn fallback_tallies_from(contents: &str) -> HashMap<(PhaseId, String), FallbackT
     tallies
 }
 
-/// The project's triage configuration for `status`; `None` when
-/// `devflow.toml` has no `[triage]` table (or is missing or unparsable), so
-/// a project that never configured triage gets no triage line.
-fn status_triage_config(project_root: &Path) -> Option<TriageConfig> {
-    let contents = std::fs::read_to_string(project_root.join("devflow.toml")).ok()?;
-    let table = toml::from_str::<toml::Table>(&contents).ok()?;
-    table
-        .contains_key("triage")
-        .then(|| config::triage_config(project_root))
+/// What `status` knows of the project's auto-answer configuration.
+enum StatusAutoAnswer {
+    /// devflow.toml has an `[auto_answer]` table.
+    Configured(AutoAnswerConfig),
+    /// devflow.toml has only a leftover `[triage]` table.
+    RenamedTable,
+    /// devflow.toml exists but does not parse.
+    Unparsable,
+    /// devflow.toml exists but cannot be read as UTF-8 text.
+    Unreadable,
+    /// devflow.toml's `auto_answer` key is not a table.
+    NotATable,
+}
+
+impl StatusAutoAnswer {
+    /// The configuration, when devflow.toml has an `[auto_answer]` table.
+    fn config(&self) -> Option<&AutoAnswerConfig> {
+        match self {
+            StatusAutoAnswer::Configured(config) => Some(config),
+            StatusAutoAnswer::RenamedTable
+            | StatusAutoAnswer::Unparsable
+            | StatusAutoAnswer::Unreadable
+            | StatusAutoAnswer::NotATable => None,
+        }
+    }
+}
+
+/// The project's auto-answer configuration for `status`; `None` when
+/// devflow.toml is missing or has neither an `auto_answer` nor a leftover
+/// `[triage]` table, so a project that never configured auto-answer gets no
+/// auto-answer line. A file that exists but cannot be read, and an
+/// `auto_answer` that is not a table, get their own forms (DR-8). Every form
+/// but `None` goes through the config reader, whose warning reaches `err`.
+fn status_auto_answer_config_to(
+    project_root: &Path,
+    err: &mut dyn std::io::Write,
+) -> Option<StatusAutoAnswer> {
+    let contents = match std::fs::read_to_string(project_root.join("devflow.toml")) {
+        Ok(contents) => contents,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(_) => {
+            config::auto_answer_config_to(project_root, err);
+            return Some(StatusAutoAnswer::Unreadable);
+        }
+    };
+    let Ok(table) = toml::from_str::<toml::Table>(&contents) else {
+        config::auto_answer_config_to(project_root, err);
+        return Some(StatusAutoAnswer::Unparsable);
+    };
+    if table
+        .get("auto_answer")
+        .is_some_and(|value| !value.is_table())
+    {
+        config::auto_answer_config_to(project_root, err);
+        Some(StatusAutoAnswer::NotATable)
+    } else if table.contains_key("auto_answer") {
+        Some(StatusAutoAnswer::Configured(config::auto_answer_config_to(
+            project_root,
+            err,
+        )))
+    } else if table.contains_key(config::LEGACY_AUTO_ANSWER_TABLE) {
+        config::auto_answer_config_to(project_root, err);
+        Some(StatusAutoAnswer::RenamedTable)
+    } else {
+        None
+    }
+}
+
+/// The devflow.toml reads `status` makes, writing their warning lines to `err`:
+/// the standing answers, read only so an invalid or duplicated rule's warning
+/// reaches the operator's terminal with or without a run (D-10; the ask server
+/// is the only reader that applies them), then the auto-answer config. Only
+/// the auto-answer read warns about a file that cannot be read or does not
+/// parse, so status says it once.
+fn status_project_config_to(
+    project_root: &Path,
+    err: &mut dyn std::io::Write,
+) -> Option<StatusAutoAnswer> {
+    let _ = config::standing_answer_rules_to(project_root, err);
+    status_auto_answer_config_to(project_root, err)
 }
 
 /// The host `base_url` names; `None` when it does not parse as a URL.
@@ -3498,38 +4008,341 @@ fn url_host(base_url: &str) -> Option<String> {
     uri.host().map(str::to_owned)
 }
 
-/// `status`'s line about triage for `state`'s run (TRIAGE-04, D-19): `None`
-/// without a `[triage]` table; otherwise its fallbacks this run when there
-/// are any, else whether it is off, escalating everything, or on with its
-/// thresholds. `base_url` is `TYPESAFE_BASE_URL`, named when its host is not
-/// TypeSafe's.
-fn triage_line(
+/// ` via <host>` when `base_url` (`TYPESAFE_BASE_URL`) names a host other
+/// than TypeSafe's; empty otherwise.
+fn via_host(base_url: Option<&str>) -> String {
+    base_url
+        .and_then(url_host)
+        .filter(|host| host != crate::auto_answer_client::TYPESAFE_API_HOST)
+        .map_or(String::new(), |host| format!(" via {host}"))
+}
+
+/// `status`'s project-level auto-answer line (TRIAGE-04, D-03, D-05),
+/// printed once per call: `None` for a project with no auto-answer
+/// configuration; otherwise whether it is on (Jev and its thresholds, never
+/// the model id, D-06), escalating everything, off in devflow.toml, off
+/// because only a leftover `[triage]` table is there, or off because
+/// devflow.toml does not parse, cannot be read, or holds an `auto_answer`
+/// that is not a table (DR-8).
+fn project_auto_answer_line(
+    status: Option<&StatusAutoAnswer>,
+    base_url: Option<&str>,
+) -> Option<String> {
+    let via = via_host(base_url);
+    let line = match status? {
+        StatusAutoAnswer::Unparsable => "  auto-answer: off (devflow.toml does not parse)".into(),
+        StatusAutoAnswer::Unreadable => {
+            "  auto-answer: off (devflow.toml could not be read)".into()
+        }
+        StatusAutoAnswer::NotATable => {
+            "  auto-answer: off (devflow.toml [auto_answer] is not a table)".into()
+        }
+        StatusAutoAnswer::RenamedTable => {
+            format!(
+                "  auto-answer: off (devflow.toml {})",
+                config::RENAMED_TABLE_NOTE
+            )
+        }
+        StatusAutoAnswer::Configured(config) if !config.enabled => {
+            "  auto-answer: off (enabled = false in devflow.toml)".into()
+        }
+        StatusAutoAnswer::Configured(config) if config.shadow_scoring.is_some() => {
+            format!(
+                "  auto-answer: on (Jev), escalating every question and scoring each for \
+                 calibration{via}"
+            )
+        }
+        StatusAutoAnswer::Configured(config) => {
+            match (config.threshold, config.pre_check_threshold) {
+                (Some(threshold), Some(pre_check)) => format!(
+                    "  auto-answer: on (Jev, threshold {threshold}, pre-check {pre_check}){via}"
+                ),
+                _ => format!(
+                    "  auto-answer: on (Jev), escalating every question (no threshold){via}"
+                ),
+            }
+        }
+    };
+    Some(line)
+}
+
+/// The fixed text `status` shows for a model-mismatch fallback, whose
+/// recorded detail names the configured model (R1-M1, D-06).
+const MODEL_MISMATCH_TEXT: &str = "Jev answered with a model other than the configured one";
+
+/// `status`'s run-level auto-answer line for `state`'s run (TRIAGE-04,
+/// D-19): its fallbacks this run when there are any, else that auto-answer
+/// is off for this run; `None` otherwise, or when the project has no
+/// `[auto_answer]` table. A model-mismatch fallback shows
+/// [`MODEL_MISMATCH_TEXT`] instead of its detail.
+fn auto_answer_line(
     state: &State,
-    config: Option<&TriageConfig>,
+    config: Option<&AutoAnswerConfig>,
     tally: Option<&FallbackTally>,
     base_url: Option<&str>,
 ) -> Option<String> {
     let config = config?;
-    let via = base_url
-        .and_then(url_host)
-        .filter(|host| host != crate::triage_client::TYPESAFE_API_HOST)
-        .map_or(String::new(), |host| format!(" via {host}"));
-    let line = match tally.filter(|tally| tally.count > 0) {
-        Some(tally) => format!(
-            "  triage: fell back to the operator {} time(s) this run; last: {} ({}){via}",
-            tally.count, tally.last_reason, tally.last_detail
-        ),
-        None if !config.enabled => "  triage: off (enabled = false in devflow.toml)".to_string(),
-        None if state.triage_off => "  triage: off for this run (--no-triage)".to_string(),
-        None => match (config.threshold, config.pre_check_threshold) {
-            (Some(threshold), Some(pre_check)) => format!(
-                "  triage: on (threshold {threshold}, pre-check {pre_check}, model {}){via}",
-                config.model
+    match tally.filter(|tally| tally.count > 0) {
+        Some(tally) => {
+            let detail = if tally.last_reason
+                == devflow_core::auto_answer::FallbackReason::ModelMismatch.as_str()
+            {
+                MODEL_MISMATCH_TEXT
+            } else {
+                tally.last_detail.as_str()
+            };
+            Some(format!(
+                "  auto-answer: fell back to the operator {} time(s) this run; last: {} ({detail}){}",
+                tally.count,
+                tally.last_reason,
+                via_host(base_url)
+            ))
+        }
+        None if config.enabled && state.auto_answer_off => {
+            Some("  auto-answer: off for this run (--no-auto-answer)".to_string())
+        }
+        None => None,
+    }
+}
+
+/// `status`'s project-level thresholds line (D-17, R2-C5): where each
+/// threshold in force came from, never contradicting the values. A key an
+/// approved escalate-all cleared reads `(escalate all)`; two keys with no
+/// value for one reason read `none in force (<reason>)`.
+fn thresholds_line(config: &AutoAnswerConfig) -> String {
+    thresholds_line_naming(config, true)
+}
+
+/// [`thresholds_line`], naming a calibration's proposal id only when `with_id` is set
+/// (#513, D-16: the default view drops it).
+fn thresholds_line_naming(config: &AutoAnswerConfig, with_id: bool) -> String {
+    if let (
+        ThresholdSource::Unavailable { reason },
+        ThresholdSource::Unavailable {
+            reason: pre_check_reason,
+        },
+    ) = (&config.threshold_source, &config.pre_check_source)
+        && reason == pre_check_reason
+    {
+        return format!("  auto-answer thresholds: none in force ({reason})");
+    }
+    format!(
+        "  auto-answer thresholds: option {}, pre-check {}",
+        threshold_source_text(&config.threshold_source, config.threshold, with_id),
+        threshold_source_text(
+            &config.pre_check_source,
+            config.pre_check_threshold,
+            with_id
+        )
+    )
+}
+
+/// One key's source as the thresholds line names it, given its value; a calibration
+/// is named by its proposal id only when `with_id` is set.
+fn threshold_source_text(source: &ThresholdSource, value: Option<f64>, with_id: bool) -> String {
+    let label = match source {
+        ThresholdSource::Calibrated { .. } if !with_id => "calibration".to_string(),
+        _ => source.label(),
+    };
+    match source {
+        ThresholdSource::Unavailable { .. } | ThresholdSource::Unmeasured => label,
+        ThresholdSource::Calibrated { .. } if value.is_none() => {
+            format!("from {label} (escalate all)")
+        }
+        _ => format!("from {label}"),
+    }
+}
+
+/// `status`'s project-level calibration line (D-16, R2-M5), the first form
+/// that applies: an error (a config error, an unreadable history or event
+/// log; the log is read strictly, so it is never shown as zero labels), a
+/// pending proposal, the count since the latest proposal for the model in
+/// the window's epoch while under [`TRIGGER_LABELS`], else what
+/// [`calibration::assess`] makes of the window. `window` is `None` when it
+/// was not computed; it carries the epoch, so an earlier epoch's proposal
+/// is never pending here (R1-C2).
+fn calibration_line(
+    config: &AutoAnswerConfig,
+    window: Option<Result<&Window, &std::io::Error>>,
+    history: Result<&CalibrationHistory, &std::io::Error>,
+) -> String {
+    calibration_lines_for(config, window, history, false).join("\n")
+}
+
+/// [`calibration_line`]'s forms, in its order. With `brief` (#513, D-16, the issue's
+/// comment) a count says whose answers it counts and that nothing is needed, a held
+/// window says nothing is needed, and a pending proposal is named without its id and
+/// followed by its one action, `devflow calibration approve <id>`, on a line of its own.
+fn calibration_lines_for(
+    config: &AutoAnswerConfig,
+    window: Option<Result<&Window, &std::io::Error>>,
+    history: Result<&CalibrationHistory, &std::io::Error>,
+    brief: bool,
+) -> Vec<String> {
+    let (indent, mut action) = (if brief { "" } else { "  " }, None);
+    let epoch = window
+        .and_then(Result::ok)
+        .and_then(|window| window.epoch.as_deref());
+    let text = match (config.config_error, history, window) {
+        (true, _, _) => format!("not computed ({UNAVAILABLE_CONFIG_ERROR})"),
+        (_, Err(error), _) => format!("history unreadable ({error})"),
+        (_, Ok(history), _) if let Some(damage) = history.damage() => {
+            format!("history unreadable ({damage})")
+        }
+        (_, _, Some(Err(error))) => format!("event log unreadable ({error})"),
+        (_, Ok(history), window) => match calibration::pending(history, &config.model, epoch) {
+            Some(proposal) if brief => {
+                action = Some(format!(
+                    "  approve: devflow calibration approve {}",
+                    proposal.proposal_id
+                ));
+                pending_proposal_text(proposal, false)
+            }
+            Some(proposal) => format!(
+                "{}; approve with devflow calibration approve {}",
+                pending_proposal_text(proposal, true),
+                proposal.proposal_id
             ),
-            _ => format!("  triage: on, escalating every question (no threshold){via}"),
+            None => match window {
+                Some(Ok(window)) => window_progress_text(config, window, history, brief),
+                _ => "not computed".to_string(),
+            },
         },
     };
-    Some(line)
+    std::iter::once(format!("{indent}calibration: {text}"))
+        .chain(action)
+        .collect()
+}
+
+/// What the default view's calibration line says the operator has to do (#513).
+const NOTHING_TO_DO: &str = "nothing to do until a new proposal appears";
+
+/// A pending proposal as the calibration line shows it, named by its id when
+/// `with_id` is set.
+fn pending_proposal_text(proposal: &Proposal, with_id: bool) -> String {
+    let id = if with_id {
+        format!(" {}", proposal.proposal_id)
+    } else {
+        String::new()
+    };
+    let window = proposal.window_labels;
+    match (
+        proposal.proposed(),
+        &proposal.proposed_option,
+        &proposal.proposed_pre_check,
+    ) {
+        (ProposedThresholds::Thresholds { pre_check, option }, Some(o), Some(p)) => format!(
+            "proposal{id} pending: option threshold {option}, pre-check {pre_check} (option \
+             {} of {} agree, pre-check {} of {} agree; window of {window} labels)",
+            o.agreeing, o.answered, p.agreeing, p.answered
+        ),
+        _ => format!(
+            "proposal{id} pending: send every question to you while Jev keeps scoring \
+             (window of {window} labels)"
+        ),
+    }
+}
+
+/// With no proposal pending: the count since the latest proposal for the
+/// model in the window's epoch while under [`TRIGGER_LABELS`] (never
+/// negative when the total shrank, R1-M4), else what the rule makes of the
+/// window. The lookup is [`calibration::latest_proposal`], the one
+/// [`calibration::due`] uses, so an earlier epoch's proposal is never
+/// counted from (R3-M2).
+fn window_progress_text(
+    config: &AutoAnswerConfig,
+    window: &Window,
+    history: &CalibrationHistory,
+    brief: bool,
+) -> String {
+    // #513 (D-16): the default view's count says whose answers it counts and that
+    // nothing is needed; it says every question comes to you only while no option
+    // threshold is in force or Jev only scores.
+    let collected = |count: usize| {
+        let escalating = config.threshold.is_none() || config.shadow_scoring.is_some();
+        format!(
+            "{count} of {TRIGGER_LABELS} of your answers collected{}; {NOTHING_TO_DO}",
+            if escalating {
+                "; every question comes to you as a gate until then"
+            } else {
+                ""
+            }
+        )
+    };
+    let latest = calibration::latest_proposal(history, &config.model, window.epoch.as_deref());
+    if let Some(latest) = latest {
+        let since = window.labels_total.saturating_sub(latest.labels_total);
+        if since < TRIGGER_LABELS {
+            if brief {
+                return collected(since);
+            }
+            return format!(
+                "{since} of {TRIGGER_LABELS} new labels since proposal {}",
+                latest.proposal_id
+            );
+        }
+    }
+    match calibration::assess(window, &InForce::of(config)) {
+        Assessment::TooFewLabels { labels } if brief => collected(labels),
+        Assessment::TooFewLabels { labels } => format!("{labels} of {TRIGGER_LABELS} labels"),
+        Assessment::Held {
+            pre_check,
+            option,
+            pre_check_answered,
+            pre_check_agreeing,
+            option_answered,
+            option_agreeing,
+            pre_check_meets_rule,
+            option_meets_rule,
+        } => {
+            let failing: Vec<&str> = [
+                (!option_meets_rule, "option"),
+                (!pre_check_meets_rule, "pre-check"),
+            ]
+            .into_iter()
+            .filter_map(|(fails, key)| fails.then_some(key))
+            .collect();
+            let held = format!(
+                "no proposal at {} labels (failing: {}): at the lowest allowed pair, option \
+                 {option} has {option_answered} answered and {option_agreeing} agreeing, \
+                 pre-check {pre_check} has {pre_check_answered} answered and \
+                 {pre_check_agreeing} agreeing; the rule needs {MIN_ANSWERED} answered with \
+                 {MIN_AGREEMENT_PERCENT}% agreeing",
+                window.labels_total,
+                failing.join(", ")
+            );
+            if brief {
+                format!("{held}; {NOTHING_TO_DO}")
+            } else {
+                held
+            }
+        }
+        _ => format!(
+            "{} labels; the next label writes a proposal",
+            window.labels_total
+        ),
+    }
+}
+
+/// `status`'s project-level calibration lines for `config`: none when
+/// auto-answer is off. The history is read even when the window is not
+/// computed; neither read creates a file.
+fn calibration_status_lines(project_root: &Path, config: &AutoAnswerConfig) -> Vec<String> {
+    if !config.enabled {
+        return Vec::new();
+    }
+    let history = calibration::read_history(project_root);
+    let window = calibration::skip_reason(config)
+        .is_none()
+        .then(|| calibration::window(project_root, config));
+    vec![
+        thresholds_line(config),
+        calibration_line(
+            config,
+            window.as_ref().map(Result::as_ref),
+            history.as_ref(),
+        ),
+    ]
 }
 
 /// D-09 (review codex-8): every phase `status` lists, found by file name only, never
@@ -3587,7 +4400,138 @@ fn file_names(dir: &Path) -> Result<Vec<String>, CliError> {
     Ok(names)
 }
 
-pub(crate) fn status(project_root: &Path) -> Result<(), CliError> {
+/// `devflow status`: one headline per phase, or every line with `verbose` (#513, D-16).
+/// Colour follows [`crate::render::colour_for_stdout`].
+pub(crate) fn status(project_root: &Path, verbose: bool) -> Result<(), CliError> {
+    let colour = crate::render::colour_for_stdout();
+    print!("{}", status_report(project_root, verbose, colour)?);
+    Ok(())
+}
+
+/// `stage` as a headline names it: `Plan`, `Code`, `Validate`.
+fn stage_title(stage: Stage) -> String {
+    let name = stage.to_string();
+    let mut chars = name.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => name,
+    }
+}
+
+/// How long `secs` is, in the two largest whole units the rate-limit lines use
+/// (`2 d 5 h`, `1 h 5 m`, `4 m`), or `under a minute`.
+fn status_span(secs: u64) -> String {
+    rate_limit_view::two_units(i64::try_from(secs).unwrap_or(i64::MAX))
+        .unwrap_or_else(|| "under a minute".to_string())
+}
+
+/// The look a phase's headline is painted with, from its row (#513, D-16).
+fn run_look(row: &RunStatus) -> crate::render::RunLook {
+    use crate::render::RunLook;
+    match row {
+        RunStatus::Live { gate: Some(_), .. }
+        | RunStatus::Live {
+            question: Some(_), ..
+        } => RunLook::WaitingForYou,
+        RunStatus::Live { .. } | RunStatus::Stopping { .. } => RunLook::Running,
+        RunStatus::Finished => RunLook::Finished,
+        RunStatus::Stopped { .. } | RunStatus::Idle { .. } => RunLook::Stopped,
+        RunStatus::Crashed { .. }
+        | RunStatus::Debris
+        | RunStatus::Unloadable(_)
+        | RunStatus::Error(_) => RunLook::Failed,
+    }
+}
+
+/// What a pending approval gate is, as a headline names what the run waits on.
+fn pending_gate_word(gate: &PendingGate) -> &'static str {
+    match gate {
+        PendingGate::Read {
+            kind: Some(GateKind::RateLimit),
+            ..
+        } => "rate limited",
+        PendingGate::Read {
+            kind: Some(GateKind::StageFailure),
+            ..
+        } => "stage failed",
+        PendingGate::Read {
+            kind: Some(GateKind::Question),
+            ..
+        } => "question",
+        PendingGate::Read { .. } | PendingGate::StageUnknown => "gate",
+        PendingGate::Unreadable => "unreadable gate",
+        PendingGate::NotWritten => "gate opening",
+    }
+}
+
+/// #513 (D-16): `phase`'s headline, `phase N · <Stage> · <what it is doing or waiting
+/// on> (<for how long>) · <mode> · <agent> · started <ago>`, and the look it is
+/// painted with. A row with no loaded state names its row line after `phase N · `.
+fn status_headline(
+    phase: PhaseId,
+    row: &RunStatus,
+    state: Option<&State>,
+    open: &[OpenGate],
+    stage_launched_ts: Option<u64>,
+    now: u64,
+) -> (String, crate::render::RunLook) {
+    let look = run_look(row);
+    let Some(state) = state else {
+        return (format!("phase {phase} · {}", row.line(phase)), look);
+    };
+    let waited = || {
+        open.iter()
+            .find(|gate| gate.phase == phase && gate.stage == state.stage)
+            .and_then(|gate| gate.timestamp.parse::<u64>().ok())
+            .map(|ts| format!(" ({})", status_span(now.saturating_sub(ts))))
+            .unwrap_or_default()
+    };
+    let doing = match row {
+        RunStatus::Live {
+            gate: Some(gate), ..
+        } => format!("waiting for you: {}{}", pending_gate_word(gate), waited()),
+        RunStatus::Live {
+            question: Some(_), ..
+        } => format!("waiting for you: question{}", waited()),
+        RunStatus::Live { .. } => format!(
+            "running{}",
+            stage_launched_ts
+                .map(|ts| format!(" ({})", status_span(now.saturating_sub(ts))))
+                .unwrap_or_default()
+        ),
+        RunStatus::Stopping { .. } => "stopping".to_string(),
+        other => other.word().to_string(),
+    };
+    let started = match state.started_at.parse::<u64>() {
+        Ok(ts) => format!("started {} ago", status_span(now.saturating_sub(ts))),
+        Err(_) => format!("started {}", state.started_at),
+    };
+    let headline = format!(
+        "phase {phase} · {} · {doing} · {} · {} · {started}",
+        stage_title(state.stage),
+        state.mode,
+        agents::driver_for(state.agent).name(),
+    );
+    (headline, look)
+}
+
+/// One line of `status`'s text: `line` and a newline.
+fn push_line(out: &mut String, line: &str) {
+    out.push_str(line);
+    out.push('\n');
+}
+
+/// What `devflow status` prints for `project_root`. `verbose` prints every line the
+/// view printed before #513, each phase's row line and the banner's rules included;
+/// otherwise each phase leads with one headline, painted by its state when `colour`
+/// is on, and only what needs the operator follows it (D-16).
+fn status_report(project_root: &Path, verbose: bool, colour: bool) -> Result<String, CliError> {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    // devflow.toml is read for its warnings before any phase row (D-10).
+    let auto_answer = status_project_config_to(project_root, &mut std::io::stderr());
     // D-09: every phase found from its files, each with its liveness row. A phase found
     // only through a free runner lock is history and has no row.
     let rows: Vec<(PhaseId, workflow::Existing, RunStatus)> = status_phases(project_root)?
@@ -3597,33 +4541,109 @@ pub(crate) fn status(project_root: &Path) -> Result<(), CliError> {
             run_status(project_root, phase, &existing).map(|row| (phase, existing, row))
         })
         .collect();
+    // devflow.toml is read once per call, not per phase; the project-level
+    // auto-answer line is printed once, right after `project_root:`. The calibration
+    // lines belong to the project: computed and printed once per call, right after the
+    // project-level auto-answer line (R1-C8).
+    let base_url = std::env::var("TYPESAFE_BASE_URL").ok();
+    let project_lines = project_status_lines(
+        project_root,
+        auto_answer.as_ref(),
+        base_url.as_deref(),
+        verbose,
+    );
+    let auto_answer_config = auto_answer.as_ref().and_then(StatusAutoAnswer::config);
+    let states: Vec<State> = rows
+        .iter()
+        .filter_map(|(_, existing, _)| match existing {
+            workflow::Existing::Loaded(state) => Some(state.clone()),
+            _ => None,
+        })
+        .collect();
+    // 14-CR-10: one pass over events.jsonl for every phase's last event,
+    // instead of a full-file scan per phase.
+    let mut last_events = if rows.is_empty() {
+        HashMap::new()
+    } else {
+        events::last_events_by_phase(project_root)
+    };
+    // The fallback tallies are read once per call, not per phase, and
+    // not at all for a project without an `[auto_answer]` table.
+    let fallbacks = match auto_answer_config {
+        Some(_) if !rows.is_empty() => auto_answer_fallback_tallies(project_root),
+        _ => HashMap::new(),
+    };
+    let open = Gates::list_open(project_root);
+    let set_aside = Gates::quarantined(project_root);
+    let mut out = String::new();
+    if !verbose {
+        if rows.is_empty() {
+            push_line(&mut out, "stage: idle");
+        }
+        for line in &project_lines {
+            push_line(&mut out, line);
+        }
+        for (phase, _, row) in &rows {
+            let state = states.iter().find(|state| state.phase == *phase);
+            let summary = last_events.remove(phase);
+            let launched = summary.as_ref().and_then(|s| s.stage_launched_ts);
+            let (headline, look) = status_headline(*phase, row, state, &open, launched, now);
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            push_line(&mut out, &crate::render::paint(look, &headline, colour));
+            let run_auto_answer = state.and_then(|state| {
+                let tally = fallbacks.get(&(*phase, state.started_at.clone()));
+                auto_answer_line(state, auto_answer_config, tally, base_url.as_deref())
+            });
+            let view = BriefPhase {
+                phase: *phase,
+                row,
+                state,
+                summary,
+                run_auto_answer,
+            };
+            for line in brief_phase_lines(project_root, &view, &open, &set_aside, now) {
+                push_line(&mut out, &line);
+            }
+        }
+        // Set-aside answers of a phase with no row still show, in today's block.
+        let unlisted: Vec<QuarantinedAnswer> = set_aside
+            .into_iter()
+            .filter(|answer| !rows.iter().any(|(phase, _, _)| *phase == answer.phase))
+            .collect();
+        if let Some(block) = render_set_aside_answers(&unlisted) {
+            push_line(&mut out, &format!("\n{block}"));
+        }
+        let run_worktrees: Vec<PathBuf> = states
+            .iter()
+            .filter_map(|state| state.worktree_path.clone())
+            .collect();
+        out.push_str(&open_branches_block(project_root, &rows, false));
+        out.push_str(&worktrees_block(project_root, None, Some(&run_worktrees)));
+        return Ok(out);
+    }
     let mut current_worktree: Option<PathBuf> = None;
     if rows.is_empty() {
-        println!("stage: idle");
-        println!("project_root: {}", project_root.display());
+        push_line(&mut out, "stage: idle");
+        push_line(
+            &mut out,
+            &format!("project_root: {}", project_root.display()),
+        );
+        for line in &project_lines {
+            push_line(&mut out, line);
+        }
     } else {
-        let states: Vec<State> = rows
-            .iter()
-            .filter_map(|(_, existing, _)| match existing {
-                workflow::Existing::Loaded(state) => Some(state.clone()),
-                _ => None,
-            })
-            .collect();
-        // 14-CR-10: one pass over events.jsonl for every phase's last event,
-        // instead of a full-file scan per phase.
-        let mut last_events = events::last_events_by_phase(project_root);
-        // devflow.toml and the fallback tallies are read once per call, not
-        // per phase; neither is read for a project without `[triage]`.
-        let triage = status_triage_config(project_root);
-        let fallbacks = triage
-            .as_ref()
-            .map(|_| triage_fallback_tallies(project_root))
-            .unwrap_or_default();
-        let base_url = std::env::var("TYPESAFE_BASE_URL").ok();
-        println!("project_root: {}", project_root.display());
-        println!("{}", active_phases_line(&states));
+        push_line(
+            &mut out,
+            &format!("project_root: {}", project_root.display()),
+        );
+        for line in &project_lines {
+            push_line(&mut out, line);
+        }
+        push_line(&mut out, &active_phases_line(&states));
         for (phase, _, row) in &rows {
-            println!("\nphase {phase}: {}", row.line(*phase));
+            push_line(&mut out, &format!("\nphase {phase}: {}", row.line(*phase)));
             if let Some(state) = states.iter().find(|state| state.phase == *phase) {
                 // The live row already read the open question; read it once per phase.
                 let question = match row {
@@ -3633,31 +4653,294 @@ pub(crate) fn status(project_root: &Path) -> Result<(), CliError> {
                 for line in
                     status_state_lines(project_root, state, question, last_events.remove(phase))
                 {
-                    println!("{line}");
+                    push_line(&mut out, &line);
                 }
                 let tally = fallbacks.get(&(*phase, state.started_at.clone()));
-                if let Some(line) = triage_line(state, triage.as_ref(), tally, base_url.as_deref())
+                if let Some(line) =
+                    auto_answer_line(state, auto_answer_config, tally, base_url.as_deref())
                 {
-                    println!("{line}");
+                    push_line(&mut out, &line);
                 }
                 current_worktree = current_worktree.or_else(|| state.worktree_path.clone());
             }
         }
     }
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    let open = Gates::list_open(project_root);
     if let Some(banner) = render_pending_gate_banner(project_root, &open, now) {
-        println!("\n{banner}");
+        push_line(&mut out, &format!("\n{banner}"));
     }
-    if let Some(block) = render_set_aside_answers(&Gates::quarantined(project_root)) {
-        println!("\n{block}");
+    if let Some(block) = render_set_aside_answers(&set_aside) {
+        push_line(&mut out, &format!("\n{block}"));
     }
-    print_open_branches(project_root, &rows);
-    print_worktrees(project_root, current_worktree.as_deref());
-    Ok(())
+    out.push_str(&open_branches_block(project_root, &rows, true));
+    out.push_str(&worktrees_block(
+        project_root,
+        current_worktree.as_deref(),
+        None,
+    ));
+    Ok(out)
+}
+
+/// `status`'s project-level lines: the auto-answer line, then the thresholds and
+/// calibration lines when auto-answer is configured and on.
+///
+/// Without `verbose` (#513, D-16) the lines lose their indent; while Jev only scores,
+/// the auto-answer line says every question comes to you and the thresholds line, which
+/// would say the same, is left out; the thresholds line names a calibration without its
+/// proposal id; and the calibration lines take their brief forms
+/// ([`calibration_lines_for`]).
+fn project_status_lines(
+    project_root: &Path,
+    auto_answer: Option<&StatusAutoAnswer>,
+    base_url: Option<&str>,
+    verbose: bool,
+) -> Vec<String> {
+    let config = auto_answer.and_then(StatusAutoAnswer::config);
+    if verbose {
+        let calibration = config
+            .map(|config| calibration_status_lines(project_root, config))
+            .unwrap_or_default();
+        return project_auto_answer_line(auto_answer, base_url)
+            .into_iter()
+            .chain(calibration)
+            .collect();
+    }
+    let scoring_only =
+        config.is_some_and(|config| config.enabled && config.shadow_scoring.is_some());
+    let auto_line = if scoring_only {
+        Some(format!(
+            "auto-answer: on (Jev); every question comes to you while calibration runs{}",
+            via_host(base_url)
+        ))
+    } else {
+        project_auto_answer_line(auto_answer, base_url).map(|line| line.trim_start().to_string())
+    };
+    let mut lines: Vec<String> = auto_line.into_iter().collect();
+    if let Some(config) = config.filter(|config| config.enabled) {
+        if !scoring_only {
+            lines.push(
+                thresholds_line_naming(config, false)
+                    .trim_start()
+                    .to_string(),
+            );
+        }
+        let history = calibration::read_history(project_root);
+        let window = calibration::skip_reason(config)
+            .is_none()
+            .then(|| calibration::window(project_root, config));
+        lines.extend(calibration_lines_for(
+            config,
+            window.as_ref().map(Result::as_ref),
+            history.as_ref(),
+            true,
+        ));
+    }
+    lines
+}
+
+/// One phase as the default `status` view reads it (#513, D-16).
+struct BriefPhase<'a> {
+    phase: PhaseId,
+    row: &'a RunStatus,
+    state: Option<&'a State>,
+    /// The phase's last event and its latest stage launch.
+    summary: Option<events::PhaseEventSummary>,
+    /// The run-level auto-answer line ([`auto_answer_line`]), when there is one.
+    run_auto_answer: Option<String>,
+}
+
+/// The width the default view wraps a question's text at, its indent included.
+const STATUS_WRAP_COLUMNS: usize = 80;
+
+/// `text` broken at spaces into lines of at most `width` characters; a word longer
+/// than `width` keeps a line of its own.
+fn wrap_words(text: &str, width: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    for word in text.split_whitespace() {
+        let needed = line.chars().count() + usize::from(!line.is_empty()) + word.chars().count();
+        if !line.is_empty() && needed > width {
+            lines.push(std::mem::take(&mut line));
+        }
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        line.push_str(word);
+    }
+    if !line.is_empty() {
+        lines.push(line);
+    }
+    lines
+}
+
+/// #513 (D-16): the lines under a phase's headline in the default view: each open gate
+/// of the phase, then what is left to know (the last action, the next step of a run
+/// that is not live, and only the run facts that need the operator: a stop reason, a
+/// worktree that is missing or not the standard one, an armed or spent fallback,
+/// validate failures, a held write lock, auto-answer fallbacks), then its set-aside
+/// answers.
+fn brief_phase_lines(
+    project_root: &Path,
+    view: &BriefPhase<'_>,
+    open: &[OpenGate],
+    set_aside: &[QuarantinedAnswer],
+    now: u64,
+) -> Vec<String> {
+    let phase = view.phase;
+    let gates: Vec<&OpenGate> = open.iter().filter(|gate| gate.phase == phase).collect();
+    let mut lines: Vec<String> = Vec::new();
+    for gate in &gates {
+        lines.extend(brief_gate_lines(project_root, gate, gates.len() > 1, now));
+    }
+    if let Some(state) = view.state {
+        let waiting = matches!(
+            view.row,
+            RunStatus::Live { gate: Some(_), .. }
+                | RunStatus::Live {
+                    question: Some(_),
+                    ..
+                }
+        );
+        let watch = (matches!(view.row, RunStatus::Live { .. }) && !waiting)
+            .then(|| format!("watch: devflow logs --phase {phase} -f"));
+        let last = view.summary.as_ref().map(|summary| {
+            let ago = summary
+                .event
+                .get("ts")
+                .and_then(serde_json::Value::as_u64)
+                .map(|ts| format!(" ({} ago)", status_span(now.saturating_sub(ts))))
+                .unwrap_or_default();
+            format!(
+                "last: {}{ago}",
+                events::describe(&summary.event).replace('_', " ")
+            )
+        });
+        let line: Vec<String> = last.into_iter().chain(watch).collect();
+        if !line.is_empty() {
+            lines.push(format!("  {}", line.join(" · ")));
+        }
+        if !matches!(view.row, RunStatus::Live { .. }) {
+            let row_line = view.row.line(phase);
+            if let Some((_, next)) = row_line.split_once(" \u{2014} ") {
+                lines.push(format!("  next: {next}"));
+            }
+        }
+        if state.stopped {
+            lines.push(format!(
+                "  stop reason: {}",
+                state.stop_reason.as_deref().unwrap_or("none recorded")
+            ));
+        }
+        if let Some(path) = &state.worktree_path {
+            if missing_worktree(state).is_some() {
+                lines.push(format!(
+                    "  worktree: {} is missing, so the run is not active",
+                    path.display()
+                ));
+            } else if !same_path(path, &worktree::phase_path(project_root, phase)) {
+                lines.push(format!("  worktree: {}", path.display()));
+            }
+        }
+        if state.fallback_agent.is_some() {
+            lines.push(fallback_line(state));
+        }
+        if state.consecutive_failures > 0 {
+            lines.push(format!(
+                "  validate failures: {}",
+                state.consecutive_failures
+            ));
+        }
+        lines.extend(status_write_lock_line(project_root, phase));
+        lines.extend(view.run_auto_answer.clone());
+    }
+    for answer in set_aside.iter().filter(|answer| answer.phase == phase) {
+        let path = answer
+            .path
+            .strip_prefix(project_root)
+            .unwrap_or(&answer.path);
+        lines.push(format!(
+            "  set-aside answer: {} gate {} ({})",
+            answer.stage,
+            answer.label,
+            path.display()
+        ));
+    }
+    lines
+}
+
+/// #513 (D-16): one open gate under its phase's headline. A question with a live
+/// waiter prints its text wrapped at [`STATUS_WRAP_COLUMNS`], its options lettered
+/// (`question_letters::option_lines`) and the one command that answers it; any other
+/// gate prints its context (through `rate_limit_view::live_context`, bounded and
+/// sanitised), its rate-limit lines and its answers. `several` names the stage in the
+/// answer command, since the phase has more than one open gate.
+fn brief_gate_lines(project_root: &Path, gate: &OpenGate, several: bool, now: u64) -> Vec<String> {
+    let (phase, stage) = (gate.phase, gate.stage);
+    let live_waiter = GateId::parse(&gate.gate_id)
+        .ok()
+        .and_then(|id| Gates::waiter_status(project_root, phase, stage, &id).ok())
+        .is_some_and(|waiter| waiter == WaiterStatus::Live);
+    if live_waiter && let Ok(Some(question)) = Gates::read_question(project_root, phase, stage) {
+        return question_lines(phase, stage, &question, several);
+    }
+    let read_at = i64::try_from(now).unwrap_or(i64::MAX);
+    let live = rate_limit_view::live_context(&gate.context, gate.not_before, read_at);
+    let context = render_gate_context(&live, GATE_CONTEXT_DISPLAY_CHARS);
+    let mut lines: Vec<String> = wrap_words(&context, STATUS_WRAP_COLUMNS - 2)
+        .into_iter()
+        .map(|line| format!("  {line}"))
+        .collect();
+    if let Some(rate_limit) =
+        rate_limit_view::gate_rate_limit_lines(project_root, phase, stage, read_at)
+    {
+        lines.extend(rate_limit.into_iter().map(|line| format!("  {line}")));
+    }
+    lines.extend(
+        banner_answer_lines(project_root, gate)
+            .lines()
+            .map(str::to_string),
+    );
+    lines
+}
+
+/// A question gate's text, lettered options and its one answer command, as the default
+/// view prints them (#513, D-16, D-17). The command names the recommended option's
+/// letter, else a placeholder; a question that offers no letters is answered by id.
+fn question_lines(
+    phase: PhaseId,
+    stage: Stage,
+    question: &devflow_core::question::QuestionSpec,
+    several: bool,
+) -> Vec<String> {
+    let safe = |text: &str| render_gate_context(text, usize::MAX);
+    let text = render_gate_context(&question.question, GATE_CONTEXT_DISPLAY_CHARS);
+    let mut lines: Vec<String> = wrap_words(&text, STATUS_WRAP_COLUMNS - 2)
+        .into_iter()
+        .map(|line| format!("  {line}"))
+        .collect();
+    lines.extend(
+        crate::question_letters::option_lines(question, &safe)
+            .into_iter()
+            .map(|line| format!("  {line}")),
+    );
+    let recommended = question
+        .recommended
+        .as_deref()
+        .and_then(|id| question.options.iter().position(|option| option.id == id));
+    let choice = match crate::question_letters::letters_for(question) {
+        Some(letters) => {
+            recommended.map_or_else(|| "<letter>".to_string(), |at| letters[at].to_string())
+        }
+        None => recommended.map_or_else(|| "<id>".to_string(), |at| safe(&question.options[at].id)),
+    };
+    let stage_arg = if several {
+        format!(" --stage {stage}")
+    } else {
+        String::new()
+    };
+    lines.push(format!(
+        "  answer: devflow gate answer {phase}{stage_arg} --option {choice}"
+    ));
+    lines
 }
 
 /// `status`'s lines about a loaded state under its row: what the run is recorded as,
@@ -3680,7 +4963,7 @@ fn status_state_lines(
     if let Some(gate_id) = &question {
         lines.push(format!(
             "  answer: {}",
-            question_answer_line(state.phase, gate_id)
+            question_answer_line(state.phase, state.stage, gate_id)
         ));
     }
     lines.push(format!(
@@ -3774,28 +5057,53 @@ pub(crate) use devflow_core::gates::GATE_CONTEXT_DISPLAY_CHARS;
 /// D-06 (#247): a live question gate is answered with `devflow gate answer`, so it is
 /// offered that verb with its option ids and `--text`, never approve or reject; a
 /// question that cannot be read offers no answer.
+///
+/// #505 (D-14): a rate-limit gate leads with its cause, its reset is rendered at
+/// `now` in place of the stored clause, and a line under the context says whether
+/// DevFlow relaunches the stage by itself ([`rate_limit_view`]).
 fn render_pending_gate_banner(project_root: &Path, open: &[OpenGate], now: u64) -> Option<String> {
+    let gates = render_pending_gates(project_root, open, now)?;
+    Some(format!(
+        "==================== PENDING GATE ====================\n{gates}\
+         ======================================================"
+    ))
+}
+
+/// [`render_pending_gate_banner`]'s gates without its rules and label: what `status`
+/// prints by default (#513, D-16). `None` when no gate is open.
+fn render_pending_gates(project_root: &Path, open: &[OpenGate], now: u64) -> Option<String> {
     if open.is_empty() {
         return None;
     }
 
-    let mut banner = String::from("==================== PENDING GATE ====================\n");
+    let read_at = i64::try_from(now).unwrap_or(i64::MAX);
+    let mut banner = String::new();
     for gate in open {
         let timestamp = gate.timestamp.parse::<u64>().ok();
         let escalated = timestamp
             .and_then(|timestamp| now.checked_sub(timestamp))
             .is_some_and(|age| age >= GATE_ESCALATION_THRESHOLD_SECS);
         let marker = if escalated { "!!! ESCALATED" } else { "!!!" };
-        let context = render_gate_context(&gate.context, GATE_CONTEXT_DISPLAY_CHARS);
+        // #505 (D-14): the reset is rendered now, in place of the stored clause.
+        let live = rate_limit_view::live_context(&gate.context, gate.not_before, read_at);
+        let context = render_gate_context(&live, GATE_CONTEXT_DISPLAY_CHARS);
         let stage = gate.stage.to_string();
+        let rate_limit =
+            rate_limit_view::gate_rate_limit_lines(project_root, gate.phase, gate.stage, read_at);
+        let (cause, relaunch) = match &rate_limit {
+            Some(lines) => (
+                "rate limited \u{2014} waiting for you: ",
+                lines.iter().map(|line| format!("  {line}\n")).collect(),
+            ),
+            None => ("", String::new()),
+        };
         banner.push_str(&format!(
-            "{marker}: phase {} {stage} ({})\n  {context}\n{}",
+            "{marker}: {cause}phase {} {stage} ({})\n  {context}\n{relaunch}{}",
             gate.phase,
             format_age(&gate.timestamp),
             banner_answer_lines(project_root, gate),
         ));
     }
-    banner.push_str("======================================================");
     Some(banner)
 }
 
@@ -3812,9 +5120,16 @@ fn banner_answer_lines(project_root: &Path, gate: &OpenGate) -> String {
         Ok(WaiterStatus::Live) => match Gates::read_question(project_root, phase, stage) {
             Ok(Some(question)) => {
                 let ids: Vec<&str> = question.options.iter().map(|o| o.id.as_str()).collect();
+                // #512 (D-17, D-33): the options from the question, in full and lettered,
+                // since the context above is cut.
+                let safe = |text: &str| render_gate_context(text, usize::MAX);
+                let options: String = crate::question_letters::option_lines(&question, &safe)
+                    .iter()
+                    .map(|line| format!("  {line}\n"))
+                    .collect();
                 format!(
-                    "  answer:  devflow gate answer {phase} --gate-id {} (--option <{}> | --text \
-                     <answer>)\n",
+                    "  options:\n{options}  answer:  devflow gate answer {phase} --stage {stage} \
+                     --gate-id {} (--option <{}> | --text <answer>)\n",
                     gate.gate_id,
                     ids.join("|")
                 )
@@ -3999,7 +5314,7 @@ const ANSWERED_BY_ENV: &str = "DEVFLOW_ANSWERED_BY";
 const AGENT_NAME_MAX: usize = 32;
 
 /// Who is answering a gate: [`answerer_from`] over this process's environment.
-fn answerer() -> Result<String, CliError> {
+pub(crate) fn answerer() -> Result<String, CliError> {
     answerer_from(
         std::env::var_os("DEVFLOW_ANSWERED_BY"),
         std::env::var("USER").ok(),
@@ -4009,8 +5324,10 @@ fn answerer() -> Result<String, CliError> {
 /// Who is answering a gate. With no marker it is the operator: `user` when it
 /// is non-empty, else `devflow-cli`. A marker must be `agent:<name>` (`<name>`
 /// 1-32 of `[a-z0-9_-]`, starting alphanumeric) and is returned unchanged;
-/// every other marker is refused, before anything is written. `triage:*` is
-/// refused on its own terms: only DevFlow's triage records a triage answer.
+/// every other marker is refused, before anything is written. `auto:*` (and
+/// the recorded `triage:*`) is refused on its own terms: only DevFlow's
+/// auto-answer records an auto-answer. `rule:*` is refused too: only an
+/// operator-written standing answer in devflow.toml records a rule answer.
 fn answerer_from(
     marker: Option<std::ffi::OsString>,
     user: Option<String>,
@@ -4021,10 +5338,19 @@ fn answerer_from(
             .unwrap_or_else(|| "devflow-cli".into()));
     };
     let value = marker.to_string_lossy();
-    if value.starts_with("triage:") {
+    if value.starts_with("auto:")
+        || value.starts_with(devflow_core::question::LEGACY_ANSWERER_PREFIX)
+    {
         return Err(CliError::Message(format!(
-            "{ANSWERED_BY_ENV}={value:?} is refused: only DevFlow's triage records a triage answer, \
-             and no shell verb may claim one; nothing was written"
+            "{ANSWERED_BY_ENV}={value:?} is refused: only DevFlow's auto-answer records an \
+             auto-answer, and no shell verb may claim one; nothing was written"
+        )));
+    }
+    if value.starts_with(devflow_core::standing_answer::RULE_ANSWERER_PREFIX) {
+        return Err(CliError::Message(format!(
+            "{ANSWERED_BY_ENV}={value:?} is refused: only an operator-written standing answer in \
+             devflow.toml records a rule answer, and no shell verb may claim one; nothing was \
+             written"
         )));
     }
     if value.strip_prefix("agent:").is_some_and(is_agent_name) {
@@ -4067,12 +5393,26 @@ impl GateAnswerKind {
             GateAnswerKind::Abort => "aborted",
         }
     }
+
+    /// The word the verb's one line confirms the answer with (#475, D-13).
+    fn taken(self) -> &'static str {
+        match self {
+            GateAnswerKind::Approve => "approve",
+            GateAnswerKind::Reject => "reject",
+            GateAnswerKind::Abort => "abort",
+        }
+    }
 }
 
 /// Answer the gate the operator observed: the id they passed, or the id of the
 /// stage's open gate in this command's one [`Gates::list_open`] read. The id is
 /// fixed here and only re-checked afterwards, so a decision about one gate cannot
 /// land on the next (D-04).
+///
+/// #376 (D-09, D-04), #475 (D-13): an approval or rejection prints nothing here and
+/// returns its confirmation and the follow of the run's launch from a cursor taken
+/// before the answer, naming the gate it answered, so that gate is never reported back
+/// as the stop. An abort prints its report and follows nothing.
 pub(crate) fn gate_respond(
     project_root: &Path,
     phase: PhaseId,
@@ -4080,16 +5420,51 @@ pub(crate) fn gate_respond(
     kind: GateAnswerKind,
     note: Option<String>,
     observed_gate_id: Option<String>,
-) -> Result<(), CliError> {
-    let report = gate_respond_report(project_root, phase, stage, kind, note, observed_gate_id)?;
-    print!("{report}");
-    Ok(())
+) -> Result<Option<(Confirmation, crate::wait::WaitFrom)>, CliError> {
+    let (cursor, launch) = follow_start(project_root, phase);
+    let (report, confirmation) = gate_respond_answered_by(
+        project_root,
+        phase,
+        stage,
+        kind,
+        note,
+        observed_gate_id,
+        answerer(),
+        &cursor,
+    )?;
+    if kind == GateAnswerKind::Abort {
+        print!("{report}");
+        return Ok(None);
+    }
+    let answered = confirmation.gate_id().clone();
+    Ok(Some((
+        confirmation,
+        crate::wait::WaitFrom::After {
+            cursor,
+            launch,
+            answered: Some(answered),
+        },
+    )))
 }
 
-/// [`gate_respond`]'s work, returning what it prints. An answer the supervisor's
-/// own answer screen would refuse is refused here, before anything is written
-/// (D-10, one refusal predicate); a written answer's report names the route
-/// it runs, from the routers (D-45 rule 2).
+/// Where an answer verb's follow starts (D-05, M2): the event log's end and the run's
+/// current launch, read before the answer is written.
+pub(crate) fn follow_start(
+    project_root: &Path,
+    phase: PhaseId,
+) -> (crate::wait::LogCursor, Option<String>) {
+    let cursor = crate::wait::LogCursor::at_end(project_root);
+    let launch = workflow::load_state(project_root, phase)
+        .ok()
+        .and_then(|state| state.launch_id);
+    (cursor, launch)
+}
+
+/// [`gate_respond`]'s work, returning its report: an abort prints it; an approval or a
+/// rejection follows instead (#376). An answer the supervisor's own answer screen would
+/// refuse is refused here, before anything is written (D-10, one refusal predicate); a
+/// written answer's report names the route it runs, from the routers (D-45 rule 2).
+#[cfg(test)]
 pub(crate) fn gate_respond_report(
     project_root: &Path,
     phase: PhaseId,
@@ -4111,6 +5486,7 @@ pub(crate) fn gate_respond_report(
 
 /// [`gate_respond_report`] answering as `answerer`, the resolver's result: a
 /// refused answerer is returned before anything is written.
+#[cfg(test)]
 fn gate_respond_report_by(
     project_root: &Path,
     phase: PhaseId,
@@ -4120,6 +5496,36 @@ fn gate_respond_report_by(
     observed_gate_id: Option<String>,
     answerer: Result<String, CliError>,
 ) -> Result<String, CliError> {
+    let since = crate::wait::LogCursor::at_end(project_root);
+    gate_respond_answered_by(
+        project_root,
+        phase,
+        stage,
+        kind,
+        note,
+        observed_gate_id,
+        answerer,
+        &since,
+    )
+    .map(|(report, _)| report)
+}
+
+/// [`gate_respond`]'s work as `answerer`, returning its report and the confirmation of
+/// the answer it wrote. An answer the supervisor's own answer screen would refuse is refused
+/// here, before anything is written (D-10); a refused answerer is returned before
+/// anything is written. `since` is the event log's end before the answer: the
+/// post-write pickup reads the log from there (#559).
+#[allow(clippy::too_many_arguments)]
+fn gate_respond_answered_by(
+    project_root: &Path,
+    phase: PhaseId,
+    stage: Option<Stage>,
+    kind: GateAnswerKind,
+    note: Option<String>,
+    observed_gate_id: Option<String>,
+    answerer: Result<String, CliError>,
+    since: &crate::wait::LogCursor,
+) -> Result<(String, Confirmation), CliError> {
     // A malformed id is refused before anything is read, so it can never name a
     // path (T-50.1-42).
     let given_gate_id = observed_gate_id.as_deref().map(GateId::parse).transpose()?;
@@ -4154,8 +5560,8 @@ fn gate_respond_report_by(
         // A question gate's refusal names the exact line that answers it (D-10).
         let applies = if gate.gate_kind == Some(GateKind::Question) {
             format!(
-                "`{}` or `devflow gate abort {phase} --gate-id {observed}`",
-                question_answer_line(phase, &observed)
+                "`{}` or `devflow gate abort {phase} --stage {stage} --gate-id {observed}`",
+                question_answer_line(phase, stage, &observed)
             )
         } else {
             refusal.applies.to_string()
@@ -4180,17 +5586,11 @@ fn gate_respond_report_by(
             "via": "cli",
         }),
     );
-    let pickup = if waiter_is_live(project_root, phase, stage, &observed) {
-        response_pickup_message(WaiterStatus::Live).to_owned()
-    } else {
-        format!(
-            "response was written, but no registered waiter will act. {}",
-            no_waiter_repair(phase)
-        )
-    };
+    let pickup = written_pickup(project_root, phase, stage, &observed, since);
     let mut report = format!(
-        "{} gate for phase {phase} {stage} — response was written; {pickup} (response at {})\n",
+        "{} gate for phase {phase} {stage} — response was written; {} (response at {})\n",
         kind.past_tense(),
+        pickup.1,
         path.display()
     );
     for line in answer_route_lines(
@@ -4203,34 +5603,64 @@ fn gate_respond_report_by(
         report.push_str(&line);
         report.push('\n');
     }
-    Ok(report)
+    let confirmation = Confirmation::new(kind.taken().to_owned(), stage, observed, pickup.0);
+    Ok((report, confirmation))
 }
 
-/// Answer the question gate `gate_id` names with `choice`: an offered option or
-/// free text (D-10).
+/// Answer the question gate `gate_id` names, or without one the gate open now (#512,
+/// D-17: the rule [`gate_respond`] uses), with `choice`: an offered option or free text
+/// (D-10). #376 (D-09, D-04), #475 (D-13): prints nothing and returns its confirmation
+/// and the follow of the run's launch from a cursor taken before the answer, naming the
+/// question's gate.
 pub(crate) fn gate_answer(
     project_root: &Path,
     phase: PhaseId,
     stage: Option<Stage>,
-    gate_id: &str,
+    gate_id: Option<&str>,
     choice: &QuestionChoice,
-) -> Result<(), CliError> {
-    let report = gate_answer_report(project_root, phase, stage, gate_id, choice)?;
-    print!("{report}");
-    Ok(())
+) -> Result<Option<(Confirmation, crate::wait::WaitFrom)>, CliError> {
+    // A malformed id is refused before anything is read (T-50.1-42).
+    gate_id.map(GateId::parse).transpose()?;
+    let (cursor, launch) = follow_start(project_root, phase);
+    let (_, confirmation) = gate_answer_report_by(
+        project_root,
+        phase,
+        stage,
+        gate_id,
+        choice,
+        answerer(),
+        &cursor,
+    )?;
+    let answered = confirmation.gate_id().clone();
+    Ok(Some((
+        confirmation,
+        crate::wait::WaitFrom::After {
+            cursor,
+            launch,
+            answered: Some(answered),
+        },
+    )))
 }
 
-/// The command that answers the question gate `gate_id` at `phase`.
-fn question_answer_line(phase: PhaseId, gate_id: &GateId) -> String {
-    format!("devflow gate answer {phase} --gate-id {gate_id} (--option <id> | --text <answer>)")
+/// The command that answers the question gate `gate_id` at `phase`'s `stage`. It names
+/// the stage because the handler resolves the stage before it matches the id, and
+/// refuses a phase with several open gates and no `--stage` (R3-M5).
+pub(crate) fn question_answer_line(phase: PhaseId, stage: Stage, gate_id: &GateId) -> String {
+    format!(
+        "devflow gate answer {phase} --stage {stage} --gate-id {gate_id} (--option <id> | \
+         --text <answer>)"
+    )
 }
 
 /// [`gate_answer`]'s work, returning what it prints. The checks run in
 /// [`gate_respond_report`]'s order, and everything is refused before anything
 /// is written: a malformed id, a gate the id does not name, a gate with no
 /// waiter, a gate that is not a question, and an option the question did not
-/// offer (exact string equality). A text answer, empty included, skips the
+/// offer: neither an exact option id nor, when the question offers letters, a
+/// letter (#512, D-17; [`crate::question_letters::resolve_choice`], against the
+/// question of the gate answered). A text answer, empty included, skips the
 /// option check.
+#[cfg(test)]
 pub(crate) fn gate_answer_report(
     project_root: &Path,
     phase: PhaseId,
@@ -4238,35 +5668,64 @@ pub(crate) fn gate_answer_report(
     gate_id: &str,
     choice: &QuestionChoice,
 ) -> Result<String, CliError> {
-    gate_answer_report_by(project_root, phase, stage, gate_id, choice, answerer())
+    gate_answer_report_by(
+        project_root,
+        phase,
+        stage,
+        Some(gate_id),
+        choice,
+        answerer(),
+        &crate::wait::LogCursor::at_end(project_root),
+    )
+    .map(|(report, _)| report)
 }
 
 /// [`gate_answer_report`] answering as `answerer`, the resolver's result: a
-/// refused answerer is returned before anything is written.
+/// refused answerer is returned before anything is written. Without `gate_id` it
+/// answers the stage's gate open in this command's one [`Gates::list_open`] read,
+/// as [`gate_respond`] does (#512, D-17).
 fn gate_answer_report_by(
     project_root: &Path,
     phase: PhaseId,
     stage: Option<Stage>,
-    gate_id: &str,
+    gate_id: Option<&str>,
     choice: &QuestionChoice,
     answerer: Result<String, CliError>,
-) -> Result<String, CliError> {
-    let observed = GateId::parse(gate_id)?;
+    since: &crate::wait::LogCursor,
+) -> Result<(String, Confirmation), CliError> {
+    let given_gate_id = gate_id.map(GateId::parse).transpose()?;
     let open = Gates::list_open(project_root);
     let stage = match stage {
         Some(stage) => stage,
         None => resolve_single_open_gate_stage(&open, phase)?,
     };
+    let observed = match given_gate_id {
+        Some(gate_id) => gate_id,
+        None => open_gate_id_at_stage(&open, phase, stage)?,
+    };
     require_gate_file_names(project_root, phase, stage, &observed)?;
     refuse_a_gate_with_no_waiter(project_root, phase, stage, &observed)?;
     let responded_by = answerer?;
-    let gate =
-        crate::pipeline_gate::read_gate_file(project_root, phase, stage).ok_or_else(|| {
+    // One read gives both the gate's id and its question, so the question an option
+    // or letter is resolved against is the question of the gate answered (#512, D-17).
+    let gate_text = std::fs::read_to_string(Gates::gate_path(project_root, phase, stage)).ok();
+    let gate = gate_text
+        .as_deref()
+        .and_then(crate::pipeline_gate::parse_gate_file)
+        .ok_or_else(|| {
             CliError::Message(format!(
                 "phase {phase} {stage}'s gate file could not be read, so DevFlow cannot tell what \
                  this answer would run; no response was written"
             ))
         })?;
+    if gate.gate_id != observed.as_str() {
+        return Err(CliError::Message(gate_changed_message(
+            phase,
+            stage,
+            observed.as_str(),
+            &gate.gate_id,
+        )));
+    }
     if gate.gate_kind != Some(GateKind::Question) {
         return Err(CliError::Message(format!(
             "phase {phase} {stage}'s gate is not a question gate, so `gate answer` cannot answer \
@@ -4274,22 +5733,34 @@ fn gate_answer_report_by(
              reject --note <text>` or `devflow gate abort`"
         )));
     }
-    let spec = Gates::read_question(project_root, phase, stage)?.ok_or_else(|| {
-        CliError::Message(format!(
-            "phase {phase} {stage}'s question gate carries no question; no response was written"
-        ))
-    })?;
-    // A text answer is not checked against the options (ASK-02 empty).
-    if let QuestionChoice::Option { option_id } = choice
-        && !spec.options.iter().any(|offered| offered.id == *option_id)
-    {
-        let offered: Vec<&str> = spec.options.iter().map(|o| o.id.as_str()).collect();
-        return Err(CliError::Message(format!(
-            "`{option_id}` is not an option of phase {phase} {stage}'s question; no response was \
-             written. The options offered: {}",
-            offered.join(", ")
-        )));
-    }
+    let spec = gate_text
+        .as_deref()
+        .and_then(gate_text_question)
+        .ok_or_else(|| {
+            CliError::Message(format!(
+                "phase {phase} {stage}'s question gate carries no question; no response was \
+                 written"
+            ))
+        })?;
+    // A text answer is not checked against the options (ASK-02 empty). An option is
+    // an exact id or, when the question offers letters, a letter (#512, D-17); the
+    // id is what is written.
+    let resolved;
+    let choice = match choice {
+        QuestionChoice::Option { option_id } => {
+            let Some(option_id) = crate::question_letters::resolve_choice(&spec, option_id) else {
+                let offered: Vec<&str> = spec.options.iter().map(|o| o.id.as_str()).collect();
+                return Err(CliError::Message(format!(
+                    "`{option_id}` is not an option of phase {phase} {stage}'s question; no \
+                     response was written. The options offered: {}",
+                    offered.join(", ")
+                )));
+            };
+            resolved = QuestionChoice::Option { option_id };
+            &resolved
+        }
+        QuestionChoice::Text { .. } => choice,
+    };
     let path = Gates::answer_question(project_root, phase, stage, &observed, choice, &responded_by)
         .map_err(gate_answer_error)?;
     let (choice_key, choice_value, answered_with) = match choice {
@@ -4307,19 +5778,42 @@ fn gate_answer_report_by(
     });
     written[choice_key] = serde_json::Value::from(choice_value.as_str());
     events::emit(project_root, phase, "gate_response_written", written);
-    let pickup = if waiter_is_live(project_root, phase, stage, &observed) {
-        response_pickup_message(WaiterStatus::Live).to_owned()
-    } else {
-        format!(
+    let pickup = written_pickup(project_root, phase, stage, &observed, since);
+    let report = format!(
+        "answered the question gate for phase {phase} {stage} with {answered_with} — {} \
+         (response at {})\n",
+        pickup.1,
+        path.display()
+    );
+    let confirmation = Confirmation::new(answer_taken(choice), stage, observed, pickup.0);
+    Ok((report, confirmation))
+}
+
+/// The question the gate file `text` carries, or `None` when it carries none or
+/// it does not parse.
+pub(crate) fn gate_text_question(text: &str) -> Option<devflow_core::question::QuestionSpec> {
+    let mut gate: serde_json::Value = serde_json::from_str(text).ok()?;
+    serde_json::from_value(gate.get_mut("question")?.take()).ok()
+}
+
+/// The post-write pickup of the answer to `stage`'s gate `observed`
+/// ([`crate::verb_line::pickup_after_write`]) and the report's wording of it.
+fn written_pickup(
+    project_root: &Path,
+    phase: PhaseId,
+    stage: Stage,
+    observed: &GateId,
+    since: &crate::wait::LogCursor,
+) -> (Pickup, String) {
+    let pickup = crate::verb_line::pickup_after_write(project_root, phase, stage, observed, since);
+    let wording = match pickup {
+        Pickup::Live => response_pickup_message(WaiterStatus::Live).to_owned(),
+        Pickup::NoWaiter => format!(
             "response was written, but no registered waiter will act. {}",
             no_waiter_repair(phase)
-        )
+        ),
     };
-    Ok(format!(
-        "answered the question gate for phase {phase} {stage} with {answered_with} — {pickup} \
-         (response at {})\n",
-        path.display()
-    ))
+    (pickup, wording)
 }
 
 /// The route a written answer runs, as `gate approve`, `gate reject` and
@@ -4398,7 +5892,9 @@ fn answer_route_lines(
         GateAnswerKind::Reject => {
             let note = note.unwrap_or_default();
             let route = match reject_route(gate, canary_refusal, note) {
-                RejectRoute::Verification(step) => route_line(step.name(), step_phrase(&step)),
+                RejectRoute::Verification { step, .. } => {
+                    route_line(step.name(), step_phrase(&step))
+                }
                 RejectRoute::StatusLess(step) => status_less(&step),
                 RejectRoute::Refused(refusal) => refused(refusal.why),
             };
@@ -4444,7 +5940,7 @@ fn answer_route_lines(
 }
 
 /// The id of the open gate at `phase` + `stage`, from an already-fetched listing.
-fn open_gate_id_at_stage(
+pub(crate) fn open_gate_id_at_stage(
     open: &[OpenGate],
     phase: PhaseId,
     stage: Stage,
@@ -4480,7 +5976,7 @@ pub(crate) fn gate_file_id(
 /// (its waiter finishes it, and `close` removes only abandoned ones), so reading
 /// liveness first would report a changed gate as a missing waiter, or, while the
 /// old waiter still lives, as a live one.
-fn require_gate_file_names(
+pub(crate) fn require_gate_file_names(
     project_root: &Path,
     phase: PhaseId,
     stage: Stage,
@@ -4537,7 +6033,7 @@ fn classify_listed_gate(project_root: &Path, gate: &OpenGate) -> ListedGate {
 
 /// The liveness half of [`gate_respond`] (D-04). With no registered waiter there is
 /// nothing to act on an answer, so none is written.
-fn refuse_a_gate_with_no_waiter(
+pub(crate) fn refuse_a_gate_with_no_waiter(
     project_root: &Path,
     phase: PhaseId,
     stage: Stage,
@@ -4567,8 +6063,7 @@ fn gate_answer_error(error: GateError) -> CliError {
             observed,
         } => CliError::Message(format!(
             "the answer for gate {observed} at phase {phase} {stage} was published after that \
-             gate closed: it has been set aside; nothing will act on it, unless that gate's \
-             waiter consumed it before it closed — run `devflow gate list`"
+             gate closed: it has been set aside; nothing will act on it — run `devflow gate list`"
         )),
         other => other.into(),
     }
@@ -4580,20 +6075,35 @@ fn gate_answer_error(error: GateError) -> CliError {
 /// A writer may read the registration the instant it sees a gate file, because
 /// every waiter registers before it publishes ([`Gates::open_registered`], which
 /// every gate wait uses from 50.1-14).
-fn waiter_is_live(project_root: &Path, phase: PhaseId, stage: Stage, observed: &GateId) -> bool {
+pub(crate) fn waiter_is_live(
+    project_root: &Path,
+    phase: PhaseId,
+    stage: Stage,
+    observed: &GateId,
+) -> bool {
     match Gates::waiter_status(project_root, phase, stage, observed) {
         Ok(status) => status == WaiterStatus::Live,
         Err(error) => {
-            eprintln!(
-                "warning: could not probe the waiter registration of phase {phase} {stage} \
-                 gate {observed}: {error}"
-            );
+            eprintln!("{}", waiter_probe_warning(phase, stage, observed, &error));
             false
         }
     }
 }
 
-fn no_waiter_repair(phase: PhaseId) -> String {
+/// The stderr line for a waiter registration that could not be probed.
+pub(crate) fn waiter_probe_warning(
+    phase: PhaseId,
+    stage: Stage,
+    observed: &GateId,
+    error: &dyn std::fmt::Display,
+) -> String {
+    format!(
+        "warning: could not probe the waiter registration of phase {phase} {stage} gate \
+         {observed}: {error}"
+    )
+}
+
+pub(crate) fn no_waiter_repair(phase: PhaseId) -> String {
     format!(
         "run `devflow resume --phase {phase}` to continue the run, or `devflow discard --phase \
          {phase}` to remove it (its state, gate files, worktree and branch)"
@@ -4837,6 +6347,312 @@ fn sweep_one_gate(
     }
 }
 
+/// #342 (54.1 D-01): ask the phase's live run to stop once its running stage finishes.
+/// `pause` records the request and returns; the runner halts at the next stage boundary
+/// and `devflow resume` continues at the next stage. It signals nothing and answers no
+/// gate.
+pub(crate) fn pause(project_root: &Path, phase: PhaseId) -> Result<(), CliError> {
+    println!("{}", pause_report(project_root, phase)?);
+    Ok(())
+}
+
+/// What [`pause_report`]'s state write decided, on the state it re-read under the lock.
+enum PauseOutcome {
+    /// The request was recorded while the run was at `stage`.
+    Accepted {
+        /// The stage that finishes before the run stops.
+        stage: Stage,
+        /// The run's mode, which words the line for an auto-mode Validate.
+        mode: Mode,
+    },
+    /// A pause was already pending at `stage`; nothing was written (D-04).
+    AlreadyPending {
+        /// The stage that finishes before the run stops.
+        stage: Stage,
+    },
+    /// Nothing was written; the text says why.
+    Refused(String),
+}
+
+/// [`pause`]'s work (D-01, D-08): the line it prints when it exits 0, or its refusal.
+///
+/// It reads the runner's liveness first, as [`stop_report`] does. A run that is not live
+/// is refused from the state read without the write lock, naming the run's liveness and
+/// the verb that applies, so nothing is created; a phase another verb holds is refused
+/// naming its pid. On a live run it claims the phase holder, then sets `pause_requested`
+/// in one state write, deciding on the state it re-reads under the write lock, and
+/// records `pause_requested` after that write lands, with the lock still held (WR-03).
+/// A supervise-mode run in Validate is refused (WR-01): that stage ends at a gate,
+/// and the gate clears a pause. A write renamed into place whose directory sync failed
+/// is on disk, and the runner acts on it, so it is accepted with its event, and the line
+/// says its durability is not confirmed (#374, D-12, D-42.5: exit 0).
+pub(crate) fn pause_report(project_root: &Path, phase: PhaseId) -> Result<String, CliError> {
+    let refused =
+        |why: String| CliError::Message(format!("pause: phase {phase}: {why}; nothing was paused"));
+    let runner = runner_liveness(project_root, phase).map_err(refused)?;
+    let pid = match runner {
+        RunnerLiveness::Live { pid } => pid,
+        runner => {
+            let holder = liveness::phase_holder_path(project_root, phase);
+            match liveness::live_holder(&holder) {
+                Err(err) => {
+                    return Err(refused(format!(
+                        "its holder file {} could not be read ({err})",
+                        holder.display()
+                    )));
+                }
+                Ok(Some((pid, _))) => {
+                    return Err(pause_refused_while_held(phase, &pid.to_string()));
+                }
+                Ok(None) => {}
+            }
+            let status = match runner {
+                RunnerLiveness::Stopping { unit, state } => {
+                    Some(RunStatus::Stopping { unit, state })
+                }
+                _ => not_live_status(project_root, phase, &existing_state(project_root, phase)),
+            };
+            return Err(CliError::Message(match status {
+                Some(status) => {
+                    format!(
+                        "pause: phase {phase} is {}; nothing was paused",
+                        status.line(phase)
+                    )
+                }
+                None => format!("pause: phase {phase} has no run; nothing was paused"),
+            }));
+        }
+    };
+    let _phase_hold =
+        liveness::claim_phase_holder(project_root, phase).map_err(|err| match err {
+            liveness::HolderError::Held { holder } => {
+                let pid = holder.map_or_else(|| "unknown".to_string(), |(pid, _)| pid.to_string());
+                pause_refused_while_held(phase, &pid)
+            }
+            liveness::HolderError::Io(err) => refused(format!(
+                "could not claim its holder file {} ({err})",
+                liveness::phase_holder_path(project_root, phase).display()
+            )),
+        })?;
+    // #374: the accepted outcome `after_write` recorded its event for, kept so a write
+    // that is on disk but not known durable is reported as the pause it is.
+    let mut written: Option<(Stage, Mode)> = None;
+    let result = workflow::update_state_with_within_after_write(
+        project_root,
+        phase,
+        workflow::WRITE_LOCK_REPAIR_WAIT,
+        |existing| {
+            let is = |status: RunStatus| {
+                PauseOutcome::Refused(format!(
+                    "pause: phase {phase} is {}; nothing was paused",
+                    status.line(phase)
+                ))
+            };
+            let mut s = match existing {
+                workflow::Existing::Missing => {
+                    return Ok::<_, CliError>((
+                        None,
+                        PauseOutcome::Refused(format!(
+                            "pause: phase {phase} has no run state; nothing was paused"
+                        )),
+                    ));
+                }
+                workflow::Existing::Unloadable(error) => {
+                    return Ok((None, is(RunStatus::Unloadable(error.to_string()))));
+                }
+                workflow::Existing::Loaded(s) => s,
+            };
+            if s.finished {
+                return Ok((None, is(RunStatus::Finished)));
+            }
+            if s.stopped {
+                let resume = resume_verb(&s);
+                return Ok((None, is(RunStatus::Stopped { resume })));
+            }
+            // D-08: the runner may have exited while this pause waited for the lock, and
+            // it never takes the phase holder, so it is probed again here. The probe is a
+            // non-blocking shared try-lock through its own open, released on return, so
+            // the closure still never waits on a lock.
+            match liveness::probe(&liveness::runner_lock_path(project_root, phase)) {
+                Ok(liveness::Held::Live) => {}
+                Ok(liveness::Held::Abandoned | liveness::Held::Missing) => {
+                    let line = RunStatus::Crashed {
+                        stage: s.stage,
+                        gate_pending: s.gate_pending,
+                        resume: resume_verb(&s),
+                    }
+                    .line(phase);
+                    return Ok((
+                        None,
+                        PauseOutcome::Refused(format!(
+                            "pause: phase {phase} is {line}; its runner exited while this pause \
+                             waited for the state lock, so nothing was paused"
+                        )),
+                    ));
+                }
+                Err(error) => {
+                    return Ok((
+                        None,
+                        PauseOutcome::Refused(format!(
+                            "pause: phase {phase}: its runner lock could not be probed \
+                             ({error}); nothing was paused"
+                        )),
+                    ));
+                }
+            }
+            // D-05 (OQ3): no boundary sits between a gate and the stage it leads to, so a
+            // run waiting at one is refused naming the answers its gate accepts and stop
+            // (D-11: the same clause `status` renders).
+            if s.gate_pending {
+                let line = RunStatus::Live {
+                    pid,
+                    stage: Some(s.stage),
+                    gate_pending: true,
+                    gate: Some(read_pending_gate(project_root, phase, Some(s.stage))),
+                    question: None,
+                }
+                .line(phase);
+                return Ok((
+                    None,
+                    PauseOutcome::Refused(format!(
+                        "pause: phase {phase} is {line}; a pause takes effect only at a stage \
+                         boundary, so nothing was paused"
+                    )),
+                ));
+            }
+            // WR-01 (operator decision, option a): supervise mode always gates Validate
+            // and that gate clears a pending pause, so there is no boundary to stop at.
+            if s.stage == Stage::Validate && s.mode == Mode::Supervise {
+                return Ok((
+                    None,
+                    PauseOutcome::Refused(format!(
+                        "pause: phase {phase} is in validate under supervise mode; Validate \
+                         ends at a gate in supervise mode and that gate clears a pause, so \
+                         there is no boundary to stop at; answer the gate with `devflow gate \
+                         approve {phase}` or `devflow gate reject {phase} --note <reason>`, or \
+                         end the run with `devflow stop --phase {phase}`; nothing was paused"
+                    )),
+                ));
+            }
+            if s.pause_requested {
+                return Ok((None, PauseOutcome::AlreadyPending { stage: s.stage }));
+            }
+            let (stage, mode) = (s.stage, s.mode);
+            s.pause_requested = true;
+            #[cfg(test)]
+            {
+                if let Some(effect) = PAUSE_BEFORE_WRITE.with_borrow_mut(Option::take) {
+                    effect();
+                }
+            }
+            Ok((Some(s), PauseOutcome::Accepted { stage, mode }))
+        },
+        // D-03, WR-03: recorded after the write and under the lock, so a failed write
+        // records nothing and no runner event that acts on the request can precede it.
+        // `emit` takes no lock.
+        |outcome| {
+            if let PauseOutcome::Accepted { stage, mode } = outcome {
+                written = Some((*stage, *mode));
+                events::emit(
+                    project_root,
+                    phase,
+                    "pause_requested",
+                    serde_json::json!({ "stage": stage.to_string() }),
+                );
+            }
+        },
+    );
+    let (outcome, unconfirmed) = match (result, written) {
+        (Ok(outcome), _) => (outcome, None),
+        (
+            Err(CliError::Workflow(workflow::WorkflowError::NotDurable { source, .. })),
+            Some((stage, mode)),
+        ) => (PauseOutcome::Accepted { stage, mode }, Some(source)),
+        (Err(CliError::Workflow(err)), _) => return Err(refused(err.to_string())),
+        (Err(other), _) => return Err(other),
+    };
+    #[cfg(test)]
+    {
+        if matches!(outcome, PauseOutcome::Accepted { .. })
+            && let Some(effect) = PAUSE_AFTER_COMMIT.with_borrow_mut(Option::take)
+        {
+            effect();
+        }
+    }
+    let resume = format!("continue it then with `devflow resume --phase {phase}`");
+    let report = match outcome {
+        // D-06: the question's id is read only to word the line; no gate file is opened,
+        // answered, closed or written. An auto-mode Validate names its question like every
+        // other stage, and its two endings that clear the pause (#374, D-12).
+        PauseOutcome::Accepted { stage, mode } => {
+            let endings = if stage == Stage::Validate && mode == Mode::Auto {
+                " unless Validate passes (the run finishes) or ends at a gate; either clears the \
+                 pause"
+            } else {
+                ""
+            };
+            Ok(match open_question_gate_id(project_root, phase, stage) {
+                Some(gate_id) => format!(
+                    "pause: phase {phase} will stop after {stage} completes{endings}; its \
+                     question gate {gate_id} stays open and the pause takes effect once {stage} \
+                     finishes; {resume}"
+                ),
+                None => format!(
+                    "pause: phase {phase} will stop after {stage} completes{endings}; {resume}"
+                ),
+            })
+        }
+        PauseOutcome::AlreadyPending { stage } => Ok(format!(
+            "pause: phase {phase} already has a pause pending; it stops after {stage} completes; \
+             nothing was written"
+        )),
+        PauseOutcome::Refused(text) => Err(CliError::Message(text)),
+    };
+    report.map(|line| match unconfirmed {
+        Some(error) => format!(
+            "{line}; the request is on disk, but its directory sync failed ({error}), so its \
+             durability is not confirmed"
+        ),
+        None => line,
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    static PAUSE_AFTER_COMMIT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Run `effect` once, in the next [`pause_report`] on this thread that records a request,
+/// right after its state write commits and before it builds its line: where an emit made
+/// after the lock would sit (D-03).
+#[cfg(test)]
+fn set_pause_after_commit(effect: impl FnOnce() + 'static) {
+    PAUSE_AFTER_COMMIT.with_borrow_mut(|slot| *slot = Some(Box::new(effect)));
+}
+
+#[cfg(test)]
+thread_local! {
+    static PAUSE_BEFORE_WRITE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Run `effect` once, in the next [`pause_report`] on this thread that accepts a request,
+/// inside its state closure after the request is decided and before the state is written:
+/// where a test can make that write fail (WR-03).
+#[cfg(test)]
+fn set_pause_before_write(effect: impl FnOnce() + 'static) {
+    PAUSE_BEFORE_WRITE.with_borrow_mut(|slot| *slot = Some(Box::new(effect)));
+}
+
+/// `pause`'s refusal while another verb holds `phase` (D-08): it names the holder's `pid`.
+fn pause_refused_while_held(phase: PhaseId, pid: &str) -> CliError {
+    CliError::Message(format!(
+        "another DevFlow verb holds phase {phase} (pid {pid}) and is in progress; run devflow \
+         pause --phase {phase} again once it returns"
+    ))
+}
+
 /// D-05: end the phase's run by stopping its user unit, then report how it ended from
 /// the state. `stop` writes nothing but the unit's stop.
 ///
@@ -4898,6 +6714,9 @@ pub(crate) fn stop_report(project_root: &Path, phase: PhaseId) -> Result<String,
             liveness::phase_holder_path(project_root, phase).display()
         )),
     })?;
+    // #531 (D-41.1): the runner reads this intent to tell this stop from one no `devflow
+    // stop` sent; the guard removes it when this function returns, on every path.
+    let _intent = crate::stop_record::record_stop_intent(project_root, phase);
     crate::service::stop_unit(&unit)
         .map_err(|why| CliError::Message(format!("stop: unit {unit} was not stopped: {why}")))?;
     #[cfg(test)]
@@ -5070,7 +6889,19 @@ fn gate_show_report(
             })?,
     };
     let question = Gates::read_question(project_root, phase, stage)?;
-    let mut report = render_gate_show(&gate, question.as_ref());
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|elapsed| i64::try_from(elapsed.as_secs()).ok())
+        .unwrap_or(i64::MAX);
+    let mut report = render_gate_show(&gate, question.as_ref(), now);
+    if question.is_none()
+        && let Some(lines) = rate_limit_view::gate_rate_limit_lines(project_root, phase, stage, now)
+    {
+        for line in lines {
+            report.push_str(&format!("\n{line}"));
+        }
+    }
     if let Some(by) = answered_by {
         report.push_str(&format!(
             "\nanswered by {} (waiting to be claimed)",
@@ -5113,10 +6944,12 @@ fn answered_unclaimed_gates(project_root: &Path, phase: PhaseId) -> Vec<(OpenGat
 /// `render_gate_context(.., usize::MAX)` (sanitize, never truncate; contrast
 /// `gate_list`'s `render_gate_context(.., GATE_CONTEXT_DISPLAY_CHARS)`). Factored out of `gate_show`
 /// so the untruncated-context guarantee is unit-testable without capturing
-/// process stdout.
+/// process stdout. A rate-limit gate's reset is rendered at `now` in place of
+/// its stored clause ([`rate_limit_view::live_context`], #505).
 fn render_gate_show(
     gate: &OpenGate,
     question: Option<&devflow_core::question::QuestionSpec>,
+    now: i64,
 ) -> String {
     let header = format!(
         "phase {} {} ({})\ngate id: {}",
@@ -5127,9 +6960,13 @@ fn render_gate_show(
     );
     match question {
         Some(spec) => format!("{header}\n{}", render_question_block(spec)),
+        // #505 (D-14): the reset is rendered at `now`, in place of the stored clause.
         None => format!(
             "{header}\n{}",
-            render_gate_context(&gate.context, usize::MAX)
+            render_gate_context(
+                &rate_limit_view::live_context(&gate.context, gate.not_before, now),
+                usize::MAX
+            )
         ),
     }
 }
@@ -5145,17 +6982,10 @@ fn render_question_block(spec: &devflow_core::question::QuestionSpec) -> String 
         lines.push(format!("context: {}", safe(context)));
     }
     lines.push("options:".to_string());
-    for option in &spec.options {
-        let marker = if spec.recommended.as_deref() == Some(option.id.as_str()) {
-            " (recommended)"
-        } else {
-            ""
-        };
-        lines.push(format!(
-            "  {}: {}{marker}",
-            safe(&option.id),
-            safe(&option.label)
-        ));
+    // #512 (D-17): each option with its letter when the question offers letters.
+    let option_lines = crate::question_letters::option_lines(spec, &safe);
+    for (line, option) in option_lines.into_iter().zip(&spec.options) {
+        lines.push(line);
         if let Some(description) = &option.description {
             lines.push(format!("    {}", safe(description)));
         }
@@ -5170,17 +7000,29 @@ const POST_EXIT_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 /// How often `logs -f` polls the capture and, at its end, the run.
 const FOLLOW_POLL: std::time::Duration = std::time::Duration::from_millis(500);
 
-/// Print (or follow) a phase's captured agent output.
+/// Print (or follow) a phase's captured agent output, or with `attempt` a finished
+/// attempt's retained output ([`write_logs_attempt`]).
 pub(crate) fn logs(
     project_root: &Path,
     phase: Option<PhaseId>,
     follow: bool,
     stderr: bool,
+    attempt: Option<u32>,
 ) -> Result<(), CliError> {
     let phase = match phase {
         Some(p) => p,
         None => default_logs_phase(project_root)?,
     };
+    if let Some(attempt) = attempt {
+        return write_logs_attempt(
+            project_root,
+            phase,
+            attempt,
+            stderr,
+            &mut std::io::stdout().lock(),
+            &mut std::io::stderr().lock(),
+        );
+    }
     let path = if stderr {
         agent_result::stderr_path(project_root, phase)
     } else {
@@ -5193,11 +7035,35 @@ pub(crate) fn logs(
         )));
     }
     eprintln!("== phase {phase}: {} ==", path.display());
-    let offset = print_capture_from(&path, 0)?;
+    let mut collapse = HeartbeatCollapse::default();
+    let mut cursor = CaptureCursor::default();
+    print_capture_from(&path, &mut cursor, &mut collapse)?;
     if !follow {
+        finish_capture(&mut collapse, WaitEnd::OutputEnded);
         return Ok(());
     }
-    follow_capture(project_root, phase, &path, offset)
+    follow_capture(project_root, phase, &path, cursor, &mut collapse)
+}
+
+/// `devflow logs --attempt K` uses the launch number that `history` shows (#500, Q2).
+/// Attempts keep stdout only. `history_view` handles the capture lookup and output.
+fn write_logs_attempt(
+    project_root: &Path,
+    phase: PhaseId,
+    attempt: u32,
+    stderr: bool,
+    out: &mut impl std::io::Write,
+    notes: &mut impl std::io::Write,
+) -> Result<(), CliError> {
+    if stderr {
+        return Err(CliError::Message(format!(
+            "phase {phase} attempt {attempt}: a finished attempt keeps its stdout only, so \
+             there is no stderr to show; `devflow logs --phase {phase} --stderr` shows the \
+             current stage's stderr"
+        )));
+    }
+    let kept = crate::history_view::read_kept_attempts(project_root, phase);
+    crate::history_view::write_kept_attempt(phase, attempt, &kept, out, notes)
 }
 
 /// The stage the phase's state names, `None` when it does not load.
@@ -5212,12 +7078,14 @@ fn state_stage(project_root: &Path, phase: PhaseId) -> Option<Stage> {
 /// runner has left the stage, [`post_exit_line`]); when the state is gone; or when a
 /// quiescent poll finds the runner NotLive, which is how a hard-killed runner that
 /// wrote no exit file looks (review codex-9). A liveness read error ends it with that
-/// error. An operator can always Ctrl-C sooner.
+/// error. Each end first closes `collapse`'s open `devflow_ask` waits (D-15). An
+/// operator can always Ctrl-C sooner.
 fn follow_capture(
     project_root: &Path,
     phase: PhaseId,
     path: &Path,
-    mut offset: u64,
+    mut cursor: CaptureCursor,
+    collapse: &mut HeartbeatCollapse,
 ) -> Result<(), CliError> {
     let exit_path = agent_result::exit_code_path(project_root, phase);
     let state_path = workflow::state_path(project_root, phase);
@@ -5225,19 +7093,21 @@ fn follow_capture(
     loop {
         std::thread::sleep(FOLLOW_POLL);
         let state_exists = state_path.exists();
-        // 14-CR-03: a stage transition archives and recreates the capture
-        // file (launch_stage → archive_phase_files), so a shrunken file
-        // means the next stage started — reset to the top instead of
-        // seeking past EOF forever and silently skipping its output.
-        let base = rollover_offset(path, offset);
-        if base != offset {
-            eprintln!("== capture restarted (next stage) — following from the top ==");
+        let offset = cursor.offset;
+        let restarted = follow_poll(
+            path,
+            &mut cursor,
+            collapse,
+            &mut std::io::stdout().lock(),
+            &mut std::io::stderr().lock(),
+        )?;
+        if restarted {
             followed_stage = state_stage(project_root, phase);
         }
-        let new_offset = print_capture_from(path, base)?;
         // Quiescent only if no rollover happened AND no new bytes appeared.
-        let quiescent = base == offset && new_offset == offset;
+        let quiescent = !restarted && cursor.offset == offset;
         if exit_path.exists() && quiescent {
+            finish_capture(collapse, WaitEnd::OutputEnded);
             if let Ok(code) = std::fs::read_to_string(&exit_path) {
                 eprintln!("== agent exited with code {} ==", code.trim());
             }
@@ -5252,22 +7122,54 @@ fn follow_capture(
         // case: every launch saves its state before it spawns (D-01), so there is no run
         // still to start here.
         if !state_exists && quiescent {
+            finish_capture(collapse, WaitEnd::OutputEnded);
             eprintln!("== phase {phase}'s state is gone and no exit code was recorded ==");
             return Ok(());
         }
         if quiescent {
             let liveness = runner_liveness(project_root, phase).map_err(|why| {
+                finish_capture(collapse, WaitEnd::OutputEnded);
                 CliError::Message(format!(
                     "phase {phase}: whether its run is live could not be read: {why}"
                 ))
             })?;
             if liveness == RunnerLiveness::NotLive {
+                finish_capture(collapse, WaitEnd::OutputEnded);
                 eprintln!("== phase {phase}: {} ==", run_line(project_root, phase)?);
                 return Ok(());
             }
         }
-        offset = new_offset;
     }
+}
+
+/// One `logs -f` poll: read the capture from `cursor` and write its bytes through
+/// `collapse` to `out` and `notes`. At a restarted capture (14-CR-03: the next
+/// stage started) the old capture's held fragment is written and its open waits are
+/// closed (D-15: `finish` resets the filter), then the restart line, then the new
+/// capture's bytes from its top. Returns whether the capture restarted. A failed write to the terminal is
+/// ignored.
+///
+/// # Errors
+/// [`read_capture_from`] failed.
+fn follow_poll(
+    path: &Path,
+    cursor: &mut CaptureCursor,
+    collapse: &mut HeartbeatCollapse,
+    out: &mut impl std::io::Write,
+    notes: &mut impl std::io::Write,
+) -> Result<bool, CliError> {
+    let read = read_capture_from(path, cursor)?;
+    if read.restarted {
+        let _ = collapse.finish(WaitEnd::CaptureRestarted, out, notes);
+        let _ = writeln!(
+            notes,
+            "== capture restarted (next stage) — following from the top =="
+        );
+    }
+    let _ = collapse.feed(&read.bytes, out, notes);
+    let _ = out.flush();
+    let _ = notes.flush();
+    Ok(read.restarted)
 }
 
 /// The state line for a phase with nothing left on disk: no state, no gate file, the
@@ -5329,23 +7231,46 @@ pub(crate) fn post_exit_line(
     }
 }
 
-/// Render the read-only cross-attempt view for one phase.
-pub(crate) fn history_cmd(project_root: &Path, phase: Option<PhaseId>) -> Result<(), CliError> {
+/// Render the read-only cross-attempt view for one phase (#500): grouped by stage at
+/// the local clock, or with `verbose` every event and its evidence. The local UTC offset
+/// is read once, at the time of the call.
+pub(crate) fn history_cmd(
+    project_root: &Path,
+    phase: Option<PhaseId>,
+    verbose: bool,
+) -> Result<(), CliError> {
     let phase = match phase {
         Some(phase) => phase,
         None => single_active_phase(project_root)?.ok_or_else(|| {
             CliError::Message("no active phase — pass a phase number to `devflow history`".into())
         })?,
     };
-    println!(
-        "{}",
-        history::render_timeline(&history::attempt_timeline(project_root, phase))
+    let lines = crate::history_view::read_history(
+        project_root,
+        phase,
+        verbose,
+        local_tz_offset_now(),
+        crate::render::colour_for_stdout(),
     );
+    println!("{}", lines.join("\n"));
     Ok(())
 }
 
+/// The local UTC offset in seconds east of UTC, read now; 0 when it cannot be read.
+fn local_tz_offset_now() -> i32 {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| {
+            i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX)
+        });
+    local_utc_offset_secs(now)
+        .and_then(|offset| i32::try_from(offset).ok())
+        .unwrap_or(0)
+}
+
 /// `devflow ledger <phase>`: the phase's decided and escalated questions,
-/// as text or, with `json`, as the [`history::Ledger`] JSON.
+/// as text (#501's readable view, at the local clock) or, with `json`, as the
+/// [`history::Ledger`] JSON.
 pub(crate) fn ledger_report(
     project_root: &Path,
     phase: PhaseId,
@@ -5353,7 +7278,15 @@ pub(crate) fn ledger_report(
 ) -> Result<String, CliError> {
     let ledger = history::ledger(project_root, phase);
     if !json {
-        return Ok(history::render_ledger(&ledger));
+        let answered_at =
+            crate::ledger_view::answer_times(&history::attempt_timeline(project_root, phase));
+        return Ok(crate::ledger_view::render_ledger(
+            &ledger,
+            &answered_at,
+            local_tz_offset_now(),
+            crate::render::colour_for_stdout(),
+        )
+        .join("\n"));
     }
     serde_json::to_string_pretty(&ledger)
         .map_err(|error| CliError::Message(format!("could not render the ledger as JSON: {error}")))
@@ -5366,6 +7299,25 @@ fn record_override(
     fields: serde_json::Value,
 ) -> std::io::Result<()> {
     events::try_emit(project_root, phase, events::QUESTION_OVERRIDDEN, fields)
+}
+
+/// Append a calibration proposal when the override's label made one due
+/// (D-15). A calibration that does not run under the config, or a write
+/// that fails, is one stderr line; the override stands either way.
+fn record_calibration(project_root: &Path) {
+    let config = config::auto_answer_config(project_root);
+    if let Some(reason) = calibration::skip_reason(&config) {
+        if config.enabled {
+            eprintln!("devflow ledger override: calibration skipped: {reason}");
+        }
+        return;
+    }
+    if let Err(error) = calibration::record_if_due(project_root, &config) {
+        eprintln!(
+            "devflow ledger override: could not record a calibration proposal ({error}); the \
+             next label retries it"
+        );
+    }
 }
 
 /// `devflow ledger override <phase> --question-id <id>`: replace the answer of
@@ -5408,9 +7360,7 @@ fn ledger_override_report_by(
     }
     let ledger = history::ledger(project_root, phase);
     let entry = ledger
-        .decided
-        .iter()
-        .chain(&ledger.escalated)
+        .entries()
         .find(|entry| entry.question_id == question_id)
         .ok_or_else(|| {
             CliError::Message(format!(
@@ -5445,6 +7395,9 @@ fn ledger_override_report_by(
             events::events_path(project_root).display()
         ))
     })?;
+    // A label the override added can make a proposal due, as a gate
+    // answer's does (D-15); only an appended override reaches here.
+    record_calibration(project_root);
     let current_run = workflow::load_state(project_root, phase)
         .ok()
         .map(|state| state.started_at);
@@ -5459,6 +7412,265 @@ fn ledger_override_report_by(
         choice_text(&answer),
         choice_text(&previous),
     ))
+}
+
+/// `devflow calibration approve <proposal-id>`: put a pending calibration
+/// proposal in force (D-16). It is the operator's verb, recorded as one
+/// approval line in `.devflow/calibration.jsonl`.
+pub(crate) fn calibration_approve_report(
+    project_root: &Path,
+    proposal_id: &str,
+) -> Result<String, CliError> {
+    calibration_approve_report_by(
+        project_root,
+        proposal_id,
+        answerer(),
+        calibration::append_approval,
+    )
+}
+
+/// [`calibration_approve_report`] as `answerer`, the resolver's result,
+/// appending the approval through `append`. The answerer, the id and the
+/// `[auto_answer]` table are checked first; the re-read of the history,
+/// every check of it and the append then run under the calibration lock
+/// proposals take (R2-C2), so no refusal writes and an append that fails
+/// acknowledges nothing. The calibration epoch is read again after the
+/// append: the ask server logs questions without the lock, so a question
+/// scored by another model can start a new calibration while the approval
+/// is written. That approval is recorded but not in force, and is reported
+/// as an error (DR-10, D-16).
+fn calibration_approve_report_by(
+    project_root: &Path,
+    proposal_id: &str,
+    answerer: Result<String, CliError>,
+    append: impl FnOnce(&Path, &str, &str) -> std::io::Result<()>,
+) -> Result<String, CliError> {
+    calibration_approve_report_with(project_root, proposal_id, answerer, || {}, append)
+}
+
+/// [`calibration_approve_report_by`], calling `after_config_read` right after
+/// the `[auto_answer]` table is read before the lock, so a test can change
+/// the files between that read and the one under the lock (#429).
+fn calibration_approve_report_with(
+    project_root: &Path,
+    proposal_id: &str,
+    answerer: Result<String, CliError>,
+    after_config_read: impl FnOnce(),
+    append: impl FnOnce(&Path, &str, &str) -> std::io::Result<()>,
+) -> Result<String, CliError> {
+    let approved_by = answerer?;
+    if approved_by.starts_with("agent:") {
+        return Err(CliError::Message(format!(
+            "{ANSWERED_BY_ENV}={approved_by:?} is refused: `calibration approve` is the \
+             operator's verb (D-16): unset {ANSWERED_BY_ENV} to approve as the operator; nothing \
+             was written"
+        )));
+    }
+    if !calibration::is_proposal_id(proposal_id) {
+        return Err(CliError::Message(format!(
+            "{proposal_id:?} is not a proposal id (16 lowercase hex digits); nothing was written"
+        )));
+    }
+    let config = config::auto_answer_config(project_root);
+    after_config_read();
+    if let Some(reason) = calibration::skip_reason(&config) {
+        return Err(CliError::Message(format!(
+            "calibration approve needs an enabled [auto_answer] table in devflow.toml with no \
+             error ({reason}); nothing was written"
+        )));
+    }
+    calibration::with_calibration_lock(project_root, || {
+        let (proposal, locked) = approvable_proposal(project_root, proposal_id, &config)?;
+        append(project_root, proposal_id, &approved_by).map_err(|error| {
+            CliError::Message(format!(
+                "the approval of proposal {proposal_id} was not recorded ({error}); nothing is \
+                 in force"
+            ))
+        })?;
+        match calibration::current_epoch(project_root, &config.model) {
+            Ok(epoch) if epoch == proposal.epoch => Ok(approval_text(&proposal, &locked)),
+            Ok(_) => Err(CliError::Message(format!(
+                "the approval of proposal {proposal_id} was recorded, but a question scored by \
+                 another model reached .devflow/events.jsonl while it was written: a new \
+                 calibration began and this approval is not in force. devflow status shows the \
+                 current calibration"
+            ))),
+            Err(error) => Err(CliError::Message(format!(
+                "the approval of proposal {proposal_id} was recorded, but \
+                 .devflow/events.jsonl could not be read again ({error}) to confirm it is in \
+                 force; devflow status shows whether it is"
+            ))),
+        }
+    })
+    .map_err(|error| {
+        CliError::Message(format!(
+            "could not lock .devflow/.calibration.lock ({error}); nothing was written"
+        ))
+    })?
+}
+
+/// The proposal `proposal_id` names, when an approval of it may be written
+/// now, with the `[auto_answer]` table read under the lock: it is the
+/// pending proposal for the configured model in its current calibration
+/// epoch (read under the lock, R2-C2, so no proposal or approval lands
+/// between the check and the append), and against the thresholds resolved
+/// again under the lock (R3-C2, DR-3, #428) it was measured with the
+/// devflow.toml thresholds set now (R2-C3), lies inside the floors (DR-9),
+/// and within the move cap. Runs under the calibration lock.
+fn approvable_proposal(
+    project_root: &Path,
+    proposal_id: &str,
+    config: &AutoAnswerConfig,
+) -> Result<(Proposal, AutoAnswerConfig), CliError> {
+    let refused = |text: String| Err(CliError::Message(text));
+    let history = calibration::read_history(project_root).map_err(|error| {
+        CliError::Message(format!(
+            "could not read .devflow/calibration.jsonl ({error}); nothing was written"
+        ))
+    })?;
+    if let Some(damage) = history.damage() {
+        return refused(format!(
+            "the calibration history is damaged ({damage}); nothing was written. Repair or \
+             remove the damaged line(s), then approve again"
+        ));
+    }
+    let Some(proposal) = history
+        .proposals
+        .iter()
+        .find(|proposal| proposal.proposal_id == proposal_id)
+    else {
+        return refused(format!(
+            "no proposal {proposal_id} in .devflow/calibration.jsonl; nothing was written. \
+             devflow status shows the pending one"
+        ));
+    };
+    if proposal.model != config.model {
+        return refused(format!(
+            "proposal {proposal_id} was made for another model than devflow.toml configures; \
+             nothing was written"
+        ));
+    }
+    let epoch = calibration::current_epoch(project_root, &config.model).map_err(|error| {
+        CliError::Message(format!(
+            "could not read .devflow/events.jsonl ({error}); nothing was written"
+        ))
+    })?;
+    if proposal.epoch != epoch {
+        return refused(format!(
+            "proposal {proposal_id} was made before the model last changed; nothing was \
+             written. devflow status shows the current calibration"
+        ));
+    }
+    let epoch = epoch.as_deref();
+    let approved = calibration::approved(&history, &config.model, epoch);
+    if approved.is_some_and(|approved| approved.proposal_id == proposal_id) {
+        return refused(format!(
+            "proposal {proposal_id} is already approved; nothing was written"
+        ));
+    }
+    match (
+        calibration::pending(&history, &config.model, epoch),
+        approved,
+    ) {
+        (Some(pending), _) if pending.proposal_id == proposal_id => {}
+        (Some(latest), _) => {
+            return refused(format!(
+                "proposal {proposal_id} is superseded by proposal {}; approve that one; nothing \
+                 was written",
+                latest.proposal_id
+            ));
+        }
+        (None, Some(approved)) => {
+            return refused(format!(
+                "proposal {proposal_id} is older than approved proposal {}, which is in force; \
+                 nothing was written",
+                approved.proposal_id
+            ));
+        }
+        (None, None) => {
+            return refused(format!(
+                "proposal {proposal_id} is not pending; nothing was written. devflow status \
+                 shows the pending one"
+            ));
+        }
+    }
+    // A pin added, or an approval landed, after the read before the lock
+    // changes what is in force: resolve the thresholds again under the lock
+    // and judge the pins, floors and cap by that read. A config that cannot
+    // be resolved again records nothing and names the read's own warning
+    // (DR-3, #428).
+    let (locked, now) =
+        calibration::in_force_now_explained(project_root, &config.model).map_err(|reason| {
+            CliError::Message(format!(
+                "the thresholds in force could not be resolved again under the calibration lock \
+                 ({reason}); nothing was written"
+            ))
+        })?;
+    if proposal.explicit_threshold != now.explicit_threshold
+        || proposal.explicit_pre_check_threshold != now.explicit_pre_check_threshold
+    {
+        return refused(format!(
+            "proposal {proposal_id} was measured with other devflow.toml thresholds than those \
+             set now; nothing was written. The next proposal is measured with the current ones"
+        ));
+    }
+    // Only a hand-edited history holds one; config would ignore it (DR-9).
+    if let Some(key) = calibration::outside_floors(proposal, &now) {
+        return refused(format!(
+            "proposal {proposal_id} sets the {key} threshold outside its floor or [0, 1], which \
+             config would ignore; nothing was written"
+        ));
+    }
+    if let Some(key) = calibration::exceeds_cap(proposal, &now) {
+        return refused(format!(
+            "proposal {proposal_id} would loosen the {key} threshold by more than 0.05 from the \
+             value in force now; nothing was written. A later proposal is measured from it"
+        ));
+    }
+    Ok((proposal.clone(), locked))
+}
+
+/// What an approval of `proposal` puts in force, and which devflow.toml
+/// threshold keys still win over it (D-17).
+fn approval_text(proposal: &Proposal, config: &AutoAnswerConfig) -> String {
+    let id = &proposal.proposal_id;
+    let explicit = |source: &ThresholdSource| *source == ThresholdSource::Explicit;
+    let explicit_keys: Vec<&str> = [
+        (explicit(&config.threshold_source), "threshold"),
+        (explicit(&config.pre_check_source), "pre_check_threshold"),
+    ]
+    .into_iter()
+    .filter_map(|(set, key)| set.then_some(key))
+    .collect();
+    if explicit_keys.len() == 2 {
+        return format!(
+            "approved proposal {id}: devflow.toml sets both thresholds, which still win: nothing \
+             changes until you remove them"
+        );
+    }
+    let in_force = match (
+        proposal.proposed(),
+        &proposal.proposed_option,
+        &proposal.proposed_pre_check,
+    ) {
+        (ProposedThresholds::Thresholds { pre_check, option }, Some(o), Some(p)) => format!(
+            "approved proposal {id}: from the next question, option threshold {option} and \
+             pre-check {pre_check} are in force (option {} of {} agree, pre-check {} of {} agree \
+             at this pair)",
+            o.agreeing, o.answered, p.agreeing, p.answered
+        ),
+        (ProposedThresholds::Thresholds { pre_check, option }, _, _) => format!(
+            "approved proposal {id}: from the next question, option threshold {option} and \
+             pre-check {pre_check} are in force"
+        ),
+        _ => format!(
+            "approved proposal {id}: every question now goes to you while Jev keeps scoring it"
+        ),
+    };
+    match explicit_keys.first() {
+        Some(key) => format!("{in_force}. devflow.toml sets {key}, which still wins"),
+        None => in_force,
+    }
 }
 
 /// Refuse an override of a question whose run `devflow discard` removed: its
@@ -5512,9 +7724,12 @@ fn overridable_answer(
              answer to override; nothing was written"
         )));
     }
-    let answer_with = match &entry.gate_id {
-        Some(gate_id) => format!("`devflow gate answer {phase} --gate-id {gate_id}`"),
-        None => format!("`devflow gate answer {phase}` (see `devflow gate list`)"),
+    let answer_with = match (&entry.gate_id, &entry.stage) {
+        (Some(gate_id), Some(stage)) => {
+            format!("`devflow gate answer {phase} --stage {stage} --gate-id {gate_id}`")
+        }
+        (Some(gate_id), None) => format!("`devflow gate answer {phase} --gate-id {gate_id}`"),
+        (None, _) => format!("`devflow gate answer {phase}` (see `devflow gate list`)"),
     };
     Err(CliError::Message(format!(
         "question {question_id} is still open, so there is no answer to override; nothing was \
@@ -5570,44 +7785,90 @@ fn choice_text(answer: &serde_json::Value) -> String {
     answer.to_string()
 }
 
-/// Detect capture-file rollover for `logs --follow` (14-CR-03): a file
-/// shorter than the follower's offset was deleted and recreated by the next
-/// stage's monitor, so following must restart from 0. A missing file (the
-/// mid-rollover gap) keeps the current offset — the recreated file's shorter
-/// length triggers the reset on a later poll if output restarted.
-fn rollover_offset(path: &Path, offset: u64) -> u64 {
-    match std::fs::metadata(path) {
-        Ok(meta) if meta.len() < offset => 0,
-        _ => offset,
-    }
-}
-
-/// Print the capture file's contents from `offset`, returning the new offset.
-/// A missing file is treated as empty (it may not exist yet under --follow).
-fn print_capture_from(path: &Path, offset: u64) -> Result<u64, CliError> {
-    let stdout = std::io::stdout();
-    write_capture_from(path, offset, &mut stdout.lock())
-}
-
-fn write_capture_from(
-    path: &Path,
+/// How far `logs` has read a capture: the byte offset, and the identity (device,
+/// inode) of the file that offset belongs to, once one has been opened.
+#[derive(Default)]
+struct CaptureCursor {
     offset: u64,
-    output: &mut impl std::io::Write,
-) -> Result<u64, CliError> {
+    id: Option<(u64, u64)>,
+}
+
+/// One [`read_capture_from`]: whether the capture restarted from its top, and the
+/// bytes read.
+struct CaptureRead {
+    restarted: bool,
+    bytes: Vec<u8>,
+}
+
+/// Read the capture from `cursor` to its end and advance `cursor`. A stage
+/// transition archives the capture by rename and recreates it (14-CR-03:
+/// `launch_stage` → `archive_phase_files`), so a file that is not the one `cursor`
+/// read (another device and inode, #458), or is shorter than the offset, is a new
+/// capture, read from its top. The identity comes from the open handle the bytes
+/// are read from, so a capture replaced between the two cannot be read from the old
+/// offset. A missing file (it may not exist yet, or the mid-rollover
+/// gap) reads as no bytes and leaves `cursor` as it was.
+///
+/// # Errors
+/// The open capture could not be inspected, seeked or read.
+fn read_capture_from(path: &Path, cursor: &mut CaptureCursor) -> Result<CaptureRead, CliError> {
     use std::io::{Read, Seek, SeekFrom};
+    use std::os::unix::fs::MetadataExt as _;
     let Ok(mut file) = std::fs::File::open(path) else {
-        return Ok(offset);
+        return Ok(CaptureRead {
+            restarted: false,
+            bytes: Vec::new(),
+        });
     };
-    file.seek(SeekFrom::Start(offset))
-        .map_err(|err| CliError::Message(format!("could not seek capture file: {err}")))?;
-    let mut buf = Vec::new();
-    file.read_to_end(&mut buf)
-        .map_err(|err| CliError::Message(format!("could not read capture file: {err}")))?;
-    if !buf.is_empty() {
-        let _ = output.write_all(&buf);
-        let _ = output.flush();
+    let meta = file
+        .metadata()
+        .map_err(|err| CliError::Message(format!("could not inspect capture file: {err}")))?;
+    let id = (meta.dev(), meta.ino());
+    let restarted = meta.len() < cursor.offset || cursor.id.is_some_and(|seen| seen != id);
+    if restarted {
+        cursor.offset = 0;
     }
-    Ok(offset + buf.len() as u64)
+    file.seek(SeekFrom::Start(cursor.offset))
+        .map_err(|err| CliError::Message(format!("could not seek capture file: {err}")))?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
+        .map_err(|err| CliError::Message(format!("could not read capture file: {err}")))?;
+    cursor.offset += bytes.len() as u64;
+    cursor.id = Some(id);
+    Ok(CaptureRead { restarted, bytes })
+}
+
+/// Print the capture's bytes from `cursor` through `collapse` (D-15: a
+/// `devflow_ask` call's heartbeats become waiting and closing lines on stderr),
+/// returning the read. A failed write to the terminal is ignored.
+fn print_capture_from(
+    path: &Path,
+    cursor: &mut CaptureCursor,
+    collapse: &mut HeartbeatCollapse,
+) -> Result<CaptureRead, CliError> {
+    use std::io::Write as _;
+    let read = read_capture_from(path, cursor)?;
+    if !read.bytes.is_empty() {
+        let mut sink = Collapsing {
+            collapse,
+            out: std::io::stdout().lock(),
+            notes: std::io::stderr().lock(),
+        };
+        let _ = sink.write_all(&read.bytes);
+        let _ = sink.flush();
+    }
+    Ok(read)
+}
+
+/// End `collapse`'s output: print its held partial line and close its open waits
+/// with `end`. A failed write to the terminal is ignored, as [`print_capture_from`]
+/// ignores one.
+fn finish_capture(collapse: &mut HeartbeatCollapse, end: WaitEnd) {
+    let _ = collapse.finish(
+        end,
+        &mut std::io::stdout().lock(),
+        &mut std::io::stderr().lock(),
+    );
 }
 
 /// Pick the phase `devflow logs` should show when none is given: the single
@@ -5666,21 +7927,28 @@ impl LaunchVerb {
     }
 }
 
-/// Print active phase worktrees with branch and inferred phase/agent.
-fn print_worktrees(project_root: &Path, current: Option<&Path>) {
+/// `status`'s block of active phase worktrees with branch and inferred phase/agent,
+/// empty when there are none. With `runs`, the worktrees a run records are left out,
+/// so only an orphaned one is listed (#513, D-16).
+fn worktrees_block(
+    project_root: &Path,
+    current: Option<&Path>,
+    runs: Option<&[PathBuf]>,
+) -> String {
     let worktrees_dir = worktree::worktrees_dir(project_root);
     let worktrees = match worktree::list(project_root) {
         Ok(w) => w,
-        Err(_) => return,
+        Err(_) => return String::new(),
     };
     let active: Vec<_> = worktrees
         .iter()
         .filter(|w| w.path.starts_with(&worktrees_dir))
+        .filter(|w| runs.is_none_or(|runs| !runs.iter().any(|run| same_path(run, &w.path))))
         .collect();
     if active.is_empty() {
-        return;
+        return String::new();
     }
-    println!("\nactive worktrees:");
+    let mut out = String::from("\nactive worktrees:\n");
     for wt in active {
         let label = wt
             .path
@@ -5693,8 +7961,12 @@ fn print_worktrees(project_root: &Path, current: Option<&Path>) {
         } else {
             ""
         };
-        println!("  {} [{branch}]{label}{marker}", wt.path.display());
+        push_line(
+            &mut out,
+            &format!("  {} [{branch}]{label}{marker}", wt.path.display()),
+        );
     }
+    out
 }
 
 /// Turn a worktree dir name like `phase-07-claude` into ` — phase 7, agent claude`.
@@ -5710,15 +7982,27 @@ fn describe_worktree_dir(name: &str) -> String {
     }
 }
 
-fn print_open_branches(project_root: &Path, rows: &[(PhaseId, workflow::Existing, RunStatus)]) {
-    let lines = open_branch_lines(project_root, rows);
+/// `status`'s "open branches:" block, empty when there are none. Without `verbose`
+/// only a branch that needs the operator is listed (#513, D-16): one that is behind its
+/// base, one no run owns, or one that could not be compared.
+fn open_branches_block(
+    project_root: &Path,
+    rows: &[(PhaseId, workflow::Existing, RunStatus)],
+    verbose: bool,
+) -> String {
+    let lines: Vec<String> = open_branch_entries(project_root, rows)
+        .into_iter()
+        .filter(|(_, notable)| verbose || *notable)
+        .map(|(line, _)| line)
+        .collect();
     if lines.is_empty() {
-        return;
+        return String::new();
     }
-    println!("\nopen branches:");
+    let mut out = String::from("\nopen branches:\n");
     for line in &lines {
-        println!("{line}");
+        push_line(&mut out, line);
     }
+    out
 }
 
 /// `status`'s lines under "open branches:", one per feature branch (D-07, #248). A
@@ -5727,11 +8011,28 @@ fn print_open_branches(project_root: &Path, rows: &[(PhaseId, workflow::Existing
 /// against and whose it is. A base that is not a local branch lists each of its branches
 /// as not compared (F20); a base whose branches cannot be listed gets one line saying they
 /// could not be compared.
+#[cfg(test)]
 fn open_branch_lines(
     project_root: &Path,
     rows: &[(PhaseId, workflow::Existing, RunStatus)],
 ) -> Vec<String> {
+    open_branch_entries(project_root, rows)
+        .into_iter()
+        .map(|(line, _)| line)
+        .collect()
+}
+
+/// [`open_branch_lines`], each with whether it needs the operator (#513, D-16): a
+/// branch behind its base, a branch no run owns, or one that was not compared.
+fn open_branch_entries(
+    project_root: &Path,
+    rows: &[(PhaseId, workflow::Existing, RunStatus)],
+) -> Vec<(String, bool)> {
     let flow = config::git_flow_for_project(project_root);
+    let run_branches: HashSet<String> = rows
+        .iter()
+        .map(|(phase, _, _)| format!("{}phase-{}", flow.feature_prefix, phase.padded()))
+        .collect();
     let run_bases: std::collections::BTreeMap<String, String> = rows
         .iter()
         .filter_map(|(phase, existing, _)| match existing {
@@ -5742,9 +8043,12 @@ fn open_branch_lines(
             workflow::Existing::Missing | workflow::Existing::Unloadable(_) => None,
         })
         .collect();
-    let mut compared: Vec<(String, String)> = Vec::new();
+    let mut compared: Vec<(String, String, bool)> = Vec::new();
     let mut not_compared: Vec<String> = Vec::new();
-    let mut compare = |base: &str, source: &str, owns: &dyn Fn(&str) -> bool| {
+    // `source` names whose base it is; `label` closes a compared line, so it can say
+    // what the branch was compared with (#498). A line that was not compared keeps
+    // `source` alone.
+    let mut compare = |base: &str, source: &str, label: &str, owns: &dyn Fn(&str) -> bool| {
         let git = GitFlow::with_config(
             project_root,
             config::GitFlowConfig {
@@ -5775,34 +8079,48 @@ fn open_branch_lines(
             // not dropped from the list.
             for b in branches {
                 let line = format!("  {} — not compared: base {error} ({source})", b.name);
-                compared.push((b.name, line));
+                compared.push((b.name, line, true));
             }
             return;
         }
         // The base named is the one compared against (45-01).
         for b in branches {
             let line = format!(
-                "  {} — {} ahead, {} behind {base} ({source})",
+                "  {} — {} ahead, {} behind {base} ({label})",
                 b.name, b.ahead, b.behind
             );
-            compared.push((b.name, line));
+            let notable = b.behind > 0 || !run_branches.contains(&b.name);
+            compared.push((b.name, line, notable));
         }
     };
-    compare(&flow.develop, "the project's base", &|name| {
-        !run_bases.contains_key(name)
-    });
+    // A PR branch the cutter made is not open work (#498); a run's branch is never
+    // dropped, since this filter covers only the branches no run owns.
+    compare(
+        &flow.develop,
+        "the project's base",
+        "compared with the project's base",
+        &|name| !run_bases.contains_key(name) && !is_cut_pr_branch(name),
+    );
     let distinct: std::collections::BTreeSet<&String> = run_bases.values().collect();
     for base in distinct {
-        compare(base, "the run's base", &|name| {
+        compare(base, "the run's base", "the run's base", &|name| {
             run_bases.get(name) == Some(base)
         });
     }
     compared.sort();
     compared
         .into_iter()
-        .map(|(_, line)| line)
-        .chain(not_compared)
+        .map(|(_, line, notable)| (line, notable))
+        .chain(not_compared.into_iter().map(|line| (line, true)))
         .collect()
+}
+
+/// Whether `name` is a PR branch `scripts/cut-pr-branch.sh` makes by default:
+/// `feature/phase-<phase id>-pr`, exactly (#498). No run owns these.
+fn is_cut_pr_branch(name: &str) -> bool {
+    name.strip_prefix("feature/phase-")
+        .and_then(|rest| rest.strip_suffix("-pr"))
+        .is_some_and(|phase| phase.parse::<PhaseId>().is_ok())
 }
 
 /// The line for a base, `source`'s, whose branches could not be listed.
@@ -5904,8 +8222,6 @@ fn doctor_checks() -> Vec<Check> {
         }
     }
 
-    let devflow_version = env!("CARGO_PKG_VERSION");
-
     vec![
         cmd_check(
             "git",
@@ -5919,12 +8235,6 @@ fn doctor_checks() -> Vec<Check> {
             "cargo",
             "--version",
             "curl https://sh.rustup.rs -sSf | sh",
-        ),
-        cmd_check(
-            "gh CLI",
-            "gh",
-            "--version",
-            "brew install gh / apt install gh",
         ),
         cmd_check(
             "claude",
@@ -5959,14 +8269,20 @@ fn doctor_checks() -> Vec<Check> {
         ),
         pi_subagent_dispatch_check(),
         opencode_subagent_dispatch_check(),
-        Check {
-            name: format!("devflow v{devflow_version}"),
-            status: "ok".into(),
-            version: Some(devflow_version.into()),
-            install_hint: None,
-        },
+        devflow_check(),
         rust_log_check(std::env::var("RUST_LOG").ok().as_deref()),
     ]
+}
+
+/// The doctor row for this devflow binary's own version.
+fn devflow_check() -> Check {
+    let devflow_version = env!("CARGO_PKG_VERSION");
+    Check {
+        name: format!("devflow v{devflow_version}"),
+        status: "ok".into(),
+        version: Some(devflow_version.into()),
+        install_hint: None,
+    }
 }
 
 /// The doctor row for `RUST_LOG`, from its value: `None` when it is unset (or
@@ -6010,25 +8326,96 @@ fn rust_log_check(value: Option<&str>) -> Check {
     }
 }
 
-/// One environment check as `doctor` prints it (without the newline): name,
-/// version or detail, status icon, and the hint when the status carries one.
-fn check_line(c: &Check) -> String {
-    let icon = match c.status.as_str() {
-        "ok" => "✓",
-        "missing" => "✗",
-        "warn" => "⚠",
-        "info" => "ℹ",
-        _ => "?",
+/// The width `doctor` pads a check's label to, in characters (#503).
+const CHECK_LABEL_WIDTH: usize = 20;
+
+/// The mark a check's status earns (#503): `ok` passes, `missing` fails, `info` is a
+/// note, and anything else is a warning.
+fn check_mark(status: &str) -> crate::render::Mark {
+    use crate::render::Mark;
+    match status {
+        "ok" => Mark::Ok,
+        "missing" => Mark::Fail,
+        "info" => Mark::Note,
+        _ => Mark::Warn,
+    }
+}
+
+/// The mark a reconciliation, set-aside or planning-docs finding earns (#503): a
+/// problem fails, an `info` or `warn` finding deserves a look.
+fn severity_mark(severity: Severity) -> crate::render::Mark {
+    use crate::render::Mark;
+    match severity {
+        Severity::Ok => Mark::Ok,
+        Severity::Info | Severity::Warn => Mark::Warn,
+        Severity::Problem => Mark::Fail,
+    }
+}
+
+/// One environment check as `doctor` prints it (without the newline): the mark
+/// first (#503), the label, then the version or detail and the hint when the status
+/// carries one. The label says what the line checks: devflow's own row names its
+/// version once, a subagent row says what typed subagents are for, and `RUST_LOG`
+/// is a note ([`rust_log_line`]). Only the text changes; `--json` keeps each
+/// [`Check`] as it is.
+fn check_line(c: &Check, colour: bool) -> String {
+    if c.name == "RUST_LOG" {
+        return format!("  {}", rust_log_line(c, colour));
+    }
+    let version = c.version.as_deref().unwrap_or("-");
+    let (label, mut detail) = if let Some(agent) = c.name.strip_suffix(" subagent dispatch") {
+        (
+            format!("{agent}: typed subagents (optional, for GSD stages that dispatch subagents)"),
+            if c.status == "ok" {
+                String::new()
+            } else {
+                version.to_string()
+            },
+        )
+    } else if c.name == devflow_check().name {
+        ("devflow".to_string(), version.to_string())
+    } else {
+        (c.name.clone(), version.to_string())
     };
-    let version_str = c.version.as_deref().unwrap_or("-");
-    let mut line = format!("  {:<20} {:<20} {}", c.name, version_str, icon);
     #[allow(clippy::collapsible_if)]
     if c.status == "missing" || c.status == "warn" || c.status == "info" {
         if let Some(hint) = &c.install_hint {
-            line.push_str(&format!(" — {}", hint));
+            detail.push_str(&format!(" — {}", hint));
         }
     }
-    line
+    format!(
+        "  {}",
+        crate::render::mark_line(
+            check_mark(&c.status),
+            &label,
+            &detail,
+            CHECK_LABEL_WIDTH,
+            colour
+        )
+    )
+}
+
+/// The `RUST_LOG` row as `doctor` prints it (#503): a plain note that says whether
+/// DevFlow's debug tracing is on and how to turn it on, not a check. A value that
+/// may not parse stays a warning.
+fn rust_log_line(c: &Check, colour: bool) -> String {
+    use crate::render::{Mark, mark_line};
+    let value = c.version.as_deref().unwrap_or_default();
+    let (mark, text) = match c.status.as_str() {
+        "info" => (
+            Mark::Note,
+            "debug tracing: off (set RUST_LOG=info to debug DevFlow)".to_string(),
+        ),
+        "ok" => (Mark::Note, format!("debug tracing: on (RUST_LOG={value})")),
+        _ => (
+            Mark::Warn,
+            format!(
+                "debug tracing: RUST_LOG={value} may be invalid \
+                 (expected error, warn, info, debug, or trace)"
+            ),
+        ),
+    };
+    mark_line(mark, &text, "", 0, colour)
 }
 
 /// Audit the environment and report what's installed, missing, or broken.
@@ -6062,16 +8449,43 @@ pub(crate) fn doctor(project_root: &Path, json: bool) -> Result<(), CliError> {
             serde_json::to_string_pretty(&body).expect("doctor --json body must serialize")
         );
     } else {
-        for c in &checks {
-            println!("{}", check_line(c));
-        }
-        print!("{}", render_reconciliation_text(&facts));
-        print!("{}", render_set_aside_findings_text(&set_aside));
-        print!("{}", render_planning_doc_text(&doc_findings));
-        print!("{}", render_stray_process_text(&stray_findings));
+        print!(
+            "{}",
+            doctor_text(
+                &checks,
+                &facts,
+                &set_aside,
+                &doc_findings,
+                &stray_findings,
+                crate::render::colour_for_stdout(),
+            )
+        );
     }
 
     Ok(())
+}
+
+/// `doctor`'s text report: the environment checks, then the reconciliation,
+/// set-aside, planning-docs and stray-process sections. A pure string builder so a
+/// test can read the whole report without capturing stdout.
+fn doctor_text(
+    checks: &[Check],
+    facts: &[PhaseFacts],
+    set_aside: &[PhaseFinding],
+    doc_findings: &[PlanningDocFinding],
+    stray_findings: &[StrayProcessFinding],
+    colour: bool,
+) -> String {
+    let mut out = String::new();
+    for c in checks {
+        out.push_str(&check_line(c, colour));
+        out.push('\n');
+    }
+    out.push_str(&render_reconciliation_text(facts, colour));
+    out.push_str(&render_set_aside_findings_text(set_aside, colour));
+    out.push_str(&render_planning_doc_text(doc_findings, colour));
+    out.push_str(&render_stray_process_text(stray_findings));
+    out
 }
 
 /// The `pi subagent dispatch` doctor check: reports whether the vetted
@@ -6613,14 +9027,24 @@ fn set_aside_answer_findings(
         .collect()
 }
 
-/// `doctor`'s set-aside section: nothing when there are none.
-fn render_set_aside_findings_text(findings: &[PhaseFinding]) -> String {
+/// `doctor`'s set-aside section: nothing when there are none. Each finding leads with
+/// its mark (#503).
+fn render_set_aside_findings_text(findings: &[PhaseFinding], colour: bool) -> String {
     if findings.is_empty() {
         return String::new();
     }
     let mut out = format!("\n{SET_ASIDE_ANSWERS_HEADING}\n");
     for finding in findings {
-        out.push_str(&format!("  {}\n", finding.detail));
+        out.push_str(&format!(
+            "  {}\n",
+            crate::render::mark_line(
+                severity_mark(finding.severity),
+                &finding.detail,
+                "",
+                0,
+                colour
+            )
+        ));
         if let Some(repair) = &finding.repair {
             out.push_str(&format!("    repair: {repair}\n"));
         }
@@ -6671,16 +9095,39 @@ fn render_set_aside_answers(answers: &[QuarantinedAnswer]) -> Option<String> {
 /// tool/env checks), read-only: it never writes state or calls
 /// `events::emit`, `Gates::close`/`Gates::open_gate`, or any `recover::clean*`
 /// function (T-18-02). A pure string builder (not a direct `println!`) so
-/// it's directly assertable in tests without capturing process stdout.
-fn render_reconciliation_text(facts: &[PhaseFacts]) -> String {
+/// it's directly assertable in tests without capturing process stdout. Each
+/// finding leads with its mark (#503).
+fn render_reconciliation_text(facts: &[PhaseFacts], colour: bool) -> String {
+    use crate::render::{Mark, mark_line};
     let mut out = String::from("\nreconciliation:\n");
     if facts.is_empty() {
-        out.push_str("  no active phases — nothing to reconcile\n");
+        out.push_str(&format!(
+            "  {}\n",
+            mark_line(
+                Mark::Note,
+                "no active phases — nothing to reconcile",
+                "",
+                0,
+                colour
+            )
+        ));
         return out;
     }
     for phase_facts in facts {
         for finding in findings_for_display(phase_facts) {
-            out.push_str(&format!("  {}\n", finding.detail));
+            // The agreeing case says what agrees (#503); `--json` keeps the detail.
+            let line = if finding.severity == Severity::Ok {
+                format!(
+                    "run records agree (state, gates, runner) — phase {}",
+                    finding.phase
+                )
+            } else {
+                finding.detail.clone()
+            };
+            out.push_str(&format!(
+                "  {}\n",
+                mark_line(severity_mark(finding.severity), &line, "", 0, colour)
+            ));
             if let Some(repair) = &finding.repair {
                 out.push_str(&format!("    repair: {repair}\n"));
             }
@@ -7017,18 +9464,34 @@ fn render_planning_doc_findings_json(findings: &[PlanningDocFinding]) -> serde_j
 /// reconciliation section. A pure string builder (not a direct
 /// `println!`), mirroring `render_reconciliation_text`'s shape so it's
 /// directly assertable in tests without capturing process stdout. No
-/// findings prints a single `"planning docs: consistent with git tags"`
-/// line, matching the action spec.
-fn render_planning_doc_text(findings: &[PlanningDocFinding]) -> String {
-    if findings.is_empty() {
-        return "\nplanning docs: consistent with git tags\n".to_string();
-    }
+/// findings prints a single `✓ release versions in ROADMAP/STATE all have git
+/// tags` line under the heading (#503).
+fn render_planning_doc_text(findings: &[PlanningDocFinding], colour: bool) -> String {
+    use crate::render::{Mark, mark_line};
     let mut out = String::from("\nplanning docs:\n");
+    if findings.is_empty() {
+        out.push_str(&format!(
+            "  {}\n",
+            mark_line(
+                Mark::Ok,
+                "release versions in ROADMAP/STATE all have git tags",
+                "",
+                0,
+                colour
+            )
+        ));
+        return out;
+    }
     for finding in findings {
         out.push_str(&format!(
-            "  [{}] {}\n",
-            finding.severity.label(),
-            finding.detail
+            "  {}\n",
+            mark_line(
+                severity_mark(finding.severity),
+                &finding.detail,
+                "",
+                0,
+                colour
+            )
         ));
     }
     out
@@ -7286,8 +9749,133 @@ mod tests {
     use devflow_core::gates::WaiterRegistration;
     use devflow_core::test_support::{gate_answer_files, with_answer_before_publish};
 
-    /// A phase-54 log with one question triage decided and one it escalated
-    /// that the operator has not answered.
+    /// A whole gate file's text for `stage`, built from a real [`GateFile`].
+    fn gate_file_text(stage: Stage, gate_id: &str) -> String {
+        let file = GateFile {
+            phase: PhaseId::new(545),
+            stage,
+            context: "ctx".to_owned(),
+            timestamp: "0".to_owned(),
+            gate_id: gate_id.to_owned(),
+            gate_kind: Some(GateKind::StageFailure),
+            gsd_status: None,
+            not_before: None,
+        };
+        serde_json::to_string_pretty(&file).unwrap()
+    }
+
+    /// #414, D-20: a gate published between a read that found no file and anything
+    /// after it is reported from that read, as not written, never as unreadable.
+    #[test]
+    fn a_gate_published_after_a_failed_read_reads_as_not_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gate.json");
+        let stage = Stage::Code;
+        let pending = pending_gate_from_read(&path, stage, |path: &Path| {
+            let missing = std::fs::read_to_string(path);
+            std::fs::write(path, gate_file_text(stage, "g414")).unwrap();
+            missing
+        });
+        assert_eq!(pending, PendingGate::NotWritten);
+    }
+
+    /// Control for #414: a gate file that exists and does not parse still reads as
+    /// unreadable.
+    #[test]
+    fn a_malformed_gate_file_reads_as_unreadable() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gate.json");
+        std::fs::write(&path, "{not json").unwrap();
+        let pending = pending_gate_from_read(&path, Stage::Code, |path: &Path| {
+            std::fs::read_to_string(path)
+        });
+        assert_eq!(pending, PendingGate::Unreadable);
+    }
+
+    /// Control for #414: a gate published before the read reads as that gate.
+    #[test]
+    fn a_gate_published_before_the_read_reads_as_its_gate() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gate.json");
+        let stage = Stage::Code;
+        std::fs::write(&path, gate_file_text(stage, "g414")).unwrap();
+        let pending =
+            pending_gate_from_read(&path, stage, |path: &Path| std::fs::read_to_string(path));
+        assert_eq!(
+            pending,
+            PendingGate::Read {
+                stage,
+                kind: Some(GateKind::StageFailure),
+                gate_id: "g414".to_owned(),
+            }
+        );
+    }
+
+    /// #484 (D-15): the answer clause behind the stop-point line, `status` and the
+    /// pause refusal lists `gate signoff` for both human_needed gate kinds.
+    /// Control: a `gaps_found` gate does not list it.
+    #[test]
+    fn the_answer_clause_names_signoff_for_both_human_needed_kinds() {
+        let phase = PhaseId::new(5484);
+        let clause = |kind: GateKind| {
+            gate_answer_clause(
+                &PendingGate::Read {
+                    stage: Stage::Validate,
+                    kind: Some(kind),
+                    gate_id: "g484".to_owned(),
+                },
+                phase,
+            )
+        };
+        let signoff =
+            format!("`devflow gate signoff {phase} --stage validate --gate-id g484 --note");
+        for kind in [GateKind::HumanNeeded, GateKind::DisagreementOverHumanNeeded] {
+            let text = clause(kind);
+            assert!(text.contains(&signoff), "{kind:?}: {text}");
+        }
+        let control = clause(GateKind::GapsFound);
+        assert!(!control.contains("signoff"), "control: {control}");
+    }
+
+    /// 54.3 R2-C1: each `start` state is its own launch: two fresh states for one phase,
+    /// built back to back (whole-second `started_at` cannot tell them apart), carry
+    /// different 16-hex-digit launch ids.
+    #[test]
+    fn each_fresh_state_carries_a_new_launch_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, phase) = (dir.path(), PhaseId::new(5431));
+        let first = fresh_state_carrying_phase_failures(
+            &mut std::io::stdout(),
+            root,
+            phase,
+            AgentKind::Claude,
+            Mode::Auto,
+        );
+        let second = fresh_state_carrying_phase_failures(
+            &mut std::io::stdout(),
+            root,
+            phase,
+            AgentKind::Claude,
+            Mode::Auto,
+        );
+        let (first_id, second_id) = (
+            first.launch_id.expect("a fresh state carries a launch id"),
+            second.launch_id.expect("a fresh state carries a launch id"),
+        );
+        assert_ne!(first_id, second_id, "two starts share no launch id");
+        for id in [&first_id, &second_id] {
+            assert!(
+                id.len() == 16
+                    && id
+                        .bytes()
+                        .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
+                "{id}"
+            );
+        }
+    }
+
+    /// A phase-54 log, written under the pre-rename names, with one question
+    /// auto-answer decided and one it escalated that the operator has not answered.
     fn write_triaged_and_escalated_questions(root: &Path) {
         let triage = |outcome: &str, reason: Option<&str>| {
             let mut fields = serde_json::json!({
@@ -7337,21 +9925,28 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         write_triaged_and_escalated_questions(dir.path());
 
+        // #501: sections by who settled the question, outcome first by label, the
+        // reason in plain words, the ids at the end.
         let text = ledger_report(dir.path(), PhaseId::new(54), false).unwrap();
         let (decided, escalated) = text
-            .split_once("Escalated (1)")
-            .unwrap_or_else(|| panic!("no `Escalated (1)` section in {text}"));
-        assert!(decided.contains("Decided (1)"), "{text}");
-        assert!(decided.contains("q-decided"), "{text}");
-        assert!(decided.contains("option keep"), "{text}");
-        assert!(decided.contains("triage:jev"), "{text}");
-        assert!(!decided.contains("q-escalated"), "{text}");
-        assert!(escalated.contains("q-escalated"), "{text}");
+            .split_once("Waiting for you (1)")
+            .unwrap_or_else(|| panic!("no `Waiting for you (1)` section in {text}"));
+        assert!(decided.contains("Decided by Jev (1)"), "{text}");
         assert!(
-            escalated.contains("top_probability_below_threshold"),
+            decided.contains("→ Keep the cache · Jev 91%, needs 85%"),
             "{text}"
         );
-        assert!(escalated.contains("no answer yet"), "{text}");
+        assert!(!decided.contains("Drop the index?"), "{text}");
+        assert!(escalated.contains("Drop the index?"), "{text}");
+        assert!(
+            escalated.contains("Jev was unsure: 91% for Keep the cache, needs 85%"),
+            "{text}"
+        );
+        assert!(escalated.contains("→ not answered yet"), "{text}");
+        assert!(
+            escalated.contains("ids and overrides: q-decided (Jev); q-escalated (waiting)"),
+            "{text}"
+        );
 
         let json: serde_json::Value =
             serde_json::from_str(&ledger_report(dir.path(), PhaseId::new(54), true).unwrap())
@@ -7363,6 +9958,276 @@ mod tests {
             "{json}"
         );
     }
+
+    /// #501 control: `ledger --json` of a fixture with every ledger section, an
+    /// override and a fallback is byte-for-byte the JSON it produced before the text
+    /// view was reshaped (pinned on 9bdbbe5, the parent of plan 54.8-30).
+    #[test]
+    fn ledger_json_is_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        write_triaged_and_escalated_questions(dir.path());
+        let options = serde_json::json!([
+            {"id": "research", "label": "Research first"},
+            {"id": "skip", "label": "Skip research"},
+        ]);
+        let more = [
+            serde_json::json!({
+                "v": 1, "ts": 20, "phase": 54, "event": "question_asked",
+                "stage": "plan", "question_id": "q-rule", "kind": "decision",
+                "question": "Research first?", "options": options,
+                "recommended": "research", "run_started_at": "100",
+                "standing_answer": {"name": "research-first", "option_id": "research"},
+            }),
+            serde_json::json!({
+                "v": 1, "ts": 20, "phase": 54, "event": "question_answered",
+                "stage": "plan", "question_id": "q-rule",
+                "answer": {"option_id": "research"}, "policy": "standing_answer",
+                "answered_by": "rule:research-first",
+            }),
+            serde_json::json!({
+                "v": 1, "ts": 30, "phase": 54, "event": "question_asked",
+                "stage": "plan", "question_id": "q-audit", "gate_id": "g-3",
+                "kind": "decision", "question": "Skip research?", "options": options,
+                "recommended": "skip", "run_started_at": "100",
+                "auto_answer": {
+                    "outcome": "audit", "pre_check": 0.9, "top_option": "skip",
+                    "top_probability": 0.97, "threshold": 0.92,
+                    "pre_check_threshold": 0.37, "model": "jev-test",
+                },
+            }),
+            serde_json::json!({
+                "v": 1, "ts": 95, "phase": 54, "event": "question_answered",
+                "stage": "plan", "question_id": "q-audit",
+                "answer": {"option_id": "research"}, "policy": "operator_via_gate",
+                "answered_by": "op",
+            }),
+            serde_json::json!({
+                "v": 1, "ts": 40, "phase": 54, "event": "question_asked",
+                "stage": "code", "question_id": "q-fallback", "gate_id": "g-4",
+                "kind": "decision", "question": "Ship it?", "options": options,
+                "recommended": null, "run_started_at": "100",
+                "auto_answer": {"outcome": "fallback", "reason": "timeout"},
+            }),
+            serde_json::json!({
+                "v": 1, "ts": 41, "phase": 54, "event": "auto_answer_fallback",
+                "stage": "code", "question_id": "q-fallback", "reason": "timeout",
+                "detail": "no reply in 30 s",
+            }),
+            serde_json::json!({
+                "v": 1, "ts": 50, "phase": 54, "event": "question_closed",
+                "stage": "code", "question_id": "q-fallback", "reason": "run_aborted",
+            }),
+            serde_json::json!({
+                "v": 1, "ts": 60, "phase": 54, "event": "question_overridden",
+                "stage": "code", "question_id": "q-decided", "override_id": "o-1",
+                "answer": {"option_id": "drop"}, "was": {"option_id": "keep"},
+                "overridden_by": "op", "run_started_at": "100",
+            }),
+        ];
+        let path = devflow_core::events::events_path(dir.path());
+        let mut text = std::fs::read_to_string(&path).unwrap();
+        for line in more {
+            text.push_str(&format!("{line}\n"));
+        }
+        std::fs::write(&path, text).unwrap();
+
+        let json = ledger_report(dir.path(), PhaseId::new(54), true).unwrap();
+        assert_eq!(json, PINNED_LEDGER_JSON, "ledger --json changed:\n{json}");
+    }
+
+    /// `ledger --json` of [`ledger_json_is_unchanged`]'s fixture as 9bdbbe5 printed it.
+    const PINNED_LEDGER_JSON: &str = r#"{
+  "phase": 54,
+  "decided": [
+    {
+      "question_id": "q-decided",
+      "asked_at": 10,
+      "stage": "code",
+      "kind": "decision",
+      "question": "Keep the cache?",
+      "options": [
+        {
+          "id": "keep",
+          "label": "Keep the cache"
+        },
+        {
+          "id": "drop",
+          "label": "Drop the cache"
+        }
+      ],
+      "recommended": "keep",
+      "run_started_at": "100",
+      "auto_answer": {
+        "outcome": "decided",
+        "pre_check": 0.93,
+        "top_option": "keep",
+        "top_probability": 0.91,
+        "threshold": 0.85,
+        "pre_check_threshold": 0.8,
+        "model": "jev-test"
+      },
+      "answer": {
+        "option_id": "keep"
+      },
+      "answered_by": "triage:jev",
+      "policy": "triage",
+      "overrides": [
+        {
+          "override_id": "o-1",
+          "answer": {
+            "option_id": "drop"
+          },
+          "was": {
+            "option_id": "keep"
+          },
+          "overridden_by": "op",
+          "at": 60
+        }
+      ],
+      "effective_answer": {
+        "option_id": "drop"
+      }
+    }
+  ],
+  "standing": [
+    {
+      "question_id": "q-rule",
+      "asked_at": 20,
+      "stage": "plan",
+      "kind": "decision",
+      "question": "Research first?",
+      "options": [
+        {
+          "id": "research",
+          "label": "Research first"
+        },
+        {
+          "id": "skip",
+          "label": "Skip research"
+        }
+      ],
+      "recommended": "research",
+      "run_started_at": "100",
+      "standing_answer": {
+        "name": "research-first",
+        "option_id": "research"
+      },
+      "answer": {
+        "option_id": "research"
+      },
+      "answered_by": "rule:research-first",
+      "policy": "standing_answer",
+      "overrides": [],
+      "effective_answer": {
+        "option_id": "research"
+      }
+    }
+  ],
+  "audited": [
+    {
+      "question_id": "q-audit",
+      "asked_at": 30,
+      "stage": "plan",
+      "kind": "decision",
+      "question": "Skip research?",
+      "options": [
+        {
+          "id": "research",
+          "label": "Research first"
+        },
+        {
+          "id": "skip",
+          "label": "Skip research"
+        }
+      ],
+      "recommended": "skip",
+      "gate_id": "g-3",
+      "run_started_at": "100",
+      "auto_answer": {
+        "outcome": "audit",
+        "pre_check": 0.9,
+        "top_option": "skip",
+        "top_probability": 0.97,
+        "threshold": 0.92,
+        "pre_check_threshold": 0.37,
+        "model": "jev-test"
+      },
+      "answer": {
+        "option_id": "research"
+      },
+      "answered_by": "op",
+      "policy": "operator_via_gate",
+      "overrides": [],
+      "effective_answer": {
+        "option_id": "research"
+      },
+      "jev_agreed": false
+    }
+  ],
+  "escalated": [
+    {
+      "question_id": "q-escalated",
+      "asked_at": 12,
+      "stage": "code",
+      "kind": "decision",
+      "question": "Drop the index?",
+      "options": [
+        {
+          "id": "keep",
+          "label": "Keep the cache"
+        },
+        {
+          "id": "drop",
+          "label": "Drop the cache"
+        }
+      ],
+      "gate_id": "g-2",
+      "run_started_at": "100",
+      "auto_answer": {
+        "outcome": "escalated",
+        "pre_check": 0.93,
+        "top_option": "keep",
+        "top_probability": 0.91,
+        "threshold": 0.85,
+        "pre_check_threshold": 0.8,
+        "model": "jev-test",
+        "reason": "top_probability_below_threshold"
+      },
+      "reason": "top_probability_below_threshold",
+      "overrides": []
+    },
+    {
+      "question_id": "q-fallback",
+      "asked_at": 40,
+      "stage": "code",
+      "kind": "decision",
+      "question": "Ship it?",
+      "options": [
+        {
+          "id": "research",
+          "label": "Research first"
+        },
+        {
+          "id": "skip",
+          "label": "Skip research"
+        }
+      ],
+      "gate_id": "g-4",
+      "run_started_at": "100",
+      "auto_answer": {
+        "outcome": "fallback",
+        "reason": "timeout"
+      },
+      "reason": "timeout",
+      "fallback": {
+        "reason": "timeout",
+        "detail": "no reply in 30 s"
+      },
+      "closed": "run_aborted",
+      "overrides": []
+    }
+  ]
+}"#;
 
     /// The phase-54 events in the fixture's log of kind `kind`, in log order.
     fn logged_events_of(root: &Path, kind: &str) -> Vec<serde_json::Value> {
@@ -7397,7 +10262,7 @@ mod tests {
         )
     }
 
-    /// Criterion 3 / D-15: an override of a triage-decided question is one
+    /// Criterion 3 / D-15: an override of an auto-answer-decided question is one
     /// `question_overridden` event, and the ledger lists it beside the
     /// original answer.
     #[test]
@@ -7515,7 +10380,10 @@ mod tests {
         assert_refused_unwritten(
             |root| override_as_op(root, "q-escalated", &option("drop")),
             |_| {},
-            &["still open", "devflow gate answer 54 --gate-id g-2"],
+            &[
+                "still open",
+                "devflow gate answer 54 --stage code --gate-id g-2",
+            ],
         );
     }
 
@@ -8684,9 +11552,18 @@ mod tests {
 
         let hold = liveness::claim_runner_lock(root, phase).expect("hold the runner lock");
         row("held", &loaded(&|_| {}), "live", &[&stop, &logs]);
-        let gate = format!("`devflow gate approve {phase}`");
+        Gates::open_gate(
+            root,
+            phase,
+            Stage::Code,
+            GateKind::StageFailure,
+            "code failed",
+        )
+        .unwrap();
+        let gate = format!("`devflow gate approve {phase} --stage code --gate-id ");
         let at_gate = loaded(&|state| state.gate_pending = true);
         row("held at a gate", &at_gate, "live", &[&gate, &stop]);
+        Gates::close(root, phase, Stage::Code).unwrap();
         row(
             "held, no state",
             &workflow::Existing::Missing,
@@ -8824,7 +11701,10 @@ mod tests {
         assert_eq!(open.len(), 1, "{open:?}");
 
         let banner = render_pending_gate_banner(root, &open, 10_000).unwrap();
-        let answer = format!("devflow gate answer {phase} --gate-id {}", opened.gate_id);
+        let answer = format!(
+            "devflow gate answer {phase} --stage {stage} --gate-id {}",
+            opened.gate_id
+        );
         assert!(
             banner.contains(&answer)
                 && banner.contains("budget-30")
@@ -8834,6 +11714,43 @@ mod tests {
                 && !banner.contains("gate reject"),
             "a question gate's banner must offer gate answer, not approve/reject: {banner}"
         );
+        registration.finish();
+    }
+
+    /// #512 (D-17, D-33), in a process of its own: a question gate whose context
+    /// is past the display cut shows the cut context, then every option with its
+    /// letter in full, read from the question rather than from the cut context.
+    #[test]
+    fn status_lists_a_question_gates_lettered_options_after_its_context() {
+        const NAME: &str =
+            "commands::tests::status_lists_a_question_gates_lettered_options_after_its_context";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            run_runner_liveness_child(NAME, &[]);
+            return;
+        }
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        let (phase, stage) = (PhaseId::new(5323), Stage::Code);
+        let mut spec = lettered_spec(&["amend", "keep", "defer"], None);
+        spec.question = format!("Which way? {}", "q".repeat(GATE_CONTEXT_DISPLAY_CHARS));
+        let (_opened, registration) =
+            Gates::open_question_registered(root, phase, stage, &spec).unwrap();
+        let open = Gates::list_open(root);
+        assert_eq!(open.len(), 1, "{open:?}");
+
+        let banner = render_pending_gate_banner(root, &open, 10_000).unwrap();
+
+        let cut = banner
+            .find("[truncated")
+            .unwrap_or_else(|| panic!("the context is not cut: {banner}"));
+        let safe = |text: &str| render_gate_context(text, usize::MAX);
+        for line in crate::question_letters::option_lines(&spec, &safe) {
+            assert!(line.contains(") "), "control: letters are offered: {line}");
+            let at = banner
+                .find(&line)
+                .unwrap_or_else(|| panic!("`{line}` missing from: {banner}"));
+            assert!(at > cut, "`{line}` is not after the cut context: {banner}");
+        }
         registration.finish();
     }
 
@@ -8970,9 +11887,141 @@ mod tests {
             lines.iter().any(|line| line.contains(&feature)
                 && line.contains("2 ahead")
                 && line.contains("develop")
-                && line.contains("the project's base")),
+                && line.contains("(compared with the project's base)")),
             "a branch with no run was not compared against the project's base: {lines:?}"
         );
+    }
+
+    /// #498 (D-14), in a process of its own: a PR branch `scripts/cut-pr-branch.sh`
+    /// cut (`feature/phase-N-pr`, which no run owns) is not listed as open; a branch
+    /// with no run beside it still is. Control: a lookalike name is listed.
+    #[test]
+    fn status_does_not_list_a_cut_pr_branch() {
+        const NAME: &str = "commands::tests::status_does_not_list_a_cut_pr_branch";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            run_open_branches_child(NAME);
+            return;
+        }
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        crate::test_support::init_repo(root);
+        let git = |args: &[&str]| {
+            let output = devflow_core::git::git_command(root)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "git {args:?}: {output:?}");
+        };
+        for branch in [
+            "feature/phase-54.6-pr",
+            "feature/phase-54.6-proto",
+            "feature/phase-60",
+        ] {
+            git(&["checkout", "-q", "-b", branch, "develop"]);
+            git(&["commit", "-q", "--allow-empty", "-m", branch]);
+        }
+        git(&["checkout", "-q", "develop"]);
+
+        let lines = open_branch_lines(root, &[]);
+        let listed = |name: &str| {
+            lines
+                .iter()
+                .any(|line| line.starts_with(&format!("  {name} — ")))
+        };
+        assert!(
+            listed("feature/phase-60") && listed("feature/phase-54.6-proto"),
+            "a branch with no run was not listed: {lines:?}"
+        );
+        assert!(
+            !listed("feature/phase-54.6-pr"),
+            "a cut PR branch was listed as open: {lines:?}"
+        );
+    }
+
+    /// #498 (D-14), in a process of its own: a branch no run owns names what it was
+    /// compared with, so the label cannot read as describing the branch itself.
+    #[test]
+    fn open_branch_lines_names_the_comparison_target() {
+        const NAME: &str = "commands::tests::open_branch_lines_names_the_comparison_target";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            run_open_branches_child(NAME);
+            return;
+        }
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        let phase = repo_with_a_branch_off_workspace(root);
+
+        let lines = open_branch_lines(root, &[]);
+        let feature = format!("feature/phase-{}", phase.padded());
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.starts_with(&format!("  {feature} — "))
+                    && line.ends_with("behind develop (compared with the project's base)")),
+            "a branch with no run did not name its comparison target: {lines:?}"
+        );
+        assert!(
+            !lines
+                .iter()
+                .any(|line| line.contains("(the project's base)")),
+            "the old label is still printed: {lines:?}"
+        );
+    }
+
+    /// #498 (D-14) control, in a process of its own: a branch that was not compared,
+    /// because the project's base is not a local branch, keeps `(the project's base)`
+    /// and never reads as compared.
+    #[test]
+    fn open_branch_lines_keeps_the_not_compared_label() {
+        const NAME: &str = "commands::tests::open_branch_lines_keeps_the_not_compared_label";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            run_open_branches_child(NAME);
+            return;
+        }
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        let phase = repo_with_a_branch_off_workspace(root);
+        for args in [
+            ["checkout", "-q", "workspace"].as_slice(),
+            ["branch", "-q", "-D", "develop"].as_slice(),
+        ] {
+            let output = devflow_core::git::git_command(root)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "git {args:?}: {output:?}");
+        }
+
+        let lines = open_branch_lines(root, &[]);
+        let feature = format!("feature/phase-{}", phase.padded());
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.starts_with(&format!("  {feature} — "))
+                    && line.contains("not compared")
+                    && line.ends_with("(the project's base)")),
+            "a branch not compared lost its label: {lines:?}"
+        );
+        assert!(
+            !lines.iter().any(|line| line.contains("compared with")),
+            "a branch not compared reads as compared: {lines:?}"
+        );
+    }
+
+    /// #498: only the cutter's default PR name, `feature/phase-<phase id>-pr`, matches.
+    #[test]
+    fn is_cut_pr_branch_matches_only_the_cutters_names() {
+        for name in ["feature/phase-54.6-pr", "feature/phase-7-pr"] {
+            assert!(is_cut_pr_branch(name), "{name} is a cut PR branch");
+        }
+        for name in [
+            "feature/phase-54.6-proto",
+            "feature/phase-54.6-pr-2",
+            "feature/phase-54.6",
+            "fix/pr",
+        ] {
+            assert!(!is_cut_pr_branch(name), "{name} is not a cut PR branch");
+        }
     }
 
     /// D-07 (review item 15), in a process of its own: a run's recorded base that
@@ -9049,6 +12098,14 @@ mod tests {
             waiting.try_recv().is_err(),
             "follow ended on the exit file before the advance"
         );
+        Gates::open_gate(
+            &root,
+            phase,
+            Stage::Plan,
+            GateKind::StageFailure,
+            "plan failed",
+        )
+        .unwrap();
         let mut advanced = state.clone();
         advanced.gate_pending = true;
         workflow::save_state(&advanced).unwrap();
@@ -9057,7 +12114,10 @@ mod tests {
             .expect("no gate line after the advance")
             .unwrap();
         assert!(
-            line.contains(&format!("`devflow gate approve {phase}`")),
+            line.contains(&format!(
+                "`devflow gate approve {phase} --stage {stage} --gate-id ",
+                stage = Stage::Plan
+            )),
             "no gate line after the advance: {line}"
         );
 
@@ -9991,6 +13051,126 @@ mod tests {
         registration.finish();
     }
 
+    /// A question spec offering `ids` in order, each labelled `<id> label`, with
+    /// `context`.
+    fn lettered_spec(
+        ids: &[&str],
+        context: Option<String>,
+    ) -> devflow_core::question::QuestionSpec {
+        use devflow_core::question::{QuestionKind, QuestionOption, QuestionSpec};
+        QuestionSpec {
+            question_id: devflow_core::question::new_question_id(),
+            question: "What now?".to_string(),
+            options: ids
+                .iter()
+                .map(|id| QuestionOption {
+                    id: (*id).to_string(),
+                    label: format!("{id} label"),
+                    description: None,
+                })
+                .collect(),
+            context,
+            kind: QuestionKind::Decision,
+            recommended: None,
+        }
+    }
+
+    /// #512 (D-17): a letter answers the gate whose id the answer carries with the
+    /// option in that place, and the option id is what is published.
+    #[test]
+    fn gate_answer_accepts_a_letter_for_the_answered_gate() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (phase, stage) = (PhaseId::new(5361), Stage::Code);
+        let spec = lettered_spec(&["amend", "keep", "defer"], None);
+        let (opened, registration) =
+            Gates::open_question_registered(root, phase, stage, &spec).unwrap();
+
+        let report = gate_answer_report(
+            root,
+            phase,
+            Some(stage),
+            opened.gate_id.as_str(),
+            &option_choice("b"),
+        )
+        .expect("the letter `b` names the option `keep`");
+
+        assert_eq!(
+            Gates::read_question_choice(root, phase, stage, &opened.gate_id).unwrap(),
+            Some(option_choice("keep")),
+            "{report}"
+        );
+        assert!(report.contains("option `keep`"), "{report}");
+        registration.finish();
+    }
+
+    /// #512 (D-17), in a process of its own: with an option id that is one letter,
+    /// the question offers no letters, so answering `a` takes the option `a`, and
+    /// status lists the options without letters.
+    #[test]
+    fn gate_answer_with_a_single_letter_option_id_takes_the_id() {
+        const NAME: &str =
+            "commands::tests::gate_answer_with_a_single_letter_option_id_takes_the_id";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            run_runner_liveness_child(NAME, &[]);
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (phase, stage) = (PhaseId::new(5362), Stage::Code);
+        let spec = lettered_spec(&["a", "b-plan"], None);
+        let (opened, registration) =
+            Gates::open_question_registered(root, phase, stage, &spec).unwrap();
+
+        let banner = render_pending_gate_banner(root, &Gates::list_open(root), 10_000).unwrap();
+        assert!(
+            banner.contains("    a: a label\n") && banner.contains("    b-plan: b-plan label\n"),
+            "the options are not listed without letters: {banner}"
+        );
+        assert!(!banner.contains("a) "), "letters are offered: {banner}");
+
+        let report = gate_answer_report(
+            root,
+            phase,
+            Some(stage),
+            opened.gate_id.as_str(),
+            &option_choice("a"),
+        )
+        .expect("`a` is an option id");
+        assert_eq!(
+            Gates::read_question_choice(root, phase, stage, &opened.gate_id).unwrap(),
+            Some(option_choice("a")),
+            "{report}"
+        );
+        registration.finish();
+    }
+
+    /// #512 (D-17, D-33): `gate show` lists each option with its letter, in full,
+    /// however long the context is.
+    #[test]
+    fn gate_show_lists_lettered_options_in_full() {
+        let long_label = "x".repeat(400);
+        let mut spec = lettered_spec(
+            &["amend", "keep", "defer"],
+            Some("c".repeat(GATE_CONTEXT_DISPLAY_CHARS * 4)),
+        );
+        spec.options[0].label = long_label.clone();
+        spec.recommended = Some("keep".to_string());
+
+        let block = render_question_block(&spec);
+
+        for line in [
+            format!("  a) amend: {long_label}"),
+            "  b) keep: keep label (recommended)".to_string(),
+            "  c) defer: defer label".to_string(),
+        ] {
+            assert!(
+                block.lines().any(|shown| shown == line),
+                "`{line}` missing from: {block}"
+            );
+        }
+    }
+
     /// D-10: approve and reject on a question gate are refused naming the
     /// `gate answer` line for this phase and gate id, and write nothing.
     #[test]
@@ -9999,7 +13179,10 @@ mod tests {
         let root = dir.path();
         let (phase, stage) = (PhaseId::new(5345), Stage::Code);
         let (opened, registration) = open_budget_question(root, phase, stage);
-        let line = format!("devflow gate answer {phase} --gate-id {}", opened.gate_id);
+        let line = format!(
+            "devflow gate answer {phase} --stage {stage} --gate-id {}",
+            opened.gate_id
+        );
 
         for (kind, note) in [
             (GateAnswerKind::Approve, None),
@@ -10052,14 +13235,23 @@ mod tests {
         registration.finish();
     }
 
-    /// #343: no shell verb may record an answer as triage's, and a refused
-    /// answerer writes no answer.
+    /// #343: no shell verb may record an answer as auto-answer's, under its
+    /// current or its recorded name, and a refused answerer writes no answer.
     #[test]
-    fn the_cli_cannot_claim_triage() {
-        let refused = answerer_from(Some("triage:jev".into()), Some("op".into()))
-            .expect_err("a triage marker is refused")
-            .to_string();
-        assert!(refused.contains("only DevFlow's triage"), "{refused}");
+    fn the_cli_cannot_claim_an_auto_answer() {
+        for marker in ["auto:jev", "triage:jev"] {
+            let refused = answerer_from(Some(marker.into()), Some("op".into()))
+                .expect_err("an auto-answer marker is refused")
+                .to_string();
+            assert!(
+                refused.contains("only DevFlow's auto-answer records an auto-answer"),
+                "{marker}: {refused}"
+            );
+            assert!(
+                refused.contains("nothing was written"),
+                "{marker}: {refused}"
+            );
+        }
 
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -10069,21 +13261,41 @@ mod tests {
             root,
             phase,
             Some(stage),
-            opened.gate_id.as_str(),
+            Some(opened.gate_id.as_str()),
             &QuestionChoice::Option {
                 option_id: "budget-30".into(),
             },
-            answerer_from(Some("triage:jev".into()), Some("op".into())),
+            answerer_from(Some("auto:jev".into()), Some("op".into())),
+            &crate::wait::LogCursor::at_end(root),
         )
-        .expect_err("an answer given as triage is refused")
+        .expect_err("an answer given as auto-answer is refused")
         .to_string();
 
-        assert!(err.contains("only DevFlow's triage"), "{err}");
+        assert!(err.contains("only DevFlow's auto-answer"), "{err}");
         assert_eq!(
             Gates::read_answer(root, phase, stage, &opened.gate_id),
             AnswerRead::None
         );
         registration.finish();
+    }
+
+    /// #379: no shell verb may record an answer as a standing answer's.
+    #[test]
+    fn answerer_from_refuses_a_rule_marker() {
+        let refused = answerer_from(Some("rule:research-first".into()), Some("op".into()))
+            .expect_err("a rule marker is refused")
+            .to_string();
+        assert!(
+            refused.contains(
+                "only an operator-written standing answer in devflow.toml records a rule answer"
+            ),
+            "{refused}"
+        );
+        assert!(refused.contains("nothing was written"), "{refused}");
+        assert_eq!(
+            answerer_from(Some("agent:pi".into()), Some("op".into())).unwrap(),
+            "agent:pi"
+        );
     }
 
     #[test]
@@ -10124,11 +13336,12 @@ mod tests {
             root,
             phase,
             Some(stage),
-            opened.gate_id.as_str(),
+            Some(opened.gate_id.as_str()),
             &QuestionChoice::Option {
                 option_id: "budget-30".into(),
             },
             Ok("agent:claude".into()),
+            &crate::wait::LogCursor::at_end(root),
         )
         .unwrap();
 
@@ -10185,7 +13398,8 @@ mod tests {
     }
 
     /// D-09, ASK-01 ordering: `gate show` prints the question, its context and
-    /// each option in payload order, the recommended one marked. Control: a
+    /// each option in payload order with its letter (#512, D-17), the recommended
+    /// one marked. Control: a
     /// stage-failure gate has no options block.
     #[test]
     fn gate_show_prints_a_questions_options_and_recommended_marker() {
@@ -10196,7 +13410,7 @@ mod tests {
         let open = Gates::list_open(root);
         let question = Gates::read_question(root, phase, stage).unwrap();
 
-        let show = render_gate_show(&open[0], question.as_ref());
+        let show = render_gate_show(&open[0], question.as_ref(), 10_000);
 
         let at = |needle: &str| {
             show.find(needle)
@@ -10206,9 +13420,9 @@ mod tests {
             at("question: Pick a budget"),
             at("context: the probe needs a bound"),
             at("options:"),
-            at("  budget-30: 30 s"),
-            at("  budget-120: 120 s (recommended)"),
-            at("  budget-300: 300 s"),
+            at("  a) budget-30: 30 s"),
+            at("  b) budget-120: 120 s (recommended)"),
+            at("  c) budget-300: 300 s"),
             at("    the slow path"),
         ];
         assert!(order.is_sorted(), "out of order: {show}");
@@ -10224,7 +13438,7 @@ mod tests {
         )
         .unwrap();
         let open = Gates::list_open(control.path());
-        let show = render_gate_show(&open[0], None);
+        let show = render_gate_show(&open[0], None, 10_000);
         assert!(show.contains("the stage failed"), "{show}");
         assert!(!show.contains("options:"), "{show}");
     }
@@ -10325,7 +13539,7 @@ mod tests {
         );
         assert!(
             lines.contains(&format!(
-                "answer: devflow gate answer {phase} --gate-id {}",
+                "answer: devflow gate answer {phase} --stage code --gate-id {}",
                 opened.gate_id
             )),
             "{lines}"
@@ -10653,7 +13867,7 @@ mod tests {
         let open = Gates::list_open(root);
 
         let list = render_gate_list(&open);
-        let show = render_gate_show(&open[0], None);
+        let show = render_gate_show(&open[0], None, 10_000);
 
         assert!(list.contains(opened.gate_id.as_str()), "{list}");
         assert!(
@@ -11208,10 +14422,61 @@ mod tests {
                 None,
                 None,
             )
+            .map(|_| ())
         });
         check(PhaseId::new(5010), &|root| {
             gate_sweep(Some(0), false, Some(root.to_path_buf()))
         });
+    }
+
+    /// #557: a pickup receipt left behind (its event could not be appended) is one of
+    /// the phase's gate files, so `start`'s guard refuses over it and names discard.
+    /// Discard's debris pass must then remove it, after which the guard has nothing
+    /// to name. The receipt's path is the question server's own
+    /// ([`crate::ask_server::pickup_receipt_path`]), so the two cannot drift apart.
+    #[test]
+    fn discard_removes_a_left_behind_pickup_receipt_and_clears_starts_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (phase, stage) = (PhaseId::new(5571), Stage::Plan);
+        let gate = GateId::parse("00000000000000a1").unwrap();
+        let receipt = crate::ask_server::pickup_receipt_path(root, phase, stage, &gate);
+        std::fs::create_dir_all(receipt.parent().unwrap()).unwrap();
+        std::fs::write(&receipt, "{}\n").unwrap();
+        let guard = |root: &Path| {
+            launch_guards(
+                phase,
+                &GuardFacts {
+                    orphan_gate_files: phase_gate_files(root, phase).unwrap(),
+                    ..GuardFacts::default()
+                },
+            )
+        };
+        let refusal = guard(root).expect_err("premise: start refuses over the receipt");
+        assert!(
+            refusal.to_string().contains(&receipt.display().to_string()),
+            "premise: the refusal names the receipt: {refusal}"
+        );
+
+        let debris = discard_debris(root, phase).unwrap();
+        assert_eq!(
+            debris.gate_files,
+            std::slice::from_ref(&receipt),
+            "discard lists it"
+        );
+        let removed = remove_discarded_debris(root, phase, &debris);
+
+        assert!(
+            removed.is_ok(),
+            "discard could not remove the receipt it listed: {:?}",
+            removed.err().map(|err| err.to_string())
+        );
+        assert!(!receipt.exists(), "the receipt is still there");
+        assert!(
+            guard(root).is_ok(),
+            "start's guard still refuses after the discard: {:?}",
+            guard(root).err().map(|err| err.to_string())
+        );
     }
 
     /// D-04: only the registration counts. A live lock record alone reads not live.
@@ -11292,6 +14557,101 @@ mod tests {
         registration.finish();
     }
 
+    /// #270 (D-11): an approval its waiter claimed and consumed, closing the gate,
+    /// before the writer's re-check is applied, and `gate approve` reports success.
+    #[test]
+    fn gate_approve_reports_an_answer_its_waiter_consumed_as_applied() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (phase, stage) = (PhaseId::new(5841), Stage::Code);
+        let (opened, registration) = Gates::open_registered(
+            root,
+            phase,
+            stage,
+            devflow_core::gates::GateKind::StageFailure,
+            "g",
+        )
+        .unwrap();
+        let gate = opened.gate_id;
+        let (hook_root, hook_gate) = (root.to_path_buf(), gate.clone());
+
+        let report = devflow_core::test_support::with_answer_after_publish(
+            move || {
+                Gates::claim(&hook_root, phase, stage, &hook_gate).unwrap();
+                Gates::close(&hook_root, phase, stage).unwrap();
+            },
+            || {
+                gate_respond_report(
+                    root,
+                    phase,
+                    Some(stage),
+                    GateAnswerKind::Approve,
+                    None,
+                    Some(gate.to_string()),
+                )
+            },
+        );
+
+        assert!(report.is_ok(), "{report:?}");
+        let written = std::fs::read_to_string(devflow_core::events::events_path(root))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .filter(|event| event["event"] == "gate_response_written")
+            .count();
+        assert_eq!(written, 1);
+        registration.finish();
+    }
+
+    /// #270: an answer set aside after its gate closed is reported as set aside,
+    /// with no "unless": the writer now knows a consumed answer from a set-aside one.
+    #[test]
+    fn an_answer_set_aside_after_its_gate_closed_says_so_plainly() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (phase, stage) = (PhaseId::new(5842), Stage::Code);
+        let (opened, registration) = Gates::open_registered(
+            root,
+            phase,
+            stage,
+            devflow_core::gates::GateKind::StageFailure,
+            "g1",
+        )
+        .unwrap();
+        let g1 = opened.gate_id;
+        let hook_root = root.to_path_buf();
+
+        let err = with_answer_before_publish(
+            move || {
+                Gates::close(&hook_root, phase, stage).unwrap();
+                Gates::open_gate(
+                    &hook_root,
+                    phase,
+                    stage,
+                    devflow_core::gates::GateKind::StageFailure,
+                    "g2",
+                )
+                .unwrap();
+            },
+            || {
+                gate_respond_report(
+                    root,
+                    phase,
+                    Some(stage),
+                    GateAnswerKind::Approve,
+                    None,
+                    Some(g1.to_string()),
+                )
+            },
+        )
+        .expect_err("an answer set aside must exit non-zero")
+        .to_string();
+
+        assert!(err.contains("it has been set aside"), "{err}");
+        assert!(!err.contains("unless"), "{err}");
+        registration.finish();
+    }
+
     /// D-05: a set-aside answer is reported per phase by `status` and `doctor`, and nothing
     /// is said when there is none. `status` names the full path; `doctor`'s findings name it
     /// from the project root, because they never carry a username (T-18-01).
@@ -11311,7 +14671,7 @@ mod tests {
         assert_eq!(render_set_aside_answers(&none), None);
         let no_findings = set_aside_answer_findings(root, &none);
         assert!(no_findings.is_empty());
-        assert_eq!(render_set_aside_findings_text(&no_findings), "");
+        assert_eq!(render_set_aside_findings_text(&no_findings, false), "");
         assert_eq!(doctor_json(&no_findings), Vec::<serde_json::Value>::new());
 
         let opened = Gates::open_gate(
@@ -11357,7 +14717,7 @@ mod tests {
         let findings = set_aside_answer_findings(root, &answers);
         assert_eq!(findings.len(), 2);
         let root_text = root.display().to_string();
-        let text = render_set_aside_findings_text(&findings);
+        let text = render_set_aside_findings_text(&findings, false);
         assert!(text.contains("set-aside gate answers:"), "{text}");
         let json = doctor_json(&findings);
         assert_eq!(json.len(), 2, "{json:?}");
@@ -11469,7 +14829,13 @@ mod tests {
         persisted.stop_until = Some(Stage::Code);
         workflow::save_state(&persisted).unwrap();
 
-        let fresh = fresh_state_carrying_phase_failures(root, phase, AgentKind::Claude, Mode::Auto);
+        let fresh = fresh_state_carrying_phase_failures(
+            &mut std::io::stdout(),
+            root,
+            phase,
+            AgentKind::Claude,
+            Mode::Auto,
+        );
 
         assert_eq!(
             fresh.phase_validate_failures, 6,
@@ -11509,8 +14875,14 @@ mod tests {
         persisted.phase_validate_failures = 8;
         workflow::save_state(&persisted).unwrap();
         assert_eq!(
-            fresh_state_carrying_phase_failures(root, phase, AgentKind::Claude, Mode::Auto)
-                .phase_validate_failures,
+            fresh_state_carrying_phase_failures(
+                &mut std::io::stdout(),
+                root,
+                phase,
+                AgentKind::Claude,
+                Mode::Auto
+            )
+            .phase_validate_failures,
             8,
             "premise: while the state file exists, the total IS carried — otherwise the \
              assertion below proves nothing about completion"
@@ -11520,8 +14892,14 @@ mod tests {
         workflow::clear_state(root, phase).unwrap();
 
         assert_eq!(
-            fresh_state_carrying_phase_failures(root, phase, AgentKind::Claude, Mode::Auto)
-                .phase_validate_failures,
+            fresh_state_carrying_phase_failures(
+                &mut std::io::stdout(),
+                root,
+                phase,
+                AgentKind::Claude,
+                Mode::Auto
+            )
+            .phase_validate_failures,
             0,
             "phase completion cleared the state, so the next start begins with a full budget"
         );
@@ -11725,7 +15103,7 @@ mod tests {
             .find(|g| g.phase == PhaseId::new(15))
             .unwrap();
 
-        let rendered = render_gate_show(&gate, None);
+        let rendered = render_gate_show(&gate, None, 10_000);
 
         assert!(rendered.contains(&"x".repeat(150)));
         assert!(!rendered.contains("[truncated"));
@@ -11770,7 +15148,7 @@ mod tests {
             .find(|g| g.phase == phase)
             .unwrap();
 
-        let rendered = render_gate_show(&gate, None);
+        let rendered = render_gate_show(&gate, None, 10_000);
 
         let tail: String = cause.chars().skip(950).collect();
         assert!(rendered.contains(&tail), "the cause's last 50: {rendered}");
@@ -11832,6 +15210,193 @@ mod tests {
         );
         assert_eq!(describe_worktree_dir("phase-08"), " — phase 8");
         assert_eq!(describe_worktree_dir("reference"), "");
+    }
+
+    fn simulate_a_launch(root: &Path, phase: PhaseId, retain: usize, output: Option<&str>) {
+        if let Some(stamp) = agent_result::archive_phase_files(root, root, phase, retain).unwrap() {
+            events::emit(
+                root,
+                phase,
+                "capture_archived",
+                serde_json::json!({"stage": "code", "to_stage": "code", "stamp": stamp}),
+            );
+        }
+        events::emit(
+            root,
+            phase,
+            "stage_launched",
+            serde_json::json!({"stage": "code", "agent": "claude", "launch": "stream", "runner_pid": 1}),
+        );
+        if let Some(text) = output {
+            let path = agent_result::stdout_path(root, phase);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+    }
+
+    fn history_attempt_hints(root: &Path, phase: PhaseId) -> Vec<Option<u32>> {
+        crate::history_view::read_history(root, phase, false, 0, false)
+            .iter()
+            .filter(|line| line.contains("launched: "))
+            .map(|line| {
+                line.split_once(" --attempt ")
+                    .map(|(_, k)| k.parse().unwrap())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn logs_attempt_k_from_history_prints_the_same_launch_after_a_prune() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5881);
+        let second_output = "output of launch 2\n";
+        simulate_a_launch(root, phase, 2, Some("output of launch 1\n"));
+        simulate_a_launch(root, phase, 2, Some(second_output));
+        simulate_a_launch(root, phase, 2, Some("output of launch 3\n"));
+        let hints = history_attempt_hints(root, phase);
+        assert_eq!(hints, [Some(1), Some(2), None]);
+        let k = hints[1].unwrap();
+
+        let (mut out, mut notes) = (Vec::new(), Vec::new());
+        write_logs_attempt(root, phase, k, false, &mut out, &mut notes).unwrap();
+        assert_eq!(out, second_output.as_bytes());
+
+        simulate_a_launch(root, phase, 2, None);
+        out.clear();
+        notes.clear();
+        write_logs_attempt(root, phase, k, false, &mut out, &mut notes).unwrap();
+        assert_eq!(out, second_output.as_bytes(), "K {k} after a prune");
+        assert_eq!(
+            history_attempt_hints(root, phase),
+            [None, Some(2), Some(3), None]
+        );
+
+        out.clear();
+        notes.clear();
+        let refused = write_logs_attempt(root, phase, 1, false, &mut out, &mut notes)
+            .expect_err("the oldest capture was pruned");
+        let CliError::Message(why) = refused else {
+            panic!("a message refusal expected: {refused:?}");
+        };
+        assert!(
+            why.contains("phase 5881 has no retained attempt 1; it keeps attempts 2 and 3"),
+            "{why}"
+        );
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn logs_attempt_refusal_names_the_kept_attempts_by_number() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5882);
+        let third_output = "output of launch 3\n";
+        simulate_a_launch(root, phase, 12, Some("output of launch 1\n"));
+        simulate_a_launch(root, phase, 12, None);
+        simulate_a_launch(root, phase, 12, Some(third_output));
+        simulate_a_launch(root, phase, 12, None);
+
+        let (mut out, mut notes) = (Vec::new(), Vec::new());
+        let result = write_logs_attempt(root, phase, 3, false, &mut out, &mut notes);
+        assert!(
+            result.is_ok(),
+            "launch 3's capture is still kept: {result:?}"
+        );
+        assert_eq!(out, third_output.as_bytes());
+
+        out.clear();
+        notes.clear();
+        let refused = write_logs_attempt(root, phase, 2, false, &mut out, &mut notes)
+            .expect_err("launch 2 left no capture");
+        let CliError::Message(why) = refused else {
+            panic!("a message refusal expected: {refused:?}");
+        };
+        assert!(
+            why.contains("phase 5882 has no retained attempt 2; it keeps attempts 1 and 3"),
+            "{why}"
+        );
+        assert!(out.is_empty());
+    }
+
+    /// #500: An available attempt prints its kept capture and an absent one names
+    /// the attempts that exist.
+    #[test]
+    fn logs_attempt_prints_that_attempts_capture() {
+        let dir = tempfile::tempdir().unwrap();
+        let phase = PhaseId::new(7);
+        let history = agent_result::history_dir(dir.path(), phase);
+        std::fs::create_dir_all(&history).unwrap();
+        std::fs::write(
+            history.join("1796769502361918772-0-stdout"),
+            "first attempt\n",
+        )
+        .unwrap();
+        std::fs::write(history.join("1796769502361918772-0-exit"), "0\n").unwrap();
+        std::fs::write(
+            history.join("1796774965983909503-1-stdout"),
+            "second attempt\n",
+        )
+        .unwrap();
+        std::fs::write(
+            agent_result::stdout_path(dir.path(), phase),
+            "current capture\n",
+        )
+        .unwrap();
+        for stamp in ["1796769502361918772-0", "1796774965983909503-1"] {
+            events::emit(
+                dir.path(),
+                phase,
+                "stage_launched",
+                serde_json::json!({"stage": "code"}),
+            );
+            events::emit(
+                dir.path(),
+                phase,
+                "capture_archived",
+                serde_json::json!({"stage": "code", "to_stage": "code", "stamp": stamp}),
+            );
+        }
+        events::emit(
+            dir.path(),
+            phase,
+            "stage_launched",
+            serde_json::json!({"stage": "code"}),
+        );
+
+        let (mut out, mut notes) = (Vec::new(), Vec::new());
+        write_logs_attempt(dir.path(), phase, 1, false, &mut out, &mut notes).unwrap();
+        let shown = String::from_utf8(out).unwrap();
+        assert_eq!(
+            shown, "first attempt\n",
+            "attempt 1 is the first retained capture"
+        );
+
+        let (mut out, mut notes) = (Vec::new(), Vec::new());
+        let refused = write_logs_attempt(dir.path(), phase, 3, false, &mut out, &mut notes)
+            .expect_err("there is no attempt 3");
+        let CliError::Message(why) = refused else {
+            panic!("a message refusal expected: {refused:?}");
+        };
+        assert!(
+            why.contains("attempts 1 and 2"),
+            "names the attempts that exist: {why}"
+        );
+        assert!(out.is_empty(), "a refused attempt prints nothing");
+    }
+
+    #[test]
+    fn logs_attempt_with_nothing_kept_refuses_naming_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let phase = PhaseId::new(5884);
+        let (mut out, mut notes) = (Vec::new(), Vec::new());
+        let refused = write_logs_attempt(dir.path(), phase, 1, false, &mut out, &mut notes)
+            .expect_err("no output was ever kept");
+        let CliError::Message(why) = refused else {
+            panic!("a message refusal expected: {refused:?}");
+        };
+        assert!(why.contains("phase 5884 has no retained attempt 1; it keeps none yet (a launch's output is kept when the next launch starts)"), "{why}");
+        assert!(out.is_empty());
     }
 
     #[test]
@@ -11920,8 +15485,8 @@ mod tests {
             .lines()
             .count();
 
-        status(root).unwrap();
-        status(root).unwrap();
+        status(root, false).unwrap();
+        status(root, true).unwrap();
 
         let after_len = std::fs::metadata(&state_path).unwrap().len();
         let after_modified = std::fs::metadata(&state_path).unwrap().modified().unwrap();
@@ -12124,6 +15689,92 @@ mod tests {
         let event = devflow_core::events::last_event_for_phase(root, PhaseId::new(15)).unwrap();
         assert_eq!(event["event"], "gate_response_written");
         assert_eq!(event["stage"], "validate");
+        registration.finish();
+    }
+
+    /// D-09: `gate abort` keeps its output and follows nothing.
+    #[test]
+    fn gate_abort_does_not_follow() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(18);
+        let (_, registration) = Gates::open_registered(
+            root,
+            phase,
+            Stage::Code,
+            devflow_core::gates::GateKind::StageFailure,
+            "relaunch Code?",
+        )
+        .unwrap();
+        let follow = gate_respond(
+            root,
+            phase,
+            Some(Stage::Code),
+            GateAnswerKind::Abort,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(follow, None, "an abort follows nothing");
+        registration.finish();
+    }
+
+    /// D-09, D-05, Pitfall 1: `gate approve` follows the run's launch from a cursor taken
+    /// before the answer was written, naming the gate it answered.
+    #[test]
+    fn gate_approve_returns_a_follow_naming_the_answered_gate() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(19);
+        let mut state = State::new(
+            phase,
+            AgentKind::Claude,
+            Mode::Supervise,
+            root.to_path_buf(),
+        );
+        state.stage = Stage::Code;
+        state.gate_pending = true;
+        state.launch_id = Some("L1".to_string());
+        workflow::save_state(&state).unwrap();
+        let (opened, registration) = Gates::open_registered(
+            root,
+            phase,
+            Stage::Code,
+            devflow_core::gates::GateKind::StageFailure,
+            "relaunch Code?",
+        )
+        .unwrap();
+        let before = crate::wait::LogCursor::at_end(root);
+        let follow = gate_respond(
+            root,
+            phase,
+            Some(Stage::Code),
+            GateAnswerKind::Approve,
+            None,
+            None,
+        )
+        .unwrap();
+        let Some((
+            _,
+            crate::wait::WaitFrom::After {
+                cursor,
+                launch,
+                answered,
+            },
+        )) = follow
+        else {
+            panic!("an approval follows the run: {follow:?}");
+        };
+        assert_eq!(answered, Some(opened.gate_id), "the answered gate is named");
+        assert_eq!(
+            launch.as_deref(),
+            Some("L1"),
+            "the state's launch is followed"
+        );
+        assert_eq!(
+            cursor, before,
+            "the cursor was taken before the answer was written"
+        );
         registration.finish();
     }
 
@@ -12847,11 +16498,7 @@ mod tests {
     /// fixture is neither discovered nor touched.
     #[test]
     fn gate_sweep_ignores_a_live_stray() {
-        let mut child = std::process::Command::new("sh")
-            .arg("-c")
-            .arg("trap cleanup TERM INT; sleep 30")
-            .spawn()
-            .expect("spawn monitor-wrapper-shaped fixture");
+        let child = spawn_wrapper_shaped_fixture();
         let pid = child.id();
         let dir = tempfile::tempdir().unwrap();
 
@@ -12862,8 +16509,7 @@ mod tests {
             "gate_sweep must never signal anything discoverable only via the process table"
         );
 
-        let _ = child.kill();
-        let _ = child.wait();
+        drop(child);
     }
 
     /// Task 3 behavior: no open gate, no lock file, and no persisted state
@@ -12876,22 +16522,200 @@ mod tests {
         stop(root, PhaseId::new(201)).expect("stop against nothing present must succeed");
     }
 
-    /// 14-CR-03: a capture file SHORTER than the follower's offset means the
-    /// next stage's monitor deleted and recreated it — the follower must
-    /// restart from 0, not seek past EOF forever.
+    /// 14-CR-03: a capture SHORTER than the follower's offset is the next stage's,
+    /// read from its top rather than seeking past its end forever.
     #[test]
-    fn rollover_offset_resets_on_shrunken_capture() {
+    fn a_shrunken_capture_restarts_from_the_top() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("capture");
+        std::fs::write(&path, "abcdefghij").unwrap();
+        let mut cursor = CaptureCursor::default();
+        read_capture_from(&path, &mut cursor).unwrap();
+        std::fs::write(&path, "abc").unwrap();
+
+        let read = read_capture_from(&path, &mut cursor).unwrap();
+        assert!(
+            read.restarted,
+            "a shrunken capture was not seen as restarted"
+        );
+        assert_eq!(read.bytes, b"abc");
+        assert_eq!(cursor.offset, 3);
+    }
+
+    /// #458: the next stage's capture can already be longer than the old offset by
+    /// the time a poll sees it; it is a different file, read from its top.
+    #[test]
+    fn a_replaced_capture_longer_than_the_offset_restarts_from_the_top() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("capture");
         std::fs::write(&path, "abc").unwrap();
+        let mut cursor = CaptureCursor::default();
+        read_capture_from(&path, &mut cursor).unwrap();
+        // Archived by rename, as `archive_phase_files` does, so the old inode stays
+        // linked and the new capture cannot reuse it.
+        std::fs::rename(&path, dir.path().join("capture.archived")).unwrap();
+        std::fs::write(&path, "NEXT STAGE\n").unwrap();
 
-        // File (3 bytes) shorter than offset 10 → rollover → 0.
-        assert_eq!(rollover_offset(&path, 10), 0);
-        // File longer than or equal to the offset → keep the offset.
-        assert_eq!(rollover_offset(&path, 3), 3);
-        assert_eq!(rollover_offset(&path, 2), 2);
-        // Missing file (mid-rollover gap) → keep the offset for now.
-        assert_eq!(rollover_offset(&dir.path().join("gone"), 7), 7);
+        let read = read_capture_from(&path, &mut cursor).unwrap();
+        assert!(
+            read.restarted,
+            "a replaced capture was not seen as restarted; read {:?}",
+            String::from_utf8_lossy(&read.bytes)
+        );
+        assert_eq!(read.bytes, b"NEXT STAGE\n");
+    }
+
+    /// A Claude Code heartbeat line for `devflow_ask` call `id`.
+    fn ask_heartbeat_line(id: &str) -> String {
+        format!(
+            r#"{{"type":"tool_progress","tool_use_id":"{id}-heartbeat-1","tool_name":"mcp__devflow__devflow_ask","parent_tool_use_id":"{id}","elapsed_time_seconds":30,"heartbeat":true,"session_id":"s","uuid":"u1"}}"#
+        ) + "\n"
+    }
+
+    /// The `tool_result` line for call `id`.
+    fn ask_result_line(id: &str) -> String {
+        format!(
+            r#"{{"type":"user","message":{{"role":"user","content":[{{"tool_use_id":"{id}","type":"tool_result","content":"approve"}}]}},"session_id":"s"}}"#
+        ) + "\n"
+    }
+
+    const RESTART_LINE: &str = "== capture restarted (next stage) — following from the top ==\n";
+    const WAITING_A: &str =
+        "== devflow_ask toolu_A: waiting for an answer (its heartbeats are not printed) ==\n";
+    const RESTARTED_A: &str = "== devflow_ask toolu_A: no answer before the capture restarted after 30 s (1 heartbeat) ==\n";
+
+    /// A sink that keeps its own bytes and appends them to a log it shares with
+    /// another sink, so a test can read the order of writes across stdout and notes.
+    struct Logged<'a> {
+        own: Vec<u8>,
+        log: &'a std::cell::RefCell<Vec<u8>>,
+    }
+
+    impl std::io::Write for Logged<'_> {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.own.extend_from_slice(buf);
+            self.log.borrow_mut().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Replace the capture at `path` the way a stage transition does: archive by
+    /// rename, then write the next stage's capture.
+    fn replace_capture(path: &Path, next: &str) {
+        std::fs::rename(path, path.with_extension("archived")).unwrap();
+        std::fs::write(path, next).unwrap();
+    }
+
+    /// One [`follow_poll`] into fresh sinks: (stdout, notes, both in write order).
+    fn poll_once(
+        path: &Path,
+        cursor: &mut CaptureCursor,
+        collapse: &mut HeartbeatCollapse,
+    ) -> (String, String, String) {
+        let log = std::cell::RefCell::new(Vec::new());
+        let mut out = Logged {
+            own: Vec::new(),
+            log: &log,
+        };
+        let mut notes = Logged {
+            own: Vec::new(),
+            log: &log,
+        };
+        follow_poll(path, cursor, collapse, &mut out, &mut notes).unwrap();
+        let text = |bytes: Vec<u8>| String::from_utf8(bytes).unwrap();
+        (text(out.own), text(notes.own), text(log.into_inner()))
+    }
+
+    /// D-15: the old capture's held fragment and open waits end before the restart
+    /// line and the next capture's bytes.
+    #[test]
+    fn a_rollover_closes_the_old_captures_wait_and_writes_its_fragment() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("capture");
+        std::fs::write(&path, ask_heartbeat_line("toolu_A") + "partial").unwrap();
+        let mut cursor = CaptureCursor::default();
+        let mut collapse = HeartbeatCollapse::default();
+        let (out, notes, _) = poll_once(&path, &mut cursor, &mut collapse);
+        assert_eq!((out.as_str(), notes.as_str()), ("", WAITING_A));
+
+        replace_capture(&path, "next line\n");
+        let (out, notes, order) = poll_once(&path, &mut cursor, &mut collapse);
+        assert_eq!(notes, format!("{RESTARTED_A}{RESTART_LINE}"));
+        assert_eq!(out, "partialnext line\n");
+        assert_eq!(
+            order,
+            format!("partial{RESTARTED_A}{RESTART_LINE}next line\n")
+        );
+    }
+
+    /// D-15: nothing of the old capture's waits reaches the next capture's output.
+    #[test]
+    fn a_rollover_carries_no_wait_into_the_next_capture() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("capture");
+        std::fs::write(&path, ask_heartbeat_line("toolu_A")).unwrap();
+        let mut cursor = CaptureCursor::default();
+        let mut collapse = HeartbeatCollapse::default();
+        poll_once(&path, &mut cursor, &mut collapse);
+
+        let answer = ask_result_line("toolu_A");
+        replace_capture(&path, &(answer.clone() + &ask_heartbeat_line("toolu_A")));
+        let (out, notes, _) = poll_once(&path, &mut cursor, &mut collapse);
+        assert_eq!(
+            out, answer,
+            "the next capture's tool_result did not pass through"
+        );
+        assert_eq!(
+            notes,
+            format!("{RESTARTED_A}{RESTART_LINE}{WAITING_A}"),
+            "the next capture's lines were matched against the old capture's wait"
+        );
+    }
+
+    #[test]
+    fn the_same_capture_grown_keeps_its_offset() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("capture");
+        std::fs::write(&path, "abc").unwrap();
+        let mut cursor = CaptureCursor::default();
+        read_capture_from(&path, &mut cursor).unwrap();
+
+        // Equal length: nothing new, not restarted.
+        let read = read_capture_from(&path, &mut cursor).unwrap();
+        assert!(!read.restarted);
+        assert!(read.bytes.is_empty());
+        assert_eq!(cursor.offset, 3);
+
+        use std::io::Write as _;
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        file.write_all(b"de").unwrap();
+        drop(file);
+        let read = read_capture_from(&path, &mut cursor).unwrap();
+        assert!(!read.restarted, "an appended capture was seen as restarted");
+        assert_eq!(read.bytes, b"de");
+        assert_eq!(cursor.offset, 5);
+    }
+
+    /// The mid-rollover gap: no file yet, so the cursor waits where it is.
+    #[test]
+    fn a_missing_capture_keeps_the_cursor() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cursor = CaptureCursor {
+            offset: 7,
+            id: Some((1, 2)),
+        };
+        let read = read_capture_from(&dir.path().join("gone"), &mut cursor).unwrap();
+        assert!(!read.restarted);
+        assert!(read.bytes.is_empty());
+        assert_eq!(cursor.offset, 7);
+        assert_eq!(cursor.id, Some((1, 2)));
     }
 
     #[test]
@@ -12899,16 +16723,16 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("capture");
         std::fs::write(&path, "hello ").unwrap();
-        let mut output = Vec::new();
+        let mut cursor = CaptureCursor::default();
 
-        let offset = write_capture_from(&path, 0, &mut output).unwrap();
-        assert_eq!(offset, 6);
-        assert_eq!(output, b"hello ");
+        let read = read_capture_from(&path, &mut cursor).unwrap();
+        assert_eq!(cursor.offset, 6);
+        assert_eq!(read.bytes, b"hello ");
 
         // Nothing new: offset unchanged.
-        output.clear();
-        assert_eq!(write_capture_from(&path, offset, &mut output).unwrap(), 6);
-        assert!(output.is_empty());
+        let read = read_capture_from(&path, &mut cursor).unwrap();
+        assert_eq!(cursor.offset, 6);
+        assert!(read.bytes.is_empty());
 
         use std::io::Write as _;
         let mut f = std::fs::OpenOptions::new()
@@ -12917,16 +16741,18 @@ mod tests {
             .unwrap();
         f.write_all(b"world").unwrap();
         drop(f);
-        assert_eq!(write_capture_from(&path, offset, &mut output).unwrap(), 11);
-        assert_eq!(output, b"world");
+        let read = read_capture_from(&path, &mut cursor).unwrap();
+        assert_eq!(cursor.offset, 11);
+        assert_eq!(read.bytes, b"world");
 
         // Missing file is treated as "no new bytes yet".
-        output.clear();
-        assert_eq!(
-            write_capture_from(Path::new("/nonexistent/x"), 4, &mut output).unwrap(),
-            4
-        );
-        assert!(output.is_empty());
+        let mut cursor = CaptureCursor {
+            offset: 4,
+            id: None,
+        };
+        let read = read_capture_from(Path::new("/nonexistent/x"), &mut cursor).unwrap();
+        assert_eq!(cursor.offset, 4);
+        assert!(read.bytes.is_empty());
     }
 
     /// 13-06 dogfood regression (Codex leg): a fresh headless Codex run can
@@ -14082,7 +17908,7 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let facts = collect_phase_facts(dir.path());
             assert!(facts.is_empty());
-            assert!(render_reconciliation_text(&facts).contains("no active phases"));
+            assert!(render_reconciliation_text(&facts, false).contains("no active phases"));
         }
 
         #[test]
@@ -14132,7 +17958,7 @@ mod tests {
 
             let facts = collect_phase_facts(root);
             assert_eq!(facts.len(), 1);
-            let text = render_reconciliation_text(&facts);
+            let text = render_reconciliation_text(&facts, false);
             assert!(text.contains(&format!("phase {phase}: gate_pending is true")));
             assert!(text.contains(&format!("repair: devflow resume --phase {phase}")));
         }
@@ -14522,13 +18348,23 @@ mod tests {
     /// matches, crossing the exec-visibility barrier before returning
     /// (999.47/25-11) so every caller of this helper is guaranteed the
     /// fixture's own `execve()` has completed before any census read.
-    fn spawn_wrapper_shaped_fixture() -> std::process::Child {
+    ///
+    /// The fixture runs in a process group of its own, and the returned guard
+    /// kills and reaps that whole group on drop: the shell's `sleep` child
+    /// otherwise outlives the test holding its stdout and stderr.
+    fn spawn_wrapper_shaped_fixture() -> WrapperFixture {
+        use std::os::unix::process::CommandExt;
         let child = std::process::Command::new("sh")
             .arg("-c")
             .arg("trap cleanup TERM INT; sleep 30")
+            .process_group(0)
             .spawn()
             .expect("spawn monitor-wrapper-shaped fixture");
         let pid = child.id();
+        let fixture = WrapperFixture {
+            pgid: libc::pid_t::try_from(pid).expect("pid fits pid_t"),
+            child,
+        };
         assert!(
             devflow_core::test_support::wait_for_exec_visibility(
                 pid,
@@ -14538,7 +18374,40 @@ mod tests {
             ),
             "pid {pid}: exec visibility timed out before the fixture became discoverable"
         );
-        child
+        fixture
+    }
+
+    /// A wrapper-shaped fixture leading its own process group; dropping it
+    /// kills and reaps every process in that group.
+    struct WrapperFixture {
+        child: std::process::Child,
+        pgid: libc::pid_t,
+    }
+
+    impl WrapperFixture {
+        fn id(&self) -> u32 {
+            self.child.id()
+        }
+    }
+
+    impl Drop for WrapperFixture {
+        fn drop(&mut self) {
+            // SAFETY: `pgid` is the group `spawn_wrapper_shaped_fixture`
+            // created for this test's own fixture with `process_group(0)`,
+            // never 0, 1 or the test's own group.
+            unsafe { libc::kill(-self.pgid, libc::SIGKILL) };
+            let _ = self.child.wait();
+            // A second panic while the test is already unwinding would abort
+            // the whole test binary, hiding the first failure.
+            if !std::thread::panicking() {
+                let pid = self.child.id();
+                devflow_core::test_support::wait_until(
+                    std::time::Duration::from_secs(5),
+                    "the fixture's process group to exit",
+                    || devflow_core::test_support::live_group_members(pid).is_empty(),
+                );
+            }
+        }
     }
 
     /// Task 1's tracer (CR-01, 999.44/DEN-68): one discovery pass names
@@ -14554,8 +18423,8 @@ mod tests {
     /// supervisor (`agent::tests::the_stray_census_matches_only_the_2x_process_shapes`).
     #[test]
     fn reachable_pids_are_excluded_from_the_stray_findings() {
-        let mut lock_child = spawn_wrapper_shaped_fixture();
-        let mut orphan_child = spawn_wrapper_shaped_fixture();
+        let lock_child = spawn_wrapper_shaped_fixture();
+        let orphan_child = spawn_wrapper_shaped_fixture();
         let lock_pid = lock_child.id();
         let orphan_pid = orphan_child.id();
 
@@ -14638,8 +18507,8 @@ mod tests {
             "the holder's pid must produce no finding"
         );
 
-        // End both with a VERIFIED signal, never a bare one, plus a final
-        // `wait()` on each to reclaim the zombie regardless.
+        // End both with a VERIFIED signal, never a bare one; dropping each
+        // guard then reaps its shell and the rest of its group.
         for pid in [lock_pid, orphan_pid] {
             agent::terminate_and_verify(
                 pid,
@@ -14647,8 +18516,8 @@ mod tests {
                 agent::TERMINATE_VERIFY_POLL,
             );
         }
-        let _ = lock_child.wait();
-        let _ = orphan_child.wait();
+        drop(lock_child);
+        drop(orphan_child);
     }
 
     /// 999.44's originating case, as an executable assertion rather than
@@ -14664,7 +18533,7 @@ mod tests {
         let root = outer.path().join("project-root");
         std::fs::create_dir_all(&root).unwrap();
 
-        let mut child = spawn_wrapper_shaped_fixture();
+        let child = spawn_wrapper_shaped_fixture();
         let pid = child.id();
 
         let state = State::new(PhaseId::new(1), AgentKind::Claude, Mode::Auto, root.clone());
@@ -14705,14 +18574,14 @@ mod tests {
             "with the reachable set empty, the pid must still be treated as a stray"
         );
 
-        // End it with a verified signal, plus a final `wait()` to reclaim
-        // the zombie regardless.
+        // End it with a verified signal; dropping the guard then reaps the
+        // shell and the rest of its group.
         agent::terminate_and_verify(
             pid,
             agent::TERMINATE_VERIFY_WAIT,
             agent::TERMINATE_VERIFY_POLL,
         );
-        let _ = child.wait();
+        drop(child);
     }
 
     /// Unit tests for the pure planning-doc staleness core (21b, D-04/D-05).
@@ -15055,8 +18924,8 @@ mod tests {
         #[test]
         fn render_planning_doc_text_reports_consistent_when_no_findings() {
             assert_eq!(
-                render_planning_doc_text(&[]),
-                "\nplanning docs: consistent with git tags\n"
+                render_planning_doc_text(&[], false),
+                "\nplanning docs:\n  ✓ release versions in ROADMAP/STATE all have git tags\n"
             );
         }
 
@@ -15070,8 +18939,8 @@ mod tests {
                     .to_string(),
                 repair: None,
             }];
-            let text = render_planning_doc_text(&findings);
-            assert!(text.contains("[problem]"));
+            let text = render_planning_doc_text(&findings, false);
+            assert!(text.contains("  ✗ ROADMAP.md phase 20"), "{text}");
             assert!(text.contains("ROADMAP.md phase 20 claims v1.7.0"));
         }
 
@@ -15125,6 +18994,260 @@ mod tests {
     }
 
     // ------------------------------------------------------------------
+    // #503 (D-16): doctor's marks lead each line in one column; the JSON stays.
+    // ------------------------------------------------------------------
+
+    /// A doctor check row, for the #503 fixtures.
+    fn check_row(name: &str, status: &str, version: Option<&str>, hint: Option<&str>) -> Check {
+        Check {
+            name: name.into(),
+            status: status.into(),
+            version: version.map(Into::into),
+            install_hint: hint.map(Into::into),
+        }
+    }
+
+    /// The tool rows of the #503 fixture: a label and the detail each row prints,
+    /// with versions of very different lengths and a missing and a warning row.
+    fn doctor_tool_rows() -> Vec<(Check, &'static str, &'static str)> {
+        vec![
+            (
+                check_row("git", "ok", Some("git version 2.56.1"), None),
+                "✓",
+                "git version 2.56.1",
+            ),
+            (
+                check_row("sh (POSIX shell)", "ok", Some("built-in"), None),
+                "✓",
+                "built-in",
+            ),
+            (
+                check_row(
+                    "cargo/rust",
+                    "ok",
+                    Some("cargo 1.97.1 (c980f4866 2026-06-30)"),
+                    None,
+                ),
+                "✓",
+                "cargo 1.97.1 (c980f4866 2026-06-30)",
+            ),
+            (
+                check_row(
+                    "hermes",
+                    "ok",
+                    Some("Hermes Agent v1.0.2 (2026.9.24) · stable · local 750c82d8c6ea"),
+                    None,
+                ),
+                "✓",
+                "Hermes Agent v1.0.2 (2026.9.24) · stable · local 750c82d8c6ea",
+            ),
+            (
+                check_row("codex", "missing", None, Some("npm i -g @openai/codex")),
+                "✗",
+                "- — npm i -g @openai/codex",
+            ),
+            (
+                check_row(
+                    "opencode",
+                    "warn",
+                    Some("broken"),
+                    Some("`opencode --version` exited non-zero — reinstall or check PATH"),
+                ),
+                "!",
+                "broken",
+            ),
+        ]
+    }
+
+    /// The character column `needle` starts at on `line`.
+    fn char_column(line: &str, needle: &str) -> usize {
+        let at = line
+            .find(needle)
+            .unwrap_or_else(|| panic!("{needle:?} is not on {line:?}"));
+        line[..at].chars().count()
+    }
+
+    #[test]
+    fn doctor_marks_lead_every_line_in_one_column() {
+        let tools = doctor_tool_rows();
+        let mut checks: Vec<Check> = tools
+            .iter()
+            .map(|(c, _, _)| {
+                check_row(
+                    &c.name,
+                    &c.status,
+                    c.version.as_deref(),
+                    c.install_hint.as_deref(),
+                )
+            })
+            .collect();
+        checks.push(pi_subagent_dispatch_check_for(true));
+        checks.push(opencode_subagent_dispatch_check_for(false));
+        let facts = vec![doctor_reconciliation::agreeing_facts(PhaseId::new(7))];
+        let text = doctor_text(&checks, &facts, &[], &[], &[], false);
+
+        let environment: Vec<&str> = text.lines().take_while(|l| !l.is_empty()).collect();
+        assert_eq!(environment.len(), checks.len(), "{text}");
+        for line in &environment {
+            assert!(
+                ["  ✓ ", "  ✗ ", "  ! "]
+                    .iter()
+                    .any(|lead| line.starts_with(lead)),
+                "every check line starts with its mark:\n{text}"
+            );
+        }
+        let mut columns = Vec::new();
+        for (check, mark, detail) in &tools {
+            let line = environment
+                .iter()
+                .find(|l| {
+                    l.chars()
+                        .skip(4)
+                        .collect::<String>()
+                        .starts_with(&format!("{} ", check.name))
+                })
+                .unwrap_or_else(|| panic!("no line for {}:\n{text}", check.name));
+            assert!(line.starts_with(&format!("  {mark} ")), "{line}");
+            columns.push(char_column(line, detail));
+        }
+        assert!(
+            columns.iter().all(|c| *c == columns[0]),
+            "the detail column is the same on every line ({columns:?}):\n{text}"
+        );
+
+        let section_line = |heading: &str| -> String {
+            let mut lines = text.lines().skip_while(|l| *l != heading);
+            lines.next();
+            lines.next().unwrap_or_default().to_string()
+        };
+        assert!(
+            section_line("reconciliation:").starts_with("  ✓ "),
+            "the reconciliation line leads with its mark:\n{text}"
+        );
+        assert!(
+            section_line("planning docs:").starts_with("  ✓ "),
+            "the planning-docs line leads with its mark:\n{text}"
+        );
+    }
+
+    #[test]
+    fn doctor_json_is_unchanged() {
+        let checks = vec![
+            check_row("git", "ok", Some("git version 2.56.1"), None),
+            check_row("codex", "missing", None, Some("npm i -g @openai/codex")),
+            pi_subagent_dispatch_check_for(true),
+            opencode_subagent_dispatch_check_for(false),
+            check_row("devflow v9.9.9", "ok", Some("9.9.9"), None),
+            rust_log_check(None),
+        ];
+        let facts = vec![doctor_reconciliation::agreeing_facts(PhaseId::new(7))];
+        let doc_findings = vec![PlanningDocFinding {
+            source: "ROADMAP.md".into(),
+            claim: "ROADMAP.md claims v1.7.0".into(),
+            severity: Severity::Problem,
+            detail: "ROADMAP.md claims v1.7.0, but no git tag `v1.7.0` exists".into(),
+            repair: None,
+        }];
+        let set_aside = vec![PhaseFinding {
+            phase: PhaseId::new(7),
+            severity: Severity::Info,
+            detail: "phase 7: an unused answer for the plan gate (gate g1) was set aside: x.json"
+                .into(),
+            repair: Some("inspect it".into()),
+        }];
+        let body = doctor_json_body(&checks, &facts, &doc_findings, &[], &set_aside);
+        let pinned = serde_json::json!({
+            "environment": [
+                {"name": "git", "status": "ok", "version": "git version 2.56.1",
+                 "install_hint": null},
+                {"name": "codex", "status": "missing", "version": null,
+                 "install_hint": "npm i -g @openai/codex"},
+                {"name": "pi subagent dispatch", "status": "ok", "version": "available",
+                 "install_hint": null},
+                {"name": "opencode subagent dispatch", "status": "warn",
+                 "version": "not configured",
+                 "install_hint": "optional — configure a (subagent)/(all)-mode agent via \
+                                  `opencode agent create` to enable subagent dispatch"},
+                {"name": "devflow v9.9.9", "status": "ok", "version": "9.9.9",
+                 "install_hint": null},
+                {"name": "RUST_LOG", "status": "info",
+                 "version": "not set or empty — tracing off",
+                 "install_hint": "Set RUST_LOG=info to see tracing lines"},
+            ],
+            "reconciliation": [
+                {"phase": 7, "severity": "ok", "detail": "phase 7: ok", "repair": null,
+                 "last_event": "stage_launched",
+                 "runner": {"liveness": "live", "pid": 4242},
+                 "gate_waiter": {"stage": null, "gate_id": null, "status": "absent"}},
+            ],
+            "planning_doc_staleness": [
+                {"source": "ROADMAP.md", "claim": "ROADMAP.md claims v1.7.0",
+                 "severity": "problem",
+                 "detail": "ROADMAP.md claims v1.7.0, but no git tag `v1.7.0` exists",
+                 "repair": null},
+            ],
+            "stray_processes": [],
+            "set_aside_gate_answers": [
+                {"phase": 7, "severity": "info",
+                 "detail": "phase 7: an unused answer for the plan gate (gate g1) was set aside: x.json",
+                 "repair": "inspect it"},
+            ],
+        });
+        assert_eq!(body, pinned);
+    }
+
+    #[test]
+    fn doctor_prints_the_devflow_version_once() {
+        let version = env!("CARGO_PKG_VERSION");
+        let line = check_line(&devflow_check(), false);
+        assert_eq!(
+            line.matches(version).count(),
+            1,
+            "the devflow line names its version once: {line:?}"
+        );
+        assert!(line.starts_with("  ✓ devflow "), "{line:?}");
+    }
+
+    #[test]
+    fn doctor_rust_log_is_a_plain_note() {
+        let checks = vec![
+            check_row("git", "ok", Some("git version 2.56.1"), None),
+            rust_log_check(None),
+        ];
+        let text = doctor_text(&checks, &[], &[], &[], &[], false);
+        let line = text
+            .lines()
+            .find(|l| l.contains("debug tracing:"))
+            .unwrap_or_else(|| panic!("no debug tracing note:\n{text}"));
+        assert_eq!(
+            line, "  debug tracing: off (set RUST_LOG=info to debug DevFlow)",
+            "an unset RUST_LOG is a plain note:\n{text}"
+        );
+        assert!(
+            !['✓', '✗', '!', '⚠', 'ℹ'].iter().any(|m| line.contains(*m)),
+            "no check mark on the note: {line:?}"
+        );
+    }
+
+    #[test]
+    fn doctor_labels_explain_themselves() {
+        let checks = vec![
+            pi_subagent_dispatch_check_for(true),
+            opencode_subagent_dispatch_check_for(true),
+        ];
+        let facts = vec![doctor_reconciliation::agreeing_facts(PhaseId::new(7))];
+        let text = doctor_text(&checks, &facts, &[], &[], &[], false);
+        for wanted in [
+            "  ✓ pi: typed subagents (optional, for GSD stages that dispatch subagents)\n",
+            "  ✓ opencode: typed subagents (optional, for GSD stages that dispatch subagents)\n",
+            "  ✓ run records agree (state, gates, runner) — phase 7\n",
+            "  ✓ release versions in ROADMAP/STATE all have git tags\n",
+        ] {
+            assert!(text.contains(wanted), "{wanted:?} is missing:\n{text}");
+        }
+    }
+
+    // ------------------------------------------------------------------
     // Phase 41 Task 7 (D-04/F7): the doctor antigravity entry lives behind an
     // assertable seam and reports presence, never a hard failure. The
     // PATH-based presence reporting tests live in tests/doctor_antigravity.rs
@@ -15149,14 +19272,14 @@ mod tests {
             hint.contains("RUST_LOG=info"),
             "the row must say how to turn tracing on: {hint:?}"
         );
-        let line = check_line(&row);
+        let line = check_line(&row, false);
         assert!(
             !line.contains('✗'),
             "no red cross for an unset RUST_LOG: {line}"
         );
         assert!(
-            line.contains(hint),
-            "the printed row carries the hint: {line}"
+            line.contains("set RUST_LOG=info"),
+            "the printed note says how to turn tracing on: {line}"
         );
     }
 
@@ -15195,6 +19318,16 @@ mod tests {
                 antg.install_hint
             );
         }
+    }
+
+    #[test]
+    fn doctor_omits_the_github_cli_check() {
+        let checks = doctor_checks();
+        assert!(checks.iter().any(|check| check.name == "git"));
+        assert!(
+            checks.iter().all(|check| check.name != "gh CLI"),
+            "doctor must omit the obsolete gh CLI check"
+        );
     }
 
     #[test]
@@ -15307,6 +19440,7 @@ mod tests {
             FallbackSource::FlagOrConfig(None),
             false,
         )
+        .map(|_| ())
         .map_err(|err| err.to_string())
     }
 
@@ -15344,6 +19478,7 @@ mod tests {
             FallbackSource::FlagOrConfig(fallback),
             false,
         )
+        .map(|_| ())
     }
 
     /// The lock a holder child of `every_verb_follows_the_lock_and_state_table` takes:
@@ -15354,7 +19489,7 @@ mod tests {
     /// The dir that child writes `held` into and waits for `release` in.
     const VERB_TABLE_MARKS_ENV: &str = "VERB_TABLE_MARKS";
 
-    /// A verb of D-07's table.
+    /// A verb of D-07's table, and of D-32's extension of it.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum TableVerb {
         Start,
@@ -15363,17 +19498,63 @@ mod tests {
         Stop,
         Cleanup,
         Status,
+        /// `devflow gate approve <phase> --gate-id <id>`.
+        GateApprove,
+        /// `devflow gate reject <phase> --note <text> --gate-id <id>`.
+        GateReject,
+        /// `devflow gate abort <phase> --gate-id <id>`.
+        GateAbort,
+        /// `devflow pause --phase N`.
+        Pause,
+        /// `devflow ledger override <phase> --question-id <id> --option budget-120`, with
+        /// an id the phase's ledger does not hold.
+        Override,
+        /// `devflow gate answer <phase> --gate-id <id> --option budget-120`.
+        GateAnswer,
+        /// `devflow gate signoff <phase> --stage validate --gate-id <id> --note <text>`.
+        GateSignoff,
+        /// `devflow gate sweep --root <root>`, at a time past every planted gate's
+        /// unattended age.
+        GateSweep,
     }
 
     /// Which lock a cell holds, each in a child process of its own.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum TableLock {
-        /// The runner lock is held: a live run.
+        /// The runner lock is held: a live run. In a gate state the test also holds the
+        /// gate's waiter registration for the cell's duration.
         RunnerHeld,
-        /// Neither lock is held.
+        /// Neither lock is held. In a gate state the gate's waiter registration is left
+        /// unheld, as a crashed runner leaves it.
         Free,
         /// The phase holder is held and the runner lock is free: a verb in progress.
         HolderHeld,
+        /// [`TableLock::RunnerHeld`], and the live waiter claims and closes the answer
+        /// between its publish and the writer's re-check (#270, 54.8-13), through
+        /// `devflow_core::test_support::with_answer_after_publish`.
+        RunnerHeldConsuming,
+    }
+
+    /// The answer family a gate state samples (D-32: by family, not all 14 kinds).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum GateFamily {
+        /// A `GateKind::StageFailure` gate at Code: approve, reject and abort apply.
+        Approval,
+        /// A `devflow_ask` question at Code: answer and abort apply.
+        Question,
+        /// A `GateKind::HumanNeeded` gate at Validate, GSD reading `human_needed`:
+        /// approve, reject (with a note), signoff and abort apply.
+        Verification,
+    }
+
+    impl GateFamily {
+        /// The stage the family's gate opens at.
+        fn stage(self) -> Stage {
+            match self {
+                GateFamily::Approval | GateFamily::Question => Stage::Code,
+                GateFamily::Verification => Stage::Validate,
+            }
+        }
     }
 
     /// The state a cell plants.
@@ -15385,6 +19566,55 @@ mod tests {
         Stopped,
         Finished,
         Unloadable,
+        /// A running run waiting at a gate of this family.
+        RunningAtGate(GateFamily),
+        /// A run parked at a gate of this family with `stopped` set (#269's state).
+        StoppedAtGate(GateFamily),
+        /// What an aborted run leaves (54.8-06, D-05): no state file and no gate file,
+        /// `.worktrees/phase-NN` on `feature/phase-NN` with one unmerged commit.
+        AbortedLeftovers,
+    }
+
+    impl TableState {
+        /// The family of the gate this state opens, if it opens one.
+        fn gate_family(self) -> Option<GateFamily> {
+            match self {
+                TableState::RunningAtGate(family) | TableState::StoppedAtGate(family) => {
+                    Some(family)
+                }
+                _ => None,
+            }
+        }
+    }
+
+    /// D-07's six run states.
+    const RUN_STATES: [TableState; 6] = [
+        TableState::None,
+        TableState::ReservationOnly,
+        TableState::Running,
+        TableState::Stopped,
+        TableState::Finished,
+        TableState::Unloadable,
+    ];
+
+    /// D-32's gate axis and the aborted run's leftovers.
+    const GATE_AXIS_STATES: [TableState; 7] = [
+        TableState::RunningAtGate(GateFamily::Approval),
+        TableState::RunningAtGate(GateFamily::Question),
+        TableState::RunningAtGate(GateFamily::Verification),
+        TableState::StoppedAtGate(GateFamily::Approval),
+        TableState::StoppedAtGate(GateFamily::Question),
+        TableState::StoppedAtGate(GateFamily::Verification),
+        TableState::AbortedLeftovers,
+    ];
+
+    /// All 13 states of D-32's table.
+    fn every_table_state() -> Vec<TableState> {
+        RUN_STATES
+            .iter()
+            .chain(&GATE_AXIS_STATES)
+            .copied()
+            .collect()
     }
 
     /// What a cell expects. Every arm but `Launch` and `Removes` also expects the state
@@ -15413,6 +19643,60 @@ mod tests {
             absent: Vec<String>,
             stop_calls: usize,
         },
+        /// D-32: the verb returns Ok, touched nothing, and what it printed carries every
+        /// `needles` text.
+        KeepsSaying(Vec<String>),
+        /// D-32: `pause` returns Ok with a line naming this stage, having set
+        /// `pause_requested` in the state; nothing but the state and the events log
+        /// changed.
+        Pauses(Stage),
+        /// D-32: `gate sweep` returns Ok having reaped the planted gate: one abort answer
+        /// written to its slot and one `gate_reaped` recorded; nothing but the gate files
+        /// and the events log changed.
+        Sweeps,
+        /// D-32: a gate verb returns Ok having written one answer to the planted gate's
+        /// id, which stays in the slot for the live waiter, and recorded one
+        /// `gate_response_written` for it; nothing but the gate files and the events
+        /// log changed.
+        Answers,
+        /// D-32, #270: as [`Expect::Answers`], but the live waiter claimed and closed the
+        /// answer before the writer's re-check, so the gate file is gone and the verb
+        /// still reports the answer applied.
+        AnswerApplied,
+    }
+
+    impl Expect {
+        /// Whether the expectation says the verb writes nothing at all.
+        fn writes_nothing(&self) -> bool {
+            match self {
+                Expect::Refuse { .. }
+                | Expect::Keeps
+                | Expect::Word(_)
+                | Expect::KeepsSaying(_) => true,
+                Expect::Stop { stop_calls, .. } => *stop_calls == 0,
+                Expect::Launch
+                | Expect::Removes
+                | Expect::Answers
+                | Expect::AnswerApplied
+                | Expect::Pauses(_)
+                | Expect::Sweeps => false,
+            }
+        }
+
+        /// The snapshot fields the verb may change, `None` for any.
+        fn may_change(&self) -> Option<&'static [&'static str]> {
+            match self {
+                _ if self.writes_nothing() => Some(&[]),
+                // `stop` answers no gate and writes no state; the runner records its own
+                // stop (OPERATIONS.md, `devflow stop`).
+                Expect::Stop { .. } => Some(&["events"]),
+                Expect::Answers | Expect::AnswerApplied | Expect::Sweeps => {
+                    Some(&["gates", "events"])
+                }
+                Expect::Pauses(_) => Some(&["state", "events"]),
+                _ => None,
+            }
+        }
     }
 
     /// What a cell did.
@@ -15426,6 +19710,18 @@ mod tests {
         state_after: Option<String>,
         /// Whether the runner lock reads held once the verb returned.
         runner_live_after: bool,
+        /// What the verb printed on stdout and stderr while it ran.
+        output: String,
+    }
+
+    impl Observed {
+        /// The verb's result text and what it printed, as one text to search.
+        fn said(&self) -> String {
+            let result = match &self.result {
+                Ok(text) | Err(text) => text,
+            };
+            format!("{result}\n{}", self.output)
+        }
     }
 
     /// A child process holding one of a cell's locks. Dropping it releases and reaps the
@@ -15492,15 +19788,157 @@ mod tests {
         true
     }
 
-    /// Plant `state` for `phase` under `root`, as a Codex Supervise run.
-    fn plant_table_state(root: &Path, phase: PhaseId, state: TableState) {
+    /// What [`cleanup_with_only_a_state_temp`] saw: cleanup's result, what it printed,
+    /// and whether the planted temp was still there afterwards.
+    struct StateTempCleanup {
+        result: Result<(), String>,
+        output: String,
+        temp_survived: bool,
+    }
+
+    /// #291 R-7: run `cleanup` on a git project whose phase `phase` has only an orphaned
+    /// state write temp (`.state-NN.json.123.0.tmp`, no `state-NN.json`), with `hold`'s
+    /// lock (`"runner"` or `"holder"`) held in a child process as the lock-by-state
+    /// table's cells hold it. Runs in the child [`run_the_table_in_a_child`] starts.
+    fn cleanup_with_only_a_state_temp(
+        name: &str,
+        phase: PhaseId,
+        hold: Option<&str>,
+    ) -> StateTempCleanup {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        captured(|| crate::test_support::init_repo(root));
+        let temp =
+            workflow::devflow_dir(root).join(format!(".state-{}.json.123.0.tmp", phase.padded()));
+        std::fs::create_dir_all(temp.parent().unwrap()).unwrap();
+        std::fs::write(&temp, "orphan").unwrap();
+        let path_dir = PathBuf::from(std::env::var_os("PATH").expect("the child's PATH"));
+        let _holder = hold.map(|kind| hold_in_a_child(name, root, kind, &path_dir));
+        let (result, output) = captured(|| cleanup(root).map_err(|err| err.to_string()));
+        StateTempCleanup {
+            result,
+            output,
+            temp_survived: temp.exists(),
+        }
+    }
+
+    /// #291 R-7: a phase whose only state artifact is an orphaned write temp, with no run
+    /// live, has the temp removed and a line naming the phase and the temp; cleanup exits 0.
+    #[test]
+    fn cleanup_removes_an_orphaned_state_temp_of_a_dead_phase() {
+        const NAME: &str =
+            "commands::tests::cleanup_removes_an_orphaned_state_temp_of_a_dead_phase";
+        let phase = PhaseId::new(7);
+        if !devflow_core::test_support::in_child_test(NAME) {
+            run_the_table_in_a_child(NAME);
+            return;
+        }
+        let run = cleanup_with_only_a_state_temp(NAME, phase, None);
+        assert_eq!(run.result, Ok(()), "{}", run.output);
+        assert!(!run.temp_survived, "the temp survived: {}", run.output);
+        assert!(
+            run.output.contains("phase 7") && run.output.contains(".state-07.json.123.0.tmp"),
+            "the line must name the phase and the removed temp: {}",
+            run.output
+        );
+    }
+
+    /// #291 R-7 control, D-14: the same temp with phase 07's runner lock held is a run
+    /// confirmed live, so the temp is kept, the phase is named with `devflow stop`, and
+    /// cleanup exits 0.
+    #[test]
+    fn cleanup_keeps_the_state_temp_of_a_live_phase() {
+        const NAME: &str = "commands::tests::cleanup_keeps_the_state_temp_of_a_live_phase";
+        let phase = PhaseId::new(7);
+        if !devflow_core::test_support::in_child_test(NAME) {
+            run_the_table_in_a_child(NAME);
+            return;
+        }
+        if hold_if_a_table_holder(phase) {
+            return;
+        }
+        let run = cleanup_with_only_a_state_temp(NAME, phase, Some("runner"));
+        assert_eq!(
+            run.result,
+            Ok(()),
+            "a confirmed-live keep is not a failure: {}",
+            run.output
+        );
+        assert!(
+            run.temp_survived,
+            "a live run's temp was removed: {}",
+            run.output
+        );
+        assert!(
+            run.output.contains("keeping phase 7") && run.output.contains("devflow stop --phase 7"),
+            "the phase must be named as kept, with `devflow stop`: {}",
+            run.output
+        );
+    }
+
+    /// #291 R-7 control, 54.8-04's unsettled case: the same temp with phase 07's phase
+    /// holder held by another verb is kept and named, and cleanup exits non-zero.
+    #[test]
+    fn cleanup_keeps_the_state_temp_of_a_phase_another_verb_holds() {
+        const NAME: &str =
+            "commands::tests::cleanup_keeps_the_state_temp_of_a_phase_another_verb_holds";
+        let phase = PhaseId::new(7);
+        if !devflow_core::test_support::in_child_test(NAME) {
+            run_the_table_in_a_child(NAME);
+            return;
+        }
+        if hold_if_a_table_holder(phase) {
+            return;
+        }
+        let run = cleanup_with_only_a_state_temp(NAME, phase, Some("holder"));
+        assert!(
+            run.result.is_err(),
+            "an unsettled keep must exit non-zero: {}",
+            run.output
+        );
+        assert!(
+            run.temp_survived,
+            "a held phase's temp was removed: {}",
+            run.output
+        );
+        assert!(
+            run.output.contains("keeping phase 7"),
+            "the held phase must be named: {}",
+            run.output
+        );
+    }
+
+    /// What a cell's fixture planted that lives for the cell: the gate it opened, the
+    /// waiter registration the test holds for it, and the GSD stub a verification gate
+    /// reads through.
+    #[derive(Default)]
+    struct PlantedCell {
+        gate: Option<(Stage, GateId)>,
+        _registration: Option<WaiterRegistration>,
+        _gsd: Option<crate::test_support::GsdStub>,
+    }
+
+    /// Plant `state` for `phase` under `root`, as a Codex Supervise run. A gate state
+    /// opens its gate after the state is saved: with its waiter registered and held
+    /// for a held lock, and with the registration dropped unheld (as a crashed runner
+    /// leaves it) for [`TableLock::Free`].
+    fn plant_table_state(
+        root: &Path,
+        phase: PhaseId,
+        state: TableState,
+        lock: TableLock,
+    ) -> PlantedCell {
         let mut planted = State::new(phase, AgentKind::Codex, Mode::Supervise, root.into());
         match state {
-            TableState::None => return,
+            TableState::None => return PlantedCell::default(),
             TableState::Unloadable => {
                 std::fs::create_dir_all(root.join(".devflow")).unwrap();
                 std::fs::write(workflow::state_path(root, phase), "{ not json").unwrap();
-                return;
+                return PlantedCell::default();
+            }
+            TableState::AbortedLeftovers => {
+                plant_aborted_leftovers(root, phase);
+                return PlantedCell::default();
             }
             TableState::ReservationOnly => {}
             TableState::Running => {
@@ -15519,8 +19957,90 @@ mod tests {
                 planted.stopped = true;
                 planted.finished = true;
             }
+            TableState::RunningAtGate(family) | TableState::StoppedAtGate(family) => {
+                planted.verification_baseline_captured = true;
+                planted.stage = family.stage();
+                // The `__ask` server opens a question gate mid-stage, so `gate_pending`
+                // stays false for it; a stage-end gate sets it.
+                planted.gate_pending = family != GateFamily::Question;
+                if matches!(state, TableState::StoppedAtGate(_)) {
+                    planted.stopped = true;
+                    planted.stop_reason = Some("operator stop".to_string());
+                }
+            }
         }
         workflow::save_state(&planted).unwrap();
+        let Some(family) = state.gate_family() else {
+            return PlantedCell::default();
+        };
+        let stage = family.stage();
+        let gsd = (family == GateFamily::Verification).then(|| {
+            let human_needed =
+                crate::test_support::gsd_says(devflow_core::gsd_reader::GsdStatus::HumanNeeded);
+            crate::test_support::validate_evidence(root, phase, &[human_needed; 8])
+        });
+        let (opened, registration) = match family {
+            GateFamily::Question => open_budget_question(root, phase, stage),
+            GateFamily::Approval => Gates::open_registered(
+                root,
+                phase,
+                stage,
+                devflow_core::gates::GateKind::StageFailure,
+                "matrix: the stage failed",
+            )
+            .unwrap(),
+            GateFamily::Verification => Gates::open_registered(
+                root,
+                phase,
+                stage,
+                devflow_core::gates::GateKind::HumanNeeded,
+                "matrix: GSD reads human_needed",
+            )
+            .unwrap(),
+        };
+        let registration = match lock {
+            TableLock::RunnerHeld | TableLock::RunnerHeldConsuming => Some(registration),
+            // Dropped without `finish`: the unheld registration file a crashed runner
+            // leaves, which reads as no waiter.
+            TableLock::Free | TableLock::HolderHeld => {
+                drop(registration);
+                None
+            }
+        };
+        PlantedCell {
+            gate: Some((stage, opened.gate_id)),
+            _registration: registration,
+            _gsd: gsd,
+        }
+    }
+
+    /// `phase`'s derived worktree and branch, as `gate abort` leaves them (54.8-06,
+    /// D-05): `.worktrees/phase-NN` on `feature/phase-NN` with one commit the base does
+    /// not have, and no state file.
+    fn plant_aborted_leftovers(root: &Path, phase: PhaseId) {
+        let worktree = worktree::worktrees_dir(root).join(format!("phase-{phase}"));
+        let branch = format!("feature/phase-{phase}");
+        let git = |dir: &Path, args: &[&str]| {
+            let output = devflow_core::test_support::git_command(dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "git {args:?} failed: {output:?}");
+        };
+        git(
+            root,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                &branch,
+                worktree.to_str().unwrap(),
+            ],
+        );
+        std::fs::write(worktree.join("aborted-work.txt"), "work the abort left\n").unwrap();
+        git(&worktree, &["add", "aborted-work.txt"]);
+        git(&worktree, &["commit", "-q", "-m", "work the abort left"]);
     }
 
     /// The outcome D-07's table gives `verb` over `lock` and `state`; `holder_pid` is
@@ -15533,6 +20053,19 @@ mod tests {
         holder_pid: u32,
     ) -> Expect {
         use TableState as S;
+        if !RUN_STATES.contains(&state)
+            || !matches!(
+                verb,
+                TableVerb::Start
+                    | TableVerb::Resume
+                    | TableVerb::Discard
+                    | TableVerb::Stop
+                    | TableVerb::Cleanup
+                    | TableVerb::Status
+            )
+        {
+            return d32_expectation(verb, lock, state, phase);
+        }
         let stop = format!("devflow stop --phase {phase}");
         let resume = format!("devflow resume --phase {phase}");
         let discard = format!("devflow discard --phase {phase}");
@@ -15562,7 +20095,8 @@ mod tests {
             (TableVerb::Start, TableLock::RunnerHeld) => refuse(&[&stop, "refusing to start"]),
             (TableVerb::Resume, TableLock::RunnerHeld) => refuse(&[&stop, "refusing to resume"]),
             (TableVerb::Discard, TableLock::RunnerHeld) => refuse(&[&stop]),
-            (TableVerb::Cleanup, TableLock::RunnerHeld) => refuse(&["may still be live"]),
+            // #497, D-14: a run confirmed live is kept, not a cleanup failure.
+            (TableVerb::Cleanup, TableLock::RunnerHeld) => Expect::Keeps,
             (TableVerb::Status, TableLock::RunnerHeld) => Expect::Word(Some("live")),
             (TableVerb::Stop, TableLock::RunnerHeld) => match state {
                 S::None | S::ReservationOnly => {
@@ -15572,6 +20106,7 @@ mod tests {
                 S::Finished => stopped(true, &["had already finished"], &[], 1),
                 S::Running => stopped(false, &["crashed", &resume, &discard], &[], 1),
                 S::Unloadable => stopped(false, &["does not load", &discard], &[&resume], 1),
+                _ => unreachable!("a D-32 state is expected by d32_expectation"),
             },
             (TableVerb::Stop, TableLock::Free) => stopped(true, &["has no live run"], &[], 0),
             (TableVerb::Start, TableLock::Free) => match state {
@@ -15579,6 +20114,7 @@ mod tests {
                 S::Running | S::Stopped => refuse(&["incomplete run", &resume, &discard]),
                 S::Finished => refuse(&["finished", &discard]),
                 S::Unloadable => refuse(&["does not load", &discard]),
+                _ => unreachable!("a D-32 state is expected by d32_expectation"),
             },
             (TableVerb::Resume, TableLock::Free) => match state {
                 S::None => refuse(&["nothing to resume", &start]),
@@ -15586,6 +20122,7 @@ mod tests {
                 S::Running | S::Stopped => Expect::Launch,
                 S::Finished => refuse(&["nothing to resume", &discard]),
                 S::Unloadable => refuse(&["does not load", &discard]),
+                _ => unreachable!("a D-32 state is expected by d32_expectation"),
             },
             (TableVerb::Discard, TableLock::Free) => match state {
                 S::None => refuse(&["nothing to discard"]),
@@ -15602,16 +20139,204 @@ mod tests {
                 S::Stopped => Some("stopped"),
                 S::Finished => Some("finished"),
                 S::Unloadable => Some("unloadable"),
+                _ => unreachable!("a D-32 state is expected by d32_expectation"),
             }),
+            _ => unreachable!("a D-32 cell is expected by d32_expectation"),
         }
     }
 
+    /// D-32's expectation for `verb` over `lock` and `state`, written from each verb's
+    /// documented contract (its OPERATIONS.md row and help; D-00d: one verb, one job,
+    /// every other state refused), never from an observed outcome.
+    ///
+    /// The gate verbs: no open gate refuses with `no open gate`; a gate whose waiter is
+    /// not live refuses with `no registered waiter`; `gate approve` and `gate reject`
+    /// on a question gate are refused naming `devflow gate answer`, and `gate answer` on
+    /// any other gate naming `devflow gate approve`; `gate signoff` answers only the
+    /// open Validate verification gate; every other answer to a gate with a live waiter
+    /// is written, and under [`TableLock::RunnerHeldConsuming`] reported applied (#270).
+    /// The gate verbs do not read `stopped`, so a gate parked with `stopped` set is
+    /// answered as a running one (#269's verb side; what the runner then does is
+    /// 54.8-16's). `gate sweep` reaps (aborts) an aged gate only with a live waiter and
+    /// never a question gate. `pause` records a request only on a live run that is not
+    /// at a gate, and `ledger override` refuses a question id the ledger does not hold.
+    fn d32_expectation(
+        verb: TableVerb,
+        lock: TableLock,
+        state: TableState,
+        phase: PhaseId,
+    ) -> Expect {
+        use TableState as S;
+        let stop = format!("devflow stop --phase {phase}");
+        let resume = format!("devflow resume --phase {phase}");
+        let discard = format!("devflow discard --phase {phase}");
+        let start = format!("devflow start --phase {phase}");
+        let refuse = |needles: &[&str]| Expect::Refuse {
+            needles: needles.iter().map(|n| (*n).to_string()).collect(),
+            absent: Vec::new(),
+        };
+        let refuse_without = |needles: &[&str], absent: &[&str]| Expect::Refuse {
+            needles: needles.iter().map(|n| (*n).to_string()).collect(),
+            absent: absent.iter().map(|n| (*n).to_string()).collect(),
+        };
+        let keeps_saying = |needles: &[&str]| {
+            Expect::KeepsSaying(needles.iter().map(|n| (*n).to_string()).collect())
+        };
+        let stopped =
+            |ok: bool, needles: &[&str], absent: &[&str], stop_calls: usize| Expect::Stop {
+                ok,
+                needles: needles.iter().map(|n| (*n).to_string()).collect(),
+                absent: absent.iter().map(|n| (*n).to_string()).collect(),
+                stop_calls,
+            };
+        let held = matches!(lock, TableLock::RunnerHeld | TableLock::RunnerHeldConsuming);
+        let answered = || {
+            if lock == TableLock::RunnerHeldConsuming {
+                Expect::AnswerApplied
+            } else {
+                Expect::Answers
+            }
+        };
+        let family = state.gate_family();
+        match verb {
+            // `start` refuses, in order, a live run, a finished run, an incomplete run,
+            // and a leftover phase worktree or branch naming `devflow discard`.
+            TableVerb::Start if held => refuse(&[&stop, "refusing to start"]),
+            TableVerb::Start => match state {
+                S::AbortedLeftovers => refuse(&[&discard]),
+                _ => refuse(&["incomplete run", &resume, &discard]),
+            },
+            // `resume` refuses a live run, and loads a state: with none there is
+            // nothing to resume. It reruns the stage, so a pending gate is asked again.
+            TableVerb::Resume if held => refuse(&[&stop, "refusing to resume"]),
+            TableVerb::Resume => match state {
+                S::AbortedLeftovers => refuse(&["nothing to resume"]),
+                _ => Expect::Launch,
+            },
+            // `discard` refuses a live run (and a gate whose waiter is held), and a
+            // branch with commits not merged into the base unless
+            // `--delete-unmerged-branch` names it.
+            TableVerb::Discard if held => refuse(&[&stop]),
+            TableVerb::Discard => match state {
+                S::AbortedLeftovers => refuse(&[&format!("feature/phase-{phase}")]),
+                _ => Expect::Removes,
+            },
+            // `stop` reports how the run ended from the state; with no live run there is
+            // nothing to stop.
+            TableVerb::Stop if !held => stopped(true, &["has no live run"], &[], 0),
+            TableVerb::Stop => match state {
+                S::AbortedLeftovers => stopped(true, &["stopped during launch"], &["crashed"], 1),
+                S::StoppedAtGate(_) => stopped(true, &["stopped (operator stop)"], &[], 1),
+                _ => stopped(false, &["crashed", &resume, &discard], &[], 1),
+            },
+            // `cleanup` keeps a live run naming `devflow stop`, a run that did not
+            // complete, and a worktree no run record names (the derived one naming
+            // `devflow discard`).
+            TableVerb::Cleanup if held => keeps_saying(&[&stop]),
+            TableVerb::Cleanup => keeps_saying(&[&discard]),
+            TableVerb::Status => Expect::Word(match state {
+                _ if held => Some("live"),
+                S::RunningAtGate(_) => Some("crashed"),
+                S::StoppedAtGate(_) => Some("stopped"),
+                _ => None,
+            }),
+            // `pause` records a request only on a live run, not at a gate; a run that is
+            // not live is refused naming the verb `devflow status` names for it, and a
+            // run at a gate naming only the answers that gate's kind accepts,
+            // `devflow gate abort` and `devflow stop` (a supervise Validate names
+            // approve, reject and stop).
+            TableVerb::Pause if !held => match state {
+                S::ReservationOnly => refuse(&[&start]),
+                S::Running | S::Stopped | S::RunningAtGate(_) | S::StoppedAtGate(_) => {
+                    refuse(&[&resume])
+                }
+                S::Finished | S::Unloadable => refuse(&[&discard]),
+                S::None | S::AbortedLeftovers => refuse(&[]),
+            },
+            TableVerb::Pause => match state {
+                S::ReservationOnly => Expect::Pauses(Stage::Plan),
+                S::Running => Expect::Pauses(Stage::Code),
+                S::RunningAtGate(GateFamily::Approval) => refuse_without(
+                    &[
+                        "devflow gate approve",
+                        "devflow gate reject",
+                        "devflow gate abort",
+                        &stop,
+                    ],
+                    &["devflow gate answer", "devflow gate signoff"],
+                ),
+                // A stage waiting on a `devflow_ask` question accepts the pause; the
+                // question stays open and the pause takes effect when the stage ends.
+                S::RunningAtGate(GateFamily::Question) => Expect::Pauses(Stage::Code),
+                S::RunningAtGate(GateFamily::Verification) => {
+                    refuse(&["devflow gate approve", "devflow gate reject", &stop])
+                }
+                _ => refuse(&[]),
+            },
+            TableVerb::Override => refuse(&[ABSENT_QUESTION_ID.as_str()]),
+            TableVerb::GateApprove | TableVerb::GateReject | TableVerb::GateAbort => match family {
+                None => refuse(&["no open gate"]),
+                Some(_) if !held => refuse(&["no registered waiter"]),
+                Some(GateFamily::Question) if verb != TableVerb::GateAbort => {
+                    refuse(&["devflow gate answer"])
+                }
+                Some(_) => answered(),
+            },
+            TableVerb::GateAnswer => match family {
+                None => refuse(&["no open gate"]),
+                Some(_) if !held => refuse(&["no registered waiter"]),
+                Some(GateFamily::Question) => answered(),
+                Some(_) => refuse(&["devflow gate approve"]),
+            },
+            // `gate signoff --stage validate`: a stale id (no Validate gate) is refused;
+            // so is a gate with no registered waiter; at a live verification gate with
+            // GSD reading `human_needed` the sign-off is written.
+            TableVerb::GateSignoff => match family {
+                Some(GateFamily::Verification) if !held => refuse(&["no registered waiter"]),
+                Some(GateFamily::Verification) => answered(),
+                _ => refuse(&[]),
+            },
+            TableVerb::GateSweep => match family {
+                Some(GateFamily::Approval | GateFamily::Verification) if held => Expect::Sweeps,
+                _ => keeps_saying(&["0 reaped"]),
+            },
+        }
+    }
+
+    /// The question id `ledger override` cells name: well formed, and never in a cell's
+    /// ledger.
+    static ABSENT_QUESTION_ID: std::sync::LazyLock<String> =
+        std::sync::LazyLock::new(devflow_core::question::new_question_id);
+
+    /// The id a gate verb answers: the planted gate's, or a fresh one with no gate.
+    fn table_gate_id(gate: Option<&(Stage, GateId)>) -> String {
+        gate.map_or_else(|| GateId::new().to_string(), |(_, id)| id.to_string())
+    }
+
     /// Run `verb` over `root`'s `phase` as the CLI does, through its library function.
-    fn run_table_verb(verb: TableVerb, root: &Path, phase: PhaseId) -> Result<String, String> {
+    /// A gate verb answers `gate`'s id (or a fresh one when no gate was planted) with
+    /// no `--stage`, as an operator who copied the id from `devflow gate list` does.
+    fn run_table_verb(
+        verb: TableVerb,
+        root: &Path,
+        phase: PhaseId,
+        gate: Option<&(Stage, GateId)>,
+    ) -> Result<String, String> {
         let text = |result: Result<(), CliError>| {
             result
                 .map(|()| String::new())
                 .map_err(|err| err.to_string())
+        };
+        let respond = |kind: GateAnswerKind, note: Option<&str>| {
+            gate_respond_report(
+                root,
+                phase,
+                None,
+                kind,
+                note.map(str::to_string),
+                Some(table_gate_id(gate)),
+            )
+            .map_err(|err| err.to_string())
         };
         match verb {
             TableVerb::Start => start_for_test(root, phase).map(|()| String::new()),
@@ -15620,12 +20345,220 @@ mod tests {
             TableVerb::Stop => stop_report(root, phase).map_err(|err| err.to_string()),
             TableVerb::Cleanup => text(cleanup(root)),
             TableVerb::Status => {
-                text(status(root))?;
+                text(status(root, false))?;
                 Ok(run_status(root, phase, &existing_state(root, phase))
                     .map_or("no row", |status| status.word())
                     .to_string())
             }
+            TableVerb::GateApprove => respond(GateAnswerKind::Approve, None),
+            TableVerb::GateReject => respond(GateAnswerKind::Reject, Some("matrix: fix it")),
+            TableVerb::GateAbort => respond(GateAnswerKind::Abort, None),
+            TableVerb::Pause => pause_report(root, phase).map_err(|err| err.to_string()),
+            TableVerb::Override => ledger_override_report(
+                root,
+                phase,
+                ABSENT_QUESTION_ID.as_str(),
+                &QuestionChoice::Option {
+                    option_id: "budget-120".to_string(),
+                },
+            )
+            .map_err(|err| err.to_string()),
+            TableVerb::GateAnswer => gate_answer_report(
+                root,
+                phase,
+                None,
+                &table_gate_id(gate),
+                &QuestionChoice::Option {
+                    option_id: "budget-120".to_string(),
+                },
+            )
+            .map_err(|err| err.to_string()),
+            TableVerb::GateSignoff => crate::gate_signoff::gate_signoff(
+                root,
+                phase,
+                Stage::Validate,
+                Some(&table_gate_id(gate)),
+                "matrix: signed off the UI checks",
+            )
+            .map(|written| {
+                written.map_or_else(String::new, |(confirmation, _)| {
+                    crate::verb_line::line(phase, &confirmation, "")
+                })
+            })
+            .map_err(|err| err.to_string()),
+            TableVerb::GateSweep => {
+                let year_on = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs()
+                    + 365 * 24 * 3600;
+                text(gate_sweep_at(
+                    None,
+                    false,
+                    Some(root.to_path_buf()),
+                    year_on,
+                ))
+            }
         }
+    }
+
+    /// Run `body` with this process's stdout and stderr (fds 1 and 2) sent to a temp
+    /// file, and return what was written there. The table tests run their child with
+    /// `RUST_TEST_NOCAPTURE`, so a verb's `println!`/`eprintln!` reach the descriptors
+    /// rather than libtest's buffer, and a fixture's git output never lands between the
+    /// child's `test ... ok` words.
+    fn captured<R>(body: impl FnOnce() -> R) -> (R, String) {
+        use std::io::{Read as _, Seek as _, Write as _};
+        use std::os::fd::AsRawFd as _;
+        let mut sink = tempfile::tempfile().unwrap();
+        let _ = std::io::stdout().flush();
+        let _ = std::io::stderr().flush();
+        // SAFETY: duplicating and restoring this process's own std descriptors; the
+        // saved copies are closed once restored.
+        let saved = unsafe { [libc::dup(1), libc::dup(2)] };
+        assert!(saved.iter().all(|fd| *fd >= 0), "dup the std descriptors");
+        // SAFETY: as above; `sink` outlives both redirections.
+        unsafe {
+            libc::dup2(sink.as_raw_fd(), 1);
+            libc::dup2(sink.as_raw_fd(), 2);
+        }
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(body));
+        let _ = std::io::stdout().flush();
+        let _ = std::io::stderr().flush();
+        // SAFETY: restore the saved descriptors, then close the copies.
+        unsafe {
+            libc::dup2(saved[0], 1);
+            libc::dup2(saved[1], 2);
+            libc::close(saved[0]);
+            libc::close(saved[1]);
+        }
+        let mut bytes = Vec::new();
+        sink.seek(std::io::SeekFrom::Start(0)).unwrap();
+        sink.read_to_end(&mut bytes).unwrap();
+        match result {
+            Ok(value) => (value, String::from_utf8_lossy(&bytes).into_owned()),
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
+    }
+
+    /// Everything a verb could change in a cell's root (D-32): the state's bytes, every
+    /// gate-dir file's name and bytes, the events log's bytes, `.planning/config.json`'s
+    /// bytes, HEAD, the `refs/heads` listing and `git worktree list --porcelain`.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct CellSnapshot {
+        state: Option<Vec<u8>>,
+        gates: std::collections::BTreeMap<String, Vec<u8>>,
+        events: Option<Vec<u8>>,
+        config: Option<Vec<u8>>,
+        head: String,
+        branches: String,
+        worktrees: String,
+    }
+
+    impl CellSnapshot {
+        /// Take the snapshot of `root`'s `phase`.
+        fn take(root: &Path, phase: PhaseId) -> Self {
+            let git = |args: &[&str]| {
+                let output = devflow_core::test_support::git_command(root)
+                    .args(args)
+                    .output()
+                    .unwrap();
+                format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                )
+            };
+            let mut gates = std::collections::BTreeMap::new();
+            let mut dirs = vec![Gates::dir(root)];
+            while let Some(dir) = dirs.pop() {
+                let Ok(entries) = std::fs::read_dir(&dir) else {
+                    continue;
+                };
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        dirs.push(path);
+                    } else {
+                        let name = path
+                            .strip_prefix(Gates::dir(root))
+                            .unwrap()
+                            .display()
+                            .to_string();
+                        gates.insert(name, std::fs::read(&path).unwrap_or_default());
+                    }
+                }
+            }
+            CellSnapshot {
+                state: std::fs::read(workflow::state_path(root, phase)).ok(),
+                gates,
+                events: std::fs::read(devflow_core::events::events_path(root)).ok(),
+                config: std::fs::read(root.join(".planning/config.json")).ok(),
+                head: git(&["rev-parse", "HEAD"]) + &git(&["symbolic-ref", "-q", "HEAD"]),
+                branches: git(&[
+                    "for-each-ref",
+                    "--format=%(refname) %(objectname)",
+                    "refs/heads",
+                ]),
+                worktrees: git(&["worktree", "list", "--porcelain"]),
+            }
+        }
+
+        /// The names of the fields that differ from `other`.
+        fn changed(&self, other: &CellSnapshot) -> Vec<&'static str> {
+            let mut changed = Vec::new();
+            for (name, differs) in [
+                ("state", self.state != other.state),
+                ("gates", self.gates != other.gates),
+                ("events", self.events != other.events),
+                ("config", self.config != other.config),
+                ("head", self.head != other.head),
+                ("branches", self.branches != other.branches),
+                ("worktrees", self.worktrees != other.worktrees),
+            ] {
+                if differs {
+                    changed.push(name);
+                }
+            }
+            changed
+        }
+
+        /// The events log's records named `event`, for `gate` when given.
+        fn events_named(&self, event: &str, gate: Option<&GateId>) -> usize {
+            let Some(bytes) = &self.events else {
+                return 0;
+            };
+            String::from_utf8_lossy(bytes)
+                .lines()
+                .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                .filter(|record| record["event"] == event)
+                .filter(|record| gate.is_none_or(|gate| record["gate_id"] == gate.as_str()))
+                .count()
+        }
+    }
+
+    /// The merged branches every cell plants at the fixture's base commit, which no run
+    /// owns and no verb may remove or move (D-32, #177): a recovery ref and a hand-made
+    /// branch.
+    fn planted_branches(phase: PhaseId) -> [String; 2] {
+        [
+            format!("recovery/phase-{phase}-matrix"),
+            "operator/kept".to_string(),
+        ]
+    }
+
+    /// The uncommitted `.planning/config.json` every cell plants: the leaked GSD
+    /// chain flag a refused verb must leave as it is (#293).
+    const PLANTED_CONFIG: &str = "{\"workflow\":{\"_auto_chain_active\":true}}\n";
+
+    /// One cell's run: what the verb did, and the root around it before and after.
+    struct CellRun {
+        observed: Observed,
+        holder_pid: u32,
+        gate: Option<(Stage, GateId)>,
+        base: String,
+        before: CellSnapshot,
+        after: CellSnapshot,
     }
 
     /// Build one cell's fixture in a scratch root, run its verb and say what it did.
@@ -15636,16 +20569,33 @@ mod tests {
         state: TableState,
         phase: PhaseId,
         path_dir: &Path,
-    ) -> (Observed, u32) {
+    ) -> CellRun {
         use crate::service::double;
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        init_start_repo(root, phase);
-        plant_table_state(root, phase, state);
+        let (planted, base) = captured(|| {
+            init_start_repo(root, phase);
+            let base = run_git_stdout(root, &["rev-parse", "HEAD"])
+                .unwrap()
+                .trim()
+                .to_string();
+            for branch in planted_branches(phase) {
+                let status = devflow_core::test_support::git_command(root)
+                    .args(["branch", branch.as_str()])
+                    .status()
+                    .unwrap();
+                assert!(status.success(), "plant {branch}");
+            }
+            std::fs::write(root.join(".planning/config.json"), PLANTED_CONFIG).unwrap();
+            (plant_table_state(root, phase, state, lock), base)
+        })
+        .0;
         let state_file = workflow::state_path(root, phase);
         let mut holder = match lock {
             TableLock::Free => None,
-            TableLock::RunnerHeld => Some(hold_in_a_child(name, root, "runner", path_dir)),
+            TableLock::RunnerHeld | TableLock::RunnerHeldConsuming => {
+                Some(hold_in_a_child(name, root, "runner", path_dir))
+            }
             TableLock::HolderHeld => Some(hold_in_a_child(name, root, "holder", path_dir)),
         };
         let holder_pid = holder.as_ref().map_or(0, |holder| holder.pid);
@@ -15655,9 +20605,25 @@ mod tests {
             let unit = crate::service::unit_name(root, phase).unwrap();
             double::register_stop_target(&unit, holder.child.take().unwrap());
         }
+        let before = CellSnapshot::take(root, phase);
         let state_before = std::fs::read_to_string(&state_file).ok();
         let (launches, stops) = (double::launched_units().len(), double::stop_calls());
-        let result = run_table_verb(verb, root, phase);
+        let gate = planted.gate.clone();
+        let (result, output) = captured(|| match (lock, &gate) {
+            (TableLock::RunnerHeldConsuming, Some((stage, id))) => {
+                // The live waiter claims the answer and closes the gate between the
+                // writer's publish and its re-check (#270).
+                let (hook_root, hook_stage, hook_id) = (root.to_path_buf(), *stage, id.clone());
+                devflow_core::test_support::with_answer_after_publish(
+                    move || {
+                        Gates::claim(&hook_root, phase, hook_stage, &hook_id).unwrap();
+                        Gates::close(&hook_root, phase, hook_stage).unwrap();
+                    },
+                    || run_table_verb(verb, root, phase, gate.as_ref()),
+                )
+            }
+            _ => run_table_verb(verb, root, phase, gate.as_ref()),
+        });
         let observed = Observed {
             result,
             launched: double::launched_units().len() - launches,
@@ -15666,10 +20632,20 @@ mod tests {
             state_after: std::fs::read_to_string(&state_file).ok(),
             runner_live_after: liveness::probe(&liveness::runner_lock_path(root, phase))
                 .is_ok_and(|held| held == liveness::Held::Live),
+            output,
         };
-        double::end_runners(None, crate::service::TIMEOUT_STOP_SEC);
+        let after = CellSnapshot::take(root, phase);
+        captured(|| double::end_runners(None, crate::service::TIMEOUT_STOP_SEC));
         drop(holder);
-        (observed, holder_pid)
+        drop(planted);
+        CellRun {
+            observed,
+            holder_pid,
+            gate,
+            base,
+            before,
+            after,
+        }
     }
 
     /// Why `observed` does not meet `expect`, or `None` when it does.
@@ -15701,6 +20677,17 @@ mod tests {
                         && observed.state_after.is_none()
                 }
                 Expect::Keeps => unchanged && observed.result.is_ok(),
+                Expect::KeepsSaying(needles) => {
+                    unchanged && observed.result.is_ok() && carries(&observed.said(), needles, &[])
+                }
+                Expect::Pauses(stage) => observed
+                    .result
+                    .as_ref()
+                    .is_ok_and(|line| line.contains(&stage.to_string())),
+                Expect::Sweeps => {
+                    unchanged && observed.result.is_ok() && observed.output.contains("1 reaped")
+                }
+                Expect::Answers | Expect::AnswerApplied => unchanged && observed.result.is_ok(),
                 Expect::Word(word) => {
                     unchanged && observed.result.as_deref() == Ok(word.unwrap_or("no row"))
                 }
@@ -15722,6 +20709,189 @@ mod tests {
         (!met).then(|| format!("expected {expect:?}, got {observed:?}"))
     }
 
+    /// Whether `text` says an answer was written to a gate.
+    fn claims_an_answer(text: &str) -> bool {
+        text.contains("response was written")
+            || text.contains("answered the question gate")
+            || text.contains(" taken at the ")
+    }
+
+    /// D-32's three invariants on one cell, `None` when they hold: the planted merged
+    /// branches survive where they were; a verb whose expectation writes nothing changed
+    /// no snapshot field (and a verb that writes changed only the fields its contract
+    /// names); and a write the verb's printed result claims shows in the snapshot.
+    fn cell_invariants(expect: &Expect, run: &CellRun, phase: PhaseId) -> Option<String> {
+        let mut broken = Vec::new();
+        for branch in planted_branches(phase) {
+            let line = format!("refs/heads/{branch} {}", run.base);
+            if !run.after.branches.lines().any(|listed| listed == line) {
+                broken.push(format!(
+                    "the merged, run-unowned branch {branch} was removed or moved"
+                ));
+            }
+        }
+        let changed = run.before.changed(&run.after);
+        if let Some(allowed) = expect.may_change() {
+            let unexpected: Vec<&str> = changed
+                .iter()
+                .copied()
+                .filter(|field| !allowed.contains(field))
+                .collect();
+            if !unexpected.is_empty() {
+                broken.push(format!(
+                    "the verb changed {unexpected:?}, which its expectation leaves unchanged"
+                ));
+            }
+        }
+        if run.observed.result.is_ok() {
+            let said = run.observed.said();
+            let gate_id = run.gate.as_ref().map(|(_, id)| id);
+            if claims_an_answer(&said) {
+                let written = run
+                    .after
+                    .events_named("gate_response_written", gate_id)
+                    .saturating_sub(run.before.events_named("gate_response_written", gate_id));
+                if written != 1 || !changed.contains(&"gates") {
+                    broken.push(format!(
+                        "the verb says an answer was written, but the snapshot shows {written} \
+                         gate_response_written record(s) for the gate and changed {changed:?}"
+                    ));
+                }
+            }
+            if said.contains("reaped phase") {
+                let reaped = run
+                    .after
+                    .events_named("gate_reaped", None)
+                    .saturating_sub(run.before.events_named("gate_reaped", None));
+                if reaped != 1 || !changed.contains(&"gates") {
+                    broken.push(format!(
+                        "the sweep says it reaped a gate, but the snapshot shows {reaped} \
+                         gate_reaped record(s) and changed {changed:?}"
+                    ));
+                }
+            }
+            if matches!(expect, Expect::Pauses(_)) {
+                let requested = run
+                    .after
+                    .state
+                    .as_deref()
+                    .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(bytes).ok())
+                    .is_some_and(|state| state["pause_requested"] == true);
+                let recorded = run
+                    .after
+                    .events_named("pause_requested", None)
+                    .saturating_sub(run.before.events_named("pause_requested", None));
+                if !requested || recorded != 1 {
+                    broken.push(format!(
+                        "the pause was accepted, but the state's pause_requested is \
+                         {requested} and {recorded} pause_requested record(s) were added"
+                    ));
+                }
+            }
+            if said.contains("removed") && !said.contains("removed nothing") && changed.is_empty() {
+                broken.push("the verb says it removed something, but nothing changed".to_string());
+            }
+        }
+        match (expect, &run.gate) {
+            (Expect::Answers | Expect::Sweeps, Some((stage, id))) => {
+                let slot = Gates::answer_path(Path::new(""), phase, *stage, id);
+                let slot = slot.strip_prefix(Gates::dir(Path::new(""))).unwrap();
+                if !run.after.gates.contains_key(&slot.display().to_string()) {
+                    broken.push(format!(
+                        "no answer for gate {id} is in its slot after the verb: {:?}",
+                        run.after.gates.keys().collect::<Vec<_>>()
+                    ));
+                }
+            }
+            (Expect::AnswerApplied, Some((stage, _))) => {
+                let gate_file = Gates::gate_path(Path::new(""), phase, *stage);
+                let gate_file = gate_file.strip_prefix(Gates::dir(Path::new(""))).unwrap();
+                if run
+                    .after
+                    .gates
+                    .contains_key(&gate_file.display().to_string())
+                {
+                    broken.push("the consuming waiter's gate is still open".to_string());
+                }
+            }
+            (Expect::Answers | Expect::AnswerApplied | Expect::Sweeps, None) => {
+                broken.push("an answer is expected but no gate was planted".to_string());
+            }
+            _ => {}
+        }
+        (!broken.is_empty()).then(|| broken.join("; "))
+    }
+
+    /// D-32's ledger of cells that fail on today's code with no fix in this phase:
+    /// `(label, reason)`, the label in the `"{verb:?} x {lock:?} x {state:?}"` form, the
+    /// reason `#NNN`, `unfiled: <what>` or `DATA LOSS unfiled: <what>`. A table test
+    /// asserts that the cells of its own that fail are exactly the ledger's, so a
+    /// ledgered cell that starts passing turns the test red: remove its entry then (a
+    /// later plan's fix does so as its RED step).
+    const KNOWN_FAILING_CELLS: &[(&str, &str)] = &[];
+
+    /// Assert that the labels in `failures` that `ran` holds are exactly the
+    /// [`KNOWN_FAILING_CELLS`] entries `ran` holds; `failures` is `(label, why)`.
+    fn assert_failures_match_the_ledger(ran: &[String], failures: &[(String, String)]) {
+        let failing: BTreeSet<&str> = failures.iter().map(|(label, _)| label.as_str()).collect();
+        let ledgered: BTreeSet<&str> = KNOWN_FAILING_CELLS
+            .iter()
+            .map(|(label, _)| *label)
+            .filter(|label| ran.iter().any(|ran| ran == label))
+            .collect();
+        let unledgered: Vec<String> = failures
+            .iter()
+            .filter(|(label, _)| !ledgered.contains(label.as_str()))
+            .map(|(label, why)| format!("{label}: {why}"))
+            .collect();
+        let now_passing: Vec<&str> = ledgered.difference(&failing).copied().collect();
+        assert!(
+            unledgered.is_empty() && now_passing.is_empty(),
+            "{} of {} cells broke the table and are not in KNOWN_FAILING_CELLS:\n{}\n\
+             ledgered cells that now pass (remove their entries): {now_passing:?}",
+            unledgered.len(),
+            ran.len(),
+            unledgered.join("\n")
+        );
+    }
+
+    /// Walk `cells` of `name`'s table for `phase`: run each, compare it with its
+    /// expectation and the invariants, and assert the failures are the ledger's.
+    fn walk_the_table(name: &str, phase: PhaseId, cells: &[(TableVerb, TableLock, TableState)]) {
+        let path_dir = PathBuf::from(std::env::var_os("PATH").expect("the child's PATH"));
+        let mut ran = Vec::new();
+        let mut failures = Vec::new();
+        for &(verb, lock, state) in cells {
+            let label = format!("{verb:?} x {lock:?} x {state:?}");
+            let run = run_table_cell(name, verb, lock, state, phase, &path_dir);
+            let expect = table_expectation(verb, lock, state, phase, run.holder_pid);
+            let why: Vec<String> = [
+                table_mismatch(&expect, &run.observed, lock),
+                cell_invariants(&expect, &run, phase),
+            ]
+            .into_iter()
+            .flatten()
+            .collect();
+            if !why.is_empty() {
+                failures.push((label.clone(), why.join("; ")));
+            }
+            ran.push(label);
+        }
+        assert_failures_match_the_ledger(&ran, &failures);
+    }
+
+    /// Run `name`'s table in a child test process with libtest's capture off, so the
+    /// cells can read what each verb prints ([`captured`]).
+    fn run_the_table_in_a_child(name: &str) {
+        let path_dir = crate::test_support::go_waiting_agent_dir("codex");
+        let output = crate::test_support::run_hermetic_test_in_child(
+            name,
+            path_dir.path(),
+            &[("RUST_TEST_NOCAPTURE", std::ffi::OsStr::new("1"))],
+        );
+        devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, name);
+    }
+
     /// D-07 / 999.237: every verb x lock (held, free) x state (none, reservation-only,
     /// running, stopped, finished, unloadable), 72 cells, plus 6 `stop` cells with the
     /// phase holder held and the runner lock free (review pi-10), walked in one test. Each
@@ -15731,23 +20901,21 @@ mod tests {
     /// and each refusal none; the lock-free `stop` cells answer "no live run" with exit 0,
     /// against the holder-held cells' non-zero refusal; the running and unloadable cells of
     /// a stop under a held lock say crashed and unloadable, against the absent and
-    /// reservation-only cells' `stopped during launch`.
+    /// reservation-only cells' `stopped during launch`. D-32: every cell also runs
+    /// [`cell_invariants`] (the planted merged branches survive, a refusal writes nothing,
+    /// a claimed write shows), and its failures are compared with the ledger.
     #[test]
     fn every_verb_follows_the_lock_and_state_table() {
         const NAME: &str = "commands::tests::every_verb_follows_the_lock_and_state_table";
         let phase = PhaseId::new(5171);
         if !devflow_core::test_support::in_child_test(NAME) {
-            let path_dir = crate::test_support::go_waiting_agent_dir("codex");
-            let output =
-                crate::test_support::run_hermetic_test_in_child(NAME, path_dir.path(), &[]);
-            devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
+            run_the_table_in_a_child(NAME);
             return;
         }
         if hold_if_a_table_holder(phase) {
             return;
         }
         let _runners = crate::service::double::LaunchedRunners;
-        let path_dir = PathBuf::from(std::env::var_os("PATH").expect("the child's PATH"));
         let verbs = [
             TableVerb::Start,
             TableVerb::Resume,
@@ -15756,40 +20924,200 @@ mod tests {
             TableVerb::Cleanup,
             TableVerb::Status,
         ];
-        let states = [
-            TableState::None,
-            TableState::ReservationOnly,
-            TableState::Running,
-            TableState::Stopped,
-            TableState::Finished,
-            TableState::Unloadable,
-        ];
         let mut cells = Vec::new();
         for verb in verbs {
             for lock in [TableLock::RunnerHeld, TableLock::Free] {
-                for state in states {
+                for state in RUN_STATES {
                     cells.push((verb, lock, state));
                 }
             }
         }
-        for state in states {
+        for state in RUN_STATES {
             cells.push((TableVerb::Stop, TableLock::HolderHeld, state));
         }
         assert_eq!(cells.len(), 78, "the table's cells");
-        let mut failures = Vec::new();
-        for (verb, lock, state) in cells {
-            let (observed, holder_pid) = run_table_cell(NAME, verb, lock, state, phase, &path_dir);
-            let expect = table_expectation(verb, lock, state, phase, holder_pid);
-            if let Some(why) = table_mismatch(&expect, &observed, lock) {
-                failures.push(format!("{verb:?} x {lock:?} x {state:?}: {why}"));
+        walk_the_table(NAME, phase, &cells);
+    }
+
+    /// D-32: `gate approve`, `gate reject` and `gate abort` x lock (held, free) x the 13
+    /// states (D-07's six, an open gate of each answer family with the run running and
+    /// with `stopped` set, and the aborted run's leftovers), plus the three verbs under a
+    /// live waiter that consumes the answer before the writer's re-check (#270): 81
+    /// cells. Each expectation is written from OPERATIONS.md's gate rows
+    /// ([`d32_expectation`]); every cell runs [`cell_invariants`], and the failing cells
+    /// must be exactly the ledger's.
+    #[test]
+    fn the_approval_gate_verbs_follow_the_lock_and_state_table() {
+        const NAME: &str =
+            "commands::tests::the_approval_gate_verbs_follow_the_lock_and_state_table";
+        let phase = PhaseId::new(5853);
+        if !devflow_core::test_support::in_child_test(NAME) {
+            run_the_table_in_a_child(NAME);
+            return;
+        }
+        if hold_if_a_table_holder(phase) {
+            return;
+        }
+        let _runners = crate::service::double::LaunchedRunners;
+        let verbs = [
+            TableVerb::GateApprove,
+            TableVerb::GateReject,
+            TableVerb::GateAbort,
+        ];
+        let mut cells = Vec::new();
+        for verb in verbs {
+            for lock in [TableLock::RunnerHeld, TableLock::Free] {
+                for state in every_table_state() {
+                    cells.push((verb, lock, state));
+                }
             }
         }
-        assert!(
-            failures.is_empty(),
-            "{} of 78 cells broke the table:\n{}",
-            failures.len(),
-            failures.join("\n")
-        );
+        for verb in verbs {
+            cells.push((
+                verb,
+                TableLock::RunnerHeldConsuming,
+                TableState::RunningAtGate(GateFamily::Approval),
+            ));
+        }
+        assert_eq!(cells.len(), 81, "the approval gate verbs' cells");
+        walk_the_table(NAME, phase, &cells);
+    }
+
+    /// D-32: `start`, `resume`, `discard`, `stop`, `cleanup` and `status` x lock (held,
+    /// free) x the gate axis (an open gate of each answer family, with the run running
+    /// and with `stopped` set) and the aborted run's leftovers: 84 cells. The aborted
+    /// run's free cleanup keeps its worktree and branch and names `devflow discard`
+    /// (54.8-06, D-05, D-42.3). Every cell runs [`cell_invariants`], and the failing
+    /// cells must be exactly the ledger's.
+    #[test]
+    fn every_verb_follows_the_gate_state_table() {
+        const NAME: &str = "commands::tests::every_verb_follows_the_gate_state_table";
+        let phase = PhaseId::new(5851);
+        if !devflow_core::test_support::in_child_test(NAME) {
+            run_the_table_in_a_child(NAME);
+            return;
+        }
+        if hold_if_a_table_holder(phase) {
+            return;
+        }
+        let _runners = crate::service::double::LaunchedRunners;
+        let mut cells = Vec::new();
+        for verb in [
+            TableVerb::Start,
+            TableVerb::Resume,
+            TableVerb::Discard,
+            TableVerb::Stop,
+            TableVerb::Cleanup,
+            TableVerb::Status,
+        ] {
+            for lock in [TableLock::RunnerHeld, TableLock::Free] {
+                for state in GATE_AXIS_STATES {
+                    cells.push((verb, lock, state));
+                }
+            }
+        }
+        assert_eq!(cells.len(), 84, "the gate state table's cells");
+        walk_the_table(NAME, phase, &cells);
+    }
+
+    /// D-32: `pause` and `ledger override` x lock (held, free) x the 13 states: 52 cells.
+    /// Every override names a question id the ledger does not hold, so every override
+    /// cell refuses and writes nothing.
+    #[test]
+    fn pause_and_override_follow_the_lock_and_state_table() {
+        const NAME: &str = "commands::tests::pause_and_override_follow_the_lock_and_state_table";
+        let phase = PhaseId::new(5852);
+        if !devflow_core::test_support::in_child_test(NAME) {
+            run_the_table_in_a_child(NAME);
+            return;
+        }
+        if hold_if_a_table_holder(phase) {
+            return;
+        }
+        let _runners = crate::service::double::LaunchedRunners;
+        let mut cells = Vec::new();
+        for verb in [TableVerb::Pause, TableVerb::Override] {
+            for lock in [TableLock::RunnerHeld, TableLock::Free] {
+                for state in every_table_state() {
+                    cells.push((verb, lock, state));
+                }
+            }
+        }
+        assert_eq!(cells.len(), 52, "the pause and override cells");
+        walk_the_table(NAME, phase, &cells);
+    }
+
+    /// D-32: `gate answer`, `gate signoff` and `gate sweep` x lock (held, free) x the 13
+    /// states, plus `gate answer` at a question gate and `gate signoff` at a
+    /// verification gate under a live waiter that consumes the answer before the
+    /// writer's re-check (#270): 80 cells. The sweep runs for this root at a time past
+    /// every planted gate's unattended age.
+    #[test]
+    fn the_answer_signoff_and_sweep_verbs_follow_the_lock_and_state_table() {
+        const NAME: &str =
+            "commands::tests::the_answer_signoff_and_sweep_verbs_follow_the_lock_and_state_table";
+        let phase = PhaseId::new(5854);
+        if !devflow_core::test_support::in_child_test(NAME) {
+            run_the_table_in_a_child(NAME);
+            return;
+        }
+        if hold_if_a_table_holder(phase) {
+            return;
+        }
+        let _runners = crate::service::double::LaunchedRunners;
+        let mut cells = Vec::new();
+        for verb in [
+            TableVerb::GateAnswer,
+            TableVerb::GateSignoff,
+            TableVerb::GateSweep,
+        ] {
+            for lock in [TableLock::RunnerHeld, TableLock::Free] {
+                for state in every_table_state() {
+                    cells.push((verb, lock, state));
+                }
+            }
+        }
+        cells.push((
+            TableVerb::GateAnswer,
+            TableLock::RunnerHeldConsuming,
+            TableState::RunningAtGate(GateFamily::Question),
+        ));
+        cells.push((
+            TableVerb::GateSignoff,
+            TableLock::RunnerHeldConsuming,
+            TableState::RunningAtGate(GateFamily::Verification),
+        ));
+        assert_eq!(cells.len(), 80, "the answer, signoff and sweep cells");
+        walk_the_table(NAME, phase, &cells);
+    }
+
+    /// D-32: the ledger's labels are unique, each names a cell in the
+    /// `"{verb:?} x {lock:?} x {state:?}"` form, and each reason is an issue number
+    /// (`#NNN`), `unfiled: <what>` or `DATA LOSS unfiled: <what>`.
+    #[test]
+    fn the_known_failing_cells_ledger_is_well_formed() {
+        let mut seen = BTreeSet::new();
+        for (label, reason) in KNOWN_FAILING_CELLS {
+            assert!(seen.insert(*label), "{label} is ledgered twice");
+            assert_eq!(
+                label.split(" x ").count(),
+                3,
+                "{label} is not a `verb x lock x state` label"
+            );
+            let issue = reason.strip_prefix('#').is_some_and(|number| {
+                !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit())
+            });
+            let unfiled = ["unfiled: ", "DATA LOSS unfiled: "].iter().any(|prefix| {
+                reason
+                    .strip_prefix(prefix)
+                    .is_some_and(|what| !what.trim().is_empty())
+            });
+            assert!(
+                issue || unfiled,
+                "{label}'s reason {reason:?} is not `#NNN`, `unfiled: <what>` or `DATA LOSS \
+                 unfiled: <what>`"
+            );
+        }
     }
 
     /// D-01: `start --fallback-agent` persists the fallback, unused, in the run state the
@@ -15803,12 +21131,19 @@ mod tests {
             let output =
                 crate::test_support::run_hermetic_test_in_child(NAME, path_dir.path(), &[]);
             devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
-            let printed = String::from_utf8_lossy(&output.stdout);
+            // D-04: a start that launches writes its pre-follow lines to stderr, so its
+            // stdout is left to the follow's one line.
+            let line = "fallback agent: claude takes over the Code stage once if codex is \
+                        rate-limited";
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let stdout = String::from_utf8_lossy(&output.stdout);
             assert!(
-                printed.contains(
-                    "fallback agent: claude takes over the Code stage once if codex is rate-limited"
-                ),
-                "start names the fallback and the primary: {printed}"
+                stderr.contains(line),
+                "start names the fallback and the primary on stderr: {stderr}"
+            );
+            assert!(
+                !stdout.contains(line),
+                "a start that launches keeps the fallback line off stdout: {stdout}"
             );
             return;
         }
@@ -15835,6 +21170,251 @@ mod tests {
             crate::service::double::launched_units().len(),
             1,
             "the run launched"
+        );
+    }
+
+    /// D-04 as confirmed by operator decision 4, R3-C5: a dry run does not follow, so the
+    /// fallback line and the devflow.toml note stay on stdout beside the dry-run report,
+    /// and stderr holds neither. Runs in a child with libtest's capture off, so the
+    /// report's `println!` lines reach the child's stdout.
+    /// D-09: a dry run launches nothing, so it has nothing to follow.
+    #[test]
+    fn a_dry_run_start_returns_no_follow() {
+        const NAME: &str = "commands::tests::a_dry_run_start_returns_no_follow";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            let path_dir = crate::test_support::go_waiting_agent_dir("codex");
+            let output =
+                crate::test_support::run_hermetic_test_in_child(NAME, path_dir.path(), &[]);
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "the child failed\n--- stdout ---\n{stdout}\n--- stderr ---\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5144);
+        init_start_repo(root, phase);
+        let follow = start(
+            root,
+            phase,
+            AgentKind::Codex,
+            Mode::Supervise,
+            false,
+            true,
+            None,
+            false,
+            FallbackSource::FlagOrConfig(None),
+            false,
+        )
+        .expect("the dry run succeeds");
+        assert_eq!(follow, None, "a dry run follows nothing");
+    }
+
+    #[test]
+    fn a_fallback_dry_run_keeps_its_notices_on_stdout() {
+        const NAME: &str = "commands::tests::a_fallback_dry_run_keeps_its_notices_on_stdout";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            let path_dir = crate::test_support::go_waiting_agent_dir("codex");
+            crate::test_support::add_agent_stub(path_dir.path(), "claude");
+            let output = crate::test_support::run_hermetic_test_in_child(
+                NAME,
+                path_dir.path(),
+                &[("RUST_TEST_NOCAPTURE", std::ffi::OsStr::new("1"))],
+            );
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let context = format!("\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}");
+            // The capture is off, so the test's output sits between `test NAME ...` and
+            // its `ok`: assert the run piecewise instead of on one `... ok` line.
+            assert!(output.status.success(), "the child failed{context}");
+            assert!(
+                stdout.contains(&format!("test {NAME} ...")),
+                "the child did not run {NAME}{context}"
+            );
+            assert!(
+                stdout.contains("1 passed"),
+                "not exactly one test passed{context}"
+            );
+            assert!(
+                stdout.contains("filtered out"),
+                "no test was filtered out{context}"
+            );
+            let fallback_line =
+                "fallback agent: claude takes over the Code stage once if codex is rate-limited";
+            let note = "note: fallback agent claude set by devflow.toml (fallback_agent)";
+            let report = "not checked by the dry run:";
+            for line in [fallback_line, note, report] {
+                assert!(stdout.contains(line), "`{line}` is not on stdout{context}");
+            }
+            for line in [fallback_line, note] {
+                assert!(!stderr.contains(line), "`{line}` is on stderr{context}");
+            }
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5143);
+        init_start_repo(root, phase);
+        std::fs::write(root.join("devflow.toml"), "fallback_agent = \"claude\"\n").unwrap();
+
+        start(
+            root,
+            phase,
+            AgentKind::Codex,
+            Mode::Supervise,
+            false,
+            true,
+            None,
+            false,
+            FallbackSource::FlagOrConfig(None),
+            false,
+        )
+        .expect("the dry run succeeds");
+        assert!(
+            workflow::load_state(root, phase).is_err(),
+            "a dry run writes no run state"
+        );
+    }
+
+    /// The `//` comments of `source` removed, line by line. A `//` inside a string
+    /// literal (an even count of unescaped quotes before it on the line ends one) stays.
+    fn strip_line_comments(source: &str) -> String {
+        let mut stripped = String::with_capacity(source.len());
+        for line in source.lines() {
+            let mut in_string = false;
+            let mut escaped = false;
+            let mut cut = line.len();
+            let bytes = line.as_bytes();
+            for (index, &byte) in bytes.iter().enumerate() {
+                if escaped {
+                    escaped = false;
+                } else if byte == b'\\' {
+                    escaped = in_string;
+                } else if byte == b'"' {
+                    in_string = !in_string;
+                } else if !in_string && byte == b'/' && bytes.get(index + 1) == Some(&b'/') {
+                    cut = index;
+                    break;
+                }
+            }
+            stripped.push_str(&line[..cut]);
+            stripped.push('\n');
+        }
+        stripped
+    }
+
+    /// The body of the first function whose definition contains `signature` (for
+    /// example `fn start(`) in comment-stripped `source`, from its opening brace to the
+    /// matching close, or `None` when no such function exists.
+    fn function_body<'a>(source: &'a str, signature: &str) -> Option<&'a str> {
+        let at = source.find(signature)?;
+        let open = at + source[at..].find('{')?;
+        let mut depth = 0usize;
+        for (offset, ch) in source[open..].char_indices() {
+            match ch {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(&source[open..=open + offset]);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// Whether `body` names `pattern` where the character before it cannot extend an
+    /// identifier, so `println!(` is not found inside `eprintln!(`.
+    fn names_writer(body: &str, pattern: &str) -> bool {
+        body.match_indices(pattern).any(|(at, _)| {
+            body[..at]
+                .chars()
+                .next_back()
+                .is_none_or(|before| !(before.is_alphanumeric() || before == '_'))
+        })
+    }
+
+    /// The stdout writers `patterns` names in the body of `signature` in `source`, one
+    /// finding each, or a finding that the function is missing.
+    fn stdout_writer_findings(source: &str, signature: &str, patterns: &[&str]) -> Vec<String> {
+        let stripped = strip_line_comments(source);
+        let Some(body) = function_body(&stripped, signature) else {
+            return vec![format!("`{signature}` was not found")];
+        };
+        patterns
+            .iter()
+            .filter(|pattern| names_writer(body, pattern))
+            .map(|pattern| format!("`{signature}` writes to stdout through `{pattern}`"))
+            .collect()
+    }
+
+    /// D-04 as confirmed by operator decision 4, R3-C5: nothing `start` writes before
+    /// its follow reaches stdout. `start` names stdout only through `pre_follow_out`,
+    /// which a dry run uses; the stream tests above pin both of its directions.
+    #[test]
+    fn start_writes_no_stdout_line_before_its_follow() {
+        const PRINTLN: &str = "println!(";
+        const STDOUT: &str = "stdout()";
+        let commands = include_str!("commands.rs");
+        let preflight = include_str!("preflight.rs");
+        let pipeline_launch = include_str!("pipeline_launch.rs");
+        let staleness = include_str!("staleness.rs");
+        let scans: [(&str, &str, &[&str]); 7] = [
+            (commands, "fn start(", &[PRINTLN]),
+            (commands, "fn start_reserved(", &[PRINTLN, STDOUT]),
+            (
+                commands,
+                "fn fresh_state_carrying_phase_failures(",
+                &[PRINTLN, STDOUT],
+            ),
+            (
+                pipeline_launch,
+                "fn repair_leaked_auto_chain_flag(",
+                &[PRINTLN, STDOUT],
+            ),
+            (preflight, "fn print_fallback_notice_to(", &[STDOUT]),
+            (preflight, "fn ensure_base_ref_current(", &[STDOUT]),
+            (staleness, "fn enforce_build_staleness(", &[STDOUT]),
+        ];
+        let findings: Vec<String> = scans
+            .iter()
+            .flat_map(|(source, signature, patterns)| {
+                stdout_writer_findings(source, signature, patterns)
+            })
+            .collect();
+        assert!(
+            findings.is_empty(),
+            "start writes to stdout before its follow:\n{}",
+            findings.join("\n")
+        );
+    }
+
+    /// Negative controls for the scan above: a planted `println!(` and a planted
+    /// `std::io::stdout()` are reported; both in `//` comments, beside an `eprintln!(`,
+    /// are not.
+    #[test]
+    fn the_stdout_scan_reports_a_planted_writer() {
+        let patterns: &[&str] = &["println!(", "stdout()"];
+        let planted_println = "fn planted() {\n    println!(\"x\");\n}\n";
+        assert_eq!(
+            stdout_writer_findings(planted_println, "fn planted(", patterns),
+            vec!["`fn planted(` writes to stdout through `println!(`".to_string()]
+        );
+        let planted_stdout = "fn planted() {\n    let _ = writeln!(std::io::stdout(), \"x\");\n}\n";
+        assert_eq!(
+            stdout_writer_findings(planted_stdout, "fn planted(", patterns),
+            vec!["`fn planted(` writes to stdout through `stdout()`".to_string()]
+        );
+        let commented = "fn planted() {\n    // println!(\"x\");\n    eprintln!(\"y\"); \
+                         // std::io::stdout()\n}\n";
+        assert_eq!(
+            stdout_writer_findings(commented, "fn planted(", patterns),
+            Vec::<String>::new()
         );
     }
 
@@ -16124,13 +21704,19 @@ mod tests {
         );
     }
 
-    /// D-03: in `--mode auto` a fallback outside the unattended launch shape is refused
-    /// before anything is written, naming the fallback and the condition.
+    /// D-02, #393: in `--mode auto` an installed fallback without a `devflow_ask`
+    /// registration is refused before anything is written, naming the fallback and the
+    /// registration. The `opencode` stub on the PATH makes the refusal the registration's,
+    /// not a missing binary's.
     #[test]
-    fn start_in_auto_mode_refuses_a_fallback_outside_the_unattended_launch_shape() {
+    fn start_in_auto_mode_refuses_a_fallback_without_an_ask_registration() {
         const NAME: &str = "commands::tests::\
-                            start_in_auto_mode_refuses_a_fallback_outside_the_unattended_launch_shape";
-        if run_in_an_agent_free_child(NAME) {
+                            start_in_auto_mode_refuses_a_fallback_without_an_ask_registration";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            let path_dir = crate::test_support::agent_free_dir_with_agent_stub("opencode");
+            let output =
+                crate::test_support::run_hermetic_test_in_child(NAME, path_dir.path(), &[]);
+            devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
             return;
         }
         let dir = tempfile::tempdir().unwrap();
@@ -16142,19 +21728,13 @@ mod tests {
             phase,
             AgentKind::Claude,
             Mode::Auto,
-            Some(AgentKind::Codex),
+            Some(AgentKind::OpenCode),
         )
-        .expect_err("codex cannot take over an unattended Code stage")
+        .expect_err("opencode has no devflow_ask registration")
         .to_string();
 
-        assert!(
-            err.contains("--fallback-agent codex"),
-            "names the fallback: {err}"
-        );
-        assert!(
-            err.contains("unattended launch shape"),
-            "names the condition: {err}"
-        );
+        assert!(err.contains("opencode"), "names the fallback: {err}");
+        assert!(err.contains("devflow_ask"), "names the registration: {err}");
         assert!(
             !workflow::state_path(root, phase).exists(),
             "no state was written"
@@ -16243,7 +21823,7 @@ mod tests {
         let (sender, receiver) = std::sync::mpsc::channel();
         let follower_root = root.clone();
         std::thread::spawn(move || {
-            let _ = sender.send(logs(&follower_root, Some(phase), true, false));
+            let _ = sender.send(logs(&follower_root, Some(phase), true, false, None));
         });
         assert!(
             receiver
@@ -16275,7 +21855,7 @@ mod tests {
         let (sender, receiver) = std::sync::mpsc::channel();
         let follower_root = root.clone();
         std::thread::spawn(move || {
-            let _ = sender.send(logs(&follower_root, Some(phase), true, false));
+            let _ = sender.send(logs(&follower_root, Some(phase), true, false, None));
         });
         receiver
             .recv_timeout(WAIT)
@@ -16368,6 +21948,7 @@ mod tests {
             FallbackSource::FlagOrConfig(None),
             false,
         )
+        .map(|_| ())
         .map_err(|err| err.to_string())
     }
 
@@ -16398,6 +21979,203 @@ mod tests {
 
         let result = start_as_refusal_names(root, phase);
         result.expect("the start the refusal names launches");
+    }
+
+    /// `git` in `root`, asserting success, returning its trimmed stdout.
+    fn git_out(root: &Path, args: &[&str]) -> String {
+        let output = devflow_core::test_support::git_command(root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    }
+
+    /// A repo whose `start` a build embedding the returned commit refuses as a stale
+    /// self-dogfood build (#370, #349): [`init_start_repo`], then DevFlow's workspace
+    /// manifest committed on `develop` (the returned commit), then a later commit adding
+    /// a build input under `crates/`. A build embedding `develop`'s tip is current.
+    fn stale_self_dogfood_repo(root: &Path, phase: PhaseId) -> String {
+        init_start_repo(root, phase);
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/devflow-core\", \"crates/devflow-cli\"]\n",
+        )
+        .unwrap();
+        git_out(root, &["add", "Cargo.toml"]);
+        git_out(root, &["commit", "-q", "-m", "workspace manifest"]);
+        let built = git_out(root, &["rev-parse", "HEAD"]);
+        std::fs::create_dir_all(root.join("crates/devflow-cli/src")).unwrap();
+        std::fs::write(root.join("crates/devflow-cli/src/x.rs"), "// later\n").unwrap();
+        git_out(root, &["add", "crates"]);
+        git_out(
+            root,
+            &["commit", "-q", "-m", "a build input after the build"],
+        );
+        built
+    }
+
+    /// The paths `git worktree list --porcelain` lists in `root`.
+    fn worktree_paths(root: &Path) -> Vec<String> {
+        git_out(root, &["worktree", "list", "--porcelain"])
+            .lines()
+            .filter_map(|line| line.strip_prefix("worktree "))
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// #370, #349 (D-09): a worktree `start` refused for a stale build leaves no phase
+    /// worktree, branch or run state it created, says to start again rather than to
+    /// resume, and a start with a current build then launches rather than being refused
+    /// as a leftover.
+    #[test]
+    fn a_stale_build_refusal_leaves_no_worktree_branch_or_state() {
+        const NAME: &str =
+            "commands::tests::a_stale_build_refusal_leaves_no_worktree_branch_or_state";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            let path_dir = crate::test_support::go_waiting_agent_dir("codex");
+            let output =
+                crate::test_support::run_hermetic_test_in_child(NAME, path_dir.path(), &[]);
+            devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (root, phase) = (dir.path(), PhaseId::new(5801));
+        let built = stale_self_dogfood_repo(root, phase);
+
+        let err = crate::staleness::with_embedded_build(&built, false, || {
+            start_as_refusal_names(root, phase)
+        })
+        .expect_err("a build behind the worktree's HEAD is refused");
+        assert!(err.contains("self-dogfood stale build blocked"), "{err}");
+
+        let wt = worktree::phase_path(root, phase);
+        assert!(
+            !wt.exists(),
+            "the refused start left its worktree {}: {err}",
+            wt.display()
+        );
+        let branch = format!("{FEATURE_PREFIX}phase-{}", phase.padded());
+        assert!(
+            !GitFlow::new(root).branch_exists(&branch),
+            "the refused start left its branch {branch}: {err}"
+        );
+        assert!(
+            !workflow::state_path(root, phase).exists(),
+            "the refused start left run state: {err}"
+        );
+        assert_eq!(
+            worktree_paths(root).len(),
+            1,
+            "only the primary checkout is listed: {:?}",
+            worktree_paths(root)
+        );
+        assert!(
+            err.contains(&format!("devflow start --phase {phase}")),
+            "{err}"
+        );
+        assert!(!err.contains("resum"), "{err}");
+
+        let tip = git_out(root, &["rev-parse", "develop"]);
+        crate::staleness::with_embedded_build(&tip, false, || start_as_refusal_names(root, phase))
+            .expect("a start with a current build launches, not refused as a leftover");
+    }
+
+    /// #370, #349 (D-09): a `--no-worktree` start refused for a stale build leaves the
+    /// primary checkout on the branch the operator had it on, with no phase branch, no
+    /// change to the tree and no run state left behind.
+    #[test]
+    fn a_stale_build_refusal_with_no_worktree_restores_the_checkout() {
+        const NAME: &str =
+            "commands::tests::a_stale_build_refusal_with_no_worktree_restores_the_checkout";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            let path_dir = crate::test_support::go_waiting_agent_dir("codex");
+            let output =
+                crate::test_support::run_hermetic_test_in_child(NAME, path_dir.path(), &[]);
+            devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (root, phase) = (dir.path(), PhaseId::new(5802));
+        let built = stale_self_dogfood_repo(root, phase);
+        git_out(root, &["checkout", "-q", "-b", "elsewhere"]);
+
+        let err =
+            crate::staleness::with_embedded_build(&built, false, || start_for_test(root, phase))
+                .expect_err("a build behind the checkout's HEAD is refused");
+        assert!(err.contains("self-dogfood stale build blocked"), "{err}");
+
+        assert_eq!(
+            git_out(root, &["symbolic-ref", "--short", "HEAD"]),
+            "elsewhere",
+            "the refused start left the checkout off the branch it was on: {err}"
+        );
+        let branch = format!("{FEATURE_PREFIX}phase-{}", phase.padded());
+        assert!(
+            !GitFlow::new(root).branch_exists(&branch),
+            "the refused start left its branch {branch}: {err}"
+        );
+        assert_eq!(
+            git_out(root, &["status", "--porcelain"]),
+            "",
+            "the refused start changed the tree: {err}"
+        );
+        assert!(
+            !workflow::state_path(root, phase).exists(),
+            "the refused start left run state: {err}"
+        );
+    }
+
+    /// #370, #349 (D-09, D-42.1): the stale-build refusal comes before the auto-chain
+    /// repair, so a refused start commits nothing into the branch it created and the
+    /// undo can remove that branch and its worktree.
+    #[test]
+    fn a_stale_build_refusal_comes_before_the_auto_chain_repair() {
+        const NAME: &str =
+            "commands::tests::a_stale_build_refusal_comes_before_the_auto_chain_repair";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            let path_dir = crate::test_support::go_waiting_agent_dir("codex");
+            let output =
+                crate::test_support::run_hermetic_test_in_child(NAME, path_dir.path(), &[]);
+            devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (root, phase) = (dir.path(), PhaseId::new(5803));
+        let built = stale_self_dogfood_repo(root, phase);
+        let config = "{\"workflow\":{\"_auto_chain_active\":true}}\n";
+        std::fs::write(root.join(".planning/config.json"), config).unwrap();
+        git_out(root, &["add", ".planning/config.json"]);
+        git_out(root, &["commit", "-q", "-m", "a leaked auto-chain flag"]);
+        let develop_before = git_out(root, &["rev-parse", "develop"]);
+
+        let err = crate::staleness::with_embedded_build(&built, false, || {
+            start_as_refusal_names(root, phase)
+        })
+        .expect_err("a build behind the worktree's HEAD is refused");
+        assert!(err.contains("self-dogfood stale build blocked"), "{err}");
+
+        let wt = worktree::phase_path(root, phase);
+        assert!(
+            !wt.exists(),
+            "the refused start left its worktree {}: {err}",
+            wt.display()
+        );
+        let branch = format!("{FEATURE_PREFIX}phase-{}", phase.padded());
+        assert!(
+            !GitFlow::new(root).branch_exists(&branch),
+            "the refused start left its branch {branch}: {err}"
+        );
+        assert_eq!(git_out(root, &["rev-parse", "develop"]), develop_before);
+        assert_eq!(
+            git_out(root, &["show", "develop:.planning/config.json"]),
+            config.trim_end(),
+            "develop's config changed"
+        );
     }
 
     /// Review concern 9 and OD-2: `discard` removes the phase's `devflow_ask`
@@ -17021,6 +22799,45 @@ mod tests {
         );
     }
 
+    /// #531 (D-41.1): stop records a stop intent naming the run's launch id before the
+    /// unit stop, so the runner reads the stop as the operator's, and removes it once it
+    /// returns.
+    #[test]
+    fn stop_records_its_intent_before_the_unit_stop_and_removes_it_after() {
+        use std::{cell::Cell, rc::Rc};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let phase = PhaseId::new(5325);
+        let runner = live_stopped_run(&root, phase);
+        let launch = "00000000000053a5".to_string();
+        let mut state = workflow::load_state(&root, phase).unwrap();
+        state.launch_id = Some(launch.clone());
+        workflow::save_state(&state).unwrap();
+        let seen = Rc::new(Cell::new(false));
+        {
+            let (seen, root) = (Rc::clone(&seen), root.clone());
+            crate::service::double::run_during_stop(move || {
+                seen.set(crate::stop_record::stop_intent_names(
+                    &root,
+                    phase,
+                    Some(&launch),
+                    std::time::SystemTime::now(),
+                ));
+                drop(runner);
+            });
+        }
+        let result = stop_report(&root, phase);
+        assert!(result.is_ok(), "stop of a live run failed: {result:?}");
+        assert!(
+            seen.get(),
+            "no stop intent named the run's launch during the unit stop"
+        );
+        assert!(
+            !crate::stop_record::stop_intent_path(&root, phase).exists(),
+            "stop left its intent behind"
+        );
+    }
+
     /// D-12 control (OPERATIONS.md stop row): stop on a root with no run takes no holder
     /// and creates nothing.
     #[test]
@@ -17042,6 +22859,685 @@ mod tests {
             entries.is_empty(),
             "stop on a root with no run created {entries:?}"
         );
+    }
+
+    /// A Codex Supervise state for `phase` at `stage`, prepared and neither stopped nor
+    /// finished, with `adjust` applied before it is saved.
+    fn save_run(root: &Path, phase: PhaseId, stage: Stage, adjust: impl FnOnce(&mut State)) {
+        let mut state = State::new(phase, AgentKind::Codex, Mode::Supervise, root.into());
+        state.verification_baseline_captured = true;
+        state.stage = stage;
+        state.stopped = false;
+        adjust(&mut state);
+        workflow::save_state(&state).unwrap();
+    }
+
+    /// R2-C5: outside `wait`, each of `runner_liveness`'s two systemctl calls keeps its
+    /// own SYSTEMCTL_CALL_BOUND.
+    #[test]
+    fn runner_liveness_gives_each_systemctl_call_its_own_call_bound() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, phase) = (dir.path(), PhaseId::new(7655));
+        assert_eq!(
+            runner_liveness(root, phase),
+            Ok(RunnerLiveness::NotLive),
+            "premise: the lock is free and the double's unit reads inactive"
+        );
+        assert_eq!(
+            crate::service::double::bounds_given(),
+            vec![crate::service::SYSTEMCTL_CALL_BOUND; 2]
+        );
+    }
+
+    /// [`save_run`] with its runner lock claimed in this process, so the run reads live.
+    fn live_run(
+        root: &Path,
+        phase: PhaseId,
+        stage: Stage,
+        adjust: impl FnOnce(&mut State),
+    ) -> liveness::Hold {
+        save_run(root, phase, stage, adjust);
+        liveness::claim_runner_lock(root, phase).expect("hold the runner lock")
+    }
+
+    /// The phase's state file bytes.
+    fn state_bytes(root: &Path, phase: PhaseId) -> Vec<u8> {
+        std::fs::read(workflow::state_path(root, phase)).unwrap()
+    }
+
+    /// The `pause_requested` events recorded for `phase` under `root`.
+    fn pause_requested_events(root: &Path, phase: PhaseId) -> Vec<serde_json::Value> {
+        std::fs::read_to_string(devflow_core::events::events_path(root))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .filter(|event| {
+                event["event"] == "pause_requested"
+                    && event["phase"] == serde_json::to_value(phase).unwrap()
+            })
+            .collect()
+    }
+
+    /// Pause `phase`, saved by `adjust` with no runner lock held, and assert it is refused
+    /// with text containing every one of `expected`, leaving the state file unchanged.
+    fn assert_pause_refused_on_a_not_live_run(
+        phase: PhaseId,
+        adjust: impl FnOnce(&mut State),
+        expected: &[&str],
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        save_run(root, phase, Stage::Code, adjust);
+        let before = state_bytes(root, phase);
+        let result = pause_report(root, phase);
+        let Err(err) = result else {
+            panic!("a pause on a run that is not live was accepted: {result:?}");
+        };
+        let text = err.to_string();
+        for want in expected {
+            assert!(text.contains(want), "{want:?} missing from {text:?}");
+        }
+        assert_eq!(
+            state_bytes(root, phase),
+            before,
+            "the refusal wrote the state"
+        );
+    }
+
+    /// D-08: a pause on a stopped run is refused naming `devflow resume`.
+    #[test]
+    fn pause_on_a_stopped_run_is_refused() {
+        let phase = PhaseId::new(5411);
+        assert_pause_refused_on_a_not_live_run(
+            phase,
+            |state| {
+                state.stopped = true;
+                state.stop_reason = Some("operator stop".to_string());
+            },
+            &[
+                &format!("pause: phase {phase} is stopped"),
+                &format!("devflow resume --phase {phase}"),
+            ],
+        );
+    }
+
+    /// D-01: the opposite-direction control for the not-live refusals: the same phase and
+    /// setup with the runner lock held is accepted and records the request.
+    #[test]
+    fn pause_on_a_live_run_is_accepted() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5411);
+        let _runner = live_run(root, phase, Stage::Code, |_| {});
+        let result = pause_report(root, phase);
+        assert!(
+            result
+                .as_ref()
+                .is_ok_and(|line| line.contains("will stop after")),
+            "a pause on a live run was not accepted: {result:?}"
+        );
+        assert!(
+            workflow::load_state(root, phase).unwrap().pause_requested,
+            "the accepted pause did not record its request"
+        );
+        let events = pause_requested_events(root, phase);
+        assert!(
+            events.len() == 1 && events[0]["stage"] == "code",
+            "the accepted pause did not record one pause_requested at code: {events:?}"
+        );
+    }
+
+    /// WR-01 (operator decision, option a): a supervise-mode run in Validate ends at a gate
+    /// that clears a pause, so a pause there is refused naming approve, reject and stop,
+    /// and nothing is written or recorded.
+    #[test]
+    fn pause_in_validate_under_supervise_mode_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5461);
+        let _runner = live_run(root, phase, Stage::Validate, |_| {});
+        let before = state_bytes(root, phase);
+        let result = pause_report(root, phase);
+        let Err(err) = result else {
+            panic!("a pause in supervise-mode Validate was accepted: {result:?}");
+        };
+        let text = err.to_string();
+        for want in [
+            "Validate ends at a gate in supervise mode".to_string(),
+            format!("devflow gate approve {phase}"),
+            format!("devflow gate reject {phase} --note <reason>"),
+            format!("devflow stop --phase {phase}"),
+            "nothing was paused".to_string(),
+        ] {
+            assert!(text.contains(&want), "{want:?} missing from {text:?}");
+        }
+        assert!(!text.contains("devflow gate answer"), "{text}");
+        assert_eq!(
+            state_bytes(root, phase),
+            before,
+            "the refusal wrote the state"
+        );
+        assert!(
+            pause_requested_events(root, phase).is_empty(),
+            "a refused pause recorded pause_requested"
+        );
+    }
+
+    /// WR-01 control: in auto mode a pause in Validate is accepted, and its line says
+    /// Validate passing (the run finishes) or ending at a gate clears the pause (#374).
+    #[test]
+    fn pause_in_validate_under_auto_mode_is_accepted() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5462);
+        let _runner = live_run(root, phase, Stage::Validate, |state| {
+            state.mode = Mode::Auto;
+        });
+        let result = pause_report(root, phase);
+        let Ok(line) = result else {
+            panic!("a pause in auto-mode Validate was refused: {result:?}");
+        };
+        for want in [
+            "will stop after validate completes",
+            "unless Validate passes (the run finishes) or ends at a gate",
+            "either clears the pause",
+        ] {
+            assert!(line.contains(want), "{want:?} missing from {line:?}");
+        }
+        assert!(
+            workflow::load_state(root, phase).unwrap().pause_requested,
+            "the accepted pause did not record its request"
+        );
+        let events = pause_requested_events(root, phase);
+        assert!(
+            events.len() == 1 && events[0]["stage"] == "validate",
+            "the accepted pause did not record one pause_requested at validate: {events:?}"
+        );
+    }
+
+    /// #374 (D-12 wording gap 1): an auto-mode pause in Validate names an open question
+    /// gate as every other stage does, says it stays open, and touches no gate file.
+    #[test]
+    fn pause_in_validate_under_auto_mode_names_its_open_question() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (phase, stage) = (PhaseId::new(5844), Stage::Validate);
+        let _runner = live_run(root, phase, stage, |state| {
+            state.mode = Mode::Auto;
+        });
+        let (opened, registration) = open_budget_question(root, phase, stage);
+        let gate_file = Gates::gate_path(root, phase, stage);
+        let gate_before = std::fs::read(&gate_file).unwrap();
+        let result = pause_report(root, phase);
+        let line = result.expect("a pause in auto-mode Validate during a question is accepted");
+        for want in [
+            "will stop after validate completes",
+            opened.gate_id.as_str(),
+            "stays open",
+            "either clears the pause",
+        ] {
+            assert!(line.contains(want), "{want:?} missing from {line:?}");
+        }
+        assert_eq!(line.lines().count(), 1, "{line}");
+        assert!(workflow::load_state(root, phase).unwrap().pause_requested);
+        assert_eq!(
+            std::fs::read(&gate_file).unwrap(),
+            gate_before,
+            "the pause rewrote the question gate"
+        );
+        assert!(
+            gate_answer_files(root, phase, stage).is_empty(),
+            "the pause answered the question"
+        );
+        registration.finish();
+    }
+
+    /// Pause a live supervise run at Code; when `write_fails`, the state path is replaced
+    /// by a directory inside the pause's state closure, so its write fails. Returns the
+    /// result and the `pause_requested` events recorded.
+    fn pause_with_write(
+        phase: PhaseId,
+        write_fails: bool,
+    ) -> (Result<String, CliError>, Vec<serde_json::Value>, bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let _runner = live_run(root, phase, Stage::Code, |_| {});
+        if write_fails {
+            let path = workflow::state_path(root, phase);
+            set_pause_before_write(move || {
+                std::fs::remove_file(&path).unwrap();
+                std::fs::create_dir(&path).unwrap();
+            });
+        }
+        let result = pause_report(root, phase);
+        let recorded = workflow::load_state(root, phase).is_ok_and(|state| state.pause_requested);
+        (result, pause_requested_events(root, phase), recorded)
+    }
+
+    /// WR-03: a pause whose state write fails is refused and leaves no `pause_requested`
+    /// event, because the event is recorded only after the write lands.
+    #[test]
+    fn a_pause_whose_state_write_fails_records_no_pause_requested() {
+        let (result, events, _) = pause_with_write(PhaseId::new(5463), true);
+        assert!(
+            result
+                .as_ref()
+                .is_err_and(|err| err.to_string().contains("nothing was paused")),
+            "a pause whose write failed was not refused: {result:?}"
+        );
+        assert!(
+            events.is_empty(),
+            "a pause whose write failed recorded pause_requested: {events:?}"
+        );
+    }
+
+    /// WR-03 control: the same pause with the write left alone lands and records one
+    /// `pause_requested` event.
+    #[test]
+    fn a_pause_whose_state_write_lands_records_one_pause_requested() {
+        let (result, events, recorded) = pause_with_write(PhaseId::new(5464), false);
+        assert!(result.is_ok(), "the pause was not accepted: {result:?}");
+        assert!(recorded, "the accepted pause did not record its request");
+        assert_eq!(events.len(), 1, "{events:?}");
+    }
+
+    /// #374 (D-12): a pause whose state write was renamed into place but whose directory
+    /// sync failed is on disk, and the runner will halt on it, so it is accepted, records
+    /// its one `pause_requested` event and says its durability is not confirmed.
+    /// Controls: `a_pause_whose_state_write_fails_records_no_pause_requested` (a write
+    /// that fails before the rename) and `a_pause_whose_state_write_lands_records_one_pause_requested`.
+    #[test]
+    fn a_pause_whose_write_is_not_known_durable_is_accepted_with_its_event() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5843);
+        let _runner = live_run(root, phase, Stage::Code, |_| {});
+        let state_dir = workflow::state_path(root, phase)
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        set_pause_before_write(move || {
+            devflow_core::test_support::fail_next_dir_fsync_of(&state_dir);
+        });
+        let result = pause_report(root, phase);
+        let Ok(line) = result else {
+            panic!("a pause renamed into place was refused: {result:?}");
+        };
+        for want in [
+            "will stop after code completes",
+            "durability is not confirmed",
+        ] {
+            assert!(line.contains(want), "{want:?} missing from {line:?}");
+        }
+        assert!(
+            workflow::load_state(root, phase).unwrap().pause_requested,
+            "the request is not on disk"
+        );
+        let events = pause_requested_events(root, phase);
+        assert!(
+            events.len() == 1 && events[0]["stage"] == "code",
+            "the pause did not record one pause_requested at code: {events:?}"
+        );
+    }
+
+    /// D-08: a pause on a finished run is refused naming `devflow discard`.
+    #[test]
+    fn pause_on_a_finished_run_is_refused() {
+        let phase = PhaseId::new(5412);
+        assert_pause_refused_on_a_not_live_run(
+            phase,
+            |state| {
+                state.stopped = true;
+                state.finished = true;
+            },
+            &["finished", &format!("devflow discard --phase {phase}")],
+        );
+    }
+
+    /// D-08: a pause on a run whose runner is gone, neither stopped nor finished, is
+    /// refused as crashed.
+    #[test]
+    fn pause_on_a_crashed_run_is_refused() {
+        assert_pause_refused_on_a_not_live_run(PhaseId::new(5413), |_| {}, &["crashed"]);
+    }
+
+    /// D-08: a pause with no run is refused and creates nothing under the root.
+    #[test]
+    fn pause_with_no_run_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let phase = PhaseId::new(5414);
+        let result = pause_report(dir.path(), phase);
+        let Err(err) = result else {
+            panic!("a pause with no run was accepted: {result:?}");
+        };
+        assert_eq!(
+            err.to_string(),
+            format!("pause: phase {phase} has no run; nothing was paused")
+        );
+        let entries: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert!(
+            entries.is_empty(),
+            "a pause on a root with no run created {entries:?}"
+        );
+    }
+
+    /// D-08: a pause on a live run whose phase another verb holds is refused naming that
+    /// verb's pid, and records nothing.
+    #[test]
+    fn pause_while_another_verb_holds_the_phase_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let phase = PhaseId::new(5415);
+        let _runner = live_run(&root, phase, Stage::Code, |_| {});
+        let (held, wait_held) = std::sync::mpsc::channel();
+        let (release, wait_release) = std::sync::mpsc::channel::<()>();
+        let holder = {
+            let root = root.clone();
+            std::thread::spawn(move || {
+                let hold = liveness::claim_phase_holder(&root, phase).expect("hold the phase");
+                held.send(()).unwrap();
+                let _ = wait_release.recv_timeout(std::time::Duration::from_secs(30));
+                drop(hold);
+            })
+        };
+        wait_held.recv().unwrap();
+        let result = pause_report(&root, phase);
+        drop(release);
+        holder.join().unwrap();
+        let Err(err) = result else {
+            panic!("a pause on a held phase was accepted: {result:?}");
+        };
+        let text = err.to_string();
+        assert!(
+            text.contains(&format!("another DevFlow verb holds phase {phase} (pid")),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!("devflow pause --phase {phase}")),
+            "{text}"
+        );
+        assert!(
+            !workflow::load_state(&root, phase).unwrap().pause_requested,
+            "a refused pause recorded its request"
+        );
+    }
+
+    /// D-05 as corrected by OQ3: a pause on a live run waiting at a gate is refused naming
+    /// the gate, approve, reject and stop, never the question-gate answer verb, and
+    /// writes nothing.
+    #[test]
+    fn pause_at_a_pending_gate_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5441);
+        let _runner = live_run(root, phase, Stage::Validate, |state| {
+            state.gate_pending = true
+        });
+        Gates::open_gate(
+            root,
+            phase,
+            Stage::Validate,
+            GateKind::HumanNeeded,
+            "sign-off",
+        )
+        .unwrap();
+        let before = state_bytes(root, phase);
+        let result = pause_report(root, phase);
+        let Err(err) = result else {
+            panic!("a pause at a pending gate was accepted: {result:?}");
+        };
+        let text = err.to_string();
+        for want in [
+            "waiting at its validate gate".to_string(),
+            format!("devflow gate approve {phase} --stage validate --gate-id "),
+            format!("devflow gate reject {phase} --stage validate --gate-id "),
+            "--note <reason>".to_string(),
+            format!("devflow stop --phase {phase}"),
+        ] {
+            assert!(text.contains(&want), "{want:?} missing from {text:?}");
+        }
+        assert!(!text.contains("devflow gate answer"), "{text}");
+        assert_eq!(
+            state_bytes(root, phase),
+            before,
+            "the refusal wrote the state"
+        );
+        assert!(
+            pause_requested_events(root, phase).is_empty(),
+            "a refused pause recorded pause_requested"
+        );
+    }
+
+    /// D-06: a pause while a `devflow_ask` question is open at the running stage is
+    /// accepted, says the question stays open, and touches no gate file.
+    #[test]
+    fn pause_with_an_open_question_is_accepted() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (phase, stage) = (PhaseId::new(5442), Stage::Code);
+        let _runner = live_run(root, phase, stage, |_| {});
+        let (opened, registration) = open_budget_question(root, phase, stage);
+        let gate_file = Gates::gate_path(root, phase, stage);
+        let gate_before = std::fs::read(&gate_file).unwrap();
+        let result = pause_report(root, phase);
+        let line = result.expect("a pause during an open question is accepted");
+        for want in [
+            "will stop after code completes",
+            opened.gate_id.as_str(),
+            "stays open",
+        ] {
+            assert!(line.contains(want), "{want:?} missing from {line:?}");
+        }
+        assert_eq!(line.lines().count(), 1, "{line}");
+        assert!(workflow::load_state(root, phase).unwrap().pause_requested);
+        assert_eq!(
+            std::fs::read(&gate_file).unwrap(),
+            gate_before,
+            "the pause rewrote the question gate"
+        );
+        assert!(
+            gate_answer_files(root, phase, stage).is_empty(),
+            "the pause answered the question"
+        );
+        registration.finish();
+    }
+
+    /// D-04: a second pause while one is pending writes nothing and says so.
+    #[test]
+    fn a_second_pause_is_a_no_op() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5443);
+        let _runner = live_run(root, phase, Stage::Code, |_| {});
+        pause_report(root, phase).expect("the first pause is accepted");
+        assert!(workflow::load_state(root, phase).unwrap().pause_requested);
+        let after_first = state_bytes(root, phase);
+        let second = pause_report(root, phase);
+        assert!(
+            second.as_ref().is_ok_and(|line| {
+                line.contains("already has a pause pending") && line.contains("nothing was written")
+            }),
+            "the second pause did not say one is pending: {second:?}"
+        );
+        assert_eq!(
+            state_bytes(root, phase),
+            after_first,
+            "the second pause wrote"
+        );
+        assert_eq!(
+            pause_requested_events(root, phase).len(),
+            1,
+            "the second pause recorded another pause_requested"
+        );
+    }
+
+    /// How long a test waits for a pause on another thread to claim the phase holder.
+    const PAUSE_CLAIM_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+    /// Pause a live run at Code while the state write lock is held, so the pause passes
+    /// its first liveness probe, claims the phase holder and waits for the lock. Once it
+    /// holds the holder, the runner exits when `runner_exits`; then the lock is released.
+    /// Returns the pause's result as text.
+    fn pause_waiting_on_the_state_lock(
+        root: &Path,
+        phase: PhaseId,
+        runner_exits: bool,
+    ) -> Result<String, String> {
+        let runner = live_run(root, phase, Stage::Code, |_| {});
+        let (lock_holder, release) = hold_state_write_lock(root, phase);
+        let pause = {
+            let root = root.to_path_buf();
+            std::thread::spawn(move || pause_report(&root, phase).map_err(|err| err.to_string()))
+        };
+        let holder = liveness::phase_holder_path(root, phase);
+        let deadline = std::time::Instant::now() + PAUSE_CLAIM_WAIT;
+        while liveness::probe(&holder).unwrap() != liveness::Held::Live {
+            assert!(
+                std::time::Instant::now() < deadline && !pause.is_finished(),
+                "the pause never claimed the phase holder while it waited for the state lock"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        if runner_exits {
+            drop(runner);
+        }
+        drop(release);
+        lock_holder.join().unwrap();
+        pause.join().unwrap()
+    }
+
+    /// D-08: a runner that exits while pause waits for the state write lock is refused as
+    /// crashed, naming `devflow resume`, and nothing is written or recorded.
+    #[test]
+    fn pause_refuses_a_runner_that_exits_while_it_waits_for_the_state_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5451);
+        let result = pause_waiting_on_the_state_lock(root, phase, true);
+        let Err(text) = result else {
+            panic!("a pause on a runner that exited during the lock wait was accepted: {result:?}");
+        };
+        for want in [
+            "crashed".to_string(),
+            format!("devflow resume --phase {phase}"),
+            "nothing was paused".to_string(),
+        ] {
+            assert!(text.contains(&want), "{want:?} missing from {text:?}");
+        }
+        assert!(
+            !workflow::load_state(root, phase).unwrap().pause_requested,
+            "the refused pause wrote its request"
+        );
+        assert!(
+            pause_requested_events(root, phase).is_empty(),
+            "a refused pause recorded pause_requested"
+        );
+    }
+
+    /// D-08: the control for the exited-runner refusal, with only the runner's exit
+    /// removed: the same wait on a runner that stays live is accepted and writes.
+    #[test]
+    fn pause_waiting_on_the_state_lock_of_a_live_runner_is_accepted() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5451);
+        let result = pause_waiting_on_the_state_lock(root, phase, false);
+        assert!(
+            result
+                .as_ref()
+                .is_ok_and(|line| line.contains("will stop after code completes")),
+            "a pause that waited on a live runner's state lock was not accepted: {result:?}"
+        );
+        assert!(
+            workflow::load_state(root, phase).unwrap().pause_requested,
+            "the accepted pause did not write its request"
+        );
+    }
+
+    /// D-03: the `pause_requested` event precedes the `workflow_finished {reason: paused}`
+    /// of a halt the runner makes right after pause's commit, where an emit placed after
+    /// the lock would sit. The halt calls `transition`, which reaches `launch_stage` if
+    /// the halt regresses, so it runs in a child on a git-only PATH, where that launch
+    /// fails at `ensure_agent_binary` instead of waiting at a preflight gate.
+    #[test]
+    fn the_pause_request_event_precedes_a_halt_made_right_after_the_commit() {
+        const NAME: &str =
+            "commands::tests::the_pause_request_event_precedes_a_halt_made_right_after_the_commit";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            let path_dir = crate::test_support::agent_free_git_only_path_dir();
+            let output =
+                crate::test_support::run_hermetic_test_in_child(NAME, path_dir.path(), &[]);
+            devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5452);
+        let _runner = live_run(root, phase, Stage::Plan, |_| {});
+        let mut copy = workflow::load_state(root, phase).unwrap();
+        {
+            let root = root.to_path_buf();
+            set_pause_after_commit(move || {
+                let launch = crate::pipeline_gate::transition(&root, &mut copy, Stage::Code)
+                    .expect("the runner's transition after the pause");
+                assert!(launch.is_none(), "the paused transition launched a stage");
+            });
+        }
+        let result = pause_report(root, phase);
+        assert!(result.is_ok(), "the pause was not accepted: {result:?}");
+        let state = workflow::load_state(root, phase).unwrap();
+        assert!(
+            state.stopped
+                && state.stop_reason.as_deref()
+                    == Some("paused after plan completed (devflow pause)"),
+            "the halt after the commit did not happen: stopped {}, reason {:?}",
+            state.stopped,
+            state.stop_reason
+        );
+        let events: Vec<serde_json::Value> =
+            std::fs::read_to_string(devflow_core::events::events_path(root))
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+        let position = |name: &str, reason: Option<&str>| {
+            events
+                .iter()
+                .position(|event| {
+                    event["event"] == name
+                        && event["phase"] == serde_json::to_value(phase).unwrap()
+                        && reason.is_none_or(|reason| event["reason"] == reason)
+                })
+                .unwrap_or_else(|| panic!("no {name} event in {events:?}"))
+        };
+        let requested = position("pause_requested", None);
+        let halted = position("workflow_finished", Some("paused"));
+        assert!(
+            requested < halted,
+            "workflow_finished {{reason: paused}} came before pause_requested: {events:?}"
+        );
+    }
+
+    /// D-03: `status` prints a paused run's stop reason verbatim and calls it stopped.
+    #[test]
+    fn status_prints_a_paused_runs_stop_reason_verbatim() {
+        let mut state = State::new(
+            PhaseId::new(5416),
+            AgentKind::Codex,
+            Mode::Supervise,
+            PathBuf::from("/repo"),
+        );
+        state.stopped = true;
+        state.stop_reason = Some(crate::pipeline_gate::pause_halt_reason(Stage::Plan));
+        let lines = status_run_lines(&state).join("\n");
+        assert!(
+            lines.contains("stop reason: paused after plan completed (devflow pause)"),
+            "{lines}"
+        );
+        assert!(lines.contains("run: stopped"), "{lines}");
     }
 
     /// How long a released state write lock may keep reading held before the test
@@ -17365,11 +23861,12 @@ mod tests {
             pid: Some(42),
             stage: Some(Stage::Plan),
             gate_pending: false,
+            gate: None,
             question,
         };
         let line = live(Some(gate_id)).line(phase);
         assert!(
-            line.contains("devflow gate answer 5399 --gate-id 0123456789abcdef"),
+            line.contains("devflow gate answer 5399 --stage plan --gate-id 0123456789abcdef"),
             "a live run at a question gate does not name gate answer: {line}"
         );
         let plain = live(None).line(phase);
@@ -17377,6 +23874,524 @@ mod tests {
             plain.contains("watch it with") && !plain.contains("gate answer"),
             "{plain}"
         );
+    }
+
+    /// The `run_status` line of a live run at `stage` with `gate_pending`, whose gate
+    /// file is opened with `kind` (`None`: a kindless file) and `context`; with the
+    /// gate's id, the runner hold and the waiter registration the caller keeps.
+    fn live_gate_line(
+        root: &Path,
+        phase: PhaseId,
+        stage: Stage,
+        kind: Option<GateKind>,
+        context: &str,
+    ) -> (String, String, liveness::Hold, WaiterRegistration) {
+        let hold = live_run(root, phase, stage, |state| state.gate_pending = true);
+        let registration = registered_gate_of(root, phase, stage, kind, context);
+        let gate_id = crate::pipeline_gate::read_gate_file(root, phase, stage)
+            .expect("the planted gate file reads")
+            .gate_id;
+        let line = run_status(root, phase, &existing_state(root, phase))
+            .expect("a live run has a status")
+            .line(phase);
+        (line, gate_id, hold, registration)
+    }
+
+    /// D-11, D-15: a live run at a preflight gate names approve and stop, each command
+    /// carrying the gate's stage and id, and never reject, which a preflight gate refuses.
+    #[test]
+    fn a_preflight_gate_line_does_not_name_reject() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (phase, stage) = (PhaseId::new(5431), Stage::Code);
+        let (line, gate_id, _hold, registration) = live_gate_line(
+            root,
+            phase,
+            stage,
+            Some(GateKind::Preflight),
+            "preflight failed",
+        );
+        assert!(
+            line.contains(&format!(
+                "devflow gate approve {phase} --stage {stage} --gate-id {gate_id}`"
+            )),
+            "a preflight gate line does not name approve with its stage and id: {line}"
+        );
+        assert!(
+            line.contains(&format!("`devflow stop --phase {phase}`")),
+            "{line}"
+        );
+        assert!(
+            !line.contains("gate reject"),
+            "a preflight gate line names reject, which the gate refuses: {line}"
+        );
+        registration.finish();
+    }
+
+    /// D-15 control: a verification gate accepts both answers, so its line names
+    /// approve and reject, each with the gate's stage and id.
+    #[test]
+    fn a_verification_gate_line_names_approve_and_reject_with_the_gate_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (phase, stage) = (PhaseId::new(5432), Stage::Validate);
+        let (line, gate_id, _hold, registration) = live_gate_line(
+            root,
+            phase,
+            stage,
+            Some(GateKind::HumanNeeded),
+            "human sign-off needed",
+        );
+        assert!(
+            line.contains(&format!(
+                "devflow gate approve {phase} --stage {stage} --gate-id {gate_id}`"
+            )),
+            "{line}"
+        );
+        assert!(
+            line.contains(&format!(
+                "devflow gate reject {phase} --stage {stage} --gate-id {gate_id} --note <reason>`"
+            )),
+            "a verification gate line does not name reject with its stage and id: {line}"
+        );
+        registration.finish();
+    }
+
+    /// #371 empty: a kindless gate file accepts neither approve nor reject, so its line
+    /// names only abort, with the gate's stage and id, and stop.
+    #[test]
+    fn an_unclassified_gate_line_names_no_approve_or_reject() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (phase, stage) = (PhaseId::new(5433), Stage::Code);
+        let (line, gate_id, _hold, registration) =
+            live_gate_line(root, phase, stage, None, "a hand-written gate");
+        assert!(
+            line.contains(&format!(
+                "`devflow gate abort {phase} --stage {stage} --gate-id {gate_id}`"
+            )) && line.contains(&format!("`devflow stop --phase {phase}`")),
+            "{line}"
+        );
+        assert!(
+            !line.contains("gate approve") && !line.contains("gate reject"),
+            "a kindless gate line names an answer the gate refuses: {line}"
+        );
+        registration.finish();
+    }
+
+    /// M3: a gate file that does not read refuses every answer, abort included, so its
+    /// line says so and names only stop.
+    #[test]
+    fn an_unreadable_gate_file_line_names_only_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (phase, stage) = (PhaseId::new(5434), Stage::Code);
+        let _hold = live_run(root, phase, stage, |state| state.gate_pending = true);
+        let path = Gates::gate_path(root, phase, stage);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "{ not json").unwrap();
+        let line = run_status(root, phase, &existing_state(root, phase))
+            .unwrap()
+            .line(phase);
+        assert!(
+            line.contains("could not be read")
+                && line.contains(&format!("`devflow stop --phase {phase}`")),
+            "{line}"
+        );
+        assert!(
+            !line.contains("devflow gate"),
+            "an unreadable gate file line names a gate command: {line}"
+        );
+    }
+
+    /// C2(b): the state records the gate before its file is written; until then the
+    /// line names no answer.
+    #[test]
+    fn a_gate_whose_file_is_not_written_yet_names_no_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (phase, stage) = (PhaseId::new(5435), Stage::Code);
+        let _hold = live_run(root, phase, stage, |state| state.gate_pending = true);
+        let line = run_status(root, phase, &existing_state(root, phase))
+            .unwrap()
+            .line(phase);
+        assert!(
+            line.contains(&format!("`devflow stop --phase {phase}`")),
+            "{line}"
+        );
+        assert!(
+            !line.contains("devflow gate"),
+            "a gate with no file yet names an answer: {line}"
+        );
+    }
+
+    /// D-15 second control: a rate-limit gate, status-less, accepts both answers.
+    #[test]
+    fn a_rate_limit_gate_line_names_approve_and_reject() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (phase, stage) = (PhaseId::new(5436), Stage::Plan);
+        let (line, gate_id, _hold, registration) = live_gate_line(
+            root,
+            phase,
+            stage,
+            Some(GateKind::RateLimit),
+            "rate limited",
+        );
+        let target = format!("{phase} --stage {stage} --gate-id {gate_id}");
+        assert!(
+            line.contains(&format!("`devflow gate approve {target}`"))
+                && line.contains(&format!("`devflow gate reject {target} --note <reason>`")),
+            "a rate-limit gate line does not name both answers: {line}"
+        );
+        registration.finish();
+    }
+
+    /// D-11: the pause refusal at a gate renders the same kind-aware line as status, so
+    /// at a preflight gate it names approve and not reject.
+    #[test]
+    fn pause_at_a_preflight_gate_does_not_name_reject() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (phase, stage) = (PhaseId::new(5437), Stage::Code);
+        let (_, gate_id, _hold, registration) = live_gate_line(
+            root,
+            phase,
+            stage,
+            Some(GateKind::Preflight),
+            "preflight failed",
+        );
+        let refused = pause_report(root, phase).expect_err("a pause at a gate is refused");
+        let text = refused.to_string();
+        assert!(
+            text.contains(&format!(
+                "`devflow gate approve {phase} --stage {stage} --gate-id {gate_id}`"
+            )),
+            "the pause refusal at a preflight gate does not name approve: {text}"
+        );
+        assert!(
+            !text.contains("gate reject"),
+            "the pause refusal at a preflight gate names reject: {text}"
+        );
+        registration.finish();
+    }
+
+    /// #371 encoding, T-54.3-03: the gate context is agent text; the line prints none
+    /// of it, so an escape or a newline in it never reaches the terminal.
+    #[test]
+    fn a_gate_line_prints_none_of_the_gate_context() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (phase, stage) = (PhaseId::new(5438), Stage::Code);
+        let (line, _, _hold, registration) = live_gate_line(
+            root,
+            phase,
+            stage,
+            Some(GateKind::Preflight),
+            "\u{1b}[31mINJECTED red\nSECOND line",
+        );
+        assert!(
+            !line.contains('\u{1b}') && !line.contains('\n'),
+            "the line carries the context's control characters: {line:?}"
+        );
+        assert!(
+            !line.contains("INJECTED") && !line.contains("SECOND"),
+            "the line prints the gate context: {line:?}"
+        );
+        registration.finish();
+    }
+
+    /// A pending gate with no known stage cannot be looked up, so its line names only
+    /// stop, and the reader says the stage is unknown.
+    #[test]
+    fn a_pending_gate_with_no_known_stage_names_only_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let phase = PhaseId::new(5439);
+        assert_eq!(
+            read_pending_gate(dir.path(), phase, None),
+            PendingGate::StageUnknown
+        );
+        let line = RunStatus::Live {
+            pid: Some(42),
+            stage: None,
+            gate_pending: true,
+            gate: Some(PendingGate::StageUnknown),
+            question: None,
+        }
+        .line(phase);
+        assert!(
+            line.contains(&format!("`devflow stop --phase {phase}`")),
+            "{line}"
+        );
+        assert!(
+            !line.contains("devflow gate"),
+            "a gate with no known stage names a gate command: {line}"
+        );
+    }
+
+    /// The command between backticks in `line` that starts with `prefix`, as an agent
+    /// reading the line would copy it.
+    fn backticked_command<'a>(line: &'a str, prefix: &str) -> &'a str {
+        line.split('`')
+            .skip(1)
+            .step_by(2)
+            .find(|command| command.starts_with(prefix))
+            .unwrap_or_else(|| panic!("no `{prefix}...` command in {line}"))
+    }
+
+    /// Run the approve command `line` prints, parsed by the CLI parser and passed to the
+    /// answer handler as parsed.
+    fn run_rendered_approve(root: &Path, line: &str) -> Result<String, CliError> {
+        let command = backticked_command(line, "devflow gate approve ");
+        let cli = Cli::try_parse_from(command.split_whitespace()).expect("the command parses");
+        let Command::Gate {
+            action:
+                GateCmd::Approve {
+                    phase,
+                    stage,
+                    note,
+                    gate_id,
+                    ..
+                },
+        } = cli.command
+        else {
+            panic!("not a gate approve: {command}");
+        };
+        gate_respond_report(root, phase, stage, GateAnswerKind::Approve, note, gate_id)
+    }
+
+    /// M3 control: the approve command the line prints, run verbatim, answers the gate
+    /// it names.
+    #[test]
+    fn the_rendered_approve_command_answers_the_gate_it_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (phase, stage) = (PhaseId::new(5440), Stage::Code);
+        let (line, gate_id, _hold, registration) = live_gate_line(
+            root,
+            phase,
+            stage,
+            Some(GateKind::Preflight),
+            "preflight failed",
+        );
+        run_rendered_approve(root, &line).expect("the rendered approve is accepted");
+        let gate_id = GateId::parse(&gate_id).unwrap();
+        let AnswerRead::Bound(answer) = Gates::read_answer(root, phase, stage, &gate_id) else {
+            panic!("the rendered approve wrote no answer for its gate");
+        };
+        assert!(answer.response.approved);
+        registration.finish();
+    }
+
+    /// R2-M5: with a gate file left at Plan and the open gate at Validate, the printed
+    /// approve command answers the Validate gate and writes nothing for the Plan one.
+    #[test]
+    fn the_rendered_command_answers_its_own_stage_when_two_stages_hold_gate_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5442);
+        let old = registered_gate_of(
+            root,
+            phase,
+            Stage::Plan,
+            Some(GateKind::StageFailure),
+            "old",
+        );
+        let old_id = GateId::parse(
+            &crate::pipeline_gate::read_gate_file(root, phase, Stage::Plan)
+                .unwrap()
+                .gate_id,
+        )
+        .unwrap();
+        let (line, gate_id, _hold, registration) = live_gate_line(
+            root,
+            phase,
+            Stage::Validate,
+            Some(GateKind::HumanNeeded),
+            "sign-off",
+        );
+        run_rendered_approve(root, &line).expect("the rendered approve is accepted");
+        let gate_id = GateId::parse(&gate_id).unwrap();
+        assert!(
+            matches!(
+                Gates::read_answer(root, phase, Stage::Validate, &gate_id),
+                AnswerRead::Bound(_)
+            ),
+            "the Validate gate the line names was not answered"
+        );
+        assert_eq!(
+            Gates::read_answer(root, phase, Stage::Plan, &old_id),
+            AnswerRead::None,
+            "the printed command answered the Plan gate"
+        );
+        registration.finish();
+        old.finish();
+    }
+
+    /// M3, T-54.3-25: a line rendered for gate G1, run after the gate file at that stage
+    /// was replaced by G2, is refused as a changed gate and writes nothing for G2.
+    #[test]
+    fn a_rendered_command_for_a_replaced_gate_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (phase, stage) = (PhaseId::new(5443), Stage::Code);
+        let (line, g1, _hold, first) = live_gate_line(
+            root,
+            phase,
+            stage,
+            Some(GateKind::Preflight),
+            "preflight failed",
+        );
+        first.finish();
+        Gates::close(root, phase, stage).unwrap();
+        let (g2, second) =
+            Gates::open_registered(root, phase, stage, GateKind::Preflight, "again").unwrap();
+        let refused = run_rendered_approve(root, &line).expect_err("a replaced gate is refused");
+        assert!(
+            refused
+                .to_string()
+                .contains(&format!("is at gate {}, not gate {g1}", g2.gate_id)),
+            "not refused as a changed gate: {refused}"
+        );
+        assert_eq!(
+            Gates::read_answer(root, phase, stage, &g2.gate_id),
+            AnswerRead::None,
+            "the replaced gate's command answered the new gate"
+        );
+        second.finish();
+    }
+
+    /// M3: abort, like every answer, is refused on a gate file that does not read, which
+    /// is why the line at such a gate names only stop.
+    #[test]
+    fn abort_on_an_unreadable_gate_file_is_refused_as_the_line_says() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (phase, stage) = (PhaseId::new(5444), Stage::Code);
+        let _hold = live_run(root, phase, stage, |state| state.gate_pending = true);
+        let path = Gates::gate_path(root, phase, stage);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "{ not json").unwrap();
+        let line = run_status(root, phase, &existing_state(root, phase))
+            .unwrap()
+            .line(phase);
+        assert!(!line.contains("gate abort"), "{line}");
+        let refused = gate_respond_report(
+            root,
+            phase,
+            Some(stage),
+            GateAnswerKind::Abort,
+            None,
+            Some("0123456789abcdef".to_string()),
+        )
+        .expect_err("abort on an unreadable gate file is refused");
+        assert!(
+            refused.to_string().contains("gate JSON failed"),
+            "not refused as an unreadable gate file: {refused}"
+        );
+        assert!(
+            gate_answer_files(root, phase, stage).is_empty(),
+            "a refused abort wrote an answer"
+        );
+    }
+
+    /// R3-M5: with an unanswered gate left at Plan and a live question at Code, the
+    /// printed answer command, its alternation filled with an offered option, answers
+    /// the question and writes nothing for the Plan gate.
+    #[test]
+    fn the_rendered_question_answer_answers_its_own_stage_when_an_old_gate_is_at_plan() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5445);
+        let old = registered_gate_of(
+            root,
+            phase,
+            Stage::Plan,
+            Some(GateKind::StageFailure),
+            "old",
+        );
+        let old_id = GateId::parse(
+            &crate::pipeline_gate::read_gate_file(root, phase, Stage::Plan)
+                .unwrap()
+                .gate_id,
+        )
+        .unwrap();
+        let _hold = live_run(root, phase, Stage::Code, |_| {});
+        let (question, registration) = open_budget_question(root, phase, Stage::Code);
+        let line = run_status(root, phase, &existing_state(root, phase))
+            .unwrap()
+            .line(phase);
+        let command = backticked_command(&line, "devflow gate answer ")
+            .replace("(--option <id> | --text <answer>)", "--option budget-120");
+        let cli = Cli::try_parse_from(command.split_whitespace()).expect("the command parses");
+        let Command::Gate {
+            action:
+                GateCmd::Answer {
+                    phase,
+                    stage,
+                    gate_id,
+                    option,
+                    text,
+                    ..
+                },
+        } = cli.command
+        else {
+            panic!("not a gate answer: {command}");
+        };
+        let choice = crate::answer_choice(option, text).unwrap();
+        gate_answer_report(
+            root,
+            phase,
+            stage,
+            gate_id
+                .as_deref()
+                .expect("the printed command names the gate id"),
+            &choice,
+        )
+        .expect("the printed answer is accepted");
+        assert!(
+            matches!(
+                Gates::read_answer(root, phase, Stage::Code, &question.gate_id),
+                AnswerRead::Bound(_)
+            ),
+            "the question was not answered"
+        );
+        assert_eq!(
+            Gates::read_answer(root, phase, Stage::Plan, &old_id),
+            AnswerRead::None,
+            "the printed answer answered the Plan gate"
+        );
+        registration.finish();
+        old.finish();
+    }
+
+    /// R3-M5: approve on a question gate is refused, and both commands the refusal
+    /// names carry the gate's stage and id.
+    #[test]
+    fn a_question_gate_refusal_names_the_stage_in_both_commands() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (phase, stage) = (PhaseId::new(5446), Stage::Code);
+        save_run(root, phase, stage, |_| {});
+        let (question, registration) = open_budget_question(root, phase, stage);
+        let refused = gate_respond_report(
+            root,
+            phase,
+            Some(stage),
+            GateAnswerKind::Approve,
+            None,
+            None,
+        )
+        .expect_err("approve on a question gate is refused")
+        .to_string();
+        let target = format!("{phase} --stage {stage} --gate-id {}", question.gate_id);
+        for want in [
+            format!("devflow gate answer {target}"),
+            format!("devflow gate abort {target}"),
+        ] {
+            assert!(refused.contains(&want), "{want:?} missing from {refused}");
+        }
+        registration.finish();
     }
 
     /// F20, in a process of its own: a run branch whose recorded base is gone is still
@@ -17467,8 +24482,8 @@ mod tests {
         assert_eq!(local_utc_offset_secs(TZ_TEST_INSTANT), Some(-18_000));
     }
 
-    /// A run state for the triage line, started at `started_at`.
-    fn triage_state(started_at: &str) -> State {
+    /// A run state for the auto-answer line, started at `started_at`.
+    fn auto_answer_state(started_at: &str) -> State {
         let mut state = State::new(
             PhaseId::from(54),
             AgentKind::Claude,
@@ -17479,11 +24494,11 @@ mod tests {
         state
     }
 
-    /// A `triage_fallback` line for phase 54 and the run `run_started_at`,
+    /// An `auto_answer_fallback` line for phase 54 and the run `run_started_at`,
     /// all at the same `ts` second.
     fn fallback_event(run_started_at: &str, reason: &str, detail: &str) -> String {
         serde_json::json!({
-            "v": 1, "ts": 1_700_000_000u64, "phase": 54, "event": events::TRIAGE_FALLBACK,
+            "v": 1, "ts": 1_700_000_000u64, "phase": 54, "event": events::AUTO_ANSWER_FALLBACK,
             "question_id": "q-1", "run_started_at": run_started_at,
             "reason": reason, "detail": detail,
         })
@@ -17491,9 +24506,33 @@ mod tests {
     }
 
     #[test]
-    fn status_says_triage_fell_back() {
-        let state = triage_state("1700000000");
-        let config = TriageConfig::with_thresholds(Some(0.5), Some(0.5));
+    fn status_counts_fallbacks_under_either_name() {
+        let line = |event: &str, reason: &str| {
+            serde_json::json!({
+                "v": 1, "ts": 1_700_000_000u64, "phase": 54, "event": event,
+                "question_id": "q-1", "run_started_at": "100",
+                "reason": reason, "detail": "d",
+            })
+            .to_string()
+        };
+        let log = [
+            line("triage_fallback", "timeout"),
+            line("auto_answer_fallback", "unreachable"),
+            // Control: a question line of the same run is not a fallback.
+            line(events::QUESTION_ASKED, "none"),
+        ]
+        .join("\n");
+
+        let tallies = fallback_tallies_from(&log);
+        let tally = &tallies[&(PhaseId::new(54), "100".to_string())];
+        assert_eq!(tally.count, 2);
+        assert_eq!(tally.last_reason, "unreachable");
+    }
+
+    #[test]
+    fn status_says_auto_answer_fell_back() {
+        let state = auto_answer_state("1700000000");
+        let config = AutoAnswerConfig::with_thresholds(Some(0.5), Some(0.5));
         let log = [
             fallback_event("1699999999", "timeout", "earlier run"),
             fallback_event("1700000000", "unreachable", "connection refused"),
@@ -17501,9 +24540,9 @@ mod tests {
         .join("\n");
         let tallies = fallback_tallies_from(&log);
         let key = (state.phase, state.started_at.clone());
-        let line =
-            triage_line(&state, Some(&config), tallies.get(&key), None).expect("a triage line");
-        assert!(line.starts_with("  triage:"), "{line}");
+        let line = auto_answer_line(&state, Some(&config), tallies.get(&key), None)
+            .expect("an auto-answer line");
+        assert!(line.starts_with("  auto-answer:"), "{line}");
         assert!(line.contains("fell back"), "{line}");
         assert!(line.contains("unreachable"), "{line}");
         assert!(
@@ -17512,54 +24551,1993 @@ mod tests {
         );
         assert!(!line.contains("earlier run"), "{line}");
 
-        let quiet = triage_line(&state, Some(&config), None, None).expect("a triage line");
-        assert!(!quiet.contains("fell back"), "{quiet}");
+        assert_eq!(auto_answer_line(&state, Some(&config), None, None), None);
         let only_earlier = fallback_tallies_from(&fallback_event("1699999999", "timeout", "x"));
         assert!(!only_earlier.contains_key(&key), "{only_earlier:?}");
     }
 
+    /// The project-level auto-answer line for `config`.
+    fn project_line_for(config: AutoAnswerConfig, base_url: Option<&str>) -> Option<String> {
+        project_auto_answer_line(Some(&StatusAutoAnswer::Configured(config)), base_url)
+    }
+
     #[test]
-    fn status_shows_triage_on_with_its_thresholds() {
-        let state = triage_state("1");
-        let config = TriageConfig::with_thresholds(Some(0.9), Some(0.7));
+    fn status_shows_auto_answer_on_with_its_thresholds() {
+        let config = AutoAnswerConfig::with_thresholds(
+            devflow_core::auto_answer::DEFAULT_THRESHOLD,
+            devflow_core::auto_answer::DEFAULT_PRE_CHECK_THRESHOLD,
+        );
+        let line = project_line_for(config, None).expect("an auto-answer line");
         assert_eq!(
-            triage_line(&state, Some(&config), None, None).as_deref(),
-            Some("  triage: on (threshold 0.9, pre-check 0.7, model jev-1.14.0)")
+            line,
+            "  auto-answer: on (Jev, threshold 0.92, pre-check 0.37)"
+        );
+        assert!(!line.contains("jev-1.14.0"), "{line}");
+    }
+
+    #[test]
+    fn status_shows_auto_answer_off() {
+        let mut state = auto_answer_state("1");
+        let enabled = AutoAnswerConfig::with_thresholds(Some(0.9), Some(0.7));
+        assert_eq!(project_auto_answer_line(None, None), None);
+        assert_eq!(auto_answer_line(&state, None, None, None), None);
+        let off = project_line_for(AutoAnswerConfig::default(), None).expect("an auto-answer line");
+        assert_eq!(off, "  auto-answer: off (enabled = false in devflow.toml)");
+        let on = project_line_for(enabled.clone(), None).expect("an auto-answer line");
+        assert!(!on.contains("off"), "{on}");
+        state.auto_answer_off = true;
+        let for_run = auto_answer_line(&state, Some(&enabled), None, None).expect("a run line");
+        assert_eq!(
+            for_run,
+            "  auto-answer: off for this run (--no-auto-answer)"
         );
     }
 
     #[test]
-    fn status_shows_triage_off() {
-        let mut state = triage_state("1");
-        let enabled = TriageConfig::with_thresholds(Some(0.9), Some(0.7));
-        assert_eq!(triage_line(&state, None, None, None), None);
-        let off =
-            triage_line(&state, Some(&TriageConfig::default()), None, None).expect("a triage line");
-        assert!(off.contains("enabled = false in devflow.toml"), "{off}");
-        let on = triage_line(&state, Some(&enabled), None, None).expect("a triage line");
-        assert!(!on.contains("off"), "{on}");
-        state.triage_off = true;
-        let for_run = triage_line(&state, Some(&enabled), None, None).expect("a triage line");
-        assert!(for_run.contains("off for this run"), "{for_run}");
-    }
-
-    #[test]
     fn status_shows_escalate_all() {
-        let state = triage_state("1");
-        let config = TriageConfig::with_thresholds(None, None);
-        let line = triage_line(&state, Some(&config), None, None).expect("a triage line");
-        assert!(line.contains("escalating every question"), "{line}");
+        let config = AutoAnswerConfig::with_thresholds(None, None);
+        let line = project_line_for(config, None).expect("an auto-answer line");
+        assert_eq!(
+            line,
+            "  auto-answer: on (Jev), escalating every question (no threshold)"
+        );
     }
 
     #[test]
     fn status_names_a_non_default_endpoint() {
-        let state = triage_state("1");
-        let config = TriageConfig::with_thresholds(Some(0.9), Some(0.7));
-        let local = triage_line(&state, Some(&config), None, Some("http://127.0.0.1:9"))
-            .expect("a triage line");
+        let config = AutoAnswerConfig::with_thresholds(Some(0.9), Some(0.7));
+        let local = project_line_for(config.clone(), Some("http://127.0.0.1:9"))
+            .expect("an auto-answer line");
         assert!(local.contains("via 127.0.0.1"), "{local}");
-        let typesafe = triage_line(&state, Some(&config), None, Some("https://api.typesafe.ai"))
-            .expect("a triage line");
+        let typesafe =
+            project_line_for(config, Some("https://api.typesafe.ai")).expect("an auto-answer line");
         assert!(!typesafe.contains("via"), "{typesafe}");
+    }
+
+    /// The project-level auto-answer line `status` prints for a project
+    /// whose devflow.toml holds `contents` (none when `None`).
+    fn project_line_of(contents: Option<&str>) -> Option<String> {
+        let dir = tempfile::tempdir().unwrap();
+        if let Some(contents) = contents {
+            std::fs::write(dir.path().join("devflow.toml"), contents).unwrap();
+        }
+        project_auto_answer_line(
+            status_auto_answer_config_to(dir.path(), &mut Vec::new()).as_ref(),
+            None,
+        )
+    }
+
+    /// The status line and the warnings for a project whose devflow.toml
+    /// holds `contents` (none when `None`).
+    fn status_line_and_warnings(contents: Option<&[u8]>) -> (Option<String>, String) {
+        let dir = tempfile::tempdir().unwrap();
+        if let Some(contents) = contents {
+            std::fs::write(dir.path().join("devflow.toml"), contents).unwrap();
+        }
+        let mut sink = Vec::new();
+        let status = status_auto_answer_config_to(dir.path(), &mut sink);
+        let line = project_auto_answer_line(status.as_ref(), None);
+        (line, String::from_utf8(sink).expect("warnings are UTF-8"))
+    }
+
+    #[test]
+    fn status_says_auto_answer_is_off_when_devflow_toml_cannot_be_read() {
+        let (line, warnings) = status_line_and_warnings(Some(&[0xff, 0xfe, 0x00]));
+        assert_eq!(
+            line.as_deref(),
+            Some("  auto-answer: off (devflow.toml could not be read)"),
+            "{warnings}"
+        );
+        assert!(warnings.contains("could not be read ("), "{warnings:?}");
+
+        // Control: no devflow.toml, no line and no warning.
+        let (line, warnings) = status_line_and_warnings(None);
+        assert_eq!(line, None);
+        assert_eq!(warnings, "");
+    }
+
+    #[test]
+    fn status_warns_once_for_an_unreadable_devflow_toml() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("devflow.toml")).unwrap();
+        let mut sink = Vec::new();
+        let status = status_project_config_to(dir.path(), &mut sink);
+        let warnings = String::from_utf8(sink).expect("warnings are UTF-8");
+        assert!(
+            matches!(status, Some(StatusAutoAnswer::Unreadable)),
+            "{warnings:?}"
+        );
+        assert_eq!(
+            warnings.matches("devflow.toml could not be read (").count(),
+            1,
+            "status warns once that devflow.toml cannot be read: {warnings:?}"
+        );
+    }
+
+    #[test]
+    fn status_says_a_non_table_auto_answer_is_off() {
+        let (line, warnings) = status_line_and_warnings(Some(b"auto_answer = 3\n"));
+        assert_eq!(
+            line.as_deref(),
+            Some("  auto-answer: off (devflow.toml [auto_answer] is not a table)"),
+            "{warnings}"
+        );
+        assert!(warnings.contains("is not a table"), "{warnings:?}");
+    }
+
+    #[test]
+    fn status_names_a_leftover_triage_table() {
+        assert_eq!(
+            project_line_of(Some("[triage]\nenabled = true\n")).as_deref(),
+            Some("  auto-answer: off (devflow.toml [triage] was renamed to [auto_answer])")
+        );
+        // Control: neither table, no line.
+        assert_eq!(project_line_of(Some("capture_retention = 3\n")), None);
+    }
+
+    #[test]
+    fn status_says_an_unparsable_devflow_toml_turns_auto_answer_off() {
+        assert_eq!(
+            project_line_of(Some("[auto_answer\nenabled = true\n")).as_deref(),
+            Some("  auto-answer: off (devflow.toml does not parse)")
+        );
+        // Control: no devflow.toml, no line.
+        assert_eq!(project_line_of(None), None);
+    }
+
+    #[test]
+    fn a_model_mismatch_fallback_line_names_no_model() {
+        let state = auto_answer_state("1700000000");
+        let config = AutoAnswerConfig::with_thresholds(Some(0.5), Some(0.5));
+        let key = (state.phase, state.started_at.clone());
+        let mismatch = fallback_tallies_from(&fallback_event(
+            "1700000000",
+            "model_mismatch",
+            "the response's `model` is not the configured jev-1.14.0",
+        ));
+        let line = auto_answer_line(&state, Some(&config), mismatch.get(&key), None)
+            .expect("a fallback line");
+        assert!(
+            line.contains(
+                "last: model_mismatch (Jev answered with a model other than the configured one)"
+            ),
+            "{line}"
+        );
+        assert!(!line.contains("jev-"), "{line}");
+        // Control: any other reason keeps its recorded detail.
+        let timeout =
+            fallback_tallies_from(&fallback_event("1700000000", "timeout", "no reply in 2 s"));
+        let line = auto_answer_line(&state, Some(&config), timeout.get(&key), None)
+            .expect("a fallback line");
+        assert!(line.contains("last: timeout (no reply in 2 s)"), "{line}");
+    }
+
+    /// The proposal id the calibration status fixtures use.
+    const CALIBRATION_ID: &str = "1a2b3c4d5e6f7a8b";
+
+    /// The model the calibration fixtures score with.
+    const CALIBRATION_MODEL: &str = devflow_core::auto_answer::DEFAULT_MODEL;
+
+    /// One label to seed: Jev's accept and top probability for `a`, and the
+    /// operator's answer.
+    struct Seed {
+        accept: f64,
+        top: f64,
+        answer: serde_json::Value,
+    }
+
+    /// A label answered `a` at `accept` / `top`.
+    fn answered_a(accept: f64, top: f64) -> Seed {
+        Seed {
+            accept,
+            top,
+            answer: serde_json::json!({"option_id": "a"}),
+        }
+    }
+
+    /// `count` default labels: accept 0.99 / top 0.99, answered `a`.
+    fn default_seeds(count: usize) -> Vec<Seed> {
+        (0..count).map(|_| answered_a(0.99, 0.99)).collect()
+    }
+
+    /// Append one `question_asked` / `question_answered` pair per seed to
+    /// `root`'s event log: phase-54 `decision` questions scored by
+    /// [`CALIBRATION_MODEL`] with `top_option` `a`, answered by `op`.
+    fn write_seeds(root: &Path, seeds: &[Seed]) {
+        let path = devflow_core::events::events_path(root);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut text = std::fs::read_to_string(&path).unwrap_or_default();
+        let start = text.lines().count();
+        for (n, seed) in seeds.iter().enumerate() {
+            let qid = format!("{:016x}", 0x5eed_0000 + start + n);
+            let ts = 1_000 + 10 * (start + n) as u64;
+            let asked = serde_json::json!({
+                "v": 1, "ts": ts, "phase": 54, "event": "question_asked",
+                "stage": "plan", "question_id": qid, "gate_id": format!("g-{qid}"),
+                "kind": "decision", "question": "Pick a budget",
+                "options": [{"id": "a", "label": "Thirty seconds"},
+                            {"id": "b", "label": "Sixty seconds"}],
+                "context": null, "recommended": "a", "run_started_at": "100",
+                "auto_answer": {
+                    "outcome": "escalated", "reason": "top_probability_below_threshold",
+                    "pre_check": seed.accept, "top_option": "a",
+                    "top_probability": seed.top, "model": CALIBRATION_MODEL,
+                },
+            });
+            let answered = serde_json::json!({
+                "v": 1, "ts": ts + 1, "phase": 54, "event": "question_answered",
+                "stage": "plan", "question_id": qid, "gate_id": format!("g-{qid}"),
+                "answer": seed.answer, "policy": "operator_via_gate", "answered_by": "op",
+            });
+            text.push_str(&format!("{asked}\n{answered}\n"));
+        }
+        std::fs::write(&path, text).unwrap();
+    }
+
+    /// A project whose devflow.toml turns auto-answer on with `keys`.
+    fn calibration_project(keys: &str) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("devflow.toml"),
+            format!("[auto_answer]\nenabled = true\naudit_rate = 0\n{keys}\n"),
+        )
+        .unwrap();
+        dir
+    }
+
+    /// One key's `(threshold, answered, agreeing)` in a proposal fixture.
+    type KeyCounts = (f64, usize, usize);
+
+    /// A proposal line for [`CALIBRATION_MODEL`]: `thresholds` when both
+    /// `(threshold, answered, agreeing)` triples are given, else
+    /// `escalate_all`; recorded with no devflow.toml keys.
+    fn proposal_json(
+        id: &str,
+        labels_total: usize,
+        window_labels: usize,
+        pair: Option<(KeyCounts, KeyCounts)>,
+    ) -> serde_json::Value {
+        let counts = |(threshold, answered, agreeing): (f64, usize, usize)| serde_json::json!({"threshold": threshold, "answered": answered, "agreeing": agreeing});
+        let rule = |(threshold, answered, agreeing): (f64, usize, usize)| {
+            serde_json::json!({"choice": "chosen", "threshold": threshold,
+                               "answered": answered, "agreeing": agreeing})
+        };
+        let mut line = serde_json::json!({
+            "v": 1, "record": "proposal", "proposal_id": id, "ts": 1,
+            "model": CALIBRATION_MODEL, "labels_total": labels_total,
+            "window_labels": window_labels, "last_label": "20:q20",
+            "bounded_by": [], "in_force_threshold": 0.92,
+            "in_force_pre_check_threshold": 0.37,
+            "explicit_threshold": null, "explicit_pre_check_threshold": null,
+        });
+        let fields = match pair {
+            Some((option, pre_check)) => serde_json::json!({
+                "outcome": "thresholds",
+                "pre_check_threshold": pre_check.0, "threshold": option.0,
+                "rule_pre_check": rule(pre_check), "rule_option": rule(option),
+                "proposed_pre_check": counts(pre_check), "proposed_option": counts(option),
+            }),
+            None => serde_json::json!({
+                "outcome": "escalate_all", "pre_check_threshold": null, "threshold": null,
+                "rule_pre_check": {"choice": "none_qualifies"},
+                "rule_option": {"choice": "not_computed"},
+                "proposed_pre_check": null, "proposed_option": null,
+            }),
+        };
+        for (key, value) in fields.as_object().unwrap() {
+            line[key] = value.clone();
+        }
+        line
+    }
+
+    /// The operator's approval of `id`.
+    fn approval_json(id: &str) -> serde_json::Value {
+        serde_json::json!({"v": 1, "record": "approval", "proposal_id": id,
+                           "ts": 2, "approved_by": "op"})
+    }
+
+    /// A 0.99 / 0.99 thresholds proposal at `labels_total`, 20 of 20 at each.
+    fn proposal_at_099(labels_total: usize) -> serde_json::Value {
+        proposal_json(
+            CALIBRATION_ID,
+            labels_total,
+            20,
+            Some(((0.99, 20, 20), (0.99, 20, 20))),
+        )
+    }
+
+    /// Write `lines` as `root`'s calibration history.
+    fn write_calibration_history(root: &Path, lines: &[serde_json::Value]) {
+        let path = devflow_core::calibration::calibration_path(root);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let text: String = lines.iter().map(|line| format!("{line}\n")).collect();
+        std::fs::write(path, text).unwrap();
+    }
+
+    /// Append `text` and a newline to the file at `path`, as a short or
+    /// hand-made write would leave it.
+    fn append_raw_line(path: &Path, text: &str) {
+        use std::io::Write as _;
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(path)
+            .unwrap();
+        writeln!(file, "{text}").unwrap();
+    }
+
+    /// `root`'s status lines about auto-answer: the project-level
+    /// auto-answer line, then the thresholds and calibration lines, as
+    /// `status` computes them from `root`'s files.
+    fn calibration_status_of(root: &Path) -> (String, String, String) {
+        let config = config::auto_answer_config(root);
+        let auto = project_line_for(config.clone(), None).expect("an auto-answer line");
+        let [thresholds, calibration]: [String; 2] = calibration_status_lines(root, &config)
+            .try_into()
+            .expect("two calibration status lines");
+        (auto, thresholds, calibration)
+    }
+
+    /// `root`'s calibration line.
+    fn calibration_line_of(root: &Path) -> String {
+        calibration_status_of(root).2
+    }
+
+    /// `root`'s thresholds line.
+    fn thresholds_line_of(root: &Path) -> String {
+        calibration_status_of(root).1
+    }
+
+    #[test]
+    fn status_names_each_thresholds_source() {
+        let mut config = AutoAnswerConfig::with_thresholds(Some(0.95), Some(0.4));
+        config.threshold_source = devflow_core::auto_answer::ThresholdSource::Explicit;
+        config.pre_check_source = devflow_core::auto_answer::ThresholdSource::Calibrated {
+            proposal_id: CALIBRATION_ID.to_string(),
+        };
+        assert_eq!(
+            thresholds_line(&config),
+            "  auto-answer thresholds: option from devflow.toml, pre-check from calibration \
+             1a2b3c4d5e6f7a8b"
+        );
+        let defaults = AutoAnswerConfig::with_thresholds(Some(0.92), Some(0.37));
+        assert_eq!(
+            thresholds_line(&defaults),
+            "  auto-answer thresholds: option from default, pre-check from default"
+        );
+    }
+
+    #[test]
+    fn status_names_no_threshold_source_for_a_config_error() {
+        let broken = calibration_project("model = 3");
+        let (auto, thresholds, _) = calibration_status_of(broken.path());
+        assert_eq!(
+            thresholds,
+            "  auto-answer thresholds: none in force (devflow.toml [auto_answer] has an error)"
+        );
+        assert!(
+            auto.contains("escalating every question (no threshold)"),
+            "{auto}"
+        );
+        let valid = calibration_project("");
+        assert_eq!(
+            thresholds_line_of(valid.path()),
+            "  auto-answer thresholds: option from default, pre-check from default"
+        );
+    }
+
+    #[test]
+    fn status_names_an_unreadable_history_as_the_reason() {
+        let dir = calibration_project("");
+        std::fs::create_dir_all(devflow_core::calibration::calibration_path(dir.path())).unwrap();
+        let (_, thresholds, calibration) = calibration_status_of(dir.path());
+        assert_eq!(
+            thresholds,
+            "  auto-answer thresholds: none in force (the calibration history is unreadable)"
+        );
+        assert!(
+            calibration.starts_with("  calibration: history unreadable ("),
+            "{calibration}"
+        );
+
+        let explicit = calibration_project("threshold = 0.95");
+        std::fs::create_dir_all(devflow_core::calibration::calibration_path(explicit.path()))
+            .unwrap();
+        assert_eq!(
+            thresholds_line_of(explicit.path()),
+            "  auto-answer thresholds: option from devflow.toml, pre-check not in force (the \
+             calibration history is unreadable)"
+        );
+    }
+
+    #[test]
+    fn status_shows_an_unreadable_history_line() {
+        let proposal = proposal_json(
+            CALIBRATION_ID,
+            20,
+            20,
+            Some(((0.95, 20, 20), (0.40, 20, 20))),
+        );
+        let dir = calibration_project("");
+        write_calibration_history(dir.path(), std::slice::from_ref(&proposal));
+        let mut torn = approval_json(CALIBRATION_ID).to_string();
+        torn.pop();
+        append_raw_line(
+            &devflow_core::calibration::calibration_path(dir.path()),
+            &torn,
+        );
+        let (_, thresholds, calibration) = calibration_status_of(dir.path());
+        assert_eq!(
+            thresholds,
+            "  auto-answer thresholds: none in force (the calibration history is unreadable)"
+        );
+        assert_eq!(
+            calibration,
+            "  calibration: history unreadable (1 unreadable line(s) in \
+             .devflow/calibration.jsonl)"
+        );
+
+        let whole = calibration_project("");
+        write_calibration_history(whole.path(), &[proposal, approval_json(CALIBRATION_ID)]);
+        assert_eq!(
+            thresholds_line_of(whole.path()),
+            "  auto-answer thresholds: option from calibration 1a2b3c4d5e6f7a8b, pre-check \
+             from calibration 1a2b3c4d5e6f7a8b"
+        );
+    }
+
+    #[test]
+    fn status_shows_a_torn_event_line_as_an_unreadable_event_log() {
+        let dir = calibration_project("");
+        write_seeds(dir.path(), &default_seeds(20));
+        append_raw_line(
+            &devflow_core::events::events_path(dir.path()),
+            r#"{"v":1,"ts":5,"phase":54,"event":"question_ask"#,
+        );
+        let (_, thresholds, calibration) = calibration_status_of(dir.path());
+        assert_eq!(
+            thresholds,
+            "  auto-answer thresholds: none in force (the event log is unreadable)"
+        );
+        assert_eq!(
+            calibration,
+            "  calibration: event log unreadable (1 unreadable line(s) in \
+             .devflow/events.jsonl (line 41))"
+        );
+
+        let whole = calibration_project("");
+        write_seeds(whole.path(), &default_seeds(20));
+        assert_eq!(
+            calibration_line_of(whole.path()),
+            "  calibration: 20 labels; the next label writes a proposal"
+        );
+    }
+
+    #[test]
+    fn status_names_only_the_failing_key_at_the_lowest_meeting_pre_check() {
+        let dir = calibration_project("");
+        let mut seeds: Vec<Seed> = (0..19).map(|_| answered_a(0.95, 0.85)).collect();
+        seeds.push(Seed {
+            accept: 0.95,
+            top: 0.85,
+            answer: serde_json::json!({"option_id": "b"}),
+        });
+        seeds.extend((0..3).map(|_| Seed {
+            accept: 0.40,
+            top: 0.92,
+            answer: serde_json::json!({"text": "in my own words"}),
+        }));
+        write_seeds(dir.path(), &seeds);
+        assert_eq!(
+            calibration_line_of(dir.path()),
+            "  calibration: no proposal at 23 labels (failing: option): at the lowest allowed \
+             pair, option 0.9 has 0 answered and 0 agreeing, pre-check 0.95 has 20 answered \
+             and 20 agreeing; the rule needs 20 answered with 95% agreeing"
+        );
+    }
+
+    #[test]
+    fn status_shows_escalate_all_that_keeps_scoring() {
+        let dir = calibration_project("");
+        write_calibration_history(
+            dir.path(),
+            &[
+                proposal_json(CALIBRATION_ID, 20, 20, None),
+                approval_json(CALIBRATION_ID),
+            ],
+        );
+        let (auto, thresholds, _) = calibration_status_of(dir.path());
+        assert_eq!(
+            auto,
+            "  auto-answer: on (Jev), escalating every question and scoring each for calibration"
+        );
+        assert_eq!(
+            thresholds,
+            format!(
+                "  auto-answer thresholds: option from calibration {CALIBRATION_ID} (escalate \
+                 all), pre-check from calibration {CALIBRATION_ID} (escalate all)"
+            )
+        );
+    }
+
+    #[test]
+    fn status_counts_labels_toward_the_first_proposal() {
+        let dir = calibration_project("");
+        write_seeds(dir.path(), &default_seeds(8));
+        assert_eq!(
+            calibration_line_of(dir.path()),
+            "  calibration: 8 of 20 labels"
+        );
+        let empty = calibration_project("");
+        assert_eq!(
+            calibration_line_of(empty.path()),
+            "  calibration: 0 of 20 labels"
+        );
+    }
+
+    #[test]
+    fn status_shows_a_pending_proposal() {
+        let dir = calibration_project("");
+        write_calibration_history(
+            dir.path(),
+            &[proposal_json(
+                CALIBRATION_ID,
+                40,
+                40,
+                Some(((0.91, 30, 29), (0.32, 40, 39))),
+            )],
+        );
+        assert_eq!(
+            calibration_line_of(dir.path()),
+            format!(
+                "  calibration: proposal {CALIBRATION_ID} pending: option threshold 0.91, \
+                 pre-check 0.32 (option 29 of 30 agree, pre-check 39 of 40 agree; window of 40 \
+                 labels); approve with devflow calibration approve {CALIBRATION_ID}"
+            )
+        );
+        let escalate_all = calibration_project("");
+        write_calibration_history(
+            escalate_all.path(),
+            &[proposal_json(CALIBRATION_ID, 20, 20, None)],
+        );
+        assert_eq!(
+            calibration_line_of(escalate_all.path()),
+            format!(
+                "  calibration: proposal {CALIBRATION_ID} pending: send every question to you \
+                 while Jev keeps scoring (window of 20 labels); approve with devflow calibration \
+                 approve {CALIBRATION_ID}"
+            )
+        );
+    }
+
+    /// Plan 12's control window: 21 labels, held at the lowest allowed pair
+    /// with the option short of 20 answered.
+    fn held_window_seeds() -> Vec<Seed> {
+        let mut seeds: Vec<Seed> = (0..19).map(|_| answered_a(0.99, 0.95)).collect();
+        seeds.push(answered_a(0.99, 0.50));
+        seeds.push(Seed {
+            accept: 0.20,
+            top: 0.50,
+            answer: serde_json::json!({"option_id": "b"}),
+        });
+        seeds
+    }
+
+    /// The held line of [`held_window_seeds`] under the default thresholds.
+    const HELD_LINE: &str = "  calibration: no proposal at 21 labels (failing: option): at the \
+         lowest allowed pair, option 0.9 has 19 answered and 19 agreeing, pre-check 0.32 has 20 \
+         answered and 20 agreeing; the rule needs 20 answered with 95% agreeing";
+
+    #[test]
+    fn status_shows_a_held_window() {
+        let dir = calibration_project("");
+        write_seeds(dir.path(), &held_window_seeds());
+        assert_eq!(calibration_line_of(dir.path()), HELD_LINE);
+    }
+
+    #[test]
+    fn status_names_the_failing_keys_of_a_held_window() {
+        let mut seeds: Vec<Seed> = (0..19).map(|_| answered_a(0.99, 0.95)).collect();
+        let nineteen = calibration_project("");
+        write_seeds(nineteen.path(), &seeds);
+        seeds.push(answered_a(0.99, 0.50));
+        let twenty = calibration_project("");
+        write_seeds(twenty.path(), &seeds);
+        assert_eq!(
+            calibration_line_of(twenty.path()),
+            "  calibration: no proposal at 20 labels (failing: option): at the lowest allowed \
+             pair, option 0.9 has 19 answered and 19 agreeing, pre-check 0.99 has 20 answered \
+             and 20 agreeing; the rule needs 20 answered with 95% agreeing"
+        );
+        assert_eq!(
+            calibration_line_of(nineteen.path()),
+            "  calibration: 19 of 20 labels"
+        );
+
+        let both = calibration_project("pre_check_threshold = 0.4");
+        let mut seeds: Vec<Seed> = (0..20).map(|_| answered_a(0.95, 0.90)).collect();
+        seeds.extend((0..3).map(|_| Seed {
+            accept: 0.40,
+            top: 0.92,
+            answer: serde_json::json!({"text": "in my own words"}),
+        }));
+        write_seeds(both.path(), &seeds);
+        assert_eq!(
+            calibration_line_of(both.path()),
+            "  calibration: no proposal at 23 labels (failing: option, pre-check): at the lowest \
+             allowed pair, option 0.9 has 23 answered and 20 agreeing, pre-check 0.4 has 23 \
+             answered and 20 agreeing; the rule needs 20 answered with 95% agreeing"
+        );
+    }
+
+    #[test]
+    fn status_says_the_next_label_writes_a_proposal() {
+        let dir = calibration_project("");
+        write_seeds(dir.path(), &default_seeds(20));
+        assert_eq!(
+            calibration_line_of(dir.path()),
+            "  calibration: 20 labels; the next label writes a proposal"
+        );
+        write_calibration_history(
+            dir.path(),
+            &[proposal_at_099(20), approval_json(CALIBRATION_ID)],
+        );
+        assert_eq!(
+            calibration_line_of(dir.path()),
+            format!("  calibration: 0 of 20 new labels since proposal {CALIBRATION_ID}")
+        );
+    }
+
+    /// The pending form of [`proposal_at_099`].
+    fn pending_at_099_line() -> String {
+        format!(
+            "  calibration: proposal {CALIBRATION_ID} pending: option threshold 0.99, pre-check \
+             0.99 (option 20 of 20 agree, pre-check 20 of 20 agree; window of 20 labels); \
+             approve with devflow calibration approve {CALIBRATION_ID}"
+        )
+    }
+
+    #[test]
+    fn status_shows_a_pending_proposal_before_the_count_since_it() {
+        let dir = calibration_project("");
+        write_seeds(dir.path(), &default_seeds(25));
+        write_calibration_history(dir.path(), &[proposal_at_099(20)]);
+        assert_eq!(calibration_line_of(dir.path()), pending_at_099_line());
+        write_calibration_history(
+            dir.path(),
+            &[proposal_at_099(20), approval_json(CALIBRATION_ID)],
+        );
+        assert_eq!(
+            calibration_line_of(dir.path()),
+            format!("  calibration: 5 of 20 new labels since proposal {CALIBRATION_ID}")
+        );
+    }
+
+    #[test]
+    fn status_shows_a_held_window_once_twenty_labels_follow_the_last_proposal() {
+        let at = |labels_total: usize| {
+            let dir = calibration_project("");
+            write_seeds(dir.path(), &held_window_seeds());
+            write_calibration_history(
+                dir.path(),
+                &[
+                    proposal_json(
+                        CALIBRATION_ID,
+                        labels_total,
+                        20,
+                        Some(((0.92, 20, 20), (0.37, 20, 20))),
+                    ),
+                    approval_json(CALIBRATION_ID),
+                ],
+            );
+            calibration_line_of(dir.path())
+        };
+        assert_eq!(at(1), HELD_LINE);
+        assert_eq!(
+            at(2),
+            format!("  calibration: 19 of 20 new labels since proposal {CALIBRATION_ID}")
+        );
+    }
+
+    #[test]
+    fn status_shows_an_unreadable_event_log_before_a_pending_proposal() {
+        let dir = calibration_project("");
+        write_calibration_history(dir.path(), &[proposal_at_099(20)]);
+        std::fs::create_dir_all(devflow_core::events::events_path(dir.path())).unwrap();
+        let line = calibration_line_of(dir.path());
+        assert!(
+            line.starts_with("  calibration: event log unreadable ("),
+            "{line}"
+        );
+        let control = calibration_project("");
+        write_calibration_history(control.path(), &[proposal_at_099(20)]);
+        write_seeds(control.path(), &default_seeds(25));
+        assert_eq!(calibration_line_of(control.path()), pending_at_099_line());
+    }
+
+    #[test]
+    fn status_counts_never_underflow_after_the_total_shrinks() {
+        let dir = calibration_project("");
+        write_seeds(dir.path(), &default_seeds(30));
+        write_calibration_history(
+            dir.path(),
+            &[proposal_at_099(40), approval_json(CALIBRATION_ID)],
+        );
+        assert_eq!(
+            calibration_line_of(dir.path()),
+            format!("  calibration: 0 of 20 new labels since proposal {CALIBRATION_ID}")
+        );
+    }
+
+    #[test]
+    fn status_says_calibration_is_not_computed_on_a_config_error() {
+        let dir = calibration_project("model = 3");
+        write_calibration_history(dir.path(), &[proposal_at_099(20)]);
+        write_seeds(dir.path(), &default_seeds(25));
+        assert_eq!(
+            calibration_line_of(dir.path()),
+            "  calibration: not computed (devflow.toml [auto_answer] has an error)"
+        );
+    }
+
+    /// Every project the status tests above render, each with its status
+    /// lines' text.
+    fn every_calibration_status() -> Vec<String> {
+        let mut rendered = Vec::new();
+        let mut render = |keys: &str, seeds: Vec<Seed>, history: Vec<serde_json::Value>| {
+            let dir = calibration_project(keys);
+            write_seeds(dir.path(), &seeds);
+            if !history.is_empty() {
+                write_calibration_history(dir.path(), &history);
+            }
+            let (auto, thresholds, calibration) = calibration_status_of(dir.path());
+            rendered.extend([auto, thresholds, calibration]);
+        };
+        render("", default_seeds(8), Vec::new());
+        render("", default_seeds(20), Vec::new());
+        render("", held_window_seeds(), Vec::new());
+        render("", default_seeds(25), vec![proposal_at_099(20)]);
+        render(
+            "",
+            default_seeds(25),
+            vec![proposal_at_099(20), approval_json(CALIBRATION_ID)],
+        );
+        render(
+            "",
+            Vec::new(),
+            vec![
+                proposal_json(CALIBRATION_ID, 20, 20, None),
+                approval_json(CALIBRATION_ID),
+            ],
+        );
+        render("model = 3", default_seeds(25), vec![proposal_at_099(20)]);
+        rendered
+    }
+
+    #[test]
+    fn status_lines_never_name_the_model_version() {
+        let rendered = every_calibration_status();
+        assert_eq!(rendered.len(), 21, "{rendered:#?}");
+        for line in &rendered {
+            assert!(!line.contains(CALIBRATION_MODEL), "{line}");
+        }
+        // Control: the check sees a line that names the model.
+        let planted = format!("  calibration: scored by {CALIBRATION_MODEL}");
+        assert!(planted.contains(CALIBRATION_MODEL));
+    }
+
+    #[test]
+    fn status_does_not_create_the_calibration_file() {
+        let dir = calibration_project("");
+        std::fs::create_dir_all(dir.path().join(".devflow")).unwrap();
+        let (_, _, calibration) = calibration_status_of(dir.path());
+        assert_eq!(calibration, "  calibration: 0 of 20 labels");
+        assert!(
+            !devflow_core::calibration::calibration_path(dir.path()).exists(),
+            "status created the calibration history"
+        );
+    }
+
+    /// The question Jev answered on its own in the override fixtures.
+    const AUTO_ANSWERED_QUESTION: &str = "q-auto-answered";
+
+    /// A project with `labels` default labels, then one question scored the
+    /// same and answered `a` by `auto:jev`, which is no label.
+    fn override_project(labels: usize) -> tempfile::TempDir {
+        let dir = calibration_project("");
+        write_seeds(dir.path(), &default_seeds(labels));
+        let asked = serde_json::json!({
+            "v": 1, "ts": 5_000, "phase": 54, "event": "question_asked",
+            "stage": "plan", "question_id": AUTO_ANSWERED_QUESTION,
+            "kind": "decision", "question": "Pick a budget",
+            "options": [{"id": "a", "label": "Thirty seconds"},
+                        {"id": "b", "label": "Sixty seconds"}],
+            "context": null, "recommended": "a", "run_started_at": "100",
+            "auto_answer": {
+                "outcome": "decided", "pre_check": 0.99, "top_option": "a",
+                "top_probability": 0.99, "model": CALIBRATION_MODEL,
+            },
+        });
+        let answered = serde_json::json!({
+            "v": 1, "ts": 5_001, "phase": 54, "event": "question_answered",
+            "stage": "plan", "question_id": AUTO_ANSWERED_QUESTION,
+            "answer": {"option_id": "a"}, "policy": "auto_answer", "answered_by": "auto:jev",
+        });
+        let path = devflow_core::events::events_path(dir.path());
+        let mut text = std::fs::read_to_string(&path).unwrap();
+        text.push_str(&format!("{asked}\n{answered}\n"));
+        std::fs::write(&path, text).unwrap();
+        dir
+    }
+
+    /// Every proposal line of `root`'s calibration history.
+    fn proposal_lines(root: &Path) -> Vec<serde_json::Value> {
+        std::fs::read_to_string(devflow_core::calibration::calibration_path(root))
+            .unwrap_or_default()
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .filter(|line| line["record"] == "proposal")
+            .collect()
+    }
+
+    #[test]
+    fn an_operator_override_can_write_a_proposal() {
+        let dir = override_project(19);
+        override_as_op(dir.path(), AUTO_ANSWERED_QUESTION, &option("b"))
+            .unwrap_or_else(|error| panic!("the override was refused: {error}"));
+        let proposals = proposal_lines(dir.path());
+        assert_eq!(proposals.len(), 1, "{proposals:#?}");
+        let proposal = &proposals[0];
+        assert_eq!(proposal["labels_total"], 20, "{proposal}");
+        assert_eq!(proposal["threshold"], 0.99, "{proposal}");
+        assert_eq!(proposal["pre_check_threshold"], 0.99, "{proposal}");
+        assert_eq!(proposal["bounded_by"], serde_json::json!([]), "{proposal}");
+        assert_eq!(proposal["rule_option"]["answered"], 20, "{proposal}");
+        assert_eq!(proposal["rule_option"]["agreeing"], 19, "{proposal}");
+    }
+
+    #[test]
+    fn a_failed_override_writes_no_proposal() {
+        let dir = override_project(20);
+        let error = ledger_override_report_by(
+            dir.path(),
+            PhaseId::new(54),
+            AUTO_ANSWERED_QUESTION,
+            &option("b"),
+            Ok("op".into()),
+            |_, _, _| Err(std::io::Error::other("the log refused the append")),
+        )
+        .expect_err("an override that was not appended was acknowledged");
+        assert!(
+            error.to_string().contains("the override was not recorded"),
+            "{error}"
+        );
+        assert!(
+            !devflow_core::calibration::calibration_path(dir.path()).exists(),
+            "a refused override wrote {:#?}",
+            proposal_lines(dir.path())
+        );
+
+        let control = override_project(20);
+        override_as_op(control.path(), AUTO_ANSWERED_QUESTION, &option("b"))
+            .unwrap_or_else(|error| panic!("control: the override was refused: {error}"));
+        let proposals = proposal_lines(control.path());
+        assert_eq!(proposals.len(), 1, "{proposals:#?}");
+        assert_eq!(proposals[0]["labels_total"], 21, "{proposals:#?}");
+    }
+
+    /// The second proposal id the approval fixtures use.
+    const LATER_ID: &str = "2b3c4d5e6f7a8b9c";
+
+    /// A 0.99 / 0.99 thresholds proposal `id` at `labels_total`.
+    fn proposal_099(id: &str, labels_total: usize) -> serde_json::Value {
+        proposal_json(id, labels_total, 20, Some(((0.99, 20, 20), (0.99, 20, 20))))
+    }
+
+    /// Every `(proposal_id, approved_by)` an approval appended.
+    type ApprovalCalls = Vec<(String, String)>;
+
+    /// Approve `id` in `root` as `answerer`, through an append that records
+    /// its arguments and writes nothing.
+    fn approve_recording(
+        root: &Path,
+        id: &str,
+        answerer: &str,
+    ) -> (Result<String, CliError>, ApprovalCalls) {
+        let calls = std::cell::RefCell::new(Vec::new());
+        let result = calibration_approve_report_by(root, id, Ok(answerer.into()), |_, id, by| {
+            calls.borrow_mut().push((id.to_string(), by.to_string()));
+            Ok(())
+        });
+        (result, calls.into_inner())
+    }
+
+    /// Approve `id` in `root` as the operator; it must be refused with
+    /// `nothing was written` and `needle`, the append never called. The
+    /// refusal's text.
+    fn approval_refused(root: &Path, id: &str, needle: &str) -> String {
+        let (result, calls) = approve_recording(root, id, "op");
+        let error = result.expect_err("the approval was accepted").to_string();
+        assert!(calls.is_empty(), "a refused approval appended: {calls:?}");
+        assert!(error.contains(needle), "{error}");
+        assert!(error.contains("nothing was written"), "{error}");
+        error
+    }
+
+    /// `proposal_json`'s line recorded with the explicit keys given.
+    fn measured_with(
+        mut line: serde_json::Value,
+        threshold: Option<f64>,
+        pre_check: Option<f64>,
+    ) -> serde_json::Value {
+        line["explicit_threshold"] = serde_json::json!(threshold);
+        line["explicit_pre_check_threshold"] = serde_json::json!(pre_check);
+        line
+    }
+
+    /// Every approval line of `root`'s calibration history.
+    fn approval_lines(root: &Path) -> Vec<serde_json::Value> {
+        std::fs::read_to_string(devflow_core::calibration::calibration_path(root))
+            .unwrap_or_default()
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .filter(|line| line["record"] == "approval")
+            .collect()
+    }
+
+    #[test]
+    fn calibration_approve_refuses_a_malformed_id() {
+        let dir = calibration_project("");
+        write_calibration_history(dir.path(), &[proposal_099(CALIBRATION_ID, 20)]);
+        for id in ["ABCDEF0123456789", "abc", "../../x"] {
+            approval_refused(dir.path(), id, "is not a proposal id");
+        }
+    }
+
+    #[test]
+    fn calibration_approve_refuses_an_unknown_id() {
+        let dir = calibration_project("");
+        write_calibration_history(dir.path(), &[proposal_099(CALIBRATION_ID, 20)]);
+        approval_refused(dir.path(), "0123456789abcdef", "no proposal");
+    }
+
+    #[test]
+    fn calibration_approve_refuses_a_superseded_proposal() {
+        let dir = calibration_project("");
+        write_calibration_history(
+            dir.path(),
+            &[proposal_099(CALIBRATION_ID, 20), proposal_099(LATER_ID, 40)],
+        );
+        approval_refused(
+            dir.path(),
+            CALIBRATION_ID,
+            &format!("superseded by proposal {LATER_ID}"),
+        );
+    }
+
+    #[test]
+    fn calibration_approve_refuses_an_approved_proposal() {
+        let dir = calibration_project("");
+        write_calibration_history(
+            dir.path(),
+            &[
+                proposal_099(CALIBRATION_ID, 20),
+                approval_json(CALIBRATION_ID),
+            ],
+        );
+        approval_refused(dir.path(), CALIBRATION_ID, "is already approved");
+    }
+
+    #[test]
+    fn calibration_approve_refuses_another_models_proposal() {
+        let dir = calibration_project("");
+        let mut line = proposal_099(CALIBRATION_ID, 20);
+        line["model"] = serde_json::json!("jev-0.0.1");
+        write_calibration_history(dir.path(), &[line]);
+        let error = approval_refused(dir.path(), CALIBRATION_ID, "for another model");
+        assert!(!error.contains("jev-0.0.1"), "{error}");
+        assert!(!error.contains(CALIBRATION_MODEL), "{error}");
+    }
+
+    #[test]
+    fn calibration_approve_refuses_an_unreadable_history() {
+        let dir = calibration_project("");
+        std::fs::create_dir_all(devflow_core::calibration::calibration_path(dir.path())).unwrap();
+        approval_refused(dir.path(), CALIBRATION_ID, "could not read");
+    }
+
+    #[test]
+    fn a_failed_approval_append_acknowledges_nothing() {
+        let dir = calibration_project("");
+        write_calibration_history(dir.path(), &[proposal_099(CALIBRATION_ID, 20)]);
+        let error = calibration_approve_report_by(
+            dir.path(),
+            CALIBRATION_ID,
+            Ok("op".into()),
+            |_, _, _| Err(std::io::Error::other("the history refused the append")),
+        )
+        .expect_err("an approval that was not appended was acknowledged");
+        assert!(error.to_string().contains("was not recorded"), "{error}");
+    }
+
+    #[test]
+    fn calibration_approve_says_explicit_thresholds_still_win() {
+        let dir = calibration_project("threshold = 0.95");
+        let line = proposal_json(
+            CALIBRATION_ID,
+            20,
+            20,
+            Some(((0.95, 20, 19), (0.35, 20, 20))),
+        );
+        write_calibration_history(dir.path(), &[measured_with(line, Some(0.95), None)]);
+        let (result, calls) = approve_recording(dir.path(), CALIBRATION_ID, "op");
+        let report = result.unwrap_or_else(|error| panic!("refused: {error}"));
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert!(
+            report.contains("option threshold 0.95 and pre-check 0.35"),
+            "{report}"
+        );
+        assert!(
+            report.contains("option 19 of 20 agree, pre-check 20 of 20 agree at this pair"),
+            "{report}"
+        );
+        assert!(
+            report.contains("devflow.toml sets threshold, which still wins"),
+            "{report}"
+        );
+    }
+
+    #[test]
+    fn calibration_approve_reports_no_change_when_both_thresholds_are_explicit() {
+        let dir = calibration_project("threshold = 0.95\npre_check_threshold = 0.4");
+        let line = proposal_json(CALIBRATION_ID, 20, 20, None);
+        write_calibration_history(dir.path(), &[measured_with(line, Some(0.95), Some(0.4))]);
+        let (result, calls) = approve_recording(dir.path(), CALIBRATION_ID, "op");
+        let report = result.unwrap_or_else(|error| panic!("refused: {error}"));
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert!(
+            report.contains(
+                "devflow.toml sets both thresholds, which still win: nothing changes until you \
+                 remove them"
+            ),
+            "{report}"
+        );
+        assert!(
+            !report.contains("every question now goes to you"),
+            "{report}"
+        );
+    }
+
+    #[test]
+    fn calibration_approve_refuses_a_proposal_older_than_the_approved_one() {
+        let dir = calibration_project("");
+        write_calibration_history(
+            dir.path(),
+            &[
+                proposal_099(CALIBRATION_ID, 20),
+                proposal_099(LATER_ID, 40),
+                approval_json(LATER_ID),
+            ],
+        );
+        approval_refused(
+            dir.path(),
+            CALIBRATION_ID,
+            &format!("is older than approved proposal {LATER_ID}"),
+        );
+    }
+
+    #[test]
+    fn calibration_approve_refuses_on_a_config_error() {
+        let dir = calibration_project("model = 3");
+        write_calibration_history(dir.path(), &[proposal_099(CALIBRATION_ID, 20)]);
+        approval_refused(dir.path(), CALIBRATION_ID, "has an error");
+    }
+
+    #[test]
+    fn calibration_approve_refuses_without_an_enabled_auto_answer_table() {
+        let dir = tempfile::tempdir().unwrap();
+        write_calibration_history(dir.path(), &[proposal_099(CALIBRATION_ID, 20)]);
+        approval_refused(dir.path(), CALIBRATION_ID, "auto-answer is off");
+    }
+
+    #[test]
+    fn calibration_approve_refuses_a_proposal_measured_with_other_thresholds() {
+        let dir = calibration_project("pre_check_threshold = 0.4");
+        let unpinned = proposal_json(
+            CALIBRATION_ID,
+            20,
+            20,
+            Some(((0.90, 20, 20), (0.95, 20, 20))),
+        );
+        write_calibration_history(dir.path(), &[unpinned]);
+        approval_refused(
+            dir.path(),
+            CALIBRATION_ID,
+            "measured with other devflow.toml thresholds",
+        );
+
+        let control = calibration_project("pre_check_threshold = 0.4");
+        let pinned = proposal_json(
+            CALIBRATION_ID,
+            20,
+            20,
+            Some(((0.90, 20, 20), (0.4, 20, 20))),
+        );
+        write_calibration_history(control.path(), &[measured_with(pinned, None, Some(0.4))]);
+        let (result, calls) = approve_recording(control.path(), CALIBRATION_ID, "op");
+        result.unwrap_or_else(|error| panic!("control: refused: {error}"));
+        assert_eq!(calls.len(), 1, "{calls:?}");
+    }
+
+    /// How long an approval's append waits for a second writer to finish.
+    const OVERLAP_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+    #[test]
+    fn two_overlapping_approvals_write_one() {
+        let dir = calibration_project("");
+        write_calibration_history(dir.path(), &[proposal_099(CALIBRATION_ID, 20)]);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let mut early = None;
+        let mut second = None;
+        let first = calibration_approve_report_by(
+            dir.path(),
+            CALIBRATION_ID,
+            Ok("op".into()),
+            |root, id, by| {
+                let root_b = root.to_path_buf();
+                second = Some(std::thread::spawn(move || {
+                    let result = calibration_approve_report_by(
+                        &root_b,
+                        CALIBRATION_ID,
+                        Ok("op".into()),
+                        calibration::append_approval,
+                    )
+                    .map_err(|error| error.to_string());
+                    sender.send(result).unwrap();
+                }));
+                early = receiver.recv_timeout(OVERLAP_WAIT).ok();
+                calibration::append_approval(root, id, by)
+            },
+        );
+        first.unwrap_or_else(|error| panic!("the first approval was refused: {error}"));
+        second.expect("B was spawned").join().unwrap();
+        let approvals = approval_lines(dir.path());
+        assert_eq!(approvals.len(), 1, "{approvals:#?}");
+        let arrived_during_wait = early.is_some();
+        let error = early
+            .unwrap_or_else(|| receiver.recv().expect("B sent its result"))
+            .expect_err("the second approval was accepted");
+        assert!(error.contains("is already approved"), "{error}");
+        assert!(error.contains("nothing was written"), "{error}");
+        assert!(!arrived_during_wait, "B ran inside A's check");
+    }
+
+    #[test]
+    fn an_approval_overlapping_a_new_proposal_is_written_before_it() {
+        let dir = calibration_project("");
+        write_calibration_history(dir.path(), &[proposal_099(CALIBRATION_ID, 20)]);
+        write_seeds(dir.path(), &default_seeds(40));
+        let config = config::auto_answer_config(dir.path());
+        let p2 = calibration::prepare_proposal(dir.path(), &config)
+            .unwrap()
+            .expect("P2 is due");
+        let p2_id = p2.proposal_id.clone();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let mut early = None;
+        let mut writer = None;
+        let approval = calibration_approve_report_by(
+            dir.path(),
+            CALIBRATION_ID,
+            Ok("op".into()),
+            |root, id, by| {
+                let root_b = root.to_path_buf();
+                writer = Some(std::thread::spawn(move || {
+                    let result = calibration::commit_proposal(&root_b, &p2)
+                        .map_err(|error| error.to_string());
+                    sender.send(result).unwrap();
+                }));
+                early = receiver.recv_timeout(OVERLAP_WAIT).ok();
+                calibration::append_approval(root, id, by)
+            },
+        );
+        approval.unwrap_or_else(|error| panic!("the approval was refused: {error}"));
+        writer.expect("B was spawned").join().unwrap();
+        let arrived_during_wait = early.is_some();
+        let written = early.unwrap_or_else(|| receiver.recv().expect("B sent its result"));
+        assert_eq!(written, Ok(true));
+        let lines: Vec<serde_json::Value> =
+            std::fs::read_to_string(devflow_core::calibration::calibration_path(dir.path()))
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+        let approval_at = lines
+            .iter()
+            .position(|line| line["record"] == "approval" && line["proposal_id"] == CALIBRATION_ID)
+            .expect("the approval of P1 was written");
+        let p2_at = lines
+            .iter()
+            .position(|line| line["record"] == "proposal" && line["proposal_id"] == p2_id.as_str())
+            .expect("P2 was written");
+        assert!(approval_at < p2_at, "{lines:#?}");
+        assert!(!arrived_during_wait, "P2 was written inside A");
+    }
+
+    #[test]
+    fn calibration_approve_accepts_the_operator() {
+        let dir = calibration_project("");
+        write_calibration_history(dir.path(), &[proposal_099(CALIBRATION_ID, 20)]);
+        let (result, calls) = approve_recording(dir.path(), CALIBRATION_ID, "op");
+        result.unwrap_or_else(|error| panic!("refused: {error}"));
+        assert_eq!(calls, vec![(CALIBRATION_ID.to_string(), "op".to_string())]);
+    }
+
+    #[test]
+    fn calibration_approve_refuses_while_the_history_has_an_unreadable_line() {
+        let dir = calibration_project("");
+        write_calibration_history(dir.path(), &[proposal_099(CALIBRATION_ID, 20)]);
+        append_raw_line(
+            &devflow_core::calibration::calibration_path(dir.path()),
+            r#"{"v":1,"record":"approval","proposal_id":"1a2b"#,
+        );
+        approval_refused(
+            dir.path(),
+            CALIBRATION_ID,
+            "1 unreadable line(s) in .devflow/calibration.jsonl",
+        );
+
+        let whole = calibration_project("");
+        write_calibration_history(whole.path(), &[proposal_099(CALIBRATION_ID, 20)]);
+        let (result, calls) = approve_recording(whole.path(), CALIBRATION_ID, "op");
+        result.unwrap_or_else(|error| panic!("refused: {error}"));
+        assert_eq!(calls.len(), 1, "{calls:?}");
+    }
+
+    #[test]
+    fn calibration_approve_reports_an_epoch_change_during_the_approval() {
+        let dir = calibration_project("");
+        write_calibration_history(dir.path(), &[proposal_099(CALIBRATION_ID, 20)]);
+        let result = calibration_approve_report_by(
+            dir.path(),
+            CALIBRATION_ID,
+            Ok("op".into()),
+            |root, id, by| {
+                write_other_model_question(root);
+                devflow_core::calibration::append_approval(root, id, by)
+            },
+        );
+        let error = result
+            .expect_err("an approval overtaken by a model change was reported in force")
+            .to_string();
+        assert!(error.contains("was recorded, but"), "{error}");
+        assert!(error.contains("is not in force"), "{error}");
+        assert!(!error.contains("nothing was written"), "{error}");
+        assert_eq!(approval_lines(dir.path()).len(), 1);
+
+        let steady = calibration_project("");
+        write_calibration_history(steady.path(), &[proposal_099(CALIBRATION_ID, 20)]);
+        let text = calibration_approve_report_by(
+            steady.path(),
+            CALIBRATION_ID,
+            Ok("op".into()),
+            devflow_core::calibration::append_approval,
+        )
+        .unwrap_or_else(|error| panic!("refused: {error}"));
+        assert!(text.starts_with("approved proposal"), "{text}");
+        assert_eq!(approval_lines(steady.path()).len(), 1);
+    }
+
+    #[test]
+    fn calibration_approve_refuses_a_proposal_past_the_cap_of_the_thresholds_in_force() {
+        let p1 = proposal_json(
+            CALIBRATION_ID,
+            20,
+            20,
+            Some(((0.99, 20, 20), (0.50, 20, 20))),
+        );
+        let p2 = proposal_json(LATER_ID, 40, 20, Some(((0.99, 20, 20), (0.33, 20, 20))));
+        let dir = calibration_project("");
+        write_calibration_history(
+            dir.path(),
+            &[p1.clone(), p2.clone(), approval_json(CALIBRATION_ID)],
+        );
+        approval_refused(
+            dir.path(),
+            LATER_ID,
+            "would loosen the pre-check threshold by more than 0.05",
+        );
+
+        let control = calibration_project("");
+        write_calibration_history(control.path(), &[p1, p2]);
+        let (result, calls) = approve_recording(control.path(), LATER_ID, "op");
+        result.unwrap_or_else(|error| panic!("control: refused: {error}"));
+        assert_eq!(calls.len(), 1, "{calls:?}");
+    }
+
+    /// A hand-written option 0.88 sits inside the 0.05 cap from 0.92 (0.87),
+    /// so only the 0.90 floor stops it; config would ignore it (DR-9).
+    #[test]
+    fn calibration_approve_refuses_a_proposal_outside_its_floor() {
+        let dir = calibration_project("");
+        let under_floor = proposal_json(
+            CALIBRATION_ID,
+            20,
+            20,
+            Some(((0.88, 20, 20), (0.99, 20, 20))),
+        );
+        write_calibration_history(dir.path(), &[under_floor]);
+        approval_refused(dir.path(), CALIBRATION_ID, "outside its floor");
+
+        let control = calibration_project("");
+        let at_floor = proposal_json(
+            CALIBRATION_ID,
+            20,
+            20,
+            Some(((0.90, 20, 20), (0.99, 20, 20))),
+        );
+        write_calibration_history(control.path(), &[at_floor]);
+        let (result, calls) = approve_recording(control.path(), CALIBRATION_ID, "op");
+        result.unwrap_or_else(|error| panic!("control: refused: {error}"));
+        assert_eq!(calls.len(), 1, "{calls:?}");
+    }
+
+    /// Approve `id` in `root` as the operator while this test holds the
+    /// calibration lock: the approver reads its config before the lock and
+    /// signals that read, `between` runs once the signal arrives, and the
+    /// lock is released. The approval's result and how many appends it made.
+    fn approve_while_locked(
+        root: &Path,
+        id: &str,
+        between: impl FnOnce(&Path),
+    ) -> (Result<String, String>, usize) {
+        let appends = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let (read_sender, read_receiver) = std::sync::mpsc::channel();
+        let approver = calibration::with_calibration_lock(root, || {
+            let root_b = root.to_path_buf();
+            let id_b = id.to_string();
+            let appends_b = std::sync::Arc::clone(&appends);
+            let approver = std::thread::spawn(move || {
+                let result = calibration_approve_report_with(
+                    &root_b,
+                    &id_b,
+                    Ok("op".into()),
+                    || read_sender.send(()).unwrap(),
+                    |r, i, by| {
+                        appends_b.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        calibration::append_approval(r, i, by)
+                    },
+                )
+                .map_err(|error| error.to_string());
+                sender.send(result).unwrap();
+            });
+            // A hang guard only: the signal is sent before the lock is
+            // requested, so it arrives at once unless the approver is broken.
+            read_receiver
+                .recv_timeout(OVERLAP_WAIT)
+                .unwrap_or_else(|error| {
+                    panic!("the approver never signalled its first config read ({error})")
+                });
+            between(root);
+            approver
+        })
+        .unwrap();
+        let result = receiver.recv().expect("the approver sent its result");
+        approver.join().unwrap();
+        (result, appends.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
+    /// P1 (pre-check 0.50) is approved while the approver of P2 (pre-check
+    /// 0.33) waits on the lock. Its pre-lock read has nothing approved, so
+    /// 0.37 is in force and 0.33 passes that cap (0.32); under the lock 0.50
+    /// is in force and the cap is 0.45. Unlike the sequential test above,
+    /// this one fails without the re-read under the lock (DR-4, R3-C2).
+    #[test]
+    fn calibration_approve_rechecks_the_cap_against_an_approval_made_while_it_waited() {
+        let history = [
+            proposal_json(
+                CALIBRATION_ID,
+                20,
+                20,
+                Some(((0.99, 20, 20), (0.50, 20, 20))),
+            ),
+            proposal_json(LATER_ID, 40, 20, Some(((0.99, 20, 20), (0.33, 20, 20)))),
+        ];
+        let dir = calibration_project("");
+        write_calibration_history(dir.path(), &history);
+        let (result, appends) = approve_while_locked(dir.path(), LATER_ID, |root| {
+            calibration::append_approval(root, CALIBRATION_ID, "op").unwrap();
+        });
+        let error = result.expect_err("the approval was accepted");
+        assert!(
+            error.contains("would loosen the pre-check threshold by more than 0.05"),
+            "{error}"
+        );
+        assert!(error.contains("nothing was written"), "{error}");
+        assert_eq!(appends, 0);
+
+        let control = calibration_project("");
+        write_calibration_history(control.path(), &history);
+        let (result, appends) = approve_while_locked(control.path(), LATER_ID, |_| {});
+        result.unwrap_or_else(|error| panic!("control: refused: {error}"));
+        assert_eq!(appends, 1);
+    }
+
+    /// devflow.toml gains an `[auto_answer]` error while approve waits on
+    /// the lock: the thresholds in force cannot be resolved again, so the
+    /// approval is refused (DR-3).
+    #[test]
+    fn calibration_approve_refuses_when_devflow_toml_gains_an_error_while_it_waits() {
+        let dir = calibration_project("");
+        write_calibration_history(dir.path(), &[proposal_099(CALIBRATION_ID, 20)]);
+        let (result, appends) = approve_while_locked(dir.path(), CALIBRATION_ID, |root| {
+            std::fs::write(
+                root.join("devflow.toml"),
+                "[auto_answer]\nenabled = true\naudit_rate = 0\nthreshold = 3\n",
+            )
+            .unwrap();
+        });
+        let error = result.expect_err("the approval was accepted");
+        assert!(
+            error.contains("could not be resolved again under the calibration lock"),
+            "{error}"
+        );
+        assert!(error.contains("nothing was written"), "{error}");
+        assert_eq!(appends, 0);
+
+        let control = calibration_project("");
+        write_calibration_history(control.path(), &[proposal_099(CALIBRATION_ID, 20)]);
+        let (result, appends) = approve_while_locked(control.path(), CALIBRATION_ID, |_| {});
+        result.unwrap_or_else(|error| panic!("control: refused: {error}"));
+        assert_eq!(appends, 1);
+    }
+
+    /// devflow.toml gains a pin while approve waits on the lock: the proposal
+    /// was measured without it, so the read under the lock refuses it (#428).
+    #[test]
+    fn a_pin_added_while_approve_waits_is_refused() {
+        let dir = calibration_project("");
+        write_calibration_history(dir.path(), &[proposal_099(CALIBRATION_ID, 20)]);
+        let (result, appends) = approve_while_locked(dir.path(), CALIBRATION_ID, |root| {
+            std::fs::write(
+                root.join("devflow.toml"),
+                "[auto_answer]\nenabled = true\naudit_rate = 0\nthreshold = 0.95\n",
+            )
+            .unwrap();
+        });
+        let error = result.expect_err("the approval was accepted");
+        assert!(
+            error.contains("measured with other devflow.toml thresholds than those set now"),
+            "{error}"
+        );
+        assert_eq!(appends, 0);
+        assert!(approval_lines(dir.path()).is_empty());
+    }
+
+    /// devflow.toml stops parsing while approve waits on the lock: the
+    /// refusal names the parse warning of the read under the lock (#428).
+    #[test]
+    fn a_locked_read_that_cannot_be_parsed_is_named_in_the_approve_refusal() {
+        let dir = calibration_project("");
+        write_calibration_history(dir.path(), &[proposal_099(CALIBRATION_ID, 20)]);
+        let (result, appends) = approve_while_locked(dir.path(), CALIBRATION_ID, |root| {
+            std::fs::write(root.join("devflow.toml"), "[auto_answer\n").unwrap();
+        });
+        let error = result.expect_err("the approval was accepted");
+        assert!(
+            error.contains("could not be resolved again under the calibration lock"),
+            "{error}"
+        );
+        assert!(error.contains("devflow.toml does not parse"), "{error}");
+        assert_eq!(appends, 0);
+    }
+
+    /// devflow.toml switches to another model while approve waits on the
+    /// lock: the approval is refused (DR-3).
+    #[test]
+    fn calibration_approve_refuses_when_the_model_changes_while_it_waits() {
+        let dir = calibration_project("");
+        write_calibration_history(dir.path(), &[proposal_099(CALIBRATION_ID, 20)]);
+        let (result, appends) = approve_while_locked(dir.path(), CALIBRATION_ID, |root| {
+            std::fs::write(
+                root.join("devflow.toml"),
+                "[auto_answer]\nenabled = true\naudit_rate = 0\nmodel = \"jev-1.15.0\"\n",
+            )
+            .unwrap();
+        });
+        let error = result.expect_err("the approval was accepted");
+        assert!(error.contains("another model"), "{error}");
+        assert!(error.contains("nothing was written"), "{error}");
+        assert_eq!(appends, 0);
+    }
+
+    // --- Calibration across a model change (#386, R1-C2) ---
+
+    /// A model the code defaults were not measured for.
+    const OTHER_MODEL: &str = "jev-1.15.0";
+
+    /// Append one `question_asked` scored by [`OTHER_MODEL`], never
+    /// answered, after `root`'s existing events.
+    fn write_other_model_question(root: &Path) {
+        let path = devflow_core::events::events_path(root);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut text = std::fs::read_to_string(&path).unwrap_or_default();
+        let start = text.lines().count();
+        let qid = format!("{:016x}", 0x0e1d_0000 + start);
+        let asked = serde_json::json!({
+            "v": 1, "ts": 1_000 + 10 * start as u64, "phase": 54,
+            "event": "question_asked", "stage": "plan", "question_id": qid,
+            "gate_id": format!("g-{qid}"), "kind": "decision", "question": "Pick a budget",
+            "options": [{"id": "a", "label": "Thirty seconds"},
+                        {"id": "b", "label": "Sixty seconds"}],
+            "context": null, "recommended": "a", "run_started_at": "100",
+            "auto_answer": {
+                "outcome": "escalated", "reason": "unmeasured_model",
+                "pre_check": 0.99, "top_option": "a", "top_probability": 0.99,
+                "model": OTHER_MODEL,
+            },
+        });
+        text.push_str(&format!("{asked}\n"));
+        std::fs::write(&path, text).unwrap();
+    }
+
+    #[test]
+    fn calibration_approve_refuses_a_proposal_from_before_the_model_changed() {
+        let dir = calibration_project("");
+        write_calibration_history(dir.path(), &[proposal_099(CALIBRATION_ID, 20)]);
+        write_other_model_question(dir.path());
+        let error = approval_refused(
+            dir.path(),
+            CALIBRATION_ID,
+            "was made before the model last changed",
+        );
+        assert!(!error.contains("jev-"), "{error}");
+    }
+
+    #[test]
+    fn calibration_approve_refuses_an_unreadable_event_log() {
+        let dir = calibration_project("");
+        write_calibration_history(dir.path(), &[proposal_099(CALIBRATION_ID, 20)]);
+        std::fs::create_dir_all(devflow_core::events::events_path(dir.path())).unwrap();
+        approval_refused(
+            dir.path(),
+            CALIBRATION_ID,
+            "could not read .devflow/events.jsonl",
+        );
+    }
+
+    #[test]
+    fn status_says_an_unmeasured_model_has_no_thresholds() {
+        let dir = calibration_project(&format!("model = \"{OTHER_MODEL}\""));
+        let config = config::auto_answer_config(dir.path());
+        assert_eq!(
+            config.shadow_scoring,
+            Some(devflow_core::auto_answer::EscalateReason::UnmeasuredModel)
+        );
+        let (auto, thresholds, _) = calibration_status_of(dir.path());
+        assert_eq!(
+            thresholds,
+            "  auto-answer thresholds: option not measured for this model, pre-check not \
+             measured for this model"
+        );
+        assert_eq!(
+            auto,
+            "  auto-answer: on (Jev), escalating every question and scoring each for calibration"
+        );
+        assert!(!thresholds.contains("jev-"), "{thresholds}");
+        assert!(!auto.contains("jev-"), "{auto}");
+    }
+
+    #[test]
+    fn status_names_an_unreadable_event_log_as_the_reason() {
+        let dir = calibration_project("");
+        std::fs::create_dir_all(devflow_core::events::events_path(dir.path())).unwrap();
+        let (_, thresholds, calibration) = calibration_status_of(dir.path());
+        assert_eq!(
+            thresholds,
+            "  auto-answer thresholds: none in force (the event log is unreadable)"
+        );
+        assert!(
+            calibration.starts_with("  calibration: event log unreadable ("),
+            "{calibration}"
+        );
+
+        let readable = calibration_project("");
+        let log = devflow_core::events::events_path(readable.path());
+        std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+        std::fs::write(&log, "").unwrap();
+        let (_, thresholds, calibration) = calibration_status_of(readable.path());
+        assert_eq!(
+            thresholds,
+            "  auto-answer thresholds: option from default, pre-check from default"
+        );
+        assert_eq!(calibration, "  calibration: 0 of 20 labels");
+    }
+
+    /// A → B → A: 25 labels, one question scored by another model, then 5
+    /// labels, with proposal P (epoch null, at 20 labels) approved. The
+    /// current epoch holds 5 labels and no proposal; P is of an earlier one.
+    #[test]
+    fn status_counts_since_a_proposal_of_the_current_epoch_only() {
+        let history = [
+            proposal_json(
+                CALIBRATION_ID,
+                20,
+                20,
+                Some(((0.92, 20, 20), (0.37, 20, 20))),
+            ),
+            approval_json(CALIBRATION_ID),
+        ];
+        let dir = calibration_project("");
+        write_calibration_history(dir.path(), &history);
+        write_seeds(dir.path(), &default_seeds(25));
+        write_other_model_question(dir.path());
+        write_seeds(dir.path(), &default_seeds(5));
+        let line = calibration_line_of(dir.path());
+        assert_eq!(line, "  calibration: 5 of 20 labels");
+        assert!(!line.contains("since proposal"), "{line}");
+
+        // One epoch, 30 labels: P is current and the count runs from it.
+        let one_epoch = calibration_project("");
+        write_calibration_history(one_epoch.path(), &history);
+        write_seeds(one_epoch.path(), &default_seeds(30));
+        assert_eq!(
+            calibration_line_of(one_epoch.path()),
+            format!("  calibration: 10 of 20 new labels since proposal {CALIBRATION_ID}")
+        );
+    }
+
+    /// #505 (D-14): a rate-limit gate on disk whose context carries the old
+    /// distance baked in at fire time, written with the way-on sentence first
+    /// as the writer leads it, for the reset `reset`.
+    fn write_a_baked_rate_limit_gate(root: &Path, phase: PhaseId, reset: i64) {
+        let baked = format!(
+            "{} rate limited with no usable fallback; once this waiting runner has ended, \
+             `devflow resume --phase {phase}` relaunches the stage; the limit resets at {}, \
+             in 2 h 8 m. Cause: rate limited until {reset}",
+            crate::pipeline_outcomes::way_on_sentence(
+                GateKind::RateLimit,
+                phase,
+                Stage::Code,
+                None
+            ),
+            devflow_core::reset_time::format_utc(reset),
+        );
+        Gates::write_gate(
+            root,
+            phase,
+            Stage::Code,
+            devflow_core::gates::GateLabel::rate_limit(Some(reset)),
+            &baked,
+        )
+        .unwrap();
+    }
+
+    /// #505 (D-14, review finding 9): `status`'s banner renders a rate-limit
+    /// gate's reset at read time in place of the distance baked into its
+    /// stored context, leads with the cause, and says the run's one automatic
+    /// relaunch is spent. The reset time prints once, so an appended line
+    /// next to the stale clause fails too.
+    #[test]
+    fn status_renders_a_rate_limit_countdown_at_read_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5505);
+        let reset: i64 = 1_795_106_040;
+        let now = reset + 8 * 3600 + 29 * 60;
+        let mut state = State::new(phase, AgentKind::Claude, Mode::Supervise, root.into());
+        state.rate_limit_auto_relaunch_used = true;
+        workflow::save_state(&state).unwrap();
+        write_a_baked_rate_limit_gate(root, phase, reset);
+        let open = Gates::list_open(root);
+
+        let banner = render_pending_gate_banner(root, &open, u64::try_from(now).unwrap()).unwrap();
+        let utc = devflow_core::reset_time::format_utc(reset);
+        assert!(!banner.contains("in 2 h 8 m"), "a stale distance: {banner}");
+        let gate_line = banner.lines().nth(1).unwrap_or_default();
+        assert!(
+            gate_line.contains(": rate limited \u{2014} waiting for you"),
+            "the banner leads with the cause: {banner}"
+        );
+        assert_eq!(banner.matches(&utc).count(), 1, "{banner}");
+        assert!(banner.contains("8 h 29 m ago"), "{banner}");
+        assert!(
+            banner.contains("no automatic relaunch will come"),
+            "{banner}"
+        );
+    }
+
+    /// #505 (review finding 9): `gate show` prints a stored countdown's reset
+    /// time once, at read time, never the stale distance.
+    #[test]
+    fn gate_show_prints_a_stored_countdown_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5506);
+        let reset: i64 = 1_795_106_040;
+        let now = reset + 8 * 3600 + 29 * 60;
+        write_a_baked_rate_limit_gate(root, phase, reset);
+        let open = Gates::list_open(root);
+
+        let show = render_gate_show(&open[0], None, now);
+        let utc = devflow_core::reset_time::format_utc(reset);
+        assert!(!show.contains("in 2 h 8 m"), "a stale distance: {show}");
+        assert_eq!(show.matches(&utc).count(), 1, "{show}");
+        assert!(
+            show.contains(&format!("reset {utc}, 8 h 29 m ago")),
+            "{show}"
+        );
+    }
+
+    /// A live run of `phase` at Code in supervise mode, waiting at the budget question
+    /// gate (#513 fixture): its saved state, the held runner lock and the gate's waiter.
+    fn a_run_waiting_at_a_question(
+        root: &Path,
+        phase: PhaseId,
+    ) -> (liveness::Hold, WaiterRegistration) {
+        let mut state = State::new(phase, AgentKind::Claude, Mode::Supervise, root.into());
+        state.stage = Stage::Code;
+        state.verification_baseline_captured = true;
+        workflow::save_state(&state).unwrap();
+        let hold = liveness::claim_runner_lock(root, phase).expect("hold the runner lock");
+        let (_opened, registration) = open_budget_question(root, phase, Stage::Code);
+        (hold, registration)
+    }
+
+    /// #513 (D-16), in a process of its own (the runner lock is held here): a phase
+    /// waiting at a question prints one headline, `phase N · <Stage> · waiting for you…
+    /// · <mode> · <agent> · started …`, and no `=====` banner rule.
+    #[test]
+    fn status_prints_one_headline_per_phase() {
+        const NAME: &str = "commands::tests::status_prints_one_headline_per_phase";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            run_runner_liveness_child(NAME, &[]);
+            return;
+        }
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        let phase = PhaseId::new(5361);
+        let (_hold, registration) = a_run_waiting_at_a_question(root, phase);
+
+        let text = status_report(root, false, false).unwrap();
+
+        let head = format!("phase {phase} · ");
+        let headlines: Vec<&str> = text.lines().filter(|l| l.starts_with(&head)).collect();
+        assert_eq!(headlines.len(), 1, "one headline for the phase: {text}");
+        let headline = headlines[0];
+        for part in [
+            "· Code ·",
+            "· waiting for you",
+            "· supervise ·",
+            "· Claude Code ·",
+            "· started ",
+        ] {
+            assert!(headline.contains(part), "`{part}` missing: {headline}");
+        }
+        assert!(!text.contains("====="), "a banner rule is printed: {text}");
+        registration.finish();
+    }
+
+    /// #513 (D-16), in a process of its own: a phase at a question gate prints the
+    /// answer command once, as `devflow gate answer <phase> --option <letter>`, after the
+    /// question and its lettered options.
+    #[test]
+    fn status_prints_the_answer_command_once() {
+        const NAME: &str = "commands::tests::status_prints_the_answer_command_once";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            run_runner_liveness_child(NAME, &[]);
+            return;
+        }
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        let phase = PhaseId::new(5362);
+        let (_hold, registration) = a_run_waiting_at_a_question(root, phase);
+
+        let text = status_report(root, false, false).unwrap();
+
+        assert_eq!(
+            text.matches("devflow gate answer").count(),
+            1,
+            "the answer command is printed once: {text}"
+        );
+        // budget-120, the recommended option, is the second: `b`.
+        assert!(
+            text.contains(&format!("devflow gate answer {phase} --option b")),
+            "{text}"
+        );
+        let lines: Vec<&str> = text.lines().collect();
+        let asked = lines
+            .iter()
+            .position(|line| line.trim() == "Pick a budget")
+            .unwrap_or_else(|| panic!("the question is not on a line of its own: {text}"));
+        for (offset, option) in ["a) budget-30", "b) budget-120", "c) budget-300"]
+            .iter()
+            .enumerate()
+        {
+            let line = lines.get(asked + 1 + offset).copied().unwrap_or_default();
+            assert!(
+                line.trim_start().starts_with(option),
+                "`{option}` does not follow the question: {text}"
+            );
+        }
+        registration.finish();
+    }
+
+    /// The labels of the lines `status` printed before #513, each a fact `--verbose`
+    /// keeps, for [`status_hides_plumbing_unless_verbose`]'s fixture.
+    const STATUS_LINE_LABELS: &[&str] = &[
+        "project_root: ",
+        "active phases: ",
+        "(runner pid ",
+        "  stage: code | mode: supervise | gate: question ",
+        "  answer: devflow gate answer ",
+        "  agent: Claude Code",
+        "  started: ",
+        "  worktree: ",
+        "  run: active",
+        "  fallback: none",
+        "  in stage code",
+        "PENDING GATE",
+        "open branches:",
+        "active worktrees:",
+    ];
+
+    /// #513 (D-16), in a process of its own with git on `PATH`: by default `status`
+    /// prints no project root, runner pid, `fallback: none`, standard worktree path, or
+    /// open-branch and worktree sections holding only the run's own; `verbose` prints
+    /// every line `status` printed before.
+    #[test]
+    fn status_hides_plumbing_unless_verbose() {
+        const NAME: &str = "commands::tests::status_hides_plumbing_unless_verbose";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            run_open_branches_child(NAME);
+            return;
+        }
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path().canonicalize().unwrap();
+        crate::test_support::init_repo(&root);
+        let phase = PhaseId::new(5363);
+        let worktree = worktree::phase_path(&root, phase);
+        let added = devflow_core::git::git_command(&root)
+            .args(["worktree", "add", "-q", "-b"])
+            .arg(format!("feature/phase-{}", phase.padded()))
+            .arg(&worktree)
+            .output()
+            .unwrap();
+        assert!(added.status.success(), "git worktree add: {added:?}");
+        let mut state = State::new(phase, AgentKind::Claude, Mode::Supervise, root.clone());
+        state.stage = Stage::Code;
+        state.verification_baseline_captured = true;
+        state.base_branch = Some("develop".to_string());
+        state.worktree_path = Some(worktree.clone());
+        workflow::save_state(&state).unwrap();
+        let _hold = liveness::claim_runner_lock(&root, phase).expect("hold the runner lock");
+        let (_opened, registration) = open_budget_question(&root, phase, Stage::Code);
+
+        let verbose = status_report(&root, true, false).unwrap();
+        for label in STATUS_LINE_LABELS {
+            assert!(
+                verbose.contains(label),
+                "--verbose lost `{label}`: {verbose}"
+            );
+        }
+
+        let brief = status_report(&root, false, false).unwrap();
+        let path = worktree.display().to_string();
+        for plumbing in [
+            "project_root",
+            "runner pid",
+            "fallback: none",
+            path.as_str(),
+            "open branches:",
+            "active worktrees:",
+        ] {
+            assert!(
+                !brief.contains(plumbing),
+                "`{plumbing}` is printed by default: {brief}"
+            );
+        }
+        // Control: the run itself is still there.
+        assert!(brief.contains(&format!("phase {phase} · ")), "{brief}");
+        registration.finish();
+    }
+
+    /// `root`'s project-level status lines as the default view (or, with `verbose`,
+    /// the verbose view) prints them.
+    fn project_lines_of(root: &Path, verbose: bool) -> Vec<String> {
+        let config = config::auto_answer_config(root);
+        project_status_lines(
+            root,
+            Some(&StatusAutoAnswer::Configured(config)),
+            None,
+            verbose,
+        )
+    }
+
+    /// #513 (D-16, the issue's comment): the calibration line says what it counts and
+    /// that nothing is needed; a pending proposal prints its one action; the thresholds
+    /// line names the calibration's proposal id only under `verbose`.
+    #[test]
+    fn status_calibration_line_says_nothing_is_needed() {
+        // An approved escalate-all calibration at 20 labels, then 22: 2 since it.
+        let escalating = calibration_project("");
+        write_calibration_history(
+            escalating.path(),
+            &[
+                proposal_json(CALIBRATION_ID, 20, 20, None),
+                approval_json(CALIBRATION_ID),
+            ],
+        );
+        write_seeds(escalating.path(), &default_seeds(22));
+        let brief = project_lines_of(escalating.path(), false);
+        assert!(
+            brief.iter().any(|line| line
+                == "calibration: 2 of 20 of your answers collected; every question comes to \
+                    you as a gate until then; nothing to do until a new proposal appears"),
+            "{brief:#?}"
+        );
+        assert!(
+            !brief.iter().any(|line| line.contains(CALIBRATION_ID)),
+            "the default view names the proposal id: {brief:#?}"
+        );
+        let verbose = project_lines_of(escalating.path(), true);
+        assert!(
+            verbose
+                .iter()
+                .any(|line| line.contains("thresholds") && line.contains(CALIBRATION_ID)),
+            "--verbose keeps the thresholds line's proposal id: {verbose:#?}"
+        );
+
+        // With Jev answering at the default thresholds, not every question comes to
+        // you, and the line does not say it does.
+        let answering = calibration_project("");
+        write_seeds(answering.path(), &default_seeds(2));
+        let brief = project_lines_of(answering.path(), false);
+        assert!(
+            brief.iter().any(|line| line
+                == "calibration: 2 of 20 of your answers collected; nothing to do until a new \
+                    proposal appears"),
+            "{brief:#?}"
+        );
+
+        // A pending proposal prints its one action, once.
+        let pending = calibration_project("");
+        write_calibration_history(
+            pending.path(),
+            &[proposal_json(CALIBRATION_ID, 20, 20, None)],
+        );
+        let brief = project_lines_of(pending.path(), false);
+        let approve = format!("devflow calibration approve {CALIBRATION_ID}");
+        assert_eq!(
+            brief.iter().filter(|line| line.contains(&approve)).count(),
+            1,
+            "{brief:#?}"
+        );
+        assert!(
+            brief
+                .iter()
+                .any(|line| line.trim() == format!("approve: {approve}")),
+            "{brief:#?}"
+        );
     }
 }

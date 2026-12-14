@@ -178,6 +178,29 @@ impl RunnerFixture {
         output
     }
 
+    /// `devflow gate <args>` answering the phase's one open gate from a second
+    /// process. The verb follows the run (#376), so its result is followed to the
+    /// next stop with `common::follow_to_a_stop`, which refuses a line naming the
+    /// answered gate; that stop's code and line.
+    fn answer_and_follow(&self, args: &[&str]) -> (i32, String) {
+        let open = devflow_core::gates::Gates::list_open(&self.root);
+        assert_eq!(open.len(), 1, "one open gate to answer: {open:?}");
+        let answered = open[0].gate_id.to_string();
+        let output = self
+            .devflow()
+            .arg("gate")
+            .args(args)
+            .output()
+            .expect("run devflow gate");
+        common::follow_to_a_stop(
+            &self.home,
+            &self.root,
+            &self.phase.to_string(),
+            output,
+            Some(&answered),
+        )
+    }
+
     /// Whether `stage`'s gate is open: its file exists and its `gate_fired` is in the
     /// log. The runner publishes the file just before it records the event, so a test
     /// that read the log on the file alone could miss the event.
@@ -416,6 +439,112 @@ fn a_second_runner_refuses_while_the_first_holds_the_lock() {
     );
 }
 
+/// The runner for a fresh phase-`phase` fixture whose Plan agent waits for `release`,
+/// once it has launched Plan.
+fn runner_mid_plan(phase: PhaseId, release: &Path) -> (RunnerFixture, RunnerChild) {
+    let fixture = RunnerFixture::new(phase, None, &codex_waiting_for(release));
+    let runner = fixture.spawn_runner();
+    common::wait_for(
+        || !fixture.events_of("stage_launched").is_empty(),
+        RUNNER_WAIT,
+        "the runner to launch Plan",
+    );
+    (fixture, runner)
+}
+
+/// #342 criterion 1 (D-01, D-02, D-03): `devflow pause` from a second process while Plan
+/// runs returns at once with one line; Plan then finishes and the runner stops at the
+/// Plan boundary, exits 0 and launches nothing more.
+#[test]
+fn a_pause_from_a_second_process_mid_stage_halts_after_that_stage() {
+    let phase = PhaseId::new(98);
+    let release_dir = tempfile::tempdir().unwrap();
+    let release = release_dir.path().join("release");
+    let (fixture, mut runner) = runner_mid_plan(phase, &release);
+
+    let pause = fixture
+        .devflow()
+        .args(["pause", "--phase", &phase.to_string()])
+        .output()
+        .expect("run devflow pause");
+    let stdout = String::from_utf8_lossy(&pause.stdout);
+    assert!(
+        exited_zero(pause.status)
+            && stdout.lines().count() == 1
+            && stdout.contains("will stop after plan completes")
+            && stdout.contains(&format!("devflow resume --phase {phase}")),
+        "devflow pause did not accept the request: {}",
+        shown(&pause)
+    );
+    assert!(
+        runner.running(),
+        "the runner ended before Plan was released"
+    );
+
+    fs::write(&release, "").unwrap();
+    let output = runner.wait();
+    assert!(
+        exited_zero(output.status),
+        "the paused runner did not exit 0: {}",
+        shown(&output)
+    );
+    assert_eq!(
+        fixture.events_of("stage_launched").len(),
+        1,
+        "the paused runner launched another stage: {:?}",
+        all_events(&fixture)
+    );
+    let state = fixture.state().expect("a paused run keeps its state");
+    assert_eq!(
+        (
+            state.stopped,
+            state.finished,
+            state.stage,
+            state.stop_reason.as_deref(),
+            state.until_halt_target,
+        ),
+        (
+            true,
+            false,
+            Stage::Plan,
+            Some("paused after plan completed (devflow pause)"),
+            Some(Stage::Code),
+        ),
+        "the paused run's state"
+    );
+    let requested = fixture.events_of("pause_requested");
+    assert!(
+        requested.len() == 1 && requested[0]["stage"] == "plan",
+        "pause_requested events: {requested:?}"
+    );
+    let finished = fixture.events_of("workflow_finished");
+    assert!(
+        finished.iter().any(|event| event["reason"] == "paused"),
+        "no paused workflow_finished: {finished:?}"
+    );
+}
+
+/// Control for the pause e2e: the same fixture with no pause launches Code after Plan.
+#[test]
+fn without_a_pause_the_runner_advances_past_the_stage() {
+    let phase = PhaseId::new(99);
+    let release_dir = tempfile::tempdir().unwrap();
+    let release = release_dir.path().join("release");
+    let (fixture, _runner) = runner_mid_plan(phase, &release);
+
+    fs::write(&release, "").unwrap();
+    common::wait_for(
+        || {
+            fixture
+                .events_of("stage_launched")
+                .iter()
+                .any(|event| event["stage"] == "code")
+        },
+        RUNNER_WAIT,
+        "the runner to launch Code after Plan",
+    );
+}
+
 /// A `codex` stub for a full run: on every stage it appends `$PPID` to a `ppids` file
 /// beside itself, commits its "work" and reports a passing turn.
 const FULL_RUN_CODEX: &str = r#"here=$(dirname "$0")
@@ -514,7 +643,14 @@ fn a_runner_drives_plan_code_validate_and_finishes_after_a_gate_approve_from_a_s
     );
 
     let number = phase.to_string();
-    fixture.gate(&["approve", &number]);
+    let stop = fixture.answer_and_follow(&["approve", &number]);
+    // The approve follows the run to its finish (#376).
+    assert_eq!(stop.0, 0, "{}", stop.1);
+    assert!(
+        stop.1.starts_with(&format!("phase {number}: finished — ")),
+        "{}",
+        stop.1
+    );
     let output = runner.wait();
     assert!(
         exited_zero(output.status),
@@ -572,7 +708,16 @@ fn a_runner_at_a_rejected_gate_does_not_finish() {
     );
     assert_eq!(fired(&fixture), 1, "one Validate gate before the reject");
 
-    fixture.gate(&["reject", &number, "--note", "fix the thing"]);
+    let stop = fixture.answer_and_follow(&["reject", &number, "--note", "fix the thing"]);
+    // The reject follows the run to the next Validate gate (#376), never the
+    // answered one.
+    assert_eq!(stop.0, 0, "{}", stop.1);
+    assert!(
+        stop.1
+            .starts_with(&format!("phase {number}: waiting at its validate gate — ")),
+        "{}",
+        stop.1
+    );
     common::wait_for(
         || fired(&fixture) >= 2 || !runner.running(),
         RUNNER_WAIT,
@@ -1249,14 +1394,117 @@ fn a_stop_at_a_pending_gate_closes_it_and_keeps_the_run_resumable() {
     );
 }
 
+/// #531 (D-41.1): a raw SIGTERM no `devflow stop` sent (no stop intent) reads as
+/// unexpected through the built binary. The production `systemctl --user show -p
+/// LoadState,Result` read gets no loaded unit here (the fake service manager does not
+/// answer it), so no cause is named: the state's reason is the no-cause unexpected
+/// reason, `status` prints it on its `stop reason:` line, and `wait` exits 1 calling it a
+/// failure. The stop lands at the Validate gate wait, so it is `record_advance_stop`'s
+/// record.
+#[test]
+fn an_unasked_sigterm_reads_as_unexpected_in_status_and_wait() {
+    let phase = PhaseId::new(100);
+    let fixture = RunnerFixture::new(phase, None, FULL_RUN_CODEX);
+    let mut runner = run_to_the_validate_gate(&fixture);
+
+    signal_runner(&runner, libc::SIGTERM);
+    let output = wait_stopped(&mut runner, "an unasked SIGTERM");
+
+    let state = fixture.state().expect("a stopped run keeps its state");
+    let status = fixture
+        .devflow()
+        .arg("status")
+        .output()
+        .expect("run devflow status");
+    let waited = fixture
+        .devflow()
+        .args(["wait", "--phase", &phase.to_string()])
+        .arg(&fixture.root)
+        .output()
+        .expect("run devflow wait");
+    let status_shows = String::from_utf8_lossy(&status.stdout)
+        .lines()
+        .any(|line| line.contains("stop reason:") && line.contains("from outside DevFlow"));
+    let waited_text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&waited.stdout),
+        String::from_utf8_lossy(&waited.stderr)
+    );
+    let wait_shows =
+        waited.status.code() == Some(1) && waited_text.contains("stopped by a failure");
+    assert!(
+        state.stop_reason.as_deref()
+            == Some("stopped by SIGTERM from outside DevFlow: no devflow stop was running")
+            && status_shows
+            && wait_shows,
+        "an unasked SIGTERM does not read as unexpected: reason {:?}; status shows it: \
+         {status_shows}; wait exit {:?} shows a failure: {wait_shows}\nwait: {}\nstatus: {}\n\
+         runner: {}",
+        state.stop_reason,
+        waited.status.code(),
+        shown(&waited),
+        shown(&status),
+        shown(&output)
+    );
+}
+
+/// #531: a raw SIGINT at the Validate gate keeps its signal in state and status,
+/// and wait reports the stop as a failure.
+#[test]
+fn an_unasked_sigint_reads_as_sigint_in_status_and_wait() {
+    let phase = PhaseId::new(101);
+    let fixture = RunnerFixture::new(phase, None, FULL_RUN_CODEX);
+    let mut runner = run_to_the_validate_gate(&fixture);
+
+    signal_runner(&runner, libc::SIGINT);
+    let output = wait_stopped(&mut runner, "an unasked SIGINT");
+
+    let state = fixture.state().expect("a stopped run keeps its state");
+    assert_eq!(
+        state.stop_reason.as_deref(),
+        Some("stopped by SIGINT from outside DevFlow: no devflow stop was running"),
+        "the Validate gate stop must name the caught signal\n{}",
+        shown(&output)
+    );
+    let status = fixture
+        .devflow()
+        .arg("status")
+        .output()
+        .expect("run devflow status");
+    assert!(
+        status.status.success()
+            && String::from_utf8_lossy(&status.stdout).lines().any(|line| {
+                line.contains("stop reason:")
+                    && line.contains("SIGINT")
+                    && line.contains("from outside DevFlow")
+            }),
+        "status must show the unasked SIGINT\n{}",
+        shown(&status)
+    );
+    let waited = fixture
+        .devflow()
+        .args(["wait", "--phase", &phase.to_string()])
+        .arg(&fixture.root)
+        .output()
+        .expect("run devflow wait");
+    let wait_text = shown(&waited);
+    assert_eq!(waited.status.code(), Some(1), "{wait_text}");
+    assert!(wait_text.contains("stopped by a failure"), "{wait_text}");
+}
+
 /// A `codex` stub for the preflight runs: appends `$PPID` to a `ppids` file beside
 /// itself and reports a passing Plan turn (the base already holds the phase's PLAN.md).
 const PREFLIGHT_CODEX: &str = r#"here=$(dirname "$0")
 printf '%s\n' "$PPID" >> "$here/ppids"
 printf 'DEVFLOW_RESULT: {"status":"success"}\n'"#;
 
+/// The malformed GSD config [`preflight_fixture`] commits: the one unattended-launch
+/// refusal a Plan launch over a checkpoint-free PLAN.md can produce.
+const MALFORMED_GSD_CONFIG: &str = "{ this is not json";
+
 /// A Codex run at Plan in `mode`, halting after Plan, whose recorded base branch
-/// (`develop`) holds the phase's CONTEXT.md only when `context_on_base`.
+/// (`develop`) holds the phase's CONTEXT.md only when `context_on_base`, and whose
+/// committed GSD config is [`MALFORMED_GSD_CONFIG`].
 fn preflight_fixture(
     phase: PhaseId,
     mode: devflow_core::mode::Mode,
@@ -1265,6 +1513,16 @@ fn preflight_fixture(
     let fixture = RunnerFixture::with_mode(phase, Some(Stage::Plan), mode, context_on_base, |_| {
         PREFLIGHT_CODEX.to_string()
     });
+    fs::write(
+        fixture.root.join(".planning/config.json"),
+        MALFORMED_GSD_CONFIG,
+    )
+    .unwrap();
+    git(&fixture.root, &["add", ".planning/config.json"]);
+    git(
+        &fixture.root,
+        &["commit", "-q", "-m", "malformed GSD config"],
+    );
     let mut state = fixture.state().expect("the fixture's state");
     state.base_branch = Some("develop".to_string());
     devflow_core::workflow::save_state(&state).unwrap();
@@ -1297,7 +1555,17 @@ fn run_approving_a_plan_gate(fixture: &RunnerFixture) -> (u32, Output, bool) {
             fixture.lines_beside_agent("ppids").is_empty(),
             "the Plan agent ran before its preflight gate was answered"
         );
-        fixture.gate(&["approve", &fixture.phase.to_string()]);
+        let stop = fixture.answer_and_follow(&["approve", &fixture.phase.to_string()]);
+        // The approve follows the run to its `--until plan` cap (#376).
+        let phase = fixture.phase;
+        assert_eq!(stop.0, 0, "{}", stop.1);
+        assert!(
+            stop.1.starts_with(&format!(
+                "phase {phase}: stopped after plan completed (--until plan) — "
+            )),
+            "{}",
+            stop.1
+        );
     }
     let output = runner.wait();
     // A stage that ran outside the runner (a detached `__monitor`) is ended here.
@@ -1305,11 +1573,12 @@ fn run_approving_a_plan_gate(fixture: &RunnerFixture) -> (u32, Output, bool) {
     (runner_pid, output, approved)
 }
 
-/// D-02 (T-52.2-65): a Codex Plan in auto mode opens a preflight gate, because the
-/// unattended-launch check refuses any agent but claude or antigravity at Plan
-/// (`unattended_launch_shape_condition`); once a second process approves it, the same
-/// runner runs the Plan agent as its own child and records Plan's verdict. Since #330 a
-/// missing CONTEXT.md no longer refuses codex, so that refusal is the gate's reason.
+/// D-02 (T-52.2-65): a Codex Plan in auto mode over a malformed GSD config opens a
+/// preflight gate, because the unattended-launch check cannot tell whether the config
+/// can hold the chain flag; once a second process approves it, the same runner runs the
+/// Plan agent as its own child and records Plan's verdict. The fixture's PLAN.md declares
+/// no checkpoint, so the config is the one condition that can refuse at Plan (#393
+/// removed the launch-shape condition that refused codex).
 ///
 /// Control: the same run in supervise mode, every other field the same, opens no gate:
 /// supervise mode turns the refusal into a report.
@@ -1330,7 +1599,7 @@ fn an_approved_preflight_gate_runs_its_stage_in_the_same_runner() {
             && fired[0]["gate_kind"] == "preflight"
             && fired[0]["context"]
                 .as_str()
-                .is_some_and(|context| context.contains("Code would launch on the pipe-owning arm")),
+                .is_some_and(|context| context.contains("GSD config can hold the chain flag")),
         "no single Plan preflight gate naming the unattended-launch refusal: {fired:?}\n{}",
         shown(&output)
     );

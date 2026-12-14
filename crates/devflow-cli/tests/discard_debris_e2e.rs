@@ -162,6 +162,157 @@ fn discard_removes_the_orphan_gate_files_of_a_gate_only_phase() {
     case.assert_lock_files_remain(&out);
 }
 
+/// #557: a question server's pickup receipt (`NN-{stage}.{gate_id}.taken.json`), left
+/// behind when its event could not be appended, is a gate file `start` refuses over and
+/// points at discard for. No gate close removes it (core does not own it), so discard
+/// removes it itself: a phase with nothing else is discarded, exit 0, the file gone and
+/// named as removed.
+#[test]
+fn discard_removes_a_pickup_receipt_left_behind() {
+    let case = Case::new(PhaseId::new(72));
+    let gates = Gates::dir(&case.root);
+    fs::create_dir_all(&gates).unwrap();
+    let name = format!("{}-code.00000000000000a1.taken.json", case.phase.padded());
+    let receipt = gates.join(&name);
+    fs::write(&receipt, "{}\n").unwrap();
+    assert_eq!(case.gate_files(), [name], "fixture: only the receipt");
+
+    let out = case.discard();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        !stdout.contains("is still there"),
+        "discard left the receipt it listed:\n{}",
+        text(&out)
+    );
+    assert!(out.status.success(), "discard failed:\n{}", text(&out));
+    assert!(
+        stdout.contains(&format!("removed gate file {}", receipt.display())),
+        "the removed receipt is not named:\n{}",
+        text(&out)
+    );
+    assert!(
+        case.gate_files().is_empty(),
+        "gate file left: {:?}\n{}",
+        case.gate_files(),
+        text(&out)
+    );
+    case.assert_lock_files_remain(&out);
+}
+
+/// #557 (review round 2): a file that only ends like a pickup receipt
+/// (`NN-{stage}.notes.taken.json`: `notes` is no gate id) is not one DevFlow wrote, so
+/// discard does not delete it. It is reported as still there, as any other file of the
+/// phase a gate close leaves, and discard exits non-zero.
+#[test]
+fn discard_leaves_a_taken_json_that_is_not_a_pickup_receipt() {
+    let case = Case::new(PhaseId::new(73));
+    let gates = Gates::dir(&case.root);
+    fs::create_dir_all(&gates).unwrap();
+    let name = format!("{}-code.notes.taken.json", case.phase.padded());
+    let notes = gates.join(&name);
+    fs::write(&notes, "an operator's file\n").unwrap();
+
+    let out = case.discard();
+    assert!(
+        notes.is_file(),
+        "discard deleted a file that is not a pickup receipt:\n{}",
+        text(&out)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains(&format!(
+            "warning: the gate file {} is still there",
+            notes.display()
+        )),
+        "the file left is not reported:\n{}",
+        text(&out)
+    );
+    assert!(!out.status.success(), "discard exited 0:\n{}", text(&out));
+}
+
+/// #557 (review round 2): a question server closing its question has finished its
+/// waiter registration but still holds the stage's ask lock, with its pickup receipt
+/// on disk. Discard must not unlink that receipt under it: while the stage's ask lock
+/// is held, discard refuses, names the receipt, and removes nothing. Once the lock is
+/// free the receipt is a leftover, and discard removes it.
+#[test]
+fn discard_refuses_a_pickup_receipt_whose_question_server_is_still_closing() {
+    let case = Case::new(PhaseId::new(74));
+    let gates = Gates::dir(&case.root);
+    fs::create_dir_all(&gates).unwrap();
+    let name = format!("{}-code.00000000000000a1.taken.json", case.phase.padded());
+    let receipt = gates.join(&name);
+    fs::write(&receipt, "{}\n").unwrap();
+    let closing = liveness::claim_ask_lock(&case.root, case.phase, Stage::Code)
+        .expect("probe the ask lock")
+        .expect("hold the stage's ask lock, as a closing question server does");
+
+    let out = case.discard();
+    assert!(
+        receipt.is_file(),
+        "discard removed the receipt of a question server still closing:\n{}",
+        text(&out)
+    );
+    assert!(
+        !out.status.success(),
+        "discard exited 0 with a question server still closing:\n{}",
+        text(&out)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("refusing to discard phase 74")
+            && stderr.contains(&receipt.display().to_string())
+            && stderr.contains("question server")
+            && stderr.contains("nothing was removed"),
+        "the refusal does not name the receipt and the closing question server:\n{}",
+        text(&out)
+    );
+
+    drop(closing);
+    let out = case.discard();
+    assert!(
+        out.status.success() && !receipt.exists(),
+        "control: with the ask lock free, discard removes the leftover receipt:\n{}",
+        text(&out)
+    );
+}
+
+/// #557 (review round 2): a pickup receipt discard cannot remove is a failure with
+/// one warning naming it: no "removed gate file" line for it, no second warning, and a
+/// non-zero exit. The fixture is a non-empty directory under the receipt's name, which
+/// no user can unlink, so the test does not depend on file permissions.
+#[test]
+fn a_pickup_receipt_discard_cannot_remove_is_one_warning_and_a_failure() {
+    let case = Case::new(PhaseId::new(75));
+    let gates = Gates::dir(&case.root);
+    let name = format!("{}-code.00000000000000a1.taken.json", case.phase.padded());
+    let receipt = gates.join(&name);
+    fs::create_dir_all(&receipt).unwrap();
+    fs::write(receipt.join("held"), "").unwrap();
+
+    let out = case.discard();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let about_it: Vec<&str> = stdout
+        .lines()
+        .filter(|line| line.contains(&name))
+        .filter(|line| line.starts_with("warning:") || line.starts_with("removed "))
+        .collect();
+    assert!(
+        matches!(about_it[..], [line] if line.starts_with(&format!(
+            "warning: could not remove the pickup receipt {}",
+            receipt.display()
+        ))),
+        "expected exactly one warning about the receipt and no removed line, found \
+         {about_it:?}:\n{}",
+        text(&out)
+    );
+    assert!(
+        !out.status.success(),
+        "discard exited 0 with a receipt it could not remove:\n{}",
+        text(&out)
+    );
+    assert!(receipt.is_dir(), "the fixture is gone:\n{}", text(&out));
+}
+
 /// D-06: discard removes the phase's hold temps whose creator died, in `.devflow/` and
 /// in the gates directory, on a phase with nothing else. Control: a temp of the same
 /// phase whose creator is this live test process is kept.
@@ -339,6 +490,47 @@ fn the_ledger_survives_discard() {
     assert_eq!(ids, ["q-run", "q-other"], "{json}");
 }
 
+/// D-16: `.devflow/calibration.jsonl` survives `devflow discard` byte for
+/// byte, like the event log. Control: the gate request and waiter planted
+/// beside it are removed and the log gains one `run_discarded`, so the
+/// discard ran and removed what it removes.
+#[test]
+fn the_calibration_history_survives_discard() {
+    let (case, _) = case_with_a_run(PhaseId::new(83));
+    let gate = Gates::open_gate(
+        &case.root,
+        case.phase,
+        Stage::Code,
+        GateKind::StageFailure,
+        "a gate a killed run left",
+    )
+    .expect("open the gate")
+    .gate_id;
+    drop(Gates::register_waiter(&case.root, case.phase, Stage::Code, &gate).expect("register"));
+    assert_eq!(case.gate_files().len(), 2, "fixture: request and waiter");
+    let history = devflow_core::calibration::calibration_path(&case.root);
+    let proposal = serde_json::json!({
+        "v": 1, "record": "proposal", "proposal_id": "a1b2c3d4e5f60718", "ts": 1,
+        "model": devflow_core::auto_answer::DEFAULT_MODEL, "labels_total": 20,
+        "window_labels": 20, "last_label": "20:q20", "outcome": "escalate_all",
+        "pre_check_threshold": null, "threshold": null,
+        "rule_pre_check": {"choice": "none_qualifies"},
+        "rule_option": {"choice": "not_computed"},
+        "proposed_pre_check": null, "proposed_option": null, "bounded_by": [],
+        "in_force_threshold": 0.92, "in_force_pre_check_threshold": 0.37,
+        "explicit_threshold": null, "explicit_pre_check_threshold": null,
+    });
+    fs::write(&history, format!("{proposal}\n")).unwrap();
+    let before = fs::read(&history).unwrap();
+
+    let out = case.discard();
+    assert!(out.status.success(), "discard refused:\n{}", text(&out));
+    assert_eq!(fs::read(&history).unwrap(), before, "the history changed");
+    assert!(case.gate_files().is_empty(), "{:?}", case.gate_files());
+    let after = case.log();
+    assert_eq!(run_discarded_events(&after).len(), 1, "{after}");
+}
+
 /// T-54-35: a discard whose `run_discarded` record cannot be written removes
 /// nothing. Control: the same fixture with a writable log is removed and
 /// gains the record.
@@ -397,5 +589,193 @@ fn an_override_from_a_discarded_run_names_discard() {
         out.status.success(),
         "control: the override was refused:\n{}",
         text(&out)
+    );
+}
+
+/// Discarding a phase removes its machine-global roots registry entry once the
+/// run state is cleared. Control: a sibling phase's entry in the same project
+/// remains.
+#[test]
+fn discard_removes_the_phases_roots_registry_entry() {
+    let (case, _) = case_with_a_run(PhaseId::new(84));
+    let sibling = PhaseId::new(85);
+    let cache = case.home.cache_dir();
+    devflow_core::registry::register_in(&cache, &case.root, case.phase)
+        .expect("register discarded phase");
+    devflow_core::registry::register_in(&cache, &case.root, sibling)
+        .expect("register sibling phase");
+    let ours = devflow_core::registry::entry_path_in(&cache, &case.root, case.phase);
+    let theirs = devflow_core::registry::entry_path_in(&cache, &case.root, sibling);
+    assert!(ours.is_file(), "fixture: phase entry must exist");
+    assert!(theirs.is_file(), "fixture: sibling entry must exist");
+
+    let out = case.discard();
+    assert!(out.status.success(), "discard refused:\n{}", text(&out));
+    assert!(
+        !ours.exists(),
+        "discard left the phase's roots registry entry behind: {}\n{}",
+        ours.display(),
+        text(&out)
+    );
+    assert!(
+        theirs.is_file(),
+        "control: discard removed a sibling phase's roots registry entry: {}\n{}",
+        theirs.display(),
+        text(&out)
+    );
+}
+
+/// A refused discard removes nothing, including the phase's roots registry
+/// entry.
+#[test]
+fn a_refused_discard_keeps_the_phases_roots_registry_entry() {
+    let (case, _) = case_with_a_run(PhaseId::new(86));
+    let cache = case.home.cache_dir();
+    devflow_core::registry::register_in(&cache, &case.root, case.phase).expect("register phase");
+    let entry = devflow_core::registry::entry_path_in(&cache, &case.root, case.phase);
+    let log = devflow_core::events::events_path(&case.root);
+    fs::remove_file(&log).unwrap();
+    fs::create_dir(&log).unwrap();
+
+    let out = case.discard();
+    assert!(!out.status.success(), "discard succeeded:\n{}", text(&out));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("nothing was removed"), "{}", text(&out));
+    assert!(
+        entry.is_file(),
+        "a refused discard removed the roots registry entry: {}\n{}",
+        entry.display(),
+        text(&out)
+    );
+}
+
+/// #421 (D-10): a roots registry entry discard cannot remove (a directory, which
+/// `unlink` refuses with EISDIR even as root) fails the discard, naming the entry,
+/// after the rest of the discard ran.
+#[test]
+fn a_failed_registry_deregister_exits_non_zero_naming_the_entry() {
+    let (case, _) = case_with_a_run(PhaseId::new(87));
+    let entry =
+        devflow_core::registry::entry_path_in(&case.home.cache_dir(), &case.root, case.phase);
+    fs::create_dir_all(&entry).unwrap();
+    let state = devflow_core::workflow::state_path(&case.root, case.phase);
+
+    let out = case.discard();
+    assert!(
+        !out.status.success(),
+        "a discard that left its registry entry exited 0:\n{}",
+        text(&out)
+    );
+    let all = text(&out);
+    assert!(all.contains(&entry.display().to_string()), "{all}");
+    assert!(
+        all.contains("could not remove the roots registry entry"),
+        "{all}"
+    );
+    assert!(
+        !state.exists(),
+        "the rest of the discard did not run:\n{all}"
+    );
+}
+
+/// #421, review finding 10: an entry whose metadata read fails with anything but
+/// NotFound (here ENOTDIR, from a regular file where `roots/` belongs) refuses the
+/// discard before its first removal, naming the entry's path.
+#[test]
+fn a_discard_refuses_a_registry_entry_it_cannot_read() {
+    let (case, _) = case_with_a_run(PhaseId::new(79));
+    let cache = case.home.cache_dir();
+    let roots = devflow_core::registry::roots_dir_in(&cache);
+    if roots.is_dir() {
+        fs::remove_dir_all(&roots).unwrap();
+    }
+    fs::create_dir_all(&cache).unwrap();
+    fs::write(&roots, "not a directory").unwrap();
+    let entry = devflow_core::registry::entry_path_in(&cache, &case.root, case.phase);
+    let state = devflow_core::workflow::state_path(&case.root, case.phase);
+
+    let out = case.discard();
+    assert!(
+        !out.status.success(),
+        "a discard went on past an unreadable registry entry:\n{}",
+        text(&out)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains(&entry.display().to_string()),
+        "{}",
+        text(&out)
+    );
+    assert!(stderr.contains("could not be read"), "{}", text(&out));
+    assert!(stderr.contains("nothing was removed"), "{}", text(&out));
+    assert!(state.exists(), "the run state was removed:\n{}", text(&out));
+}
+
+/// #421 (D-10): the roots registry entry is a discard item, so a discard retried after
+/// everything else is gone reaches it: listed, removed, exit 0. Control: the same phase
+/// with no entry left still refuses with nothing to discard.
+#[test]
+fn a_discard_retry_removes_a_registry_entry_left_behind() {
+    let case = Case::new(PhaseId::new(88));
+    let cache = case.home.cache_dir();
+    devflow_core::registry::register_in(&cache, &case.root, case.phase).expect("register phase");
+    let entry = devflow_core::registry::entry_path_in(&cache, &case.root, case.phase);
+
+    let out = case.discard();
+    assert!(out.status.success(), "discard refused:\n{}", text(&out));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let listing = stdout.split("\nremoved ").next().unwrap_or_default();
+    assert!(
+        listing.contains(&entry.display().to_string()),
+        "the listing does not name the entry:\n{}",
+        text(&out)
+    );
+    assert!(
+        stdout.contains("removed roots registry entry"),
+        "{}",
+        text(&out)
+    );
+    assert!(!entry.exists(), "the entry is still there:\n{}", text(&out));
+
+    let out = case.discard();
+    assert!(
+        !out.status.success(),
+        "control: a discard with nothing left succeeded:\n{}",
+        text(&out)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("nothing to discard"),
+        "control: {}",
+        text(&out)
+    );
+}
+
+/// #421 (D-10): the `state_gone` guard. A discard that could not remove the run state
+/// (here a directory where `.devflow/state-89.json` belongs) keeps the roots registry
+/// entry, says why, and exits non-zero.
+#[test]
+fn a_discard_that_cannot_clear_the_state_keeps_the_registry_entry() {
+    let (case, _) = case_with_a_run(PhaseId::new(89));
+    let cache = case.home.cache_dir();
+    devflow_core::registry::register_in(&cache, &case.root, case.phase).expect("register phase");
+    let entry = devflow_core::registry::entry_path_in(&cache, &case.root, case.phase);
+    let state = devflow_core::workflow::state_path(&case.root, case.phase);
+    fs::remove_file(&state).unwrap();
+    fs::create_dir(&state).unwrap();
+    fs::write(state.join("keep"), "").unwrap();
+
+    let out = case.discard();
+    assert!(
+        !out.status.success(),
+        "a discard that kept the run state exited 0:\n{}",
+        text(&out)
+    );
+    let all = text(&out);
+    assert!(all.contains("could not remove the run state"), "{all}");
+    assert!(all.contains("kept the roots registry entry"), "{all}");
+    assert!(
+        entry.is_file(),
+        "the registry entry of a run state that could not be removed was removed: {}\n{all}",
+        entry.display()
     );
 }

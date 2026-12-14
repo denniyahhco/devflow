@@ -24,7 +24,8 @@ if ! command -v git >/dev/null 2>&1; then
         /app/github-desktop/resources/app/git/bin/git \
         /app/lib/desktop/resources/app/git/bin/git; do
         if [ -x "$git_candidate" ]; then
-            export PATH="$(dirname "$git_candidate"):$PATH"
+            git_bin_dir="$(dirname "$git_candidate")"
+            export PATH="$git_bin_dir:$PATH"
             break
         fi
     done
@@ -34,6 +35,47 @@ REPO_ROOT="$(git rev-parse --show-toplevel)"
 cd "$REPO_ROOT"
 
 TARGET="${1:-all}"
+
+# `exec <command> [args...]` runs that command instead of scripts/check.sh, for
+# the flake loops (54.5 D-16; scripts/flake-loop.sh, scripts/flake-campaign.sh).
+# Same image, mounts, CPU pin, lock and nextest install as the gate; the only
+# differences: `--init` so a reaper is PID 1; no `-t`, because a detached
+# campaign has no terminal and docker proxies a TERM to the container only
+# without one; `--name "$FLAKE_CONTAINER_NAME"` so a campaign can find, check
+# and stop the row's container by name; every exported FLAKE_* variable
+# forwarded, and DEVFLOW_CI_CPUS when set, so the loop inside pins the same
+# CPUs as a host row; and an absolute existing FLAKE_SCRATCH bind-mounted at
+# its own path (and at its symlink-resolved path, when that differs).
+RUN_TTY=(-t)
+RUN_EXTRA=()
+RUN_CMD=(scripts/check.sh "$TARGET")
+case "$TARGET" in
+    exec)
+        shift
+        if [ "$#" -eq 0 ]; then
+            echo "error: exec needs a command: scripts/check-in-container.sh exec <command> [args...]" >&2
+            exit 2
+        fi
+        if ! [[ "${FLAKE_CONTAINER_NAME:-}" =~ ^devflow-flake-[A-Za-z0-9._-]+$ ]]; then
+            echo "error: exec needs FLAKE_CONTAINER_NAME matching ^devflow-flake-[A-Za-z0-9._-]+\$ (got '${FLAKE_CONTAINER_NAME:-}')" >&2
+            exit 2
+        fi
+        RUN_TTY=()
+        RUN_EXTRA=(--init --name "$FLAKE_CONTAINER_NAME")
+        for flake_var in $(compgen -e); do
+            case "$flake_var" in FLAKE_*) RUN_EXTRA+=(-e "$flake_var") ;; esac
+        done
+        [ -z "${DEVFLOW_CI_CPUS:-}" ] || RUN_EXTRA+=(-e DEVFLOW_CI_CPUS)
+        if [[ "${FLAKE_SCRATCH:-}" = /* ]] && [ -d "$FLAKE_SCRATCH" ]; then
+            scratch_real="$(cd "$FLAKE_SCRATCH" && pwd -P)"
+            RUN_EXTRA+=(-v "$scratch_real:$scratch_real")
+            if [ "$scratch_real" != "$FLAKE_SCRATCH" ]; then
+                RUN_EXTRA+=(-v "$scratch_real:$FLAKE_SCRATCH")
+            fi
+        fi
+        RUN_CMD=("$@")
+        ;;
+esac
 
 # Single source of truth for the image tag: the devcontainer definition.
 # Tolerates the // comments devcontainer.json is allowed to contain.
@@ -83,8 +125,31 @@ fi
 CACHE_SUFFIX="$(printf '%s' "$REPO_ROOT" | sha256sum | cut -c1-12)"
 TARGET_VOLUME="devflow-ci-target-${CACHE_SUFFIX}"
 REGISTRY_VOLUME="devflow-ci-registry-${CACHE_SUFFIX}"
-"${DOCKER[@]}" volume create "$TARGET_VOLUME" >/dev/null
-"${DOCKER[@]}" volume create "$REGISTRY_VOLUME" >/dev/null
+"${DOCKER[@]}" volume create --label "devflow.repo_root=${REPO_ROOT}" "$TARGET_VOLUME" >/dev/null
+"${DOCKER[@]}" volume create --label "devflow.repo_root=${REPO_ROOT}" "$REGISTRY_VOLUME" >/dev/null
+
+# Best-effort cleanup of devflow-ci-* volumes whose worktree/checkout directory
+# no longer exists on disk. Scoped strictly to volumes carrying our own
+# `devflow.repo_root` label, so other clones' live volumes and unrelated Docker
+# volumes are never touched.
+prune_orphaned_volumes() {
+    local pruned=0 vol_name vol_repo
+    while IFS=$'\t' read -r vol_name vol_repo; do
+        case "$vol_name" in
+            devflow-ci-target-*|devflow-ci-registry-*) ;;
+            *) continue ;;
+        esac
+        if [ -n "$vol_repo" ] && [ ! -d "$vol_repo" ]; then
+            if "${DOCKER[@]}" volume rm "$vol_name" >/dev/null 2>&1; then
+                pruned=$((pruned + 1))
+            fi
+        fi
+    done < <("${DOCKER[@]}" volume ls --filter "label=devflow.repo_root" \
+        --format '{{.Name}}\t{{.Label "devflow.repo_root"}}' 2>/dev/null || true)
+    if [ "$pruned" -gt 0 ]; then
+        echo "==> pruned ${pruned} orphaned devflow-ci-* Docker volume(s)"
+    fi
+}
 
 # CPU pinning: match the pin CI applies so test-thread interleaving is
 # comparable. This is NOT the runner's core count — denniyahh/devflow is
@@ -106,6 +171,7 @@ REGISTRY_VOLUME="devflow-ci-registry-${CACHE_SUFFIX}"
 # C-06). The helper sets an argv PREFIX rather than running the command,
 # because the value is needed inside the `docker run` below where a host-shell
 # function does not exist.
+# shellcheck source=scripts/lib/ci-cpus.sh disable=SC1091
 . scripts/lib/ci-cpus.sh
 cpu_pin_prefix
 
@@ -146,7 +212,35 @@ echo "==> image:  $IMAGE"
 echo "==> target: $TARGET"
 echo "==> cpus:   $CPUS"
 
-exec "${DOCKER[@]}" run --rm -t \
+# Serialize concurrent container runs across worktrees on this host: both runs
+# pin to the same CPU list (scripts/lib/ci-cpus.sh), so overlapping runs contend
+# on those cores and cause timing-sensitive E2E flakes. Open append-only before
+# acquiring so a waiting process never truncates the holder metadata; the lock
+# fd stays open across `exec` and is released by the kernel when `docker run` exits.
+if command -v flock >/dev/null 2>&1; then
+    LOCK_FILE="${XDG_RUNTIME_DIR:-/tmp}/devflow-check-in-container.lock"
+    LOCK_TIMEOUT_SECS="${DEVFLOW_CONTAINER_LOCK_TIMEOUT:-900}"
+    exec 9>>"$LOCK_FILE"
+    if ! flock -n 9; then
+        holder="$(cat "$LOCK_FILE" 2>/dev/null || true)"
+        echo "==> waiting up to ${LOCK_TIMEOUT_SECS}s for another check-in-container.sh run (${LOCK_FILE}${holder:+, held by: ${holder}})..." >&2
+        if ! flock -w "$LOCK_TIMEOUT_SECS" 9; then
+            holder="$(cat "$LOCK_FILE" 2>/dev/null || true)"
+            echo "error: timed out after ${LOCK_TIMEOUT_SECS}s waiting for container lock ${LOCK_FILE}${holder:+ (held by: ${holder})}" >&2
+            exit 1
+        fi
+    fi
+    printf 'pid=%s repo=%s started=%s\n' "$$" "$REPO_ROOT" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >"$LOCK_FILE"
+fi
+
+prune_orphaned_volumes || true
+
+# The gate runs cargo-nextest (54.5 D-07), which the pinned image does not ship.
+# scripts/install-nextest.sh (the single pin site, D-09) installs the
+# checksum-verified release into /ctarget/tools/bin first; /ctarget is the
+# persistent target volume, so later runs find it and skip the download. The
+# `bash -c ... exec "$@"` wrapper keeps the CPU pin on scripts/check.sh itself.
+exec "${DOCKER[@]}" run --rm "${RUN_TTY[@]}" "${RUN_EXTRA[@]}" \
     "${GITDIR_MOUNT[@]}" \
     -v "$REPO_ROOT":/workspace \
     -v "$TARGET_VOLUME":/ctarget \
@@ -156,4 +250,5 @@ exec "${DOCKER[@]}" run --rm -t \
     -e CARGO_TERM_COLOR=always \
     -e DEVFLOW_E2E_POLL_BUDGET_SECS="${DEVFLOW_E2E_POLL_BUDGET_SECS:-30}" \
     "$IMAGE" \
-    "${CPU_PIN[@]}" scripts/check.sh "$TARGET"
+    bash -c 'scripts/install-nextest.sh /ctarget/tools/bin && PATH="/ctarget/tools/bin:$PATH" exec "$@"' install-nextest \
+    "${CPU_PIN[@]}" "${RUN_CMD[@]}"

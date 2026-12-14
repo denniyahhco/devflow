@@ -25,8 +25,10 @@ devflow start --phase 3 --agent claude --mode auto
 This creates a feature branch (in its own git worktree by default), launches
 the run as a systemd user unit named from the project and the phase, and
 persists that phase's progress to `.devflow/state-03.json` (state is
-per-phase, not a single shared file). `start` returns once the unit is ready;
-the run keeps going after your shell exits. With lingering off it ends when
+per-phase, not a single shared file). `start` launches the unit, then waits
+up to 8 s for the run's next stop (the bound covers the wait, not the launch)
+and exits 0, 1 or 75 like `devflow wait`, printing that one line; the run keeps
+going after your shell exits. With lingering off it ends when
 you log out (`loginctl enable-linger` turns lingering on), and a host without
 a systemd user manager cannot launch a run.
 
@@ -60,7 +62,6 @@ for the full gate-answering reference.
 
 - **Rust** stable (build from source)
 - **git** 2.30+
-- **gh CLI** 2.0+ (`devflow doctor` checks for it; no DevFlow command runs it)
 - An installed AI agent (Claude Code, Codex, or OpenCode)
 - A systemd user manager (`systemctl --user`), which runs each run's unit
 

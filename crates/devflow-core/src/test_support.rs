@@ -295,6 +295,14 @@ pub fn gate_answer_files(
     files
 }
 
+/// Make this thread's next directory fsync of `dir` fail once, as a dying disk's `EIO`
+/// would; other directories sync as usual. Test-only: an injected fault for another
+/// crate's tests, such as a state write renamed into place whose directory sync fails
+/// (D-34, #374).
+pub fn fail_next_dir_fsync_of(dir: &std::path::Path) {
+    crate::durable::fail_next_dir_fsync_of(dir);
+}
+
 /// Answer a gate that has not opened yet: the next gate opened at this stage gets
 /// `response` as its answer. Only for tests whose subject is what an answer leads
 /// to, never for the binding itself.
@@ -308,7 +316,9 @@ pub fn preanswer_gate(
         .expect("create the gates directory");
     let body = serde_json::to_string_pretty(response).expect("serialize the response");
     let path = crate::gates::Gates::preanswer_path(root, phase, stage);
-    crate::durable::replace_durably(&path, body.as_bytes()).expect("write the pre-answer");
+    crate::durable::replace_durably(&path, body.as_bytes())
+        .map_err(std::io::Error::from)
+        .expect("write the pre-answer");
 }
 
 /// Answer the gate the gate file names, as a human answering the gate they see.
@@ -330,11 +340,13 @@ pub fn answer_open_gate(
 }
 
 /// Run `body` with `hook` installed for this thread, to run once inside the first
-/// answer `body` publishes, after its id check and before its publish. That is the
-/// only point at which a gate can close under a writer's publish, so a CLI test of how
-/// a writer reports `GateClosedAfterPublish` installs it here; a hook run before
-/// `Gates::answer` yields `GateIdMismatch` instead. No gate lock is held when it runs,
-/// so it may close and open gates. A hook `body` never reached is dropped unrun.
+/// answer `body` publishes, after its id check and before its publish. A gate closed
+/// here closes before the answer lands, so its answer is set aside unconsumed and a
+/// CLI test of how a writer reports `GateClosedAfterPublish` installs it here; a hook
+/// run before `Gates::answer` yields `GateIdMismatch` instead. The point at which a
+/// waiter can consume the answer before the writer's re-check is
+/// [`with_answer_after_publish`]'s. No gate lock is held when it runs, so it may close
+/// and open gates. A hook `body` never reached is dropped unrun.
 pub fn with_answer_before_publish<R>(hook: impl FnOnce() + 'static, body: impl FnOnce() -> R) -> R {
     /// Clears the slot however `body` ends, so a later answer on this thread runs
     /// no hook.
@@ -345,6 +357,26 @@ pub fn with_answer_before_publish<R>(hook: impl FnOnce() + 'static, body: impl F
         }
     }
     crate::gates::set_answer_publish_hook(Some(Box::new(hook)));
+    let _clear = ClearOnDrop;
+    body()
+}
+
+/// Run `body` with `hook` installed for this thread, to run once inside the first
+/// answer `body` publishes, after its publish and before its re-check of the gate.
+/// That is the point at which a gate's waiter can claim and consume the answer and
+/// close its gate before the writer looks again, so a test of how a writer reports a
+/// consumed answer installs it here. No gate lock is held when it runs, so it may
+/// claim, close and open gates. A hook `body` never reached is dropped unrun.
+pub fn with_answer_after_publish<R>(hook: impl FnOnce() + 'static, body: impl FnOnce() -> R) -> R {
+    /// Clears the slot however `body` ends, so a later answer on this thread runs
+    /// no hook.
+    struct ClearOnDrop;
+    impl Drop for ClearOnDrop {
+        fn drop(&mut self) {
+            crate::gates::set_answer_after_publish_hook(None);
+        }
+    }
+    crate::gates::set_answer_after_publish_hook(Some(Box::new(hook)));
     let _clear = ClearOnDrop;
     body()
 }
@@ -364,7 +396,10 @@ pub const GSD_STUB_VERSION: &str = "0.0.0-stub";
 /// Every call appends its working directory and argv to `logs/`[`GSD_RUN_LOG`].
 /// `runtime-identity` answers [`GSD_STUB_VERSION`] and consumes nothing.
 /// `query verification status <dir>` answers `missing` when `<dir>` is not a
-/// directory, consuming nothing. Every other call prints the next of
+/// directory, consuming nothing. `query init.execute-phase` consumes nothing
+/// either: it prints `logs/gsd-init-execute-phase` when that file exists, and
+/// otherwise a found phase with an empty incomplete set. A scripted reply for
+/// a found phase carries `"phase_found":true` and a non-empty `phase_dir`. Every other call prints the next of
 /// `responses`, in order, one per call; once they are used up the stub prints
 /// an error and exits 97, so a test that reads more often than it scripted sees
 /// a reader failure, never a repeated answer.
@@ -401,6 +436,14 @@ if [ "$1" = "runtime-identity" ]; then
 fi
 if [ "$1 $2 $3" = "query verification status" ] && [ ! -d "$4" ]; then
   printf '%s\n' '{{"status":"missing","next_action":"No verification report found.","next_command":"","route":"execute-phase"}}'
+  exit 0
+fi
+if [ "$1 $2" = "query init.execute-phase" ]; then
+  if [ -f "$logs/gsd-init-execute-phase" ]; then
+    while IFS= read -r line || [ -n "$line" ]; do printf '%s\n' "$line"; done < "$logs/gsd-init-execute-phase"
+  else
+    printf '%s\n' '{{"phase_found":true,"phase_dir":"stub-phase-dir","plans":[],"summaries":[],"incomplete_plans":[],"incomplete_count":0}}'
+  fi
   exit 0
 fi
 n=1
@@ -513,12 +556,38 @@ impl Drop for ForkHeldBeforeExec {
     }
 }
 
+/// Open a pipe into `fds` with both ends close-on-exec and `status_flags`
+/// (such as `O_NONBLOCK`) set; returns 0 or -1 like `pipe`. Linux opens it
+/// atomically with `pipe2`. macOS has no `pipe2` (#486 item 1), so there the
+/// flags are set after `pipe`, and a sibling test's fork between the calls
+/// can inherit the ends.
+fn cloexec_pipe(fds: &mut [libc::c_int; 2], status_flags: libc::c_int) -> libc::c_int {
+    // SAFETY: `pipe2` writes two descriptors into the two-element `fds`.
+    #[cfg(target_os = "linux")]
+    let piped = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | status_flags) };
+    // SAFETY: `pipe` writes two descriptors into the two-element `fds`; each
+    // `fcntl` touches only a descriptor `pipe` just returned.
+    #[cfg(not(target_os = "linux"))]
+    let piped = unsafe {
+        let mut piped = libc::pipe(fds.as_mut_ptr());
+        for fd in *fds {
+            if piped == 0 {
+                piped = libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+            }
+            if piped == 0 && status_flags != 0 {
+                piped = libc::fcntl(fd, libc::F_SETFL, status_flags);
+            }
+        }
+        piped
+    };
+    piped
+}
+
 /// Fork a child that parks before any `exec` and holds every descriptor open
 /// in this process right now. See [`ForkHeldBeforeExec`].
 pub fn fork_held_before_exec() -> ForkHeldBeforeExec {
     let mut fds = [0 as libc::c_int; 2];
-    // SAFETY: `pipe2` writes two descriptors into the two-element `fds`.
-    let piped = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) };
+    let piped = cloexec_pipe(&mut fds, 0);
     assert_eq!(
         piped,
         0,
@@ -710,6 +779,11 @@ impl FakeJev {
     /// Bind `127.0.0.1:0` and serve one connection per reply, in order, on a
     /// background thread that records each request. A reply never asked for
     /// leaves the thread parked in `accept` until the test process ends.
+    ///
+    /// A `GET` or `HEAD`, which the Jev client never sends, is answered 404 and
+    /// neither counted nor given a reply: another local program probing loopback
+    /// ports (seen as a `GET /` from a Go client) must not count as a Jev call
+    /// (#407). Every other method, `CONNECT` to a proxy fake included, is.
     pub fn serve(replies: Vec<FakeReply>) -> Self {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind the fake Jev");
         let address = listener.local_addr().expect("the fake Jev's address");
@@ -717,10 +791,14 @@ impl FakeJev {
         let recorded = std::sync::Arc::clone(&requests);
         std::thread::spawn(move || {
             for reply in replies {
-                let Ok((stream, _)) = listener.accept() else {
-                    return;
-                };
-                serve_one(stream, &reply, &recorded);
+                loop {
+                    let Ok((stream, _)) = listener.accept() else {
+                        return;
+                    };
+                    if serve_one(stream, &reply, &recorded) {
+                        break;
+                    }
+                }
             }
         });
         Self {
@@ -752,12 +830,22 @@ fn lock_captured(captured: &Captured) -> std::sync::MutexGuard<'_, Vec<CapturedR
 }
 
 /// Read one request, record it, then answer it (write errors ignored: a client
-/// that timed out has closed its end).
-fn serve_one(stream: std::net::TcpStream, reply: &FakeReply, recorded: &Captured) {
+/// that timed out has closed its end). Whether it used `reply`: a `GET` or
+/// `HEAD` is answered 404 and not recorded.
+fn serve_one(stream: std::net::TcpStream, reply: &FakeReply, recorded: &Captured) -> bool {
     use std::io::Write;
     let Some(request) = read_request(&stream) else {
-        return;
+        return false;
     };
+    if matches!(request.method.as_str(), "GET" | "HEAD") {
+        let mut out = stream;
+        let _ = write!(
+            out,
+            "HTTP/1.1 404 Fake\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        let _ = out.flush();
+        return false;
+    }
     let has_length = request.header("content-length").is_some();
     lock_captured(recorded).push(request);
     std::thread::sleep(reply.delay);
@@ -778,6 +866,7 @@ fn serve_one(stream: std::net::TcpStream, reply: &FakeReply, recorded: &Captured
         body.len()
     );
     let _ = out.flush();
+    true
 }
 
 /// The request line, the headers to the blank line, then exactly
@@ -814,13 +903,12 @@ fn read_request(stream: &std::net::TcpStream) -> Option<CapturedRequest> {
     Some(request)
 }
 
-/// A loopback URL nothing listens on: bind `127.0.0.1:0`, read the port, drop
-/// the listener.
+/// A loopback URL nothing listens on: port 1, below the kernel's ephemeral
+/// range. A port bound and released here could be handed to another test's
+/// [`FakeJev`] (`bind("127.0.0.1:0")`) and receive this test's request (#406);
+/// `bind` on port 0 never hands out port 1.
 pub fn refused_url() -> String {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a probe port");
-    let address = listener.local_addr().expect("the probe port's address");
-    drop(listener);
-    format!("http://{address}")
+    "http://127.0.0.1:1".to_string()
 }
 
 /// A Jev response in the documented shape: `accept` is a noul answer with
@@ -909,6 +997,36 @@ mod tests {
     use crate::stage::Stage;
     use std::cell::Cell;
     use std::rc::Rc;
+
+    /// #407: a `GET` probe, as another local program probing loopback ports
+    /// sends, is answered 404, is not counted, and leaves the scripted reply
+    /// for the next `POST`.
+    #[test]
+    fn a_fake_jev_ignores_a_get_probe() {
+        use std::io::{Read, Write};
+        let fake = FakeJev::serve(vec![FakeReply::json(r#"{"ok":true}"#)]);
+        let address = fake.url().trim_start_matches("http://").to_string();
+        let exchange = |request: &str| {
+            let mut stream = std::net::TcpStream::connect(&address).expect("connect to the fake");
+            stream
+                .write_all(request.as_bytes())
+                .expect("send the request");
+            let mut response = String::new();
+            stream
+                .read_to_string(&mut response)
+                .expect("read the response");
+            response
+        };
+
+        let probe = exchange("GET / HTTP/1.1\r\nHost: fake\r\nConnection: close\r\n\r\n");
+        assert!(probe.starts_with("HTTP/1.1 404"), "{probe}");
+        assert_eq!(fake.request_count(), 0, "the probe was counted");
+
+        let call =
+            exchange("POST /v1/systemone HTTP/1.1\r\nHost: fake\r\nContent-Length: 2\r\n\r\n{}");
+        assert!(call.ends_with(r#"{"ok":true}"#), "{call}");
+        assert_eq!(fake.request_count(), 1);
+    }
 
     const PHASE: PhaseId = PhaseId::new(7);
     const STAGE: Stage = Stage::Code;
@@ -1050,6 +1168,67 @@ mod tests {
         );
 
         assert_eq!(runs.get(), 1);
+    }
+
+    /// The after-publish hook runs once the answer is on disk, before the writer's
+    /// re-check, and only for the first answer its body publishes (#270).
+    #[test]
+    fn with_answer_after_publish_runs_between_the_publish_and_the_recheck() {
+        let dir = tempfile::tempdir().unwrap();
+        let gate = Gates::open_gate(
+            dir.path(),
+            PHASE,
+            STAGE,
+            crate::gates::GateKind::StageFailure,
+            "ctx",
+        )
+        .unwrap()
+        .gate_id;
+        let next = Gates::open_gate(
+            dir.path(),
+            PHASE,
+            Stage::Validate,
+            crate::gates::GateKind::StageFailure,
+            "ctx",
+        )
+        .unwrap()
+        .gate_id;
+        let answer = Gates::answer_path(dir.path(), PHASE, STAGE, &gate);
+        let runs = Rc::new(Cell::new(0));
+        let seen_published = Rc::new(Cell::new(false));
+        let (hook_runs, hook_seen) = (runs.clone(), seen_published.clone());
+        let hook_answer = answer.clone();
+
+        with_answer_after_publish(
+            move || {
+                hook_runs.set(hook_runs.get() + 1);
+                hook_seen.set(hook_answer.exists());
+            },
+            || {
+                Gates::answer(dir.path(), PHASE, STAGE, &gate, &approved()).unwrap();
+                Gates::answer(dir.path(), PHASE, Stage::Validate, &next, &approved()).unwrap();
+            },
+        );
+
+        assert_eq!(runs.get(), 1, "the hook runs once");
+        assert!(
+            seen_published.get(),
+            "the hook ran after the answer was published"
+        );
+        assert!(answer.exists(), "an open gate keeps its answer");
+
+        // A later answer on this thread, after the body, runs no hook.
+        let third = Gates::open_gate(
+            dir.path(),
+            PHASE,
+            Stage::Plan,
+            crate::gates::GateKind::StageFailure,
+            "ctx",
+        )
+        .unwrap()
+        .gate_id;
+        Gates::answer(dir.path(), PHASE, Stage::Plan, &third, &approved()).unwrap();
+        assert_eq!(runs.get(), 1, "an answer after the body runs no hook");
     }
 
     #[test]
@@ -1356,9 +1535,8 @@ mod tests {
     #[test]
     fn a_fork_held_before_exec_keeps_an_inherited_pipe_open_until_released() {
         let mut fds = [0 as libc::c_int; 2];
-        // SAFETY: `pipe2` writes two descriptors into the two-element `fds`.
-        let piped = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) };
-        assert_eq!(piped, 0, "pipe2: {}", std::io::Error::last_os_error());
+        let piped = cloexec_pipe(&mut fds, libc::O_NONBLOCK);
+        assert_eq!(piped, 0, "pipe: {}", std::io::Error::last_os_error());
         let (read_end, write_end) = (fds[0], fds[1]);
 
         let held = fork_held_before_exec();
@@ -1537,14 +1715,31 @@ mod tests {
             "production code setting a directory's mode; nothing is executed",
         ),
         (
-            "crates/devflow-cli/src/triage_score.rs",
+            "crates/devflow-cli/src/auto_answer_score.rs",
             "(dir, Permissions::from_mode(PRIVATE_DIR_MODE))",
-            "production code keeping the triage data dir private (0700); nothing is executed",
+            "production code keeping the auto-answer score data dir private (0700); nothing is executed",
         ),
         (
-            "crates/devflow-cli/src/triage_score.rs",
+            "crates/devflow-cli/src/auto_answer_score.rs",
             "(Permissions::from_mode(PRIVATE_FILE_MODE))",
-            "production code keeping each triage data file private (0600); nothing is executed",
+            "production code keeping each auto-answer score data file private (0600); nothing is executed",
+        ),
+        (
+            "crates/devflow-core/src/events.rs",
+            "(&path, std::fs::Permissions::from_mode(0o200))",
+            "makes the event log write-only for the write-only append test; nothing is executed",
+        ),
+        (
+            "crates/devflow-core/src/events.rs",
+            "(traversable, std::fs::Permissions::from_mode(0o755))",
+            "lets the write-only append test's unprivileged fsuid reach the log as root; \
+             nothing is executed",
+        ),
+        (
+            "crates/devflow-core/src/events.rs",
+            "(path, std::fs::Permissions::from_mode(0o600))",
+            "restores read access so the write-only append test can read the log back; \
+             nothing is executed",
         ),
     ];
 

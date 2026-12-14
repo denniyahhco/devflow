@@ -16,10 +16,10 @@
 
 use crate::CliError;
 use crate::commands::phase_artifact_on_base;
-use crate::pipeline_gate::{abort, run_gate};
+use crate::pipeline_gate::{abort, abort_recorded, run_gate};
 use crate::pipeline_launch::close_gate;
 use crate::pipeline_launch::commit;
-use crate::pipeline_launch::stream_launch_enabled;
+use crate::pipeline_outcomes::read_plan_progress;
 use crate::pipeline_outcomes::truncate_reason;
 use crate::pipeline_outcomes::{Answer, ApproveRoute, StatusLessStep};
 use devflow_core::gates::GateKind;
@@ -27,10 +27,12 @@ use devflow_core::git::git_command;
 use devflow_core::gsd_config::{self, GsdConfigError};
 use devflow_core::mode::{self, Mode};
 use devflow_core::phase_id::PhaseId;
+use devflow_core::plan_snapshot::PhasePlans;
 use devflow_core::stage::Stage;
 use devflow_core::state::{AgentKind, State};
-use devflow_core::{agents, events, verify};
+use devflow_core::{agents, events};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 /// The sandbox writable roots a worktree-hosted agent needs to commit: the
 /// main repo's common `.git/` (objects, refs) and the linked worktree's
@@ -397,19 +399,73 @@ pub(crate) fn base_ref_currency(project_root: &Path, base: &str) -> BaseRefCurre
     base_ref_currency_to(&mut std::io::stdout(), project_root, base)
 }
 
+/// How long the base-ref `git fetch` may run before it is killed and treated as a
+/// failed fetch (CONTEXT D-09 as amended, operator decision 3 of 54.3-REVIEWS.md
+/// round 2): the follow's bound does not cover the launch work before it, but that
+/// work must still end. The bound is generous so a healthy fetch over a slow link
+/// still lands; on expiry the existing fail-soft path runs (the warning, then the
+/// comparison against whatever the remote-tracking ref holds).
+pub(crate) const BASE_REF_FETCH_BOUND: Duration = Duration::from_secs(10);
+
 /// [`base_ref_currency`] with its operator output sent to `out`.
 fn base_ref_currency_to(
     out: &mut dyn std::io::Write,
     project_root: &Path,
     base: &str,
 ) -> BaseRefCurrency {
+    base_ref_currency_within(out, project_root, base, BASE_REF_FETCH_BOUND)
+}
+
+/// How often a bounded fetch is polled for its exit.
+const FETCH_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Run `git fetch --quiet origin <base>` and report whether it succeeded within
+/// `bound`. Only the exit status is read, so every stream is null and no pipe can
+/// hold the call. The fetch runs in its own process group, so on expiry the group
+/// (git and the ssh or helper it spawned) is killed and reaped, and the fetch counts
+/// as failed. A spawn error is a failed fetch.
+fn fetch_within(project_root: &Path, base: &str, bound: Duration) -> bool {
+    use std::os::unix::process::CommandExt as _;
+    let spawned = git_command(project_root)
+        .args(["fetch", "--quiet", ORIGIN, base])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .process_group(0)
+        .spawn();
+    let Ok(mut child) = spawned else {
+        return false;
+    };
+    let deadline = std::time::Instant::now() + bound;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(FETCH_POLL_INTERVAL);
+            }
+            _ => break,
+        }
+    }
+    if let Ok(pgid) = libc::pid_t::try_from(child.id()) {
+        // SAFETY: killpg has no memory preconditions. The group is the fetch's own
+        // (`process_group(0)` made git its leader), and git is not reaped yet, so
+        // the id cannot name another group.
+        unsafe { libc::killpg(pgid, libc::SIGKILL) };
+    }
+    let _ = child.wait();
+    false
+}
+
+/// [`base_ref_currency_to`] with the fetch bounded by `bound`.
+fn base_ref_currency_within(
+    out: &mut dyn std::io::Write,
+    project_root: &Path,
+    base: &str,
+    bound: Duration,
+) -> BaseRefCurrency {
     let remote_ref = format!("{ORIGIN}/{base}");
 
-    let fetch_ok = git_command(project_root)
-        .args(["fetch", "--quiet", ORIGIN, base])
-        .output()
-        .map(|out| out.status.success())
-        .unwrap_or(false);
+    let fetch_ok = fetch_within(project_root, base, bound);
     if !fetch_ok {
         let _ = writeln!(
             out,
@@ -618,7 +674,7 @@ fn origin_is_configured(project_root: &Path) -> Option<bool> {
 /// `Diverged` always refuses — a divergent base is never silently forked
 /// from.
 pub(crate) fn ensure_base_ref_current(project_root: &Path, base: &str) -> Result<(), CliError> {
-    ensure_base_ref_current_to(&mut std::io::stdout(), project_root, base)
+    ensure_base_ref_current_to(&mut std::io::stderr(), project_root, base)
 }
 
 /// [`ensure_base_ref_current`] with its operator output sent to `out`, so a
@@ -767,8 +823,10 @@ pub(crate) fn preflight_interactivity_check_with(
 // when the conditions that let it FINISH do not hold.
 //
 // Phase 35.1 makes checkpoint auto-approval possible; it does not make it
-// universal. Three things each independently defeat it, silently, and each one
-// turns an overnight run into a stall discovered the next morning.
+// universal. Two things each independently defeat it, silently, and each one
+// turns an overnight run into a stall discovered the next morning. (A third,
+// a Code launch with no chain-flag guard, went in 54.3: the runner engages the
+// guard for every launch shape, #393.)
 // ---------------------------------------------------------------------------
 
 /// The four states one unattended-launch prerequisite can be in.
@@ -780,7 +838,7 @@ pub(crate) fn preflight_interactivity_check_with(
 /// Reasons are kept SHORT on purpose. [`run_preflight`] stores the joined
 /// refusal string whole (up to [`truncate_reason`]'s bound), but the banner,
 /// `gate list` and the notify hook show only the start of the gate context,
-/// cut with a 39-character truncation marker, and three verbose reasons would
+/// cut with a 39-character truncation marker, and several verbose reasons would
 /// not survive that cut. The unbounded detail lives in the printed report
 /// instead.
 #[derive(Debug)]
@@ -869,123 +927,75 @@ fn unattended_config_condition(launch_root: &Path) -> ConditionState {
     }
 }
 
-/// C2: the Code stage would launch on the pipe-owning arm AND the driver has
-/// a real dogfooded run (round-3 F5/D-04).
-///
-/// The chain-flag guard is engaged by the runner (`run_one_stage`) for a
-/// stream launch only, the one shape that bounds the flag's lifetime to the
-/// agent's. A capture launch runs in the same runner but never engages it
-/// (before 50-11 the legacy arm was a detached
-/// shell script with no frame to hang a `Drop` on, `35.1-RESEARCH.md`
-/// Pitfall 4). This turns that accepted gap from a silent stall hours into an
-/// unattended run into a refusal before the first agent is spawned.
-///
-/// Asks [`stream_launch_enabled`] — the launch path's OWN predicate —
-/// rather than re-deriving the answer, so the preflight and the launch cannot
-/// disagree about whether a guard will exist. `Stage::Code` is passed
-/// explicitly rather than `state.stage`: the question is about the stage where
-/// the mechanism is USED, not about the stage being launched right now.
-///
-/// **The dogfood term is the round-3 decision (F5/D-04).** Widening
-/// [`stream_launch_enabled`] to Antigravity allows `--mode auto` now that
-/// Phase 42 has validated Antigravity with `DEVFLOW_ANTIGRAVITY_IDLE_TIMEOUT_SECS=300`.
-/// Antigravity joins Claude on the stream-json unattended launch path.
-fn unattended_launch_shape_condition(state: &State) -> ConditionState {
-    if stream_launch_enabled(state.agent, Stage::Code)
-        && (state.agent == AgentKind::Claude || state.agent == AgentKind::Antigravity)
-    {
-        return ConditionState::Holds;
-    }
-    let mut causes = Vec::new();
-    if state.agent != AgentKind::Claude && state.agent != AgentKind::Antigravity {
-        causes.push(format!(
-            "the agent is `{}`, not claude or antigravity",
-            state.agent
-        ));
-    }
-    if causes.is_empty() {
-        // Defensive: reachable only if `STREAM_JSON_STAGES` ever narrows to
-        // exclude Code. Reporting "no cause" would be worse than saying so.
-        causes.push("Code is not on the stream-json launch path".to_string());
-    }
-    // The reason names the CAUSE that applied, and then the consequence in
-    // terms true of every cause.
-    ConditionState::DoesNotHold(format!(
-        "{} — so Code would launch on the capture shape, and the runner engages the \
-         chain-flag guard only for a stream launch",
-        causes.join(" and ")
-    ))
-}
-
-/// D-03's auto-mode half: the refusal detail when `fallback` could not take over the
-/// Code stage of an unattended run, `None` when it could or the run is not unattended.
-///
-/// Failover happens only at Code (R-2), so the question is the Code-stage launch
-/// shape: [`unattended_launch_shape_condition`] evaluated for a candidate whose agent
-/// is `fallback`. Only `--mode auto` asks it; a supervised run has no chain flag to
-/// guard. Deliberately not widened: the condition is the one `run_preflight` and
-/// `hand_off_agent` apply, so launch and handoff cannot disagree.
-pub(crate) fn fallback_launch_shape_refusal(state: &State, fallback: AgentKind) -> Option<String> {
-    if state.mode != Mode::Auto {
-        return None;
-    }
-    let mut candidate = state.clone();
-    candidate.agent = fallback;
-    let condition = unattended_launch_shape_condition(&candidate);
-    condition
-        .refuses()
-        .then(|| condition.detail().unwrap_or("no detail").to_string())
-}
-
 /// The launch-time checks on a fallback agent (D-02, D-03), shared by `start` and
 /// `resume`. `state` is the run as it would launch: its `agent` is the primary the
 /// fallback stands behind.
 ///
-/// In order: the fallback must differ from the agent (D-02); in `--mode auto` it must
-/// hold the Code-stage launch shape ([`fallback_launch_shape_refusal`]); its binary
-/// must be installed; its driver must report healthy. Best effort by decision (D-03):
+/// In order: the fallback must differ from the agent (D-02); its binary must be
+/// installed; it must have a `devflow_ask` registration ([`ensure_ask_registration`],
+/// the one agent check, in every mode); its driver must report healthy. No launch shape
+/// is asked: the runner engages the chain-flag guard for every launch shape (54.3,
+/// #393). Best effort by decision (D-03):
 /// stage-dependent preflight conditions cannot be evaluated at launch, and the full
 /// bundle runs again at the handoff.
 ///
 /// Reads nothing from disk and writes nothing, so a caller can run it before any
 /// commit and a refusal leaves the run as it was.
-pub(crate) fn validate_fallback_agent(state: &State, fallback: AgentKind) -> Result<(), CliError> {
+/// Validate `fallback` against `state`, returning the plain refusal reason
+/// without a CLI-flag or config-key prefix.
+fn validate_fallback_reason(state: &State, fallback: AgentKind) -> Result<(), String> {
     if fallback == state.agent {
-        return Err(CliError::Message(format!(
-            "--fallback-agent {fallback} is the run's own agent ({agent}); a fallback must be a \
-             different agent",
+        return Err(format!(
+            "is the run's own agent ({agent}); a fallback must be a different agent",
             agent = state.agent
-        )));
+        ));
     }
-    if let Some(detail) = fallback_launch_shape_refusal(state, fallback) {
-        return Err(CliError::Message(format!(
-            "--fallback-agent {fallback} cannot take over an unattended (--mode auto) Code \
-             stage: the unattended launch shape does not hold for it ({detail})"
-        )));
-    }
-    ensure_agent_binary(agent_program(fallback))?;
-    ensure_ask_registration(fallback)?;
+    ensure_agent_binary(agent_program(fallback)).map_err(|err| format!("is not ready: {err}"))?;
+    ensure_ask_registration(fallback).map_err(|err| format!("is not ready: {err}"))?;
     let mut candidate = state.clone();
     candidate.agent = fallback;
     agents::driver_for(fallback)
         .health(&candidate)
-        .map_err(|err| {
-            CliError::Message(format!("--fallback-agent {fallback} is not ready: {err}"))
-        })
+        .map_err(|err| format!("is not ready: {err}"))
+}
+
+pub(crate) fn validate_fallback_agent(state: &State, fallback: AgentKind) -> Result<(), CliError> {
+    validate_fallback_reason(state, fallback)
+        .map_err(|reason| CliError::Message(format!("--fallback-agent {fallback} {reason}")))
+}
+
+/// Validate a fallback supplied by `devflow.toml`'s `fallback_agent` key:
+/// applies the same checks as [`validate_fallback_agent`] while naming the
+/// config key rather than the `--fallback-agent` flag in the refusal reason.
+pub(crate) fn validate_fallback_agent_from_config(
+    state: &State,
+    fallback: AgentKind,
+) -> Result<(), CliError> {
+    validate_fallback_reason(state, fallback).map_err(|reason| {
+        CliError::Message(format!(
+            "devflow.toml's fallback_agent ({fallback}) is refused: {fallback} {reason}\npass \
+             --fallback-agent <other> to choose another fallback, or remove \
+             fallback_agent from devflow.toml"
+        ))
+    })
 }
 
 /// Print the line `start` and `resume` show when they arm a fallback (T-51-11): it
 /// names the fallback and the agent it stands behind.
 ///
-/// Written to [`std::io::stdout`] directly, as the unattended-launch report of
-/// [`preflight_unattended_launch_check`] is, not through `println!`: libtest captures
-/// `println!` from a test thread, and the tests that pin this line read it from a child
-/// test process's stdout. A failed write is ignored: the fallback is already in the run
-/// state, which is the record that counts.
-pub(crate) fn print_fallback_notice(fallback: AgentKind, agent: AgentKind) {
-    use std::io::Write as _;
+/// Written to `out`, a stream the caller picks (D-04 as confirmed by operator decision
+/// 4): stderr for a `start` that launches and follows and for `resume`, stdout for
+/// `start --dry-run`. Written to the stream directly, not through `println!` or
+/// `eprintln!`: libtest captures those from a test thread, and the tests that pin this
+/// line read it from a child test process's output. A failed write is ignored: the
+/// fallback is already in the run state, which is the record that counts.
+pub(crate) fn print_fallback_notice_to(
+    out: &mut dyn std::io::Write,
+    fallback: AgentKind,
+    agent: AgentKind,
+) {
     let _ = writeln!(
-        std::io::stdout(),
+        out,
         "fallback agent: {fallback} takes over the Code stage once if {agent} is rate-limited"
     );
 }
@@ -1001,7 +1011,8 @@ pub(crate) fn print_fallback_notice(fallback: AgentKind, agent: AgentKind) {
 /// undetermined at Code (plans should exist by then, and their absence is an
 /// anomaly, not a pass).
 fn unattended_planned_checkpoint_condition(launch_root: &Path, state: &State) -> ConditionState {
-    if verify::phase_plan_files(launch_root, state.phase).is_empty() {
+    let plans = PhasePlans::read(launch_root, state.phase);
+    if plans.is_empty() {
         let reason = "the phase has no plan files yet".to_string();
         return if state.stage == Stage::Plan {
             ConditionState::NotYetApplicable(format!("{reason} — re-evaluated at Code"))
@@ -1009,7 +1020,31 @@ fn unattended_planned_checkpoint_condition(launch_root: &Path, state: &State) ->
             ConditionState::Undetermined(format!("{reason}, but Code expects them"))
         };
     }
-    if verify::phase_has_human_only_checkpoint(launch_root, state.phase) {
+    if plans.human_only().next().is_none() {
+        return ConditionState::Holds;
+    }
+    // #432: only a human-only plan that is not executed blocks; one already
+    // executed (its checkpoint handled) does not. `executed`, not GSD's
+    // `incomplete_plans` alone: execute-phase reruns a plan whose SUMMARY is
+    // `status: blocked`, which `init.execute-phase` does not list (#506).
+    let progress = match read_plan_progress(launch_root, state.phase) {
+        Ok(progress) => progress,
+        Err(failure) => {
+            return ConditionState::Undetermined(format!(
+                "rule 6: a plan declares a human-only checkpoint and `gsd query \
+                 init.execute-phase {}` failed ({}), so whether it still runs is unknown",
+                state.phase,
+                failure.label()
+            ));
+        }
+    };
+    // Rule 6 does not read phase-plan-index's `blocked_by`, so a human-only
+    // plan behind a halted dependency is refused although execute-phase would
+    // skip it: the refusal is the safe direction (#519 IN-c).
+    let still_to_run = plans
+        .human_only()
+        .any(|plan| !progress.is_executed(&plan.plan_file));
+    if still_to_run {
         return ConditionState::DoesNotHold(
             "a plan declares a `blocking-human` gate or a `human-action` checkpoint, which \
              no mode auto-approves (checkpoints.md rule 6)"
@@ -1060,6 +1095,9 @@ fn unattended_planned_checkpoint_condition(launch_root: &Path, state: &State) ->
 /// The Plan-stage report therefore prints to the operator's TERMINAL — which
 /// is what makes D-08's rehearsal useful — and the Code-stage report prints to
 /// the MONITOR LOG. Nobody should later "fix" a report they could not find.
+/// A `resume --agent` handoff captures the report instead, through
+/// [`generic_preflight_checks_reporting_to`], and prints it on stdout when the
+/// handoff is refused and on stderr when the resume launches and follows (#376).
 ///
 /// The signature is exactly `(&Path, &State) -> Result<(), String>` and must
 /// stay that way (D-09, T-35.1-14): a parameter surface is where a future
@@ -1099,10 +1137,6 @@ fn unattended_launch_check_reporting_to(
         (
             "GSD config can hold the chain flag",
             unattended_config_condition(launch_root),
-        ),
-        (
-            "Code would launch on the pipe-owning arm",
-            unattended_launch_shape_condition(state),
         ),
         (
             "no plan declares a human-only checkpoint",
@@ -1197,24 +1231,50 @@ pub(crate) fn generic_preflight_checks_with(
     state: &State,
     driver: &dyn agents::AgentDriver,
 ) -> Result<(), String> {
-    let mut reasons = Vec::new();
     // D-07 (35.1-03) sits FIRST, and the position was chosen rather than
     // defaulted to, so the display cut of the gate context cannot elide it.
     //
     // The one check it CAN co-occur with is interactivity (a
     // `RequiresExistingArtifact` driver, Auto, Plan), and it outranks that deliberately: interactivity reports a
-    // symptom this check's C2 also reports, with more actionable detail and a
+    // symptom this check also reports, with more actionable detail and a
     // per-condition breakdown. Losing the shorter, more-redundant reason to
     // truncation costs less than losing this one.
     //
     // Aggregated with `if let Err`, never `?` — see this function's CR-01 doc
     // comment above.
-    if let Err(reason) = preflight_unattended_launch_check(project_root, state) {
-        reasons.push(reason);
-    }
-    if let Err(reason) = preflight_interactivity_check_with(project_root, state, driver) {
-        reasons.push(reason);
-    }
+    aggregated(
+        preflight_unattended_launch_check(project_root, state),
+        preflight_interactivity_check_with(project_root, state, driver),
+    )
+}
+
+/// [`generic_preflight_checks`] with the unattended report written to `report`
+/// instead of stdout, so a `resume --agent` handoff can choose its stream (#376,
+/// D-04). The checks and their order are [`generic_preflight_checks_with`]'s.
+pub(crate) fn generic_preflight_checks_reporting_to(
+    project_root: &Path,
+    state: &State,
+    report: &mut dyn std::io::Write,
+) -> Result<(), String> {
+    aggregated(
+        unattended_launch_check_reporting_to(project_root, state, report),
+        preflight_interactivity_check_with(
+            project_root,
+            state,
+            agents::driver_for(state.agent).as_ref(),
+        ),
+    )
+}
+
+/// The generic checks' results joined in consequence order, unattended first (CR-01).
+fn aggregated(
+    unattended: Result<(), String>,
+    interactivity: Result<(), String>,
+) -> Result<(), String> {
+    let reasons: Vec<String> = [unattended, interactivity]
+        .into_iter()
+        .filter_map(Result::err)
+        .collect();
     if reasons.is_empty() {
         Ok(())
     } else {
@@ -1333,8 +1393,9 @@ pub(crate) fn run_preflight(
                 })?;
                 Ok(PreflightOutcome::Approved)
             }
+            // The gate wait recorded `abort_started` before it claimed this answer.
             Answer::Abort(reason) => {
-                abort(project_root, state, &reason)?;
+                abort_recorded(project_root, state, &reason)?;
                 Ok(PreflightOutcome::Stop)
             }
             // D-39 (52-29): a reject is not an answer to this gate. The answer
@@ -1398,10 +1459,16 @@ mod tests {
 
     macro_rules! enter_path_isolated_child {
         ($name:expr, $path_dir:expr) => {
+            enter_path_isolated_child!($name, $path_dir, &[])
+        };
+        ($name:expr, $path_dir:expr, $extra_env:expr) => {
             if !devflow_core::test_support::in_child_test($name) {
                 let path_dir = $path_dir;
-                let output =
-                    crate::test_support::run_hermetic_test_in_child($name, path_dir.path(), &[]);
+                let output = crate::test_support::run_hermetic_test_in_child(
+                    $name,
+                    path_dir.path(),
+                    $extra_env,
+                );
                 devflow_core::test_support::assert_child_ran_exactly_one_passing_test(
                     &output, $name,
                 );
@@ -1530,17 +1597,18 @@ mod tests {
     /// configured base, and refused a perfectly valid run as unrunnable with
     /// no way forward.
     #[test]
-    // D-09 (48-09): mutates `DEVFLOW_BASE_BRANCH` process-wide.
-    // Deferred deliberately, not overlooked: THIS process reads the value, so
-    // per-`Command` scoping would not reach the reader. ENV_MUTEX bounds the
-    // race and the value is restored on every exit path, unwinding included.
-    #[expect(clippy::disallowed_methods, reason = "test-only; ENV_MUTEX-guarded")]
     fn preflight_interactivity_check_probes_the_runs_persisted_base() {
-        let _guard = env_lock();
+        const NAME: &str =
+            "preflight::tests::preflight_interactivity_check_probes_the_runs_persisted_base";
         // The defect only reproduces when the environment does NOT carry the
         // variable, which is the whole point: that is the resumed-shell case.
-        // SAFETY: serialized under ENV_MUTEX.
-        unsafe { std::env::remove_var("DEVFLOW_BASE_BRANCH") };
+        // The child gets it empty, which `config::env_value` reads as unset,
+        // so an exported ambient value cannot reach the check (54.5 D-13).
+        enter_path_isolated_child!(
+            NAME,
+            agent_free_git_only_path_dir(),
+            &[("DEVFLOW_BASE_BRANCH", std::ffi::OsStr::new(""))]
+        );
 
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -1683,6 +1751,45 @@ mod tests {
         assert_ne!(last["event"], "stage_launched");
     }
 
+    /// 54.3 R3-C4: a preflight gate answered with abort, through the real gate wait,
+    /// writes one `abort_started` and one `workflow_aborted`: the gate records the abort
+    /// before its claim, and the arm that consumes it does not record it again.
+    #[test]
+    fn a_preflight_gate_abort_writes_one_abort_started() {
+        const NAME: &str = "preflight::tests::a_preflight_gate_abort_writes_one_abort_started";
+        enter_path_isolated_child!(NAME, agent_free_git_only_path_dir());
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5451);
+        let mut state = State::new(phase, AgentKind::Claude, Mode::Auto, root.to_path_buf());
+        state.stage = Stage::Validate;
+        state.launch_id = Some("00000000000000fa".to_string());
+        workflow::save_state(&state).unwrap();
+        preanswer_gate(
+            root,
+            phase,
+            Stage::Validate,
+            &serde_json::from_str(
+                r#"{"approved":false,"abort":true,"note":"abort: test cleanup","responded_by":"test"}"#,
+            )
+            .unwrap(),
+        );
+
+        let outcome = run_preflight(root, &mut state, &AlwaysFailAdapter).unwrap();
+
+        assert_eq!(outcome, PreflightOutcome::Stop);
+        let count = |name: &str| {
+            std::fs::read_to_string(devflow_core::events::events_path(root))
+                .unwrap()
+                .lines()
+                .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                .filter(|event| event["event"] == name)
+                .count()
+        };
+        assert_eq!(count("abort_started"), 1, "one abort, one abort_started");
+        assert_eq!(count("workflow_aborted"), 1);
+    }
+
     /// The adapter-specific hook (D-14 adapter) is actually consulted by
     /// `run_preflight` — a TEST-ONLY adapter that always rejects still routes
     /// through the same gate+abort path as a generic-check failure.
@@ -1722,8 +1829,13 @@ mod tests {
             "an aborted preflight must tell its caller not to continue launch_stage"
         );
         assert!(workflow::load_state(root, phase).is_err());
+        // D-10: the abort's notification is the last event, after `workflow_aborted`.
         let last = devflow_core::events::last_event_for_phase(root, phase).unwrap();
-        assert_eq!(last["event"], "workflow_aborted");
+        assert_eq!(last["stop"], "aborted", "{last}");
+        assert!(
+            devflow_core::events::last_event_of_kind_for_phase(root, phase, "workflow_aborted")
+                .is_some()
+        );
     }
 
     // -----------------------------------------------------------------
@@ -1743,7 +1855,6 @@ mod tests {
         const NAME: &str =
             "preflight::tests::run_preflight_advance_gate_launches_agent_exactly_once";
         enter_path_isolated_child!(NAME, agent_free_dir_with_agent_stub("codex"));
-        let _guard = env_lock();
 
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -1806,8 +1917,8 @@ mod tests {
     // and the bound's reset must persist.
     //
     // These three tests deliberately fail via the generic checks (Codex +
-    // Auto + Plan, refused by `preflight_unattended_launch_check` since #330
-    // lifted the CONTEXT.md refusal), NOT via
+    // Auto + Plan in a repo with no GSD config, refused by
+    // `preflight_unattended_launch_check`'s config condition), NOT via
     // `AlwaysFailAdapter`'s adapter hook. `AlwaysFailAdapter` is still
     // passed as the `adapter` argument (defense in depth — it would also
     // fail were it ever reached), but it structurally CANNOT be what
@@ -1830,32 +1941,25 @@ mod tests {
     /// one response is ever seeded here), and `run_preflight` would return
     /// `Err` (a bounded gate-timeout error) instead of `Ok(Approved)` — that
     /// bounded `Err` is the RED signal this test would observe pre-fix,
-    /// confirmed manually before restoring the fix. `DEVFLOW_GATE_TIMEOUT_SECS`
-    /// is bounded under `ENV_MUTEX` so a regression here fails fast instead
+    /// confirmed manually before restoring the fix. The child runs with
+    /// `DEVFLOW_GATE_TIMEOUT_SECS=2` so a regression here fails fast instead
     /// of hanging the suite for 7 days.
     #[test]
-    // D-09 (48-09): mutates `DEVFLOW_GATE_TIMEOUT_SECS` process-wide.
-    // Deferred deliberately, not overlooked: THIS process reads the value, so
-    // per-`Command` scoping would not reach the reader. ENV_MUTEX bounds the
-    // race and the value is restored on every exit path, unwinding included.
-    #[expect(clippy::disallowed_methods, reason = "test-only; ENV_MUTEX-guarded")]
     fn run_preflight_advance_skips_recheck_on_idempotently_failing_check() {
         const NAME: &str =
             "preflight::tests::run_preflight_advance_skips_recheck_on_idempotently_failing_check";
-        enter_path_isolated_child!(NAME, agent_free_dir_with_agent_stub("codex"));
-        let _guard = env_lock();
-        let original_gate_timeout = std::env::var_os("DEVFLOW_GATE_TIMEOUT_SECS");
-        // SAFETY: serialized under ENV_MUTEX.
-        unsafe {
-            std::env::set_var("DEVFLOW_GATE_TIMEOUT_SECS", "2");
-        }
+        enter_path_isolated_child!(
+            NAME,
+            agent_free_dir_with_agent_stub("codex"),
+            &[("DEVFLOW_GATE_TIMEOUT_SECS", std::ffi::OsStr::new("2"))]
+        );
 
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         init_repo(root);
 
         let phase = PhaseId::new(620);
-        // Codex + Auto + Plan deterministically fails
+        // Codex + Auto + Plan with no GSD config deterministically fails
         // `preflight_unattended_launch_check`
         // — see the section doc comment above for why this (not the adapter
         // hook) is what actually reproduces the wedge across a relaunch.
@@ -1876,14 +1980,6 @@ mod tests {
             Ok(outcome) => launch_after_preflight(&mut state, *outcome, None, None),
             Err(_) => Ok(None),
         };
-
-        // SAFETY: still serialized under ENV_MUTEX from above.
-        unsafe {
-            match &original_gate_timeout {
-                Some(value) => std::env::set_var("DEVFLOW_GATE_TIMEOUT_SECS", value),
-                None => std::env::remove_var("DEVFLOW_GATE_TIMEOUT_SECS"),
-            }
-        }
 
         assert!(
             matches!(result, Ok(PreflightOutcome::Approved)),
@@ -1918,7 +2014,6 @@ mod tests {
         const NAME: &str =
             "preflight::tests::run_preflight_at_the_retry_ceiling_aborts_before_opening_a_gate";
         enter_path_isolated_child!(NAME, agent_free_dir_with_agent_stub("codex"));
-        let _guard = env_lock();
 
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -2871,6 +2966,70 @@ mod tests {
         );
     }
 
+    /// A repo whose `origin` never answers: git runs `core.sshCommand` through the
+    /// shell with the host and the remote command appended, so `sh -c 'sleep 30'
+    /// sleeper` swallows them and sleeps, and no network is touched.
+    fn never_answering_remote_fixture() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        run_git(root, &["init", "-q"]);
+        run_git(root, &["config", "user.email", "t@e.st"]);
+        run_git(root, &["config", "user.name", "t"]);
+        run_git(root, &["config", "commit.gpgsign", "false"]);
+        run_git(root, &["config", "core.hooksPath", "/dev/null"]);
+        run_git(root, &["checkout", "-q", "-b", "develop"]);
+        std::fs::write(root.join("f.txt"), "1").unwrap();
+        run_git(root, &["add", "-A"]);
+        run_git(root, &["commit", "-q", "-m", "c1"]);
+        run_git(
+            root,
+            &["remote", "add", "origin", "ssh://devflow.invalid/never.git"],
+        );
+        run_git(
+            root,
+            &["config", "core.sshCommand", "sh -c 'sleep 30' sleeper"],
+        );
+        dir
+    }
+
+    #[test]
+    fn a_fetch_from_a_remote_that_never_answers_takes_the_fetch_failed_path() {
+        let dir = never_answering_remote_fixture();
+        let mut out = Vec::new();
+        let started = std::time::Instant::now();
+        let currency =
+            base_ref_currency_within(&mut out, dir.path(), "develop", Duration::from_millis(500));
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "the fetch outlived its bound: {elapsed:?}"
+        );
+        let out = String::from_utf8(out).unwrap();
+        assert!(
+            out.contains("could not fetch"),
+            "the fetch-failed warning is missing: {out:?}"
+        );
+        assert_eq!(currency, BaseRefCurrency::Undeterminable);
+    }
+
+    /// Control for the bound: a fetch that answers within it still sees a remote
+    /// that moved.
+    #[test]
+    fn a_fetch_within_the_bound_still_sees_a_remote_that_moved() {
+        let (remote, local) = currency_fixture();
+        advance_remote(remote.path(), "f2.txt");
+        let mut out = Vec::new();
+        assert_eq!(
+            base_ref_currency_within(&mut out, local.path(), "develop", BASE_REF_FETCH_BOUND),
+            BaseRefCurrency::Behind { count: 1 }
+        );
+    }
+
+    #[test]
+    fn the_base_ref_fetch_bound_is_ten_seconds() {
+        assert_eq!(BASE_REF_FETCH_BOUND, Duration::from_secs(10));
+    }
+
     /// The disposition half of the same contract: `Undeterminable` returns
     /// `Ok(())`, so an unpushed planning branch launches.
     #[test]
@@ -3099,7 +3258,7 @@ mod tests {
 
         // A wholly NOT-viable fixture parked at a non-applicable stage still
         // passes — the early return is what is being measured, so the fixture
-        // is deliberately one that would otherwise refuse three times over.
+        // is deliberately one that would otherwise refuse twice over.
         let dir = tempfile::tempdir().unwrap();
         let mut state = State::new(
             PhaseId::new(80),
@@ -3126,7 +3285,8 @@ mod tests {
     #[test]
     fn unattended_check_reports_every_condition_in_both_modes() {
         let (dir, mut state) = viable_unattended_fixture(PhaseId::new(81));
-        state.agent = AgentKind::Codex; // one condition failing, two holding
+        // One condition failing, one holding.
+        write_gsd_config(dir.path(), "{ this is not json");
 
         let mut auto_report = Vec::new();
         let auto = unattended_launch_check_reporting_to(dir.path(), &state, &mut auto_report);
@@ -3151,17 +3311,13 @@ mod tests {
                 "{report}"
             );
             assert!(
-                report.contains("Code would launch on the pipe-owning arm"),
-                "{report}"
-            );
-            assert!(
                 report.contains("no plan declares a human-only checkpoint"),
                 "{report}"
             );
             assert_eq!(
                 report.lines().count(),
-                4,
-                "one header plus exactly three condition lines: {report}"
+                3,
+                "one header plus exactly two condition lines: {report}"
             );
         }
         assert!(
@@ -3171,7 +3327,7 @@ mod tests {
         );
     }
 
-    /// C1, NOT-viable fixture 1 of 3. An absent GSD config refuses; creating a
+    /// C1, NOT-viable fixture 1 of 2. An absent GSD config refuses; creating a
     /// valid one — the single change between the two halves — passes. Without
     /// the second half, an `Err` here could equally mean the fixture was broken
     /// in some way that has nothing to do with the config.
@@ -3220,34 +3376,7 @@ mod tests {
         );
     }
 
-    /// C2, NOT-viable fixture 2 of 3, and `35.1-RESEARCH.md` Pitfall 4's
-    /// accepted gap becoming a refusal. Every arm that cannot host the
-    /// chain-flag guard is walked, then the viable arm is restored.
-    #[test]
-    fn unattended_check_refuses_a_non_stream_launch_shape() {
-        let (dir, mut state) = viable_unattended_fixture(PhaseId::new(85));
-
-        for agent in [AgentKind::Codex, AgentKind::OpenCode] {
-            state.agent = agent;
-            let err = preflight_unattended_launch_check(dir.path(), &state).unwrap_err();
-            assert!(
-                err.contains(&format!("the agent is `{agent}`")),
-                "agent {agent} must be named in its own refusal: {err}"
-            );
-            assert!(
-                err.contains("Code would launch on the pipe-owning arm"),
-                "{err}"
-            );
-        }
-
-        state.agent = AgentKind::Claude;
-        assert!(
-            preflight_unattended_launch_check(dir.path(), &state).is_ok(),
-            "claude on the stream shape is a viable shape and must pass"
-        );
-    }
-
-    /// C3, NOT-viable fixture 3 of 3. The two halves differ only in the plan's
+    /// C3, NOT-viable fixture 2 of 2. The two halves differ only in the plan's
     /// gate value, which is what proves the check DISCRIMINATES between the
     /// checkpoint class phase 35.1 makes auto-approvable and the class no mode
     /// can approve — rather than refusing any phase that plans a checkpoint.
@@ -3260,8 +3389,13 @@ mod tests {
             phase,
             "---\nphase: probe\n---\n\n<task type=\"checkpoint:human-verify\" gate=\"blocking-human\">\n</task>\n",
         );
+        // GSD lists the plan as still to run, so the refusal is rule 6's
+        // DoesNotHold and not a failed plan read.
+        let stub = GsdStub::answering(dir.path(), &[]);
+        stub.script_init_execute_phase(&init_reply_listing(&[&plan_file_for_phase(phase)]));
 
         let err = preflight_unattended_launch_check(dir.path(), &state).unwrap_err();
+        assert!(err.contains("DOES NOT HOLD"), "{err}");
         assert!(
             err.contains("no plan declares a human-only checkpoint"),
             "{err}"
@@ -3277,6 +3411,190 @@ mod tests {
             preflight_unattended_launch_check(dir.path(), &state).is_ok(),
             "the ordinary blocking gate — the ONLY change — is exactly what this \
              phase makes auto-approvable and must pass"
+        );
+    }
+
+    /// The plan file [`write_plan_for_phase`] writes for `phase`.
+    fn plan_file_for_phase(phase: PhaseId) -> String {
+        format!("{}-01-PLAN.md", phase.padded())
+    }
+
+    /// GSD's `init.execute-phase` reply for a found phase listing `incomplete`.
+    fn init_reply_listing(incomplete: &[&str]) -> String {
+        let listed = serde_json::to_string(incomplete).unwrap();
+        format!(
+            r#"{{"phase_found":true,"phase_dir":"p","plans":{listed},"summaries":[],"incomplete_plans":{listed},"incomplete_count":{}}}"#,
+            incomplete.len()
+        )
+    }
+
+    /// A phase whose fixture plan declares a `blocking-human` gate.
+    fn blocking_human_fixture(phase: PhaseId) -> (tempfile::TempDir, State) {
+        let (dir, state) = viable_unattended_fixture(phase);
+        write_plan_for_phase(
+            dir.path(),
+            phase,
+            "---\nphase: probe\n---\n\n<task type=\"checkpoint:human-verify\" gate=\"blocking-human\">\n</task>\n",
+        );
+        (dir, state)
+    }
+
+    /// #432: once GSD counts the human-only plan as executed (the operator
+    /// handled its checkpoint and it was summarized), a relaunch is not refused.
+    #[test]
+    fn a_summarized_blocking_human_plan_does_not_refuse_an_unattended_launch() {
+        let (dir, state) = blocking_human_fixture(PhaseId::new(89));
+        let stub = GsdStub::answering(dir.path(), &[]);
+        stub.script_init_execute_phase(&init_reply_listing(&[]));
+
+        let result = preflight_unattended_launch_check(dir.path(), &state);
+        assert!(
+            result.is_ok(),
+            "a human-only plan GSD counts as executed must not refuse: {result:?}"
+        );
+    }
+
+    /// Rule 6 follows what GSD's execute-phase dispatches: it reruns a plan
+    /// whose SUMMARY is `status: blocked` (phase-plan-index counts it as
+    /// incomplete, although `init.execute-phase` does not list it), so that
+    /// human-only plan still refuses an unattended launch (#506).
+    #[test]
+    fn a_blocking_human_plan_with_a_blocked_summary_still_refuses_an_unattended_launch() {
+        let phase = PhaseId::new(88);
+        let (dir, state) = blocking_human_fixture(phase);
+        let summary = format!("{}-01-SUMMARY.md", phase.padded());
+        std::fs::create_dir_all(dir.path().join("p")).unwrap();
+        std::fs::write(
+            dir.path().join("p").join(&summary),
+            "---\nstatus: blocked\n---\n",
+        )
+        .unwrap();
+        let stub = GsdStub::answering(dir.path(), &[]);
+        stub.script_init_execute_phase(
+            &serde_json::json!({
+                "phase_found": true, "phase_dir": "p", "plans": [plan_file_for_phase(phase)],
+                "summaries": [summary], "incomplete_plans": [], "incomplete_count": 0
+            })
+            .to_string(),
+        );
+
+        let err = preflight_unattended_launch_check(dir.path(), &state).unwrap_err();
+        assert!(err.contains("no mode auto-approves"), "{err}");
+        assert!(err.contains("rule 6"), "{err}");
+    }
+
+    /// gsd-core 1.24.0's phase-plan-index counts a plan summarized when any
+    /// listed candidate SUMMARY is not blocked, so execute-phase does not rerun
+    /// a plan with a complete and a blocked SUMMARY; rule 6 does not refuse it.
+    /// GSD lists the blocked SUMMARY first here (#519 IN-a).
+    #[test]
+    fn a_blocking_human_plan_with_a_complete_and_a_blocked_summary_does_not_refuse() {
+        let phase = PhaseId::new(87);
+        let (dir, state) = blocking_human_fixture(phase);
+        let blocked = format!("{}-01-SUMMARY.md", phase.padded());
+        let complete = format!("{}-01-PLAN-SUMMARY.md", phase.padded());
+        std::fs::create_dir_all(dir.path().join("p")).unwrap();
+        std::fs::write(
+            dir.path().join("p").join(&blocked),
+            "---\nstatus: blocked\n---\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("p").join(&complete),
+            "---\nstatus: complete\n---\n",
+        )
+        .unwrap();
+        let stub = GsdStub::answering(dir.path(), &[]);
+        stub.script_init_execute_phase(
+            &serde_json::json!({
+                "phase_found": true, "phase_dir": "p", "plans": [plan_file_for_phase(phase)],
+                "summaries": [blocked, complete], "incomplete_plans": [], "incomplete_count": 0
+            })
+            .to_string(),
+        );
+
+        let result = preflight_unattended_launch_check(dir.path(), &state);
+        assert!(
+            result.is_ok(),
+            "a plan with a complete candidate SUMMARY is summarized for GSD: {result:?}"
+        );
+    }
+
+    /// Rule 6's pass control: a human-only plan whose SUMMARY is `status:
+    /// complete` or `status: halted` is executed for GSD and does not refuse
+    /// (#519 IN-b).
+    #[test]
+    fn a_blocking_human_plan_with_a_complete_or_halted_summary_does_not_refuse() {
+        for status in ["complete", "halted"] {
+            let phase = PhaseId::new(86);
+            let (dir, state) = blocking_human_fixture(phase);
+            let summary = format!("{}-01-SUMMARY.md", phase.padded());
+            std::fs::create_dir_all(dir.path().join("p")).unwrap();
+            std::fs::write(
+                dir.path().join("p").join(&summary),
+                format!("---\nstatus: {status}\n---\n"),
+            )
+            .unwrap();
+            let stub = GsdStub::answering(dir.path(), &[]);
+            stub.script_init_execute_phase(
+                &serde_json::json!({
+                    "phase_found": true, "phase_dir": "p", "plans": [plan_file_for_phase(phase)],
+                    "summaries": [summary], "incomplete_plans": [], "incomplete_count": 0
+                })
+                .to_string(),
+            );
+
+            let result = preflight_unattended_launch_check(dir.path(), &state);
+            assert!(
+                result.is_ok(),
+                "a human-only plan whose SUMMARY is `status: {status}` must not refuse: {result:?}"
+            );
+        }
+    }
+
+    /// #432 must-trip: the same plan still listed as incomplete refuses.
+    #[test]
+    fn an_unsummarized_blocking_human_plan_still_refuses() {
+        let phase = PhaseId::new(90);
+        let (dir, state) = blocking_human_fixture(phase);
+        let stub = GsdStub::answering(dir.path(), &[]);
+        stub.script_init_execute_phase(&init_reply_listing(&[&plan_file_for_phase(phase)]));
+
+        let err = preflight_unattended_launch_check(dir.path(), &state).unwrap_err();
+        assert!(err.contains("no mode auto-approves"), "{err}");
+        assert!(err.contains("rule 6"), "{err}");
+    }
+
+    /// A plan read that fails (no launcher) or answers without the keys
+    /// (`{}`) over a human-only plan is undetermined, never a pass.
+    #[test]
+    fn a_failed_plan_read_over_a_blocking_human_plan_is_undetermined() {
+        let (dir, state) = blocking_human_fixture(PhaseId::new(91));
+        let no_stub = preflight_unattended_launch_check(dir.path(), &state).unwrap_err();
+
+        let stub = GsdStub::answering(dir.path(), &[]);
+        stub.script_init_execute_phase("{}");
+        let empty_reply = preflight_unattended_launch_check(dir.path(), &state).unwrap_err();
+
+        for err in [&no_stub, &empty_reply] {
+            assert!(err.contains("COULD NOT BE DETERMINED"), "{err}");
+            assert!(err.contains("rule 6"), "{err}");
+            assert!(err.contains("init.execute-phase"), "{err}");
+        }
+    }
+
+    /// No human-only plan means no GSD plan read: the stub's `{}` reply would
+    /// fail any read that happened, so a pass proves none did.
+    #[test]
+    fn a_phase_without_human_only_plans_makes_no_gsd_plan_read() {
+        let (dir, state) = viable_unattended_fixture(PhaseId::new(92));
+        let stub = GsdStub::answering(dir.path(), &[]);
+        stub.script_init_execute_phase("{}");
+
+        let result = preflight_unattended_launch_check(dir.path(), &state);
+        assert!(
+            result.is_ok(),
+            "no human-only plan, so no plan read: {result:?}"
         );
     }
 
@@ -3305,7 +3623,7 @@ mod tests {
 
     /// D-08. The two halves differ by EXACTLY one field assignment, which is
     /// what makes this a control rather than two unrelated cases. The fixture
-    /// is the most comprehensively NOT-viable one available: all three
+    /// is the most comprehensively NOT-viable one available: both
     /// conditions refuse.
     #[test]
     fn unattended_check_reports_but_does_not_refuse_in_supervise_mode() {
@@ -3313,14 +3631,9 @@ mod tests {
         let (dir, mut state) = viable_unattended_fixture(phase);
         std::fs::remove_file(dir.path().join(".planning/config.json")).unwrap();
         std::fs::remove_dir_all(dir.path().join(".planning/phases")).unwrap();
-        state.agent = AgentKind::Codex;
 
         let err = preflight_unattended_launch_check(dir.path(), &state).unwrap_err();
         assert!(err.contains("GSD config can hold the chain flag"), "{err}");
-        assert!(
-            err.contains("Code would launch on the pipe-owning arm"),
-            "{err}"
-        );
         assert!(
             err.contains("no plan declares a human-only checkpoint"),
             "{err}"
@@ -3341,14 +3654,13 @@ mod tests {
     ///
     /// The fixture fails BOTH: a driver declaring Plan `RequiresExistingArtifact`
     /// with no CONTEXT.md on develop trips `preflight_interactivity_check_with`,
-    /// and the Codex agent trips this check's C2 (no non-Claude agent can host
-    /// the chain-flag guard).
+    /// and a malformed GSD config trips this check's C1.
     #[test]
     fn generic_preflight_checks_surfaces_the_unattended_reason_alongside_an_earlier_failure() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         init_repo(root);
-        write_gsd_config(root, VIABLE_GSD_CONFIG);
+        write_gsd_config(root, "{ this is not json");
 
         let phase = PhaseId::new(90);
         write_plan_for_phase(
@@ -3365,7 +3677,7 @@ mod tests {
             "the interactivity reason must survive aggregation: {err}"
         );
         assert!(
-            err.contains("Code would launch on the pipe-owning arm"),
+            err.contains("GSD config can hold the chain flag"),
             "the unattended reason must survive aggregation: {err}"
         );
 
@@ -3377,7 +3689,7 @@ mod tests {
             crate::commands::GATE_CONTEXT_DISPLAY_CHARS,
         );
         assert!(
-            shown.contains("Code would launch on the pipe-owning arm"),
+            shown.contains("GSD config can hold the chain flag"),
             "{shown}"
         );
     }
@@ -3397,149 +3709,138 @@ mod tests {
         assert!(!err.contains("/tmp/"), "{err}");
     }
 
-    // ------------------------------------------------------------------
-    // Phase 42 Task 3 (ANTG-04, D-07): unattended `--mode auto` holds for
-    // Antigravity following successful supervised dogfood run.
-    // ------------------------------------------------------------------
-
-    #[test]
-    fn unattended_launch_shape_condition_antigravity_allowed() {
-        let dir = tempfile::tempdir().unwrap();
-        let state = State::new(
-            PhaseId::new(42),
-            AgentKind::Antigravity,
-            Mode::Auto,
-            dir.path().to_path_buf(),
-        );
-
-        let condition = unattended_launch_shape_condition(&state);
+    /// #393: an auto run by `agent` passes the unattended check, whose report
+    /// holds the header and exactly the two condition rows.
+    fn assert_unattended_check_admits(agent: AgentKind) {
+        let (dir, mut state) = viable_unattended_fixture(PhaseId::new(91));
+        state.agent = agent;
+        let mut report = Vec::new();
+        let checked = unattended_launch_check_reporting_to(dir.path(), &state, &mut report);
+        let report = String::from_utf8(report).unwrap();
         assert!(
-            matches!(condition, ConditionState::Holds),
-            "antigravity --mode auto must HOLD following dogfooding, got {condition:?}"
+            checked.is_ok(),
+            "an auto run by {agent} is refused: {checked:?}\n{report}"
+        );
+        assert_eq!(
+            report.lines().count(),
+            3,
+            "one header plus exactly two condition lines: {report}"
         );
     }
 
-    /// D-03: a fallback is held to the Code-stage launch shape in `--mode auto` only, and
-    /// the check refuses exactly what `unattended_launch_shape_condition` refuses.
+    /// #393: pi runs a Code stage on the capture shape, which engages the
+    /// chain-flag guard, so an auto run by pi passes the unattended check.
     #[test]
-    fn the_fallback_launch_shape_check_refuses_only_in_auto_mode() {
-        let dir = tempfile::tempdir().unwrap();
-        let run = |agent, mode| State::new(PhaseId::new(51), agent, mode, dir.path().to_path_buf());
-
-        let refusal =
-            fallback_launch_shape_refusal(&run(AgentKind::Claude, Mode::Auto), AgentKind::Codex)
-                .expect("codex cannot take over an unattended Code stage");
-        assert!(
-            refusal.contains("codex"),
-            "the refusal names the fallback: {refusal}"
-        );
-        assert!(
-            refusal.contains("not claude or antigravity"),
-            "the refusal names the launch-shape cause: {refusal}"
-        );
-
-        assert_eq!(
-            fallback_launch_shape_refusal(
-                &run(AgentKind::Claude, Mode::Auto),
-                AgentKind::Antigravity
-            ),
-            None,
-            "antigravity holds the unattended launch shape"
-        );
-        assert_eq!(
-            fallback_launch_shape_refusal(
-                &run(AgentKind::Claude, Mode::Supervise),
-                AgentKind::Codex
-            ),
-            None,
-            "a supervised run is not held to the unattended launch shape"
-        );
-        assert_eq!(
-            fallback_launch_shape_refusal(
-                &run(AgentKind::Antigravity, Mode::Auto),
-                AgentKind::Claude
-            ),
-            None,
-            "claude holds the unattended launch shape"
-        );
+    fn unattended_check_admits_pi_in_auto_mode() {
+        assert_unattended_check_admits(AgentKind::Pi);
     }
 
+    /// #393: the same as [`unattended_check_admits_pi_in_auto_mode`] for codex.
     #[test]
-    fn unattended_launch_shape_condition_claude_unchanged() {
+    fn unattended_check_admits_codex_in_auto_mode() {
+        assert_unattended_check_admits(AgentKind::Codex);
+    }
+
+    /// A `pi` stub that answers `pi auth check` ready, as [`PiDriver::health`]
+    /// requires, and `pi list` empty.
+    ///
+    /// [`PiDriver::health`]: devflow_core::agents::pi::PiDriver
+    const PI_READY_STUB: &str = "#!/bin/sh\ncase \"$1\" in\n  auth) printf '%s\\n' '{\"status\":\"ready\"}'; exit 0 ;;\nesac\nexit 0\n";
+
+    /// A PATH dir holding git, sh and a ready `pi` stub.
+    fn path_dir_with_a_ready_pi() -> tempfile::TempDir {
+        let dir = agent_free_dir_with_agent_stub("pi");
+        devflow_core::test_support::write_executable(&dir.path().join("pi"), PI_READY_STUB);
+        dir
+    }
+
+    /// The fallback check for a claude auto run with `fallback`.
+    fn auto_fallback_check(fallback: AgentKind) -> Result<(), CliError> {
         let dir = tempfile::tempdir().unwrap();
         let state = State::new(
-            PhaseId::new(41),
+            PhaseId::new(92),
             AgentKind::Claude,
             Mode::Auto,
             dir.path().to_path_buf(),
         );
+        validate_fallback_agent(&state, fallback)
+    }
 
-        // Claude on the stream path holds, exactly as before the widening.
+    /// #393: pi, installed and healthy, can stand behind an auto run.
+    #[test]
+    fn a_pi_fallback_is_accepted_for_an_auto_run() {
+        const NAME: &str = "preflight::tests::a_pi_fallback_is_accepted_for_an_auto_run";
+        enter_path_isolated_child!(NAME, path_dir_with_a_ready_pi());
+        let checked = auto_fallback_check(AgentKind::Pi);
+        assert!(checked.is_ok(), "pi is refused as a fallback: {checked:?}");
+    }
+
+    /// #393: codex, installed and healthy, can stand behind an auto run.
+    #[test]
+    fn a_codex_fallback_is_accepted_for_an_auto_run() {
+        const NAME: &str = "preflight::tests::a_codex_fallback_is_accepted_for_an_auto_run";
+        enter_path_isolated_child!(NAME, agent_free_dir_with_agent_stub("codex"));
+        let checked = auto_fallback_check(AgentKind::Codex);
         assert!(
-            matches!(
-                unattended_launch_shape_condition(&state),
-                ConditionState::Holds
-            ),
-            "claude must hold on the stream path"
+            checked.is_ok(),
+            "codex is refused as a fallback: {checked:?}"
         );
     }
 
+    /// Control for the two above: an installed opencode is still refused for
+    /// an auto run, for its missing `devflow_ask` registration and not for a
+    /// missing binary (the stub is on the PATH, and the installed check runs
+    /// first).
     #[test]
-    fn unattended_launch_shape_condition_non_stream_agent_refused() {
-        let dir = tempfile::tempdir().unwrap();
-        let state = State::new(
-            PhaseId::new(42),
-            AgentKind::Pi,
-            Mode::Auto,
-            dir.path().to_path_buf(),
+    fn an_opencode_fallback_is_refused_for_its_missing_ask_registration() {
+        const NAME: &str =
+            "preflight::tests::an_opencode_fallback_is_refused_for_its_missing_ask_registration";
+        enter_path_isolated_child!(
+            NAME,
+            agent_free_dir_with_agent_stub(agent_program(AgentKind::OpenCode))
         );
-
-        let ConditionState::DoesNotHold(reason) = unattended_launch_shape_condition(&state) else {
-            panic!("pi --mode auto must be refused");
-        };
+        let refused = auto_fallback_check(AgentKind::OpenCode)
+            .expect_err("opencode has no devflow_ask registration")
+            .to_string();
+        assert!(refused.contains("opencode"), "{refused}");
+        assert!(refused.contains("devflow_ask"), "{refused}");
         assert!(
-            reason.contains("not claude or antigravity"),
-            "the refusal must name the non-stream cause: {reason}"
-        );
-        assert_eq!(
-            agent_program(AgentKind::Antigravity),
-            "agy",
-            "the driver still resolves the agy program (unchanged path)"
+            !refused.contains("not found"),
+            "refused for the binary, not the registration: {refused}"
         );
     }
 
-    /// Both launch shapes run in the same runner, and only a stream launch
-    /// engages the chain-flag guard. The refusal
-    /// says so, for every cause, and no longer says the capture shape
-    /// "never starts" a pipe-owning monitor.
+    /// #393: the no-registration refusal suggests only agents an auto run
+    /// accepts: each `--agent X` it names has a registration and passes the
+    /// unattended check.
     #[test]
-    fn unattended_launch_shape_refusal_names_the_runners_stream_only_guard() {
-        let dir = tempfile::tempdir().unwrap();
-        let pi = State::new(
-            PhaseId::new(43),
-            AgentKind::Pi,
-            Mode::Auto,
-            dir.path().to_path_buf(),
+    fn the_ask_registration_refusal_suggests_only_agents_an_auto_run_accepts() {
+        let refusal = ensure_ask_registration(AgentKind::Antigravity)
+            .expect_err("antigravity has no devflow_ask registration")
+            .to_string();
+        let suggested: Vec<AgentKind> = refusal
+            .split("--agent ")
+            .skip(1)
+            .map(|rest| {
+                let name: String = rest
+                    .chars()
+                    .take_while(char::is_ascii_alphanumeric)
+                    .collect();
+                name.parse()
+                    .unwrap_or_else(|err| panic!("`{name}` in {refusal}: {err}"))
+            })
+            .collect();
+        assert!(
+            suggested.len() >= 3,
+            "the refusal suggests {suggested:?}: {refusal}"
         );
-        let codex = State::new(
-            PhaseId::new(44),
-            AgentKind::Codex,
-            Mode::Auto,
-            dir.path().to_path_buf(),
-        );
-        for state in [pi, codex] {
-            let ConditionState::DoesNotHold(reason) = unattended_launch_shape_condition(&state)
-            else {
-                panic!("{} --mode auto must be refused", state.agent);
-            };
+        for agent in suggested {
+            let registered = ensure_ask_registration(agent);
             assert!(
-                reason.ends_with(
-                    " — so Code would launch on the capture shape, and the runner engages the \
-                     chain-flag guard only for a stream launch"
-                ),
-                "{reason}"
+                registered.is_ok(),
+                "suggested {agent} is refused: {registered:?}"
             );
-            assert!(!reason.contains("never starts"), "{reason}");
+            assert_unattended_check_admits(agent);
         }
     }
 

@@ -7,7 +7,7 @@ members = [
 ]
 
 [workspace.package]
-version = "4.0.0-alpha.3"
+version = "4.0.0-alpha.4"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/denniyahh/devflow"
@@ -18,14 +18,15 @@ keywords = ["cli", "workflow", "automation", "git", "devops"]
 categories = ["command-line-utilities", "development-tools"]
 
 [workspace.dependencies]
-devflow-core = { path = "crates/devflow-core", version = "4.0.0-alpha.3" }
+devflow-core = { path = "crates/devflow-core", version = "4.0.0-alpha.4" }
 serde = { version = "1", features = ["derive"] }
 # `preserve_order` is load-bearing, not a preference: `devflow_core::gsd_config`
 # round-trips the operator's `.planning/config.json` through `serde_json::Value`
 # to set one key, and without this feature that round trip re-sorts every
 # top-level key alphabetically — turning a tracked, committed file into a
 # full-file diff on every single stage launch (35.1-01).
-serde_json = { version = "1", features = ["preserve_order"] }
+# 1.0.157 is the first release past RUSTSEC-2026-0649, -0650 and -0659 (#488).
+serde_json = { version = "1.0.157", features = ["preserve_order"] }
 toml = "1"
 clap = { version = "4", features = ["derive"] }
 thiserror = "2"

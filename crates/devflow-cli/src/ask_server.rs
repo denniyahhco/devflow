@@ -19,14 +19,14 @@
 //! question stays open at its gate, and a re-call carrying that id continues
 //! it. The timeout counts from the question's first call, held or not.
 //!
-//! With triage on (`[triage]` in `devflow.toml`, not turned off for the run),
+//! With auto-answer on (`[auto_answer]` in `devflow.toml`, not turned off for the run),
 //! a question's first call is first scored by Jev (Phase 54, TRIAGE-01). A
 //! score at or above both thresholds answers it at once, with no gate, once
 //! both of its event lines are on the log; anything else, including every
 //! failure, sends it down the gate path above unchanged (D-12, D-19).
 
-use crate::pipeline_gate::fire_gate_notify_events;
-use crate::triage_client::{self, TransportFailure};
+use crate::auto_answer_client::{self, TransportFailure};
+use devflow_core::auto_answer::{AutoAnswerConfig, AutoAnswerOutcome, FallbackReason};
 use devflow_core::gates::{
     AwaitOutcome, Claim, GateAnswer, GateId, GateKind, Gates, WaiterRegistration,
 };
@@ -36,9 +36,9 @@ use devflow_core::question::{
     AnswererKind, AskAnswer, QuestionChoice, QuestionSpec, answerer_kind, render_question_context,
 };
 use devflow_core::stage::Stage;
+use devflow_core::standing_answer::{self, RuleMatch, SkipReason, StandingAnswer, match_rules};
 use devflow_core::state::State;
-use devflow_core::triage::{FallbackReason, TriageConfig, TriageOutcome};
-use devflow_core::{config, corpus, events, triage, workflow};
+use devflow_core::{auto_answer, calibration, config, corpus, events, workflow};
 use serde_json::{Value, json};
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -63,12 +63,12 @@ const RUN_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 const ASK_LOCK_RETRY: Duration = Duration::from_millis(250);
 
 /// The time a question keeps, after its Jev call, to take the stage's ask
-/// lock and open its gate should triage not decide it.
-const TRIAGE_GATE_RESERVE: Duration = Duration::from_secs(5);
+/// lock and open its gate should auto-answer not decide it.
+const AUTO_ANSWER_GATE_RESERVE: Duration = Duration::from_secs(5);
 
 /// The least time a Jev call is given; with less left before the question's
 /// deadline the model is not asked.
-const MIN_TRIAGE_BUDGET: Duration = Duration::from_secs(1);
+const MIN_AUTO_ANSWER_BUDGET: Duration = Duration::from_secs(1);
 
 /// The MCP protocol versions this server speaks, newest first. A client asking
 /// for another gets the first (the spec's rule for an unsupported request).
@@ -144,6 +144,11 @@ pub(crate) enum Ending {
     AbortedByOperator,
 }
 
+/// The `question_closed` reason of an abort the operator gave at the question's gate:
+/// the one ending in which the server took an answer written to the gate, so the one
+/// `question_closed` [`crate::verb_line::pickup_after_write`] reads as taken (#559).
+pub(crate) const ABORTED_BY_OPERATOR_REASON: &str = "aborted_by_operator";
+
 impl Ending {
     /// The `question_closed` reason, which also leads the reply's text.
     fn reason(self) -> &'static str {
@@ -154,7 +159,7 @@ impl Ending {
             Self::RunStopped => "run_stopped",
             Self::RunnerGone => "runner_gone",
             Self::TimedOut => "timed_out",
-            Self::AbortedByOperator => "aborted_by_operator",
+            Self::AbortedByOperator => ABORTED_BY_OPERATOR_REASON,
         }
     }
 
@@ -284,6 +289,9 @@ pub(crate) trait Worker {
     fn idle(&mut self) {}
     /// The loop is ending, at stdin's end or a caught signal.
     fn shut_down(&mut self, _ending: Ending) {}
+    /// Runs after the call's reply was written, or dropped for a cancelled
+    /// call or after stdin ended: work the reply must not wait for.
+    fn after_reply(&mut self) {}
 }
 
 /// A worker that only answers calls.
@@ -350,6 +358,7 @@ where
             write_message(&output, &response(&pending.id, result));
         }
         lock(&flags.cancelled).remove(&pending.id_text);
+        worker.after_reply();
     }
     let signal = caught_signal();
     worker.shut_down(if signal.is_some() {
@@ -527,9 +536,10 @@ fn negotiate(requested: &str) -> &'static str {
 fn ask_tool_definition() -> Value {
     json!({
         "name": ASK_TOOL,
-        "description": "Ask the operator a question and wait for their answer. The call \
-            returns the option the operator chose, or a `pending` result naming a question_id \
-            to call again with while the question stays open.",
+        "description": "Ask the operator a question and wait for the answer. The call \
+            returns the chosen option and says who chose it (the operator, a standing answer, \
+            or Jev's auto-answer), or a `pending` result naming a question_id to call again \
+            with while the question stays open.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -613,7 +623,6 @@ impl Unanswered {
 struct OpenGate {
     gate_id: GateId,
     registration: WaiterRegistration,
-    notifier: Notifier,
     /// The stage's ask lock, released once the question has closed.
     ask_lock: liveness::Hold,
 }
@@ -626,23 +635,40 @@ struct OpenQuestion {
     deadline: Instant,
     /// `None` while the question waits for the stage's ask lock.
     gate: Option<OpenGate>,
-    /// The `triage` object of `question_asked`, set once on the first call
-    /// and recorded when the gate opens; `None` when triage did not run.
-    triage: Option<Value>,
-    /// Why triage could not score the question, and its detail, recorded as
-    /// `triage_fallback` when the gate opens; `None` for any other outcome.
+    /// The `auto_answer` object of `question_asked`, set once on the first call
+    /// and recorded when the gate opens; `None` when auto-answer did not run.
+    auto_answer: Option<Value>,
+    /// Why auto-answer could not score the question, and its detail, recorded as
+    /// `auto_answer_fallback` when the gate opens; `None` for any other outcome.
     fallback: Option<(FallbackReason, String)>,
+    /// Why matching standing answers stepped aside, and their names, recorded
+    /// as `standing_answer_skipped` once the question's `question_asked` is on
+    /// the log; `None` when no rule matched or a rule answered.
+    standing_skip: Option<(SkipReason, Vec<String>)>,
 }
 
-/// What triage did with a question's first call.
-enum Triaged {
-    /// Triage answered the question and both of its lines are on the log.
+/// What auto-answer did with a question's first call.
+enum AutoAnswered {
+    /// Auto-answer answered the question and both of its lines are on the log.
     Answered(AskAnswer),
     /// The call ended, or was refused, while the model was asked: this is its
     /// reply, `None` for a call the client cancelled.
     Ended(Option<Value>),
     /// The question goes to the operator's gate.
     ToGate,
+}
+
+/// What the operator's standing answers did with a question's first call.
+enum RuleStep {
+    /// A rule answered the question and both of its lines are on the log.
+    Answered(AskAnswer),
+    /// The call ended, or was refused, before the rule answer was recorded:
+    /// this is its reply, `None` for a call the client cancelled.
+    Ended(Option<Value>),
+    /// The question goes to the operator's gate, never on to auto-answer.
+    ToGate,
+    /// No rule answers; the question goes on to auto-answer.
+    Continue,
 }
 
 /// The `devflow_ask` worker: each call, and the questions left open between
@@ -656,6 +682,9 @@ struct AskServer {
     finished: HashMap<String, Value>,
     /// When the idle worker last read the run state and the runner lock.
     last_run_check: Option<Instant>,
+    /// An operator's gate answer was recorded by the call just handled, so
+    /// [`record_calibration`] runs once its reply is out (D-15, D-16).
+    calibration_due: bool,
 }
 
 /// What became of a call's hold on its question.
@@ -683,14 +712,29 @@ impl Worker for AskServer {
                     spec,
                     deadline: control.arrived + Duration::from_secs(self.args.timeout_secs),
                     gate: None,
-                    triage: None,
+                    auto_answer: None,
                     fallback: None,
+                    standing_skip: None,
                 };
-                let reply = match self.triage(&mut question, &state, control) {
-                    Triaged::ToGate => return self.hold(question, control),
-                    Triaged::Answered(answer) => Some(answered_result(&answer)),
-                    Triaged::Ended(reply) => reply,
-                };
+                // One read routes the question: its rules and its auto-answer
+                // config always come from the same devflow.toml (DR-2).
+                let config = config::question_config(&self.args.project);
+                let reply =
+                    match self.standing_answer(&mut question, &config.standing_answers, control) {
+                        RuleStep::ToGate => return self.hold(question, control),
+                        RuleStep::Answered(answer) => Some(answered_result(&answer)),
+                        RuleStep::Ended(reply) => reply,
+                        RuleStep::Continue => match self.auto_answer(
+                            &mut question,
+                            &config.auto_answer,
+                            &state,
+                            control,
+                        ) {
+                            AutoAnswered::ToGate => return self.hold(question, control),
+                            AutoAnswered::Answered(answer) => Some(answered_result(&answer)),
+                            AutoAnswered::Ended(reply) => reply,
+                        },
+                    };
                 self.finished.insert(
                     question.spec.question_id,
                     reply.clone().unwrap_or_else(|| {
@@ -746,6 +790,12 @@ impl Worker for AskServer {
     fn shut_down(&mut self, ending: Ending) {
         self.close_all(ending);
     }
+
+    fn after_reply(&mut self) {
+        if std::mem::take(&mut self.calibration_due) {
+            record_calibration(&self.args);
+        }
+    }
 }
 
 impl AskServer {
@@ -755,42 +805,127 @@ impl AskServer {
             open: HashMap::new(),
             finished: HashMap::new(),
             last_run_check: None,
+            calibration_due: false,
         }
     }
 
-    /// Score a first-time question with Jev, when triage is on for this run.
-    /// A decision is returned only after the call is re-checked (ended,
-    /// deadline, run binding) and both of its event lines are appended; every
-    /// other outcome leaves the `triage` object on `question` for its gate.
-    fn triage(
+    /// Answer a first-time question by `rules`, the operator's standing
+    /// answers (#379), whether or not auto-answer is on (D-08). `rules` come
+    /// from the same read of devflow.toml as the auto-answer config (DR-2). A rule answer is returned only
+    /// after the call is re-checked (ended, deadline, run binding) and both of
+    /// its event lines are appended; a rule answer that cannot be recorded
+    /// sends the question to the operator, never on to Jev.
+    /// Rules that step aside are stashed on `question` for its record; a
+    /// `recommended` rule whose condition does not hold sends the question to
+    /// the operator (#379).
+    fn standing_answer(
         &self,
         question: &mut OpenQuestion,
+        rules: &[StandingAnswer],
+        control: &CallControl<'_>,
+    ) -> RuleStep {
+        let (rule, option_id) = match match_rules(&question.spec, rules) {
+            RuleMatch::Answer { rule, option_id } => (rule, option_id),
+            RuleMatch::ToOperator { rules } => {
+                question.standing_skip = Some((SkipReason::RecommendationDiffers, rules));
+                return RuleStep::ToGate;
+            }
+            RuleMatch::Skipped { reason, rules } => {
+                question.standing_skip = Some((reason, rules));
+                return RuleStep::Continue;
+            }
+            _ => return RuleStep::Continue,
+        };
+        if let Some(ending) = control.ending().or_else(|| run_ending(&self.args)) {
+            return RuleStep::Ended(ended_reply(Err(Unanswered::NotAsked(ending))));
+        }
+        // Past the deadline the question goes to `hold`, which ends it as
+        // timed out before any gate opens.
+        if Instant::now() >= question.deadline {
+            return RuleStep::ToGate;
+        }
+        if let Err(why) = check_run_binding(&self.args) {
+            return RuleStep::Ended(Some(tool_error(&why)));
+        }
+        match record_rule_answer(&self.args, &question.spec, &rule, &option_id) {
+            Ok(answer) => RuleStep::Answered(answer),
+            Err(error) => {
+                eprintln!(
+                    "devflow __ask: could not record standing answer {rule} to question {} \
+                     ({error}); asking the operator",
+                    question.spec.question_id
+                );
+                RuleStep::ToGate
+            }
+        }
+    }
+
+    /// Score a first-time question with Jev, when `config` (read with the
+    /// question's rules, DR-2) and this run have auto-answer on.
+    /// A decision is returned only after the call is re-checked (ended,
+    /// deadline, run binding) and both of its event lines are appended; every
+    /// other outcome leaves the `auto_answer` object on `question` for its gate.
+    fn auto_answer(
+        &self,
+        question: &mut OpenQuestion,
+        config: &AutoAnswerConfig,
         state: &State,
         control: &CallControl<'_>,
-    ) -> Triaged {
-        let config = config::triage_config(&self.args.project);
-        if !config.enabled || state.triage_off {
-            return Triaged::ToGate;
+    ) -> AutoAnswered {
+        if !config.enabled || state.auto_answer_off {
+            return AutoAnswered::ToGate;
         }
-        let mut outcome = score_question(&self.args, &config, &question.spec, question.deadline);
+        let mut outcome = score_question(&self.args, config, &question.spec, question.deadline);
+        // A would-decide question draws once; the draw is recorded whether or
+        // not it is audited (D-18).
+        let draw = matches!(outcome, AutoAnswerOutcome::Decided { .. })
+            .then(|| audit_draw(&question.spec.question_id));
+        if let Some(draw) = draw {
+            outcome = auto_answer::apply_audit(outcome, draw, config.audit_rate);
+        }
+        let fields_of = |outcome: &AutoAnswerOutcome| match (outcome, draw) {
+            (AutoAnswerOutcome::Decided { .. }, Some(draw)) => {
+                outcome.event_fields_with_draw(config, draw)
+            }
+            _ => outcome.event_fields(config),
+        };
         if let Some(ending) = control.ending().or_else(|| run_ending(&self.args)) {
-            return Triaged::Ended(ended_reply(Err(Unanswered::NotAsked(ending))));
+            return AutoAnswered::Ended(ended_reply(Err(Unanswered::NotAsked(ending))));
         }
         if Instant::now() < question.deadline {
             if let Err(why) = check_run_binding(&self.args) {
-                return Triaged::Ended(Some(tool_error(&why)));
+                return AutoAnswered::Ended(Some(tool_error(&why)));
             }
-            if let TriageOutcome::Decided { option_id, .. } = &outcome {
-                let fields = outcome.event_fields(&config);
+            if let AutoAnswerOutcome::Decided { option_id, .. } = &outcome {
+                let fields = fields_of(&outcome);
                 match record_decision(&self.args, &question.spec, option_id, fields) {
-                    Ok(answer) => return Triaged::Answered(answer),
+                    Ok(answer) => {
+                        // Both of the question's lines are on the log.
+                        if let Some((reason, rules)) = &question.standing_skip {
+                            emit_standing_answer_skipped(
+                                &self.args,
+                                &question.spec,
+                                *reason,
+                                rules,
+                                &mut |event, fields| {
+                                    events::try_emit(
+                                        &self.args.project,
+                                        self.args.phase,
+                                        event,
+                                        fields,
+                                    )
+                                },
+                            );
+                        }
+                        return AutoAnswered::Answered(answer);
+                    }
                     Err(error) => {
                         eprintln!(
-                            "devflow __ask: could not record triage's answer to question {} \
+                            "devflow __ask: could not record the auto-answer to question {} \
                              ({error}); asking the operator",
                             question.spec.question_id
                         );
-                        outcome = TriageOutcome::Fallback {
+                        outcome = AutoAnswerOutcome::Fallback {
                             reason: FallbackReason::LedgerUnwritable,
                             detail: "the event log could not be appended".to_string(),
                         };
@@ -800,11 +935,11 @@ impl AskServer {
         }
         // Past the deadline the question goes to `hold`, which ends it as
         // timed out before any gate opens.
-        question.triage = Some(outcome.event_fields(&config));
-        if let TriageOutcome::Fallback { reason, detail } = outcome {
+        question.auto_answer = Some(fields_of(&outcome));
+        if let AutoAnswerOutcome::Fallback { reason, detail } = outcome {
             question.fallback = Some((reason, detail));
         }
-        Triaged::ToGate
+        AutoAnswered::ToGate
     }
 
     /// Hold `question` for this call: open its gate if it has none, wait for
@@ -827,7 +962,7 @@ impl AskServer {
             }
             CallOutcome::Ended(result) => {
                 if let Some(gate) = question.gate.take() {
-                    close_gate(&self.args, &question.spec, gate, &result);
+                    self.calibration_due |= close_gate(&self.args, &question.spec, gate, &result);
                 }
                 ended_reply(result)
             }
@@ -849,13 +984,16 @@ impl AskServer {
         let Some(mut question) = self.open.remove(id) else {
             return;
         };
+        // An unanswered question is no label, so its result is not kept.
         match question.gate.take() {
-            Some(gate) => close_gate(
-                &self.args,
-                &question.spec,
-                gate,
-                &Err(Unanswered::closed(ending)),
-            ),
+            Some(gate) => {
+                close_gate(
+                    &self.args,
+                    &question.spec,
+                    gate,
+                    &Err(Unanswered::closed(ending)),
+                );
+            }
             None => eprintln!(
                 "devflow __ask: question {id} ended ({}) before its gate opened",
                 ending.reason()
@@ -922,16 +1060,28 @@ fn closed_error(ending: Ending, detail: &str) -> Value {
     ))
 }
 
+/// What an agent must know about an auto-answer: the operator did not give it.
+const AUTO_ANSWER_PROVENANCE: &str = "The operator did not answer this question. \
+     Record it as answered by auto-answer (Jev), not as an operator decision.";
+
 /// The tool result for an answered question, naming who answered it.
 fn answered_result(answer: &AskAnswer) -> Value {
     let by = &answer.answered_by;
     let text = match (answerer_kind(by), &answer.answer) {
-        (AnswererKind::Triage, QuestionChoice::Option { option_id }) => format!(
-            "DevFlow triage (Jev) chose option `{option_id}` on the operator's triage policy."
+        (AnswererKind::AutoAnswer, QuestionChoice::Option { option_id }) => format!(
+            "DevFlow auto-answer (Jev) chose option `{option_id}`. {AUTO_ANSWER_PROVENANCE}"
         ),
-        (AnswererKind::Triage, QuestionChoice::Text { text }) => {
-            format!("DevFlow triage (Jev) answered on the operator's triage policy: {text}")
-        }
+        (AnswererKind::AutoAnswer, QuestionChoice::Text { text }) => format!(
+            "DevFlow auto-answer (Jev) answered. {AUTO_ANSWER_PROVENANCE} Jev's answer: {text}"
+        ),
+        (AnswererKind::Rule, QuestionChoice::Option { option_id }) => format!(
+            "The operator's standing answer `{}` chose option `{option_id}`.",
+            rule_name(by)
+        ),
+        (AnswererKind::Rule, QuestionChoice::Text { text }) => format!(
+            "The operator's standing answer `{}` answered: {text}",
+            rule_name(by)
+        ),
         (AnswererKind::Agent, QuestionChoice::Option { option_id }) => {
             format!("An agent answering for the operator (`{by}`) chose option `{option_id}`.")
         }
@@ -947,6 +1097,13 @@ fn answered_result(answer: &AskAnswer) -> Value {
         "content": [{ "type": "text", "text": text }],
         "structuredContent": answer,
     })
+}
+
+/// The rule name in a `rule:<name>` answerer.
+fn rule_name(answered_by: &str) -> &str {
+    answered_by
+        .strip_prefix(standing_answer::RULE_ANSWERER_PREFIX)
+        .unwrap_or(answered_by)
 }
 
 /// Refuse a call unless this server is bound to the live run it names (D-03):
@@ -1013,15 +1170,22 @@ fn hold_question(args: &AskArgs, question: &mut OpenQuestion, watch: &RunWatch<'
              awaiting `devflow gate answer`",
             phase.padded()
         );
-        let notifier = Notifier::spawn(args, spec);
-        emit_question_asked(args, spec, &gate_id, question.triage.as_ref());
+        emit_question_gate_fired(args, spec, &gate_id);
+        // The gate stays open whether or not its lines could be recorded.
+        let _ = record_opened_question(
+            args,
+            spec,
+            &gate_id,
+            question.auto_answer.as_ref(),
+            question.standing_skip.as_ref(),
+            &mut |event, fields| events::try_emit(root, phase, event, fields),
+        );
         if let Some((reason, detail)) = &question.fallback {
-            emit_triage_fallback(args, spec, *reason, detail);
+            emit_auto_answer_fallback(args, spec, *reason, detail);
         }
         question.gate = Some(OpenGate {
             gate_id,
             registration,
-            notifier,
             ask_lock,
         });
     }
@@ -1041,36 +1205,194 @@ fn hold_question(args: &AskArgs, question: &mut OpenQuestion, watch: &RunWatch<'
 }
 
 /// End a question's gate: finish the registration, close the question's own
-/// gate (identity checked, so a gate that replaced it survives), stop its
-/// notifier, record how it ended, and release the stage's ask lock last.
+/// gate (identity checked, so a gate that replaced it survives), record how
+/// it ended, and release the stage's ask lock last. True when it recorded the
+/// operator's answer: the caller records a due calibration proposal after the
+/// reply is written, so the answer never waits on calibration I/O (WR-02).
 fn close_gate(
     args: &AskArgs,
     spec: &QuestionSpec,
     gate: OpenGate,
     result: &Result<AskAnswer, Unanswered>,
-) {
+) -> bool {
+    close_gate_recording(args, spec, gate, result, &mut |event, fields| {
+        events::try_emit(&args.project, args.phase, event, fields)
+    })
+}
+
+/// [`close_gate`], recording how the question ended through `append`.
+///
+/// #557: between the finished registration and the appended record, an answer this
+/// server took has no live waiter, no claim (the close removes it) and no event yet.
+/// A pickup receipt ([`pickup_receipt_path`]) written before the close covers that
+/// window: it is removed once the record is appended, and kept when the append
+/// fails, which is reported on stderr. The record stays after the close, so
+/// `devflow wait` never reads an answered question as still open.
+fn close_gate_recording(
+    args: &AskArgs,
+    spec: &QuestionSpec,
+    gate: OpenGate,
+    result: &Result<AskAnswer, Unanswered>,
+    append: &mut Append<'_>,
+) -> bool {
     let (root, phase, stage) = (args.project.as_path(), args.phase, args.stage);
     let OpenGate {
         gate_id,
         registration,
-        notifier,
         ask_lock,
     } = gate;
     registration.finish();
+    let receipt = took_gate_answer(result)
+        .then(|| write_pickup_receipt(args, &gate_id))
+        .flatten();
     if !keeps_gate_open(result)
         && let Err(error) = Gates::close_if_current(root, phase, stage, &gate_id)
     {
         eprintln!("devflow __ask: could not close phase {phase} {stage}'s gate {gate_id}: {error}");
     }
-    notifier.finish();
-    match result {
-        Ok(answer) => emit_question_answered(args, &gate_id, answer),
+    let recorded = match result {
+        Ok(answer) => Some((
+            events::QUESTION_ANSWERED,
+            emit_question_answered(args, &gate_id, answer, append),
+        )),
         Err(Unanswered::Closed {
             ending, closed_by, ..
-        }) => emit_question_closed(args, spec, &gate_id, *ending, closed_by.as_deref()),
-        Err(Unanswered::NotAsked(_) | Unanswered::Failed(_) | Unanswered::AbortUnsaved(_)) => {}
+        }) => Some((
+            events::QUESTION_CLOSED,
+            emit_question_closed(args, spec, &gate_id, *ending, closed_by.as_deref(), append),
+        )),
+        Err(Unanswered::NotAsked(_) | Unanswered::Failed(_) | Unanswered::AbortUnsaved(_)) => None,
+    };
+    match recorded {
+        Some((event, Err(error))) => eprintln!(
+            "{}",
+            unrecorded_close_line(event, (phase, stage, &gate_id), &error, receipt.is_some())
+        ),
+        Some((_, Ok(()))) => {
+            if let Some(receipt) = &receipt
+                && let Err(error) = std::fs::remove_file(receipt)
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                eprintln!(
+                    "devflow __ask: could not remove the pickup receipt {} ({error}); it is \
+                     left behind, and `devflow discard --phase {phase}` removes it",
+                    receipt.display()
+                );
+            }
+        }
+        None => {}
     }
     drop(ask_lock);
+    result.is_ok()
+}
+
+/// Path to the pickup receipt of one question gate (#557): the question's server
+/// writes it once it has taken the gate's answer (an operator's choice or abort),
+/// before it closes the gate, and removes it once the record of how the question
+/// ended is on the event log. It is an advisory marker, written with a plain
+/// `std::fs::write` (not fsynced, not renamed into place): only its existence is read.
+/// [`crate::verb_line::pickup_after_write`] reads its existence as the answer taken. `devflow discard` removes one left behind
+/// ([`pickup_receipt_stage`]).
+pub(crate) fn pickup_receipt_path(
+    project_root: &std::path::Path,
+    phase: PhaseId,
+    stage: Stage,
+    gate: &GateId,
+) -> PathBuf {
+    Gates::dir(project_root).join(format!(
+        "{padded}-{stage}.{gate}{PICKUP_RECEIPT_SUFFIX}",
+        padded = phase.padded()
+    ))
+}
+
+/// What every pickup receipt's file name ends with.
+const PICKUP_RECEIPT_SUFFIX: &str = ".taken.json";
+
+/// The stage of the pickup receipt `path` names, for `phase`: `Some` only for a whole
+/// file name [`pickup_receipt_path`] builds from `phase`, a stage and a valid gate id.
+/// Any other name ending the same way is not DevFlow's file. No gate close removes a
+/// receipt (`devflow_core::gates` does not own the file), so `devflow discard` removes
+/// one by this.
+pub(crate) fn pickup_receipt_stage(
+    project_root: &std::path::Path,
+    phase: PhaseId,
+    path: &std::path::Path,
+) -> Option<Stage> {
+    let name = path.file_name()?.to_str()?;
+    let rest = name.strip_prefix(&format!("{}-", phase.padded()))?;
+    let (stage, rest) = rest.split_once('.')?;
+    let stage: Stage = stage.parse().ok()?;
+    let gate = GateId::parse(rest.strip_suffix(PICKUP_RECEIPT_SUFFIX)?).ok()?;
+    let built = pickup_receipt_path(project_root, phase, stage, &gate);
+    (built.file_name() == path.file_name()).then_some(stage)
+}
+
+/// Whether a question ended because its server took an answer written to its gate:
+/// the operator's choice, or the operator's saved abort. Every other ending took no
+/// answer, so it leaves no pickup receipt.
+fn took_gate_answer(result: &Result<AskAnswer, Unanswered>) -> bool {
+    matches!(
+        result,
+        Ok(_)
+            | Err(Unanswered::Closed {
+                ending: Ending::AbortedByOperator,
+                ..
+            })
+    )
+}
+
+/// Write `gate`'s pickup receipt and return its path; `None` when it could not be
+/// written, which is reported on stderr, and the close goes on.
+fn write_pickup_receipt(args: &AskArgs, gate: &GateId) -> Option<PathBuf> {
+    let path = pickup_receipt_path(&args.project, args.phase, args.stage, gate);
+    let body = json!({ "gate_id": gate.as_str(), "taken_at": unix_now() });
+    if let Err(error) = std::fs::write(&path, format!("{body}\n")) {
+        eprintln!(
+            "devflow __ask: could not write the pickup receipt {}: {error}",
+            path.display()
+        );
+        // A write that failed part-way may have created the file; only its existence
+        // is read, so it must not stay.
+        // A failed unlink is reported unless nothing is there (or a directory is): a
+        // write that created nothing (a read-only filesystem) fails the unlink the
+        // same way.
+        if let Err(error) = std::fs::remove_file(&path)
+            && error.kind() != std::io::ErrorKind::NotFound
+            && match path.symlink_metadata() {
+                Ok(found) => !found.is_dir(),
+                Err(absent) => absent.kind() != std::io::ErrorKind::NotFound,
+            }
+        {
+            eprintln!(
+                "devflow __ask: a part-written pickup receipt {} could not be removed \
+                 ({error}); it is left behind, and `devflow discard --phase {}` removes it",
+                path.display(),
+                args.phase
+            );
+        }
+        return None;
+    }
+    Some(path)
+}
+
+/// The stderr line for a close whose `event` could not be appended. It says the
+/// pickup receipt is kept only when one was written (`receipt_kept`).
+fn unrecorded_close_line(
+    event: &str,
+    at: (PhaseId, Stage, &GateId),
+    error: &std::io::Error,
+    receipt_kept: bool,
+) -> String {
+    let (phase, stage, gate_id) = at;
+    let kept = if receipt_kept {
+        "; its pickup receipt is kept, so the answer still reads as taken"
+    } else {
+        ""
+    };
+    format!(
+        "devflow __ask: could not record the `{event}` event for phase {phase} {stage}'s gate \
+         {gate_id}: {error}{kept}"
+    )
 }
 
 /// Whether a question's end leaves its gate open: only an abort that could not
@@ -1177,93 +1499,110 @@ impl<'a> RunWatch<'a> {
     }
 }
 
-/// The notify thread of one question: the gate's `gate_fired`, notify hook and
-/// `notify_fired`, run off the worker thread so a slow hook never delays the
-/// answer wait (D-11).
-struct Notifier {
-    /// Set once the question has ended; the hook run is then killed.
-    ended: Arc<AtomicBool>,
-    thread: Option<std::thread::JoinHandle<()>>,
+/// Record `gate_fired` for `spec`'s just-opened question gate, with the
+/// fields every gate's `gate_fired` carries. The server runs no notify hook
+/// and records no `notify_fired` (D-12, #321): the hook command comes only
+/// from the runner's environment, which this server never sees, because the
+/// agent's environment drops `DEVFLOW_GATE_NOTIFY_CMD` (WR-07). The runner
+/// notifies a question gate from its own environment (54.3-08). A question
+/// is an expected stop for an answer in every mode, never a failure, so it
+/// is not an unexpected gate.
+fn emit_question_gate_fired(args: &AskArgs, spec: &QuestionSpec, gate_id: &GateId) {
+    events::emit(
+        &args.project,
+        args.phase,
+        "gate_fired",
+        json!({
+            "stage": args.stage.to_string(),
+            "unexpected": false,
+            "context": render_question_context(spec),
+            "gate_kind": GateKind::Question,
+            "gate_id": gate_id.as_str(),
+        }),
+    );
 }
 
-impl Notifier {
-    /// Start notifying for `spec`'s just-opened gate, with the run's persisted
-    /// notify command.
-    fn spawn(args: &AskArgs, spec: &QuestionSpec) -> Self {
-        let ended = Arc::new(AtomicBool::new(false));
-        let notify_cmd = match workflow::load_state(&args.project, args.phase) {
-            Ok(state) => state.gate_notify_cmd,
-            Err(error) => {
-                eprintln!(
-                    "devflow __ask: could not read the run state for its notify command: {error}"
-                );
-                None
-            }
-        };
-        let (project, phase, stage) = (args.project.clone(), args.phase, args.stage);
-        let context = render_question_context(spec);
-        let thread_ended = Arc::clone(&ended);
-        let thread = std::thread::Builder::new()
-            .name("ask-notify".to_string())
-            .spawn(move || {
-                // A question is an expected stop for an answer in every mode,
-                // never a failure, so it is not an unexpected gate.
-                fire_gate_notify_events(
-                    &project,
-                    phase,
-                    stage,
-                    &context,
-                    &context,
-                    GateKind::Question,
-                    false,
-                    notify_cmd.as_deref(),
-                    &|| thread_ended.load(Ordering::SeqCst),
-                );
-            })
-            .map_err(|error| {
-                eprintln!("devflow __ask: could not start the notify thread: {error}");
-            })
-            .ok();
-        Self { ended, thread }
-    }
+/// The appender the event recorders write through: `events::try_emit` in
+/// the server, a recorder in tests.
+type Append<'a> = dyn FnMut(&str, Value) -> std::io::Result<()> + 'a;
 
-    /// The question has ended: kill a hook still running and wait for the
-    /// thread, which returns within one hook poll.
-    fn finish(mut self) {
-        self.ended.store(true, Ordering::SeqCst);
-        if let Some(thread) = self.thread.take()
-            && thread.join().is_err()
-        {
-            eprintln!("devflow __ask: the notify thread panicked");
-        }
+/// Record `question_asked` for `spec`'s open gate (D-15), then the stashed
+/// `standing_skip`, only once `question_asked` is on the log, so the log
+/// never holds a skip for a question it does not hold.
+fn record_opened_question(
+    args: &AskArgs,
+    spec: &QuestionSpec,
+    gate_id: &GateId,
+    auto_answer: Option<&Value>,
+    standing_skip: Option<&(SkipReason, Vec<String>)>,
+    append: &mut Append<'_>,
+) -> std::io::Result<()> {
+    emit_question_asked(args, spec, gate_id, auto_answer, append)?;
+    if let Some((reason, rules)) = standing_skip {
+        emit_standing_answer_skipped(args, spec, *reason, rules, append);
     }
+    Ok(())
 }
 
-/// Record `question_asked` for `spec`'s open gate (D-15), with its `triage`
-/// object when triage ran.
+/// Record `question_asked` for `spec`'s open gate (D-15), with its `auto_answer`
+/// object when auto-answer ran; a failed append is warned about and returned.
 fn emit_question_asked(
     args: &AskArgs,
     spec: &QuestionSpec,
     gate_id: &GateId,
-    triage: Option<&Value>,
+    auto_answer: Option<&Value>,
+    append: &mut Append<'_>,
+) -> std::io::Result<()> {
+    append(
+        events::QUESTION_ASKED,
+        question_asked_fields(args, spec, Some(gate_id), auto_answer),
+    )
+    .inspect_err(|error| {
+        eprintln!(
+            "warning: could not record the question_asked event for question {} ({error})",
+            spec.question_id
+        );
+    })
+}
+
+/// Record `standing_answer_skipped` for `spec`: why its matching rules did not
+/// answer. Its failure is a warning only.
+fn emit_standing_answer_skipped(
+    args: &AskArgs,
+    spec: &QuestionSpec,
+    reason: SkipReason,
+    rules: &[String],
+    append: &mut Append<'_>,
+) {
+    let fields = json!({
+        "stage": args.stage.to_string(),
+        "question_id": spec.question_id,
+        "reason": reason.as_str(),
+        "rules": rules,
+    });
+    if let Err(error) = append(events::STANDING_ANSWER_SKIPPED, fields) {
+        eprintln!(
+            "warning: could not record the standing_answer_skipped event for question {} \
+             ({error})",
+            spec.question_id
+        );
+    }
+}
+
+/// Record `auto_answer_fallback` for `spec` (D-19), beside its `question_asked`
+/// once its gate is open, so a question that never got the ask lock has
+/// neither. `detail` is a failure name or `HTTP <code> <reason>`, never
+/// response-body text or the key.
+fn emit_auto_answer_fallback(
+    args: &AskArgs,
+    spec: &QuestionSpec,
+    reason: FallbackReason,
+    detail: &str,
 ) {
     events::emit(
         &args.project,
         args.phase,
-        events::QUESTION_ASKED,
-        question_asked_fields(args, spec, Some(gate_id), triage),
-    );
-}
-
-/// Record `triage_fallback` for `spec` (D-19), beside its `question_asked`
-/// once its gate is open, so a question that never got the ask lock has
-/// neither. `detail` is a failure name or `HTTP <code> <reason>`, never
-/// response-body text or the key.
-fn emit_triage_fallback(args: &AskArgs, spec: &QuestionSpec, reason: FallbackReason, detail: &str) {
-    events::emit(
-        &args.project,
-        args.phase,
-        events::TRIAGE_FALLBACK,
+        events::AUTO_ANSWER_FALLBACK,
         json!({
             "stage": args.stage.to_string(),
             "question_id": spec.question_id,
@@ -1274,13 +1613,13 @@ fn emit_triage_fallback(args: &AskArgs, spec: &QuestionSpec, reason: FallbackRea
     );
 }
 
-/// The fields of `question_asked`; `gate_id` is absent for a question triage
+/// The fields of `question_asked`; `gate_id` is absent for a question auto-answer
 /// decided, which has no gate.
 fn question_asked_fields(
     args: &AskArgs,
     spec: &QuestionSpec,
     gate_id: Option<&GateId>,
-    triage: Option<&Value>,
+    auto_answer: Option<&Value>,
 ) -> Value {
     let mut fields = json!({
         "stage": args.stage.to_string(),
@@ -1295,34 +1634,34 @@ fn question_asked_fields(
     if let Some(gate_id) = gate_id {
         fields["gate_id"] = json!(gate_id.as_str());
     }
-    if let Some(triage) = triage {
-        fields["triage"] = triage.clone();
+    if let Some(auto_answer) = auto_answer {
+        fields[events::AUTO_ANSWER_KEY] = auto_answer.clone();
     }
     fields
 }
 
-/// Append triage's answer to `spec`, `question_asked` (no gate) then
+/// Append the auto-answer to `spec`, `question_asked` (no gate) then
 /// `question_answered`, and return it; an append error means the decision
 /// must not be returned (D-14: the log is the only ledger).
 fn record_decision(
     args: &AskArgs,
     spec: &QuestionSpec,
     option_id: &str,
-    triage_fields: Value,
+    auto_answer_fields: Value,
 ) -> std::io::Result<AskAnswer> {
     let (root, phase) = (args.project.as_path(), args.phase);
     events::try_emit(
         root,
         phase,
         events::QUESTION_ASKED,
-        question_asked_fields(args, spec, None, Some(&triage_fields)),
+        question_asked_fields(args, spec, None, Some(&auto_answer_fields)),
     )?;
     let answer = AskAnswer {
         question_id: spec.question_id.clone(),
         answer: QuestionChoice::Option {
             option_id: option_id.to_string(),
         },
-        answered_by: triage::TRIAGE_ANSWERER.to_string(),
+        answered_by: auto_answer::AUTO_ANSWERER.to_string(),
         answered_at: unix_now(),
     };
     events::try_emit(
@@ -1333,68 +1672,117 @@ fn record_decision(
             "stage": args.stage.to_string(),
             "question_id": answer.question_id,
             "answer": answer.answer,
-            "policy": events::ANSWERING_POLICY_TRIAGE,
+            "policy": events::ANSWERING_POLICY_AUTO_ANSWER,
             "answered_by": answer.answered_by,
         }),
     )?;
     Ok(answer)
 }
 
+/// Append the standing answer `rule` chose for `spec`, `question_asked` (no
+/// gate, with its `standing_answer` object) then `question_answered`, and
+/// return it; an append error means the answer must not be returned.
+fn record_rule_answer(
+    args: &AskArgs,
+    spec: &QuestionSpec,
+    rule: &str,
+    option_id: &str,
+) -> std::io::Result<AskAnswer> {
+    let (root, phase) = (args.project.as_path(), args.phase);
+    let mut asked = question_asked_fields(args, spec, None, None);
+    asked[events::STANDING_ANSWER_KEY] = json!({ "name": rule, "option_id": option_id });
+    events::try_emit(root, phase, events::QUESTION_ASKED, asked)?;
+    let answer = AskAnswer {
+        question_id: spec.question_id.clone(),
+        answer: QuestionChoice::Option {
+            option_id: option_id.to_string(),
+        },
+        answered_by: format!("{}{rule}", standing_answer::RULE_ANSWERER_PREFIX),
+        answered_at: unix_now(),
+    };
+    events::try_emit(
+        root,
+        phase,
+        events::QUESTION_ANSWERED,
+        json!({
+            "stage": args.stage.to_string(),
+            "question_id": answer.question_id,
+            "answer": answer.answer,
+            "policy": events::ANSWERING_POLICY_STANDING_ANSWER,
+            "answered_by": answer.answered_by,
+        }),
+    )?;
+    Ok(answer)
+}
+
+/// A fresh audit draw in [0, 1) for `question_id`: its hash under this
+/// process's random keys, so an agent cannot predict which questions are
+/// audited (D-18).
+fn audit_draw(question_id: &str) -> f64 {
+    use std::hash::BuildHasher;
+    auto_answer::audit_draw_from(
+        std::collections::hash_map::RandomState::new().hash_one(question_id),
+    )
+}
+
 /// Score `spec` with Jev under `config`. A `blocking-human` question, an
 /// unset threshold or too little time left sends no request; every failure
 /// is a fallback, which escalates (D-08, D-07, D-19). The call is given at
-/// most the question's time left less [`TRIAGE_GATE_RESERVE`].
+/// most the question's time left less [`AUTO_ANSWER_GATE_RESERVE`].
 fn score_question(
     args: &AskArgs,
-    config: &TriageConfig,
+    config: &AutoAnswerConfig,
     spec: &QuestionSpec,
     deadline: Instant,
-) -> TriageOutcome {
-    if let Some(outcome) = triage::pre_decide(spec, config) {
+) -> AutoAnswerOutcome {
+    if let Some(outcome) = auto_answer::pre_decide(spec, config) {
         return outcome;
     }
     let precedents = corpus::precedents_for(&args.project, config, spec);
-    let request = triage::jev_request(spec, &precedents, &config.model);
+    let request = auto_answer::jev_request(spec, &precedents, &config.model);
     let left = deadline
         .saturating_duration_since(Instant::now())
-        .saturating_sub(TRIAGE_GATE_RESERVE);
+        .saturating_sub(AUTO_ANSWER_GATE_RESERVE);
     let budget = config.timeout.min(left);
-    if budget < MIN_TRIAGE_BUDGET {
-        return TriageOutcome::Fallback {
+    if budget < MIN_AUTO_ANSWER_BUDGET {
+        return AutoAnswerOutcome::Fallback {
             reason: FallbackReason::AskBudgetSpent,
             detail: format!(
                 "{} ms left for the model call, under the {} s minimum",
                 budget.as_millis(),
-                MIN_TRIAGE_BUDGET.as_secs()
+                MIN_AUTO_ANSWER_BUDGET.as_secs()
             ),
         };
     }
-    let body = match triage_client::endpoint_from_env(budget)
-        .and_then(|endpoint| triage_client::post_systemone(&endpoint, &request))
+    let body = match auto_answer_client::endpoint_from_env(budget)
+        .and_then(|endpoint| auto_answer_client::post_systemone(&endpoint, &request))
     {
         Ok(body) => body,
         Err(failure) => return transport_fallback(&failure),
     };
-    match triage::parse_jev_response(&body, spec, &config.model) {
-        Ok(scores) => triage::decide(&scores, config),
-        Err((reason, detail)) => TriageOutcome::Fallback { reason, detail },
+    match auto_answer::parse_jev_response(&body, spec, &config.model) {
+        Ok(scores) => auto_answer::decide(&scores, config),
+        Err((reason, detail)) => AutoAnswerOutcome::Fallback { reason, detail },
     }
 }
 
 /// A transport failure as its fallback; the failure's text never carries the
 /// key or the endpoint's reply.
-fn transport_fallback(failure: &TransportFailure) -> TriageOutcome {
-    TriageOutcome::Fallback {
+fn transport_fallback(failure: &TransportFailure) -> AutoAnswerOutcome {
+    AutoAnswerOutcome::Fallback {
         reason: failure.fallback_reason(),
         detail: failure.to_string(),
     }
 }
 
-/// Record `question_answered` for `answer` (D-15).
-fn emit_question_answered(args: &AskArgs, gate_id: &GateId, answer: &AskAnswer) {
-    events::emit(
-        &args.project,
-        args.phase,
+/// Record `question_answered` for `answer` (D-15); a failed append is returned.
+fn emit_question_answered(
+    args: &AskArgs,
+    gate_id: &GateId,
+    answer: &AskAnswer,
+    append: &mut Append<'_>,
+) -> std::io::Result<()> {
+    append(
         events::QUESTION_ANSWERED,
         json!({
             "stage": args.stage.to_string(),
@@ -1404,20 +1792,42 @@ fn emit_question_answered(args: &AskArgs, gate_id: &GateId, answer: &AskAnswer) 
             "policy": events::ANSWERING_POLICY_OPERATOR_VIA_GATE,
             "answered_by": answer.answered_by,
         }),
-    );
+    )
 }
 
-/// Record `question_closed` for a question that ended without an answer (D-15).
+/// Append a calibration proposal when the operator's gate answer just
+/// recorded makes one due (D-15, D-16). It runs from [`Worker::after_reply`],
+/// after `question_answered` is written, so the new label is counted, and
+/// after the answer's reply is sent and the stage's ask lock is released, so
+/// calibration never delays the answer (WR-02); a failure is one stderr line and
+/// never changes the answer. Auto-answer's own answers and rule answers are
+/// not labels, so `record_decision` and `record_rule_answer` never call it.
+fn record_calibration(args: &AskArgs) {
+    let config = config::auto_answer_config(&args.project);
+    if let Some(reason) = calibration::skip_reason(&config) {
+        if config.enabled {
+            eprintln!("devflow __ask: calibration skipped: {reason}");
+        }
+        return;
+    }
+    if let Err(error) = calibration::record_if_due(&args.project, &config) {
+        eprintln!(
+            "devflow __ask: could not record a calibration proposal ({error}); the next label retries it"
+        );
+    }
+}
+
+/// Record `question_closed` for a question that ended without an answer (D-15); a
+/// failed append is returned.
 fn emit_question_closed(
     args: &AskArgs,
     spec: &QuestionSpec,
     gate_id: &GateId,
     ending: Ending,
     closed_by: Option<&str>,
-) {
-    events::emit(
-        &args.project,
-        args.phase,
+    append: &mut Append<'_>,
+) -> std::io::Result<()> {
+    append(
         events::QUESTION_CLOSED,
         json!({
             "stage": args.stage.to_string(),
@@ -1426,7 +1836,7 @@ fn emit_question_closed(
             "reason": ending.reason(),
             "closed_by": closed_by,
         }),
-    );
+    )
 }
 
 /// [`Gates::await_answer`] with the time left before the call's deadline, setting aside each file in the
@@ -1562,6 +1972,30 @@ fn unix_now() -> String {
 mod tests {
     use super::*;
     use std::sync::mpsc;
+
+    #[test]
+    fn the_tool_description_never_calls_every_answer_the_operators() {
+        let description = ask_tool_definition()["description"]
+            .as_str()
+            .expect("a string description")
+            .to_string();
+        assert!(!description.contains("the operator chose"), "{description}");
+        assert!(description.contains("Jev's auto-answer"), "{description}");
+    }
+
+    #[test]
+    fn about_a_tenth_of_draws_fall_below_the_default_rate() {
+        const DRAWS: usize = 2000;
+        let below = (0..DRAWS)
+            .map(|index| audit_draw(&format!("question-{index}")))
+            .inspect(|draw| assert!((0.0..1.0).contains(draw), "draw {draw}"))
+            .filter(|draw| *draw < auto_answer::DEFAULT_AUDIT_RATE)
+            .count();
+        assert!(
+            (140..=260).contains(&below),
+            "{below} of {DRAWS} draws below the default rate"
+        );
+    }
 
     /// How long a test waits for a reply that should come.
     const REPLY_WAIT: Duration = Duration::from_secs(5);
@@ -1826,7 +2260,6 @@ mod tests {
         use devflow_core::gates::GateResponse;
         use devflow_core::mode::Mode;
         use devflow_core::state::{AgentKind, State};
-        let _guard = crate::test_support::env_lock();
         for saved in [false, true] {
             let dir = tempfile::tempdir().unwrap();
             let root = dir.path();
@@ -1901,5 +2334,533 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A question whose gate holds an answer its server has not read yet: the gate
+    /// open and registered, the stage's ask lock held, and the operator's answer (a
+    /// choice, or with `abort` an abort) written and read back.
+    fn answered_question(
+        root: &std::path::Path,
+        phase: PhaseId,
+        abort: bool,
+    ) -> (AskArgs, QuestionSpec, OpenGate, GateAnswer) {
+        let stage = Stage::Plan;
+        let spec = QuestionSpec::from_arguments(&json!({
+            "question": "Pick a budget",
+            "options": [{ "id": "a", "label": "A" }, { "id": "b", "label": "B" }],
+            "kind": "decision",
+        }))
+        .unwrap();
+        let args = AskArgs {
+            project: root.to_path_buf(),
+            phase,
+            stage,
+            timeout_secs: 60,
+            run_started_at: String::new(),
+            hold_cap_secs: None,
+        };
+        let ask_lock = liveness::claim_ask_lock(root, phase, stage)
+            .expect("probe the ask lock")
+            .expect("take the ask lock");
+        let (opened, registration) =
+            Gates::open_question_registered(root, phase, stage, &spec).unwrap();
+        if abort {
+            let response = devflow_core::gates::GateResponse {
+                approved: false,
+                abort: true,
+                note: Some("stop".into()),
+                responded_by: Some("operator".into()),
+            };
+            Gates::answer(root, phase, stage, &opened.gate_id, &response).unwrap();
+        } else {
+            let choice = QuestionChoice::Option {
+                option_id: "a".into(),
+            };
+            Gates::answer_question(root, phase, stage, &opened.gate_id, &choice, "operator")
+                .unwrap();
+        }
+        let AwaitOutcome::Answered(answer) =
+            Gates::await_answer(root, phase, stage, &opened.gate_id, 1, || false)
+        else {
+            panic!("the written answer was not read back");
+        };
+        let gate = OpenGate {
+            gate_id: opened.gate_id,
+            registration,
+            ask_lock,
+        };
+        (args, spec, gate, answer)
+    }
+
+    /// A question its server has taken the operator's answer to, short of the close:
+    /// [`answered_question`], its answer claimed.
+    fn taken_question(
+        root: &std::path::Path,
+        phase: PhaseId,
+    ) -> (
+        AskArgs,
+        QuestionSpec,
+        OpenGate,
+        Result<AskAnswer, Unanswered>,
+    ) {
+        let (args, spec, gate, answer) = answered_question(root, phase, false);
+        let result = consume(&args, &gate.gate_id, &spec, &answer);
+        assert!(result.is_ok(), "the server takes the answer: {result:?}");
+        (args, spec, gate, result)
+    }
+
+    /// #557 (review round 1): a receipt that could not be written is not a receipt.
+    /// The write reports it as absent, so the close neither removes nor promises it,
+    /// and the line for a record that then failed to append says the receipt is kept
+    /// only when there is one.
+    #[test]
+    fn a_receipt_that_was_not_written_is_not_reported_as_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(1563);
+        let (args, _spec, gate, _answer) = answered_question(root, phase, false);
+        let path = pickup_receipt_path(root, phase, args.stage, &gate.gate_id);
+        // A directory at the receipt's path: the write fails.
+        std::fs::create_dir(&path).expect("block the receipt's path");
+        assert_eq!(
+            write_pickup_receipt(&args, &gate.gate_id),
+            None,
+            "a receipt whose write failed was reported as written"
+        );
+        std::fs::remove_dir(&path).expect("unblock the receipt's path");
+        assert_eq!(
+            write_pickup_receipt(&args, &gate.gate_id),
+            Some(path.clone()),
+            "control: a written receipt is reported"
+        );
+        assert!(path.is_file(), "control: the receipt is on disk");
+
+        let error = std::io::Error::other("the event log is unwritable");
+        let line = |kept| {
+            unrecorded_close_line(
+                events::QUESTION_ANSWERED,
+                (phase, args.stage, &gate.gate_id),
+                &error,
+                kept,
+            )
+        };
+        assert!(
+            line(true).contains("its pickup receipt is kept"),
+            "{}",
+            line(true)
+        );
+        assert!(
+            !line(false).contains("receipt"),
+            "a close with no receipt claims one is kept: {}",
+            line(false)
+        );
+        for line in [line(true), line(false)] {
+            assert!(
+                line.contains("could not record the `question_answered` event")
+                    && line.contains("the event log is unwritable"),
+                "{line}"
+            );
+        }
+    }
+
+    /// #557 (review round 1): an operator's abort is an answer the server took, so its
+    /// close writes the receipt too. At the `question_closed` append the waiter and the
+    /// claim are gone and the receipt is there, so `gate abort`'s pickup reads as
+    /// taken; the append then fails, and it still does.
+    #[test]
+    fn an_abort_the_server_took_reads_as_taken_at_and_after_a_failed_append() {
+        use crate::verb_line::{Pickup, pickup_after_write};
+        use devflow_core::mode::Mode;
+        use devflow_core::state::{AgentKind, State};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(1564);
+        let since = crate::wait::LogCursor::at_end(root);
+        workflow::save_state(&State::new(
+            phase,
+            AgentKind::Claude,
+            Mode::Supervise,
+            root.to_path_buf(),
+        ))
+        .unwrap();
+        let (args, spec, gate, answer) = answered_question(root, phase, true);
+        let (stage, gate_id) = (args.stage, gate.gate_id.clone());
+        let result = consume(&args, &gate_id, &spec, &answer);
+        assert!(
+            matches!(
+                result,
+                Err(Unanswered::Closed {
+                    ending: Ending::AbortedByOperator,
+                    ..
+                })
+            ),
+            "premise: the server took the abort: {result:?}"
+        );
+        let mut at_append = Vec::new();
+
+        close_gate_recording(&args, &spec, gate, &result, &mut |event, _fields| {
+            at_append.push((
+                event.to_string(),
+                Gates::claim_path(root, phase, stage, &gate_id).exists(),
+                pickup_receipt_path(root, phase, stage, &gate_id).exists(),
+                pickup_after_write(root, phase, stage, &gate_id, &since),
+            ));
+            Err(std::io::Error::other("the event log is unwritable"))
+        });
+
+        assert_eq!(
+            at_append,
+            [(
+                events::QUESTION_CLOSED.to_string(),
+                false,
+                true,
+                Pickup::Live
+            )],
+            "(event, claim exists, receipt exists, pickup) at the append of an abort's close"
+        );
+        assert_eq!(
+            pickup_after_write(root, phase, stage, &gate_id, &since),
+            Pickup::Live,
+            "an abort the server took read as no waiter after its record failed to append"
+        );
+    }
+
+    /// #557 (review round 2): discard removes a file as a pickup receipt only when its
+    /// whole name is one the server builds: this phase, a stage, a valid gate id. A
+    /// `.taken.json` with anything else in the id's place is not DevFlow's to delete.
+    #[test]
+    fn only_a_name_the_server_builds_is_a_pickup_receipt() {
+        let root = std::path::Path::new("/repo");
+        let phase = PhaseId::new(13);
+        let gate = GateId::parse("00000000000000a1").unwrap();
+        let built = pickup_receipt_path(root, phase, Stage::Code, &gate);
+        assert_eq!(
+            pickup_receipt_stage(root, phase, &built),
+            Some(Stage::Code),
+            "the server's own receipt: {}",
+            built.display()
+        );
+        for name in [
+            "13-code.notes.taken.json",
+            "13-code.taken.json",
+            "13-code.00000000000000a1.extra.taken.json",
+            "13-nostage.00000000000000a1.taken.json",
+            // A stage parses whatever its case, so only the rebuilt name refuses this.
+            "13-CODE.00000000000000a1.taken.json",
+            "14-code.00000000000000a1.taken.json",
+            ".13-code.00000000000000a1.taken.json",
+            "13-code.00000000000000a1.taken.json.bak",
+        ] {
+            assert_eq!(
+                pickup_receipt_stage(root, phase, &Gates::dir(root).join(name)),
+                None,
+                "{name} is not a pickup receipt of phase 13"
+            );
+        }
+    }
+
+    /// The `question_closed` reasons on `root`'s event log that name `gate`.
+    fn closed_reasons(root: &std::path::Path, gate: &GateId) -> Vec<String> {
+        std::fs::read_to_string(events::events_path(root))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter(|event| {
+                event["event"] == events::QUESTION_CLOSED && event["gate_id"] == gate.as_str()
+            })
+            .map(|event| event["reason"].as_str().unwrap_or_default().to_string())
+            .collect()
+    }
+
+    /// #559 (review round 1): `question_closed` says the question ended, not that an
+    /// answer was taken. A question that timed out with an answer in its slot it never
+    /// read records `question_closed` (the append succeeds here) and its close sets
+    /// that answer aside, so the answer's pickup must read as no waiter. Only the
+    /// operator's abort, which the server took, reads as taken by its `question_closed`
+    /// (its receipt is gone once that record is appended).
+    #[test]
+    fn a_recorded_timed_out_close_is_no_pickup_and_a_recorded_abort_is() {
+        use crate::verb_line::{Pickup, pickup_after_write};
+        use devflow_core::mode::Mode;
+        use devflow_core::state::{AgentKind, State};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let since = crate::wait::LogCursor::at_end(root);
+
+        let timed_out = PhaseId::new(1561);
+        let (args, spec, gate, _unread) = answered_question(root, timed_out, false);
+        let (stage, gate_id) = (args.stage, gate.gate_id.clone());
+        let result = Err(Unanswered::closed(Ending::TimedOut));
+        close_gate_recording(&args, &spec, gate, &result, &mut |event, fields| {
+            events::try_emit(root, timed_out, event, fields)
+        });
+        assert_eq!(
+            closed_reasons(root, &gate_id),
+            ["timed_out"],
+            "premise: the timed-out question's question_closed is on the log"
+        );
+        assert!(
+            !Gates::answer_path(root, timed_out, stage, &gate_id).exists(),
+            "premise: the close set the unread answer aside"
+        );
+        assert_eq!(
+            pickup_after_write(root, timed_out, stage, &gate_id, &since),
+            Pickup::NoWaiter,
+            "an answer a timed-out question never read was reported as taken"
+        );
+
+        let aborted = PhaseId::new(1562);
+        workflow::save_state(&State::new(
+            aborted,
+            AgentKind::Claude,
+            Mode::Supervise,
+            root.to_path_buf(),
+        ))
+        .unwrap();
+        let (args, spec, gate, answer) = answered_question(root, aborted, true);
+        let gate_id = gate.gate_id.clone();
+        let result = consume(&args, &gate_id, &spec, &answer);
+        assert!(took_gate_answer(&result), "premise: {result:?}");
+        close_gate_recording(&args, &spec, gate, &result, &mut |event, fields| {
+            events::try_emit(root, aborted, event, fields)
+        });
+        assert_eq!(
+            closed_reasons(root, &gate_id),
+            [ABORTED_BY_OPERATOR_REASON],
+            "premise: the abort's question_closed is on the log"
+        );
+        assert!(
+            !pickup_receipt_path(root, aborted, stage, &gate_id).exists(),
+            "premise: the recorded abort left no receipt, so only the event says taken"
+        );
+        assert_eq!(
+            pickup_after_write(root, aborted, stage, &gate_id, &since),
+            Pickup::Live,
+            "an abort the server took and recorded read as no waiter"
+        );
+    }
+
+    /// #557: when the server reaches its `question_answered` append, its waiter is
+    /// finished and the close has removed the claim; a `gate answer` whose post-write
+    /// check runs right then (the append point is the latest moment of that window)
+    /// must still read the answer as taken, and the gate is already closed, so the
+    /// record never precedes the close. The append then fails: the answer stays
+    /// taken afterwards, where no event will ever say so.
+    #[test]
+    fn an_answer_the_server_took_reads_as_taken_at_and_after_a_failed_append() {
+        use crate::verb_line::{Pickup, pickup_after_write};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(1557);
+        let since = crate::wait::LogCursor::at_end(root);
+        let (args, spec, gate, result) = taken_question(root, phase);
+        let (stage, gate_id) = (args.stage, gate.gate_id.clone());
+        let mut at_append = Vec::new();
+
+        let answered = close_gate_recording(&args, &spec, gate, &result, &mut |event, _fields| {
+            at_append.push((
+                event.to_string(),
+                Gates::gate_path(root, phase, stage).exists(),
+                Gates::claim_path(root, phase, stage, &gate_id).exists(),
+                Gates::waiter_status(root, phase, stage, &gate_id).unwrap(),
+                pickup_after_write(root, phase, stage, &gate_id, &since),
+            ));
+            Err(std::io::Error::other("the event log is unwritable"))
+        });
+
+        assert!(answered, "an operator's answer was taken");
+        assert_eq!(
+            at_append,
+            [(
+                events::QUESTION_ANSWERED.to_string(),
+                false,
+                false,
+                devflow_core::gates::WaiterStatus::Absent,
+                Pickup::Live,
+            )],
+            "(event, gate file exists, claim exists, waiter, pickup) at the append: the gate is \
+             closed, its claim and waiter are gone, and the answer must read as taken"
+        );
+        assert_eq!(
+            pickup_after_write(root, phase, stage, &gate_id, &since),
+            Pickup::Live,
+            "an answer the server took read as no waiter after its record failed to append"
+        );
+        assert!(
+            pickup_receipt_path(root, phase, stage, &gate_id).exists(),
+            "the receipt is the only sign the answer was taken, so a failed append keeps it"
+        );
+    }
+
+    /// #557: once `question_answered` is appended the event is the durable sign, so
+    /// the receipt is removed and the gates directory is left empty of the gate.
+    /// Control for the receipt's scope: a question that timed out took no answer,
+    /// leaves no receipt, and an answer written to it reads as no waiter.
+    #[test]
+    fn a_recorded_close_removes_the_receipt_and_a_timed_out_question_never_has_one() {
+        use crate::verb_line::{Pickup, pickup_after_write};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(1558);
+        let since = crate::wait::LogCursor::at_end(root);
+        let (args, spec, gate, result) = taken_question(root, phase);
+        let (stage, gate_id) = (args.stage, gate.gate_id.clone());
+        let mut receipt_at_append = None;
+        close_gate_recording(&args, &spec, gate, &result, &mut |event, fields| {
+            receipt_at_append = Some(pickup_receipt_path(root, phase, stage, &gate_id).exists());
+            events::try_emit(root, phase, event, fields)
+        });
+        assert_eq!(
+            receipt_at_append,
+            Some(true),
+            "the receipt spans the close up to the append"
+        );
+        assert!(
+            !pickup_receipt_path(root, phase, stage, &gate_id).exists(),
+            "a recorded answer leaves no receipt behind"
+        );
+        assert_eq!(
+            pickup_after_write(root, phase, stage, &gate_id, &since),
+            Pickup::Live,
+            "the recorded question_answered is the answer's pickup"
+        );
+
+        let timed_out = PhaseId::new(1559);
+        let (args, spec, gate, _taken) = taken_question(root, timed_out);
+        let gate_id = gate.gate_id.clone();
+        let result = Err(Unanswered::closed(Ending::TimedOut));
+        close_gate_recording(&args, &spec, gate, &result, &mut |_event, _fields| {
+            Err(std::io::Error::other("the event log is unwritable"))
+        });
+        assert!(
+            !pickup_receipt_path(root, timed_out, stage, &gate_id).exists(),
+            "a question that took no answer wrote a receipt"
+        );
+        assert_eq!(
+            pickup_after_write(root, timed_out, stage, &gate_id, &since),
+            Pickup::NoWaiter,
+            "a timed-out question read as having taken an answer"
+        );
+    }
+
+    /// A skip is appended only after its question's `question_asked` append
+    /// returned `Ok`. Control: when every append succeeds, `question_asked`
+    /// then the skip are appended.
+    #[test]
+    fn a_failed_question_append_writes_no_skip_event() {
+        use devflow_core::standing_answer::SkipReason;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (phase, stage) = (PhaseId::new(1312), Stage::Plan);
+        let spec = QuestionSpec::from_arguments(&json!({
+            "question": "Research before planning?",
+            "options": [{ "id": "research", "label": "R" }, { "id": "skip", "label": "S" }],
+            "kind": "decision",
+        }))
+        .unwrap();
+        let (opened, _registration) =
+            Gates::open_question_registered(root, phase, stage, &spec).unwrap();
+        let args = AskArgs {
+            project: root.to_path_buf(),
+            phase,
+            stage,
+            timeout_secs: 60,
+            run_started_at: String::new(),
+            hold_cap_secs: None,
+        };
+        let skip = (SkipReason::Conflict, vec!["a".to_string(), "b".to_string()]);
+        for asked_fails in [true, false] {
+            let mut appended: Vec<(String, Value)> = Vec::new();
+            let mut append = |event: &str, fields: Value| {
+                appended.push((event.to_string(), fields));
+                if asked_fails && event == events::QUESTION_ASKED {
+                    Err(std::io::Error::other("injected"))
+                } else {
+                    Ok(())
+                }
+            };
+
+            let result = record_opened_question(
+                &args,
+                &spec,
+                &opened.gate_id,
+                None,
+                Some(&skip),
+                &mut append,
+            );
+
+            let names: Vec<&str> = appended.iter().map(|(name, _)| name.as_str()).collect();
+            if asked_fails {
+                assert_eq!(
+                    names,
+                    ["question_asked"],
+                    "a skip after a failed question_asked"
+                );
+                assert!(result.is_err(), "a failed question_asked returned Ok");
+            } else {
+                assert!(result.is_ok(), "{result:?}");
+                assert_eq!(names, ["question_asked", "standing_answer_skipped"]);
+                let fields = &appended[1].1;
+                assert_eq!(fields["reason"], "conflict", "{fields}");
+                assert_eq!(fields["rules"], json!(["a", "b"]), "{fields}");
+            }
+        }
+    }
+
+    /// The text of `answered_result` for an answer Jev gave.
+    fn auto_answered_text(answer: QuestionChoice) -> String {
+        let result = answered_result(&AskAnswer {
+            question_id: "q-1".to_string(),
+            answer,
+            answered_by: auto_answer::AUTO_ANSWERER.to_string(),
+            answered_at: unix_now(),
+        });
+        result["content"][0]["text"]
+            .as_str()
+            .expect("the result has a text")
+            .to_string()
+    }
+
+    /// The sentences every auto-answered result carries, and the old wording it must not.
+    fn assert_names_jev_and_not_the_operator(text: &str) {
+        assert!(text.contains("DevFlow auto-answer (Jev)"), "{text}");
+        assert!(
+            text.contains("The operator did not answer this question."),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "Record it as answered by auto-answer (Jev), not as an operator decision."
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("auto-answer policy"), "{text}");
+    }
+
+    #[test]
+    fn an_auto_answered_option_names_jev_and_not_the_operator() {
+        let text = auto_answered_text(QuestionChoice::Option {
+            option_id: "b".to_string(),
+        });
+        assert_names_jev_and_not_the_operator(&text);
+        assert!(text.contains("`b`"), "{text}");
+    }
+
+    #[test]
+    fn an_auto_answered_text_names_jev_and_not_the_operator() {
+        let answer = "Größe\nzwei Zeilen";
+        let text = auto_answered_text(QuestionChoice::Text {
+            text: answer.to_string(),
+        });
+        assert_names_jev_and_not_the_operator(&text);
+        assert!(text.ends_with(answer), "{text}");
+    }
+
+    #[test]
+    fn an_empty_auto_answered_text_still_names_jev() {
+        let text = auto_answered_text(QuestionChoice::Text {
+            text: String::new(),
+        });
+        assert_names_jev_and_not_the_operator(&text);
     }
 }

@@ -12,6 +12,7 @@ use devflow_core::liveness;
 use devflow_core::phase_id::PhaseId;
 use devflow_core::state::State;
 use std::fs;
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -71,6 +72,34 @@ fn text(out: &Output) -> String {
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     )
+}
+
+/// Run `command` with its stdout the write end of a pipe whose read end is already
+/// dropped, so every write fails with EPIPE (#495, D-14); its stderr is piped.
+fn output_with_a_closed_stdout(mut command: Command) -> Output {
+    let (reader, writer) = std::io::pipe().expect("open a pipe");
+    drop(reader);
+    command
+        .stdout(writer)
+        .stderr(Stdio::piped())
+        .output()
+        .expect("run devflow with a closed stdout")
+}
+
+/// Asserts `out`, a run with a closed stdout, ended quietly: no signal and no
+/// `panicked` in its stderr.
+fn assert_ended_quietly(out: &Output) {
+    assert_eq!(
+        out.status.signal(),
+        None,
+        "died by a signal:\n{}",
+        text(out)
+    );
+    assert!(
+        !String::from_utf8_lossy(&out.stderr).contains("panicked"),
+        "panicked:\n{}",
+        text(out)
+    );
 }
 
 /// A repository, one phase in it, and the scratch home its devflow children use.
@@ -237,12 +266,24 @@ impl Case {
             .expect("run devflow cleanup")
     }
 
-    /// `devflow discard --phase N` plus `extra` on the repository.
-    fn discard(&self, extra: &[&str]) -> Output {
+    /// A `devflow discard --phase N` child, plus `extra`, on the repository.
+    fn discard_command(&self, extra: &[&str]) -> Command {
         let phase = self.phase.to_string();
         let mut args = vec!["discard", "--phase", phase.as_str()];
         args.extend_from_slice(extra);
-        self.devflow(&args).output().expect("run devflow discard")
+        self.devflow(&args)
+    }
+
+    /// `devflow discard --phase N` plus `extra` on the repository.
+    fn discard(&self, extra: &[&str]) -> Output {
+        self.discard_command(extra)
+            .output()
+            .expect("run devflow discard")
+    }
+
+    /// [`Self::discard`] with a closed stdout (#495).
+    fn discard_with_a_closed_stdout(&self, extra: &[&str]) -> Output {
+        output_with_a_closed_stdout(self.discard_command(extra))
     }
 
     /// `devflow cleanup` with no locatable user bus: both bus variables removed.
@@ -374,6 +415,45 @@ fn cleanup_removes_a_finished_run_after_its_branch_is_merged() {
     );
 }
 
+/// #495 (D-14, REVIEWS finding 3): cleanup prints while it removes, and a closed stdout
+/// must not stop it part-way. With stdout closed it removes the merged run's worktree,
+/// state and branch and keeps the lock files, as
+/// `cleanup_removes_a_finished_run_after_its_branch_is_merged` does with stdout open.
+#[test]
+fn cleanup_with_a_closed_stdout_removes_the_merged_run_whole() {
+    let case = Case::finished_unmerged(PhaseId::new(72));
+    let sentinel = case.write_sentinel();
+    fs::remove_file(&sentinel).unwrap();
+    case.merge_into_develop();
+
+    let out = output_with_a_closed_stdout(case.devflow(&["cleanup"]));
+    assert!(
+        !case.worktree().exists() && !case.state_file().exists(),
+        "cleanup with a closed stdout kept part of the run (worktree {}, state {}):\n{}",
+        case.worktree().exists(),
+        case.state_file().exists(),
+        text(&out)
+    );
+    assert_eq!(
+        case.tip_of(&case.branch()),
+        None,
+        "cleanup with a closed stdout kept the merged branch:\n{}",
+        text(&out)
+    );
+    assert_ended_quietly(&out);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "cleanup with a closed stdout did not exit 0:\n{}",
+        text(&out)
+    );
+    assert!(
+        case.lock_files_remain(),
+        "a lock file was removed:\n{}",
+        text(&out)
+    );
+}
+
 /// D-09.5's clean rule: a merged, finished run whose worktree holds an untracked file
 /// is kept, naming the uncommitted change and `devflow discard`.
 #[test]
@@ -467,6 +547,13 @@ fn cleanup_removes_a_dead_starts_state_that_has_no_worktree() {
 
     let out = case.cleanup();
     assert!(out.status.success(), "cleanup failed:\n{}", text(&out));
+    assert_eq!(
+        line_naming(&out, &case.state_file()),
+        format!(
+            "removed run state {} for phase 86: the start that reserved it never prepared its run, and it has no worktree",
+            case.state_file().display()
+        )
+    );
     assert!(
         !case.state_file().exists(),
         "state-only dead start kept:\n{}",
@@ -479,7 +566,115 @@ fn cleanup_removes_a_dead_starts_state_that_has_no_worktree() {
     );
 }
 
-/// Control for the test above: the same reservation while its runner lock is held is
+/// A dead reservation can outlive worktree setup without recording the worktree.
+#[test]
+fn cleanup_names_the_kept_worktree_when_it_clears_a_dead_reservation() {
+    let case = Case::new(PhaseId::new(99));
+    case.add_worktree("develop");
+    case.save_state(|state| {
+        state.verification_baseline_captured = false;
+        state.worktree_path = None;
+    });
+
+    let out = case.cleanup();
+    assert!(out.status.success(), "cleanup failed:\n{}", text(&out));
+    assert_eq!(
+        line_naming(&out, &case.state_file()),
+        format!(
+            "removed run state {} for phase 99: the start that reserved it never prepared its run; its worktree {} is kept (no run record names it)",
+            case.state_file().display(),
+            case.worktree().display()
+        ),
+        "{}",
+        text(&out)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(!stdout.contains("has no worktree") && !stdout.contains("with no worktree"));
+    assert!(!case.state_file().exists());
+    assert!(case.worktree().is_dir());
+    assert!(case.tip_of(&case.branch()).is_some());
+    let worktree_line = line_naming(&out, &case.worktree());
+    assert!(
+        worktree_line.contains("no DevFlow run record names it")
+            && worktree_line.contains("devflow discard --phase 99"),
+        "{worktree_line}"
+    );
+}
+
+/// A state that does not load can have a derived worktree that cleanup keeps.
+#[test]
+fn cleanup_names_the_kept_worktree_of_a_state_that_does_not_load() {
+    let case = Case::new(PhaseId::new(100));
+    case.add_worktree("develop");
+    case.save_state(|_| {});
+    fs::write(case.state_file(), "not json").unwrap();
+
+    let out = case.cleanup();
+    assert!(out.status.success(), "cleanup failed:\n{}", text(&out));
+    let keep_line = line_naming(&out, &case.state_file());
+    assert!(
+        keep_line.starts_with(&format!(
+            "keeping run state {} for phase 100: its run state does not load",
+            case.state_file().display()
+        )),
+        "{keep_line}"
+    );
+    assert!(!keep_line.contains("with no worktree"), "{keep_line}");
+    assert!(
+        keep_line.contains(&format!(
+            "; its worktree {} is kept (no run record names it); run `devflow discard --phase 100` to remove the run's state and the branch",
+            case.worktree().display()
+        )),
+        "{keep_line}"
+    );
+    assert!(case.worktree_and_state_remain());
+}
+
+/// A state that does not load is kept even when its derived worktree is absent.
+#[test]
+fn cleanup_says_an_unloadable_state_has_no_worktree_when_none_is_on_disk() {
+    let case = Case::new(PhaseId::new(101));
+    case.save_state(|_| {});
+    fs::write(case.state_file(), "not json").unwrap();
+
+    let out = case.cleanup();
+    assert!(out.status.success(), "cleanup failed:\n{}", text(&out));
+    let keep_line = line_naming(&out, &case.state_file());
+    assert!(
+        keep_line.contains(", with no worktree; run `devflow discard --phase 101`"),
+        "{keep_line}"
+    );
+    assert!(!keep_line.contains("is kept (no run record names it)"));
+    assert!(case.state_file().is_file());
+}
+
+/// The derived path can contain a plain directory with no registered worktree.
+#[test]
+fn cleanup_does_not_call_a_plain_directory_a_worktree() {
+    let case = Case::new(PhaseId::new(102));
+    case.save_state(|_| {});
+    fs::write(case.state_file(), "not json").unwrap();
+    fs::create_dir_all(case.worktree()).unwrap();
+
+    let out = case.cleanup();
+    assert!(out.status.success(), "cleanup failed:\n{}", text(&out));
+    let keep_line = line_naming(&out, &case.state_file());
+    assert!(
+        keep_line.contains(", with no worktree; run `devflow discard --phase 102`"),
+        "{keep_line}"
+    );
+    assert!(!keep_line.contains("is kept (no run record names it)"));
+    assert!(
+        !String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .any(|line| line.starts_with("keeping worktree")),
+        "{}",
+        text(&out)
+    );
+    assert!(case.worktree_and_state_remain());
+}
+
+/// The same reservation as phase 86 while its runner lock is held is
 /// kept, naming `devflow stop --phase`.
 #[test]
 fn cleanup_keeps_a_state_only_phase_while_its_runner_lock_is_held() {
@@ -499,6 +694,352 @@ fn cleanup_keeps_a_state_only_phase_while_its_runner_lock_is_held() {
         text(&out)
     );
     drop(hold);
+}
+
+/// #497 (54.8 D-14): a run confirmed live (its runner lock held) is a keep, not a
+/// failure. Cleanup keeps phase 61, naming `devflow stop --phase 61`, removes the
+/// merged, finished, clean phase 60, and exits 0.
+#[test]
+fn cleanup_exits_zero_keeping_a_live_run_and_removing_a_merged_finished_one() {
+    let case = Case::finished_merged(PhaseId::new(60));
+    let live = PhaseId::new(61);
+    let hold = liveness::claim_runner_lock(&case.root, live).expect("hold phase 61's runner lock");
+
+    let out = case.cleanup();
+    assert!(
+        !case.worktree().exists() && !case.state_file().exists(),
+        "the merged, finished phase was kept:\n{}",
+        text(&out)
+    );
+    assert!(
+        liveness::runner_lock_path(&case.root, live).is_file(),
+        "the live phase's runner lock was removed:\n{}",
+        text(&out)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("devflow stop --phase 61"),
+        "the keep line names `devflow stop --phase 61`:\n{}",
+        text(&out)
+    );
+    assert!(
+        !String::from_utf8_lossy(&out.stdout).contains("no worktrees to clean up"),
+        "cleanup said there was nothing to clean:\n{}",
+        text(&out)
+    );
+    assert!(
+        out.status.success(),
+        "keeping a live run made cleanup fail:\n{}",
+        text(&out)
+    );
+    drop(hold);
+}
+
+/// Control for the test above (#497, D-14): only a run confirmed live is a keep. A
+/// merged, finished, clean phase whose worktree git refuses to remove (it is locked) is
+/// kept with its state, and cleanup still exits non-zero.
+#[test]
+fn cleanup_still_exits_non_zero_when_a_merged_runs_worktree_cannot_be_removed() {
+    let case = Case::finished_merged(PhaseId::new(62));
+    let worktree = case.worktree();
+    git(
+        &case.root,
+        &["worktree", "lock", worktree.to_str().expect("a UTF-8 path")],
+    );
+
+    let out = case.cleanup();
+    assert!(
+        case.worktree_and_state_remain(),
+        "the locked worktree or its state was removed:\n{}",
+        text(&out)
+    );
+    assert!(
+        !out.status.success(),
+        "a removal that failed let cleanup exit 0:\n{}",
+        text(&out)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("could not remove worktree") && stderr.contains("cleanup kept 1 item(s)"),
+        "the failed removal is not named:\n{}",
+        text(&out)
+    );
+}
+
+/// Hold `branch`'s ref lock, so a `git branch -D` of it fails (as root too).
+fn hold_ref_lock(case: &Case, branch: &str) -> PathBuf {
+    let lock = case
+        .root
+        .join(".git/refs/heads")
+        .join(format!("{branch}.lock"));
+    fs::write(&lock, "").expect("hold the ref lock");
+    lock
+}
+
+/// #552, #560: a merged run whose worktree is removed but whose branch cannot be deleted
+/// is not removed whole, so cleanup names it and exits non-zero (OPERATIONS.md cleanup
+/// row). The run is merged only into the base it recorded ([`OTHER_BASE`], which has a
+/// commit `develop` lacks), so the kept run state is what lets `devflow discard` count
+/// the branch as merged afterwards: against `develop` it would be refused.
+#[test]
+fn cleanup_exits_non_zero_when_a_merged_runs_branch_cannot_be_deleted() {
+    let case = Case::new(PhaseId::new(103));
+    git(&case.root, &["checkout", "-q", "-b", OTHER_BASE]);
+    fs::write(case.root.join("planning.txt"), "only on the other base\n").unwrap();
+    git(&case.root, &["add", "."]);
+    git(&case.root, &["commit", "-q", "-m", "planning"]);
+    git(&case.root, &["checkout", "-q", "develop"]);
+    phase_on_other_base(&case, case.phase, Some(OTHER_BASE));
+    let tip = case.tip();
+    assert_ne!(
+        case.tip_of("develop"),
+        Some(tip.clone()),
+        "premise: the branch has a commit develop lacks"
+    );
+    hold_ref_lock(&case, &case.branch());
+
+    let out = case.cleanup();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert_eq!(
+        case.tip_of(&case.branch()),
+        Some(tip),
+        "premise: the held ref lock keeps the branch:\n{}",
+        text(&out)
+    );
+    assert!(
+        !out.status.success(),
+        "a branch delete that failed let cleanup exit 0:\n{}",
+        text(&out)
+    );
+    assert!(
+        stderr.contains("cleanup kept 1 item(s)"),
+        "the failed removal is not counted:\n{}",
+        text(&out)
+    );
+    assert!(
+        !case.worktree().exists(),
+        "premise: the worktree was removed before the branch delete failed:\n{}",
+        text(&out)
+    );
+    assert!(
+        stderr.contains(&format!("keeping phase 103's branch {}", case.branch())),
+        "the kept branch is not named on stderr:\n{}",
+        text(&out)
+    );
+    assert!(
+        case.state_file().is_file(),
+        "the run state went although its branch was kept, so a retry loses the run's base:\n{}",
+        text(&out)
+    );
+    // The kept-state line names discard, the one verb that recovers the phase. A
+    // `devflow cleanup` retry cannot: it removes a branch only with its worktree, which
+    // is gone, and its sweep only once the state is gone.
+    let kept_state: Vec<&str> = stderr
+        .lines()
+        .filter(|line| line.starts_with("keeping run state "))
+        .collect();
+    let [kept_state] = kept_state[..] else {
+        panic!(
+            "expected one kept-run-state line, found {kept_state:?}:\n{}",
+            text(&out)
+        );
+    };
+    assert!(
+        kept_state.contains("`devflow discard --phase 103`"),
+        "the kept run state does not name its recovery verb: {kept_state}"
+    );
+    assert!(
+        !kept_state.contains("devflow cleanup"),
+        "the kept run state names a cleanup retry, which cannot recover it: {kept_state}"
+    );
+
+    // The recovery the line names: once the branch can be deleted, discard removes the
+    // kept branch and run state, counting the branch against the recorded base.
+    fs::remove_file(
+        case.root
+            .join(".git/refs/heads")
+            .join(format!("{}.lock", case.branch())),
+    )
+    .expect("release the ref lock");
+    let recovered = case.discard(&[]);
+    assert!(
+        recovered.status.success(),
+        "discard did not recover the part-removed phase:\n{}",
+        text(&recovered)
+    );
+    assert!(
+        String::from_utf8_lossy(&recovered.stdout).contains(&format!(
+            "branch {} (merged into `{OTHER_BASE}`)",
+            case.branch()
+        )),
+        "discard did not count the branch against the run's recorded base:\n{}",
+        text(&recovered)
+    );
+    assert!(
+        case.tip_of(&case.branch()).is_none() && !case.state_file().exists(),
+        "discard left the kept branch or run state:\n{}",
+        text(&recovered)
+    );
+}
+
+/// #552: the merged-branch sweep's failed delete makes cleanup exit non-zero too.
+#[test]
+fn cleanup_exits_non_zero_when_the_sweep_cannot_delete_a_merged_branch() {
+    let case = Case::new(PhaseId::new(104));
+    git(&case.root, &["branch", &case.branch(), "develop"]);
+    devflow_core::registry::register_in(&case.home.cache_dir(), &case.root, case.phase)
+        .expect("register the phase");
+    hold_ref_lock(&case, &case.branch());
+
+    let out = case.cleanup();
+    assert!(
+        case.tip_of(&case.branch()).is_some(),
+        "premise: the held ref lock keeps the branch:\n{}",
+        text(&out)
+    );
+    assert!(
+        !out.status.success(),
+        "a sweep delete that failed let cleanup exit 0:\n{}",
+        text(&out)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr)
+            .contains(&format!("could not delete merged branch {}", case.branch())),
+        "the failed sweep delete is not named on stderr:\n{}",
+        text(&out)
+    );
+    // #561: the summary follows the sweep and counts the branch it kept.
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        !stdout.contains("no worktrees to clean up"),
+        "cleanup kept a merged branch and also said there was nothing to clean up:\n{}",
+        text(&out)
+    );
+    assert!(
+        stdout.contains("removed nothing; kept 1 "),
+        "the summary does not count the branch the sweep kept:\n{}",
+        text(&out)
+    );
+}
+
+/// #553: a registry-only phase whose runner lock is held is kept by the per-phase pass,
+/// and the merged-branch sweep must not then delete its merged branch.
+#[test]
+fn cleanup_keeps_the_merged_branch_of_a_registry_phase_whose_runner_is_live() {
+    let case = Case::new(PhaseId::new(105));
+    git(&case.root, &["branch", &case.branch(), "develop"]);
+    devflow_core::registry::register_in(&case.home.cache_dir(), &case.root, case.phase)
+        .expect("register the phase");
+    let hold = liveness::claim_runner_lock(&case.root, case.phase).expect("hold the runner lock");
+
+    let out = case.cleanup();
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("devflow stop --phase 105"),
+        "premise: the per-phase pass keeps the live phase:\n{}",
+        text(&out)
+    );
+    assert!(
+        case.tip_of(&case.branch()).is_some(),
+        "the sweep deleted the branch of a phase cleanup kept as live:\n{}",
+        text(&out)
+    );
+    assert!(
+        out.status.success(),
+        "keeping a live run made cleanup exit non-zero (#497):\n{}",
+        text(&out)
+    );
+    drop(hold);
+}
+
+/// #553: the sweep takes the phase's foreground holder before deleting, so a branch
+/// whose phase another verb holds is kept, named, and cleanup exits non-zero.
+#[test]
+fn cleanup_keeps_the_merged_branch_of_a_registry_phase_another_verb_holds() {
+    let case = Case::new(PhaseId::new(106));
+    git(&case.root, &["branch", &case.branch(), "develop"]);
+    devflow_core::registry::register_in(&case.home.cache_dir(), &case.root, case.phase)
+        .expect("register the phase");
+    let holder = liveness::claim_phase_holder(&case.root, case.phase).expect("hold the phase");
+
+    let out = case.cleanup();
+    assert!(
+        case.tip_of(&case.branch()).is_some(),
+        "the sweep deleted the branch of a phase another verb holds:\n{}",
+        text(&out)
+    );
+    assert!(
+        !out.status.success(),
+        "a held phase's branch kept by the sweep let cleanup exit 0:\n{}",
+        text(&out)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains(&format!(
+            "keeping merged branch {} of phase 106",
+            case.branch()
+        )),
+        "the sweep's keep is not named on stderr:\n{}",
+        text(&out)
+    );
+    drop(holder);
+}
+
+/// #553: the sweep reads the phase's liveness under its holder, so a registry-only
+/// phase whose liveness cannot be read (no locatable user bus) keeps its merged branch,
+/// names why, and makes cleanup exit non-zero. The control is
+/// `cleanup_sweeps_a_merged_branch_a_registry_entry_names`, the same phase with a bus.
+#[test]
+fn cleanup_keeps_the_merged_branch_of_a_registry_phase_whose_liveness_does_not_read() {
+    let case = Case::new(PhaseId::new(107));
+    git(&case.root, &["branch", &case.branch(), "develop"]);
+    devflow_core::registry::register_in(&case.home.cache_dir(), &case.root, case.phase)
+        .expect("register the phase");
+    fs::write(case.home.service_bin().join("version.fail"), "").unwrap();
+
+    let out = case.cleanup_without_a_bus();
+    assert!(
+        case.tip_of(&case.branch()).is_some(),
+        "the sweep deleted a branch whose phase's liveness did not read:\n{}",
+        text(&out)
+    );
+    assert!(
+        !out.status.success(),
+        "an unread liveness let cleanup exit 0:\n{}",
+        text(&out)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains(&format!(
+            "keeping merged branch {} of phase 107",
+            case.branch()
+        )),
+        "the sweep's keep is not named on stderr:\n{}",
+        text(&out)
+    );
+}
+
+/// #552: a run state that records its worktree through a symlinked path is the state
+/// of the worktree cleanup removes, so it goes with it. The match is judged while the
+/// worktree exists; after its removal the alias no longer resolves.
+#[test]
+fn cleanup_removes_a_state_that_records_its_worktree_through_a_symlink() {
+    let case = Case::finished_merged(PhaseId::new(108));
+    let links = tempfile::tempdir().unwrap();
+    let alias = links.path().join("alias");
+    std::os::unix::fs::symlink(&case.root, &alias).expect("link the project");
+    let mut state = devflow_core::workflow::load_state(&case.root, case.phase).unwrap();
+    state.worktree_path = Some(alias.join(".worktrees").join("phase-108"));
+    devflow_core::workflow::save_state(&state).unwrap();
+
+    let out = case.cleanup();
+    assert!(out.status.success(), "cleanup failed:\n{}", text(&out));
+    assert!(
+        !case.worktree().exists(),
+        "premise: the recorded worktree was removed:\n{}",
+        text(&out)
+    );
+    assert!(
+        !case.state_file().exists(),
+        "the state of the removed worktree was left behind:\n{}",
+        text(&out)
+    );
 }
 
 /// 52.1 D-09.5 amendment: an incomplete stopped run is kept even when its branch is
@@ -621,18 +1162,49 @@ fn cleanup_keeps_the_merged_branch_of_a_kept_state_only_run() {
     );
 }
 
-/// Control for the test above: the same merged branch with no state is swept.
+/// D-40.1 rewrite (#177, D-05; was `cleanup_sweeps_the_same_merged_branch_when_no_state_names_it`):
+/// the same merged branch with no state and no registry entry is named by no run record,
+/// so cleanup keeps it at its tip and names no deletion.
 #[test]
-fn cleanup_sweeps_the_same_merged_branch_when_no_state_names_it() {
+fn cleanup_keeps_a_merged_phase_branch_no_run_record_names() {
     let case = Case::new(PhaseId::new(80));
     git(&case.root, &["branch", &case.branch(), "develop"]);
+    let tip = case.tip();
 
     let out = case.cleanup();
     assert!(out.status.success(), "cleanup failed:\n{}", text(&out));
     assert_eq!(
         case.tip_of(&case.branch()),
+        Some(tip),
+        "a merged branch no run record names was deleted or moved:\n{}",
+        text(&out)
+    );
+    assert!(
+        !String::from_utf8_lossy(&out.stdout).contains("deleted merged branch"),
+        "cleanup names a deleted branch:\n{}",
+        text(&out)
+    );
+}
+
+/// D-05 control: the merged derived branch of a phase a dead start's state names is
+/// still swept once cleanup has removed that state.
+#[test]
+fn cleanup_sweeps_the_merged_branch_a_dead_starts_state_names() {
+    let case = Case::new(PhaseId::new(65));
+    git(&case.root, &["branch", &case.branch(), "develop"]);
+    case.save_state(|state| state.verification_baseline_captured = false);
+
+    let out = case.cleanup();
+    assert!(out.status.success(), "cleanup failed:\n{}", text(&out));
+    assert!(
+        !case.state_file().exists(),
+        "premise: the dead start's state was removed:\n{}",
+        text(&out)
+    );
+    assert_eq!(
+        case.tip_of(&case.branch()),
         None,
-        "the merged branch was kept:\n{}",
+        "the recorded phase's merged branch was kept:\n{}",
         text(&out)
     );
     assert!(
@@ -641,6 +1213,95 @@ fn cleanup_sweeps_the_same_merged_branch_when_no_state_names_it() {
         "the sweep names the branch it deleted:\n{}",
         text(&out)
     );
+}
+
+/// D-05 control: a registry entry for this project, with no state, names its phase's
+/// derived branch, so the merged branch is swept.
+#[test]
+fn cleanup_sweeps_a_merged_branch_a_registry_entry_names() {
+    let case = Case::new(PhaseId::new(66));
+    git(&case.root, &["branch", &case.branch(), "develop"]);
+    devflow_core::registry::register_in(&case.home.cache_dir(), &case.root, case.phase)
+        .expect("register the phase");
+
+    let out = case.cleanup();
+    assert!(out.status.success(), "cleanup failed:\n{}", text(&out));
+    assert_eq!(
+        case.tip_of(&case.branch()),
+        None,
+        "the merged branch a registry entry names was kept:\n{}",
+        text(&out)
+    );
+    // #561: the summary follows the sweep and counts it, so a cleanup whose only work
+    // was the sweep's delete prints that one line and no "nothing removed" summary.
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(
+        stdout.lines().collect::<Vec<_>>(),
+        [format!("deleted merged branch {}", case.branch())],
+        "cleanup's stdout is not exactly the sweep's delete line:\n{}",
+        text(&out)
+    );
+}
+
+/// #177 (D-05): a merged `recovery/*` branch no run record names survives cleanup at its
+/// tip; cleanup never deletes a branch by its merge state alone.
+#[test]
+fn cleanup_keeps_a_merged_recovery_branch() {
+    let case = Case::new(PhaseId::new(63));
+    let recovery = "recovery/phase-63-before-reset";
+    git(&case.root, &["branch", recovery, "develop"]);
+    let tip = case.tip_of(recovery).expect("premise: the branch exists");
+
+    let out = case.cleanup();
+    assert!(out.status.success(), "cleanup failed:\n{}", text(&out));
+    assert_eq!(
+        case.tip_of(recovery),
+        Some(tip),
+        "the merged recovery branch was deleted or moved:\n{}",
+        text(&out)
+    );
+    assert!(
+        !String::from_utf8_lossy(&out.stdout).contains("deleted merged branch recovery/"),
+        "cleanup names a deleted recovery branch:\n{}",
+        text(&out)
+    );
+}
+
+/// #177 (D-05, review finding 1's branch side): a recorded phase's branch is its derived
+/// `feature/phase-NN`, compared byte for byte. With a dead start's state for phase 07,
+/// the hand-made merged `feature/phase-7` and `feature/phase-07-manual` are not its
+/// branch, so both survive while the state is removed.
+#[test]
+fn cleanup_keeps_a_merged_branch_whose_name_only_resembles_a_recorded_phase() {
+    let case = Case::new(PhaseId::new(7));
+    case.save_state(|state| state.verification_baseline_captured = false);
+    let lookalikes = ["feature/phase-7", "feature/phase-07-manual"];
+    let tips: Vec<(&str, String)> = lookalikes
+        .iter()
+        .map(|branch| {
+            git(&case.root, &["branch", branch, "develop"]);
+            (
+                *branch,
+                case.tip_of(branch).expect("premise: the branch exists"),
+            )
+        })
+        .collect();
+
+    let out = case.cleanup();
+    assert!(out.status.success(), "cleanup failed:\n{}", text(&out));
+    assert!(
+        !case.state_file().exists(),
+        "premise: the dead start's state was removed:\n{}",
+        text(&out)
+    );
+    for (branch, tip) in &tips {
+        assert_eq!(
+            case.tip_of(branch).as_ref(),
+            Some(tip),
+            "the look-alike branch {branch} was deleted or moved:\n{}",
+            text(&out)
+        );
+    }
 }
 
 /// D-07a: with the runner lock free and the unit `deactivating`, cleanup waits and
@@ -711,21 +1372,55 @@ fn cleanup_keeps_a_stateless_worktree_on_an_unmerged_branch() {
     );
 }
 
-/// Control for the test above: the same worktree once its branch is merged is
-/// removed, so the pass sees a worktree with no state; the lock files stay.
+/// D-40.1 rewrite (#177, D-05; was `cleanup_removes_a_stateless_worktree_after_its_branch_is_merged`):
+/// the same worktree once its branch is merged is still named by no run record, so
+/// cleanup keeps it and its branch, naming `devflow discard --phase 91`. Then discard,
+/// the explicit operator verb that removes a phase's derived worktree (D-05 as amended
+/// 2026-12-11), removes both. The lock files stay throughout.
 #[test]
-fn cleanup_removes_a_stateless_worktree_after_its_branch_is_merged() {
+fn cleanup_keeps_a_merged_stateless_worktree_no_run_record_names() {
     let case = Case::new(PhaseId::new(91));
     case.add_worktree("develop");
     case.commit_on_branch();
     case.create_lock_files();
     case.merge_into_develop();
+    let tip = case.tip();
 
     let out = case.cleanup();
     assert!(out.status.success(), "cleanup failed:\n{}", text(&out));
     assert!(
+        case.worktree().is_dir(),
+        "a merged stateless worktree no run record names was removed:\n{}",
+        text(&out)
+    );
+    assert_eq!(
+        case.tip_of(&case.branch()),
+        Some(tip),
+        "its branch was deleted or moved:\n{}",
+        text(&out)
+    );
+    assert!(
+        line_naming(&out, &case.worktree()).contains("devflow discard --phase 91"),
+        "the keep line names the worktree and `devflow discard`:\n{}",
+        text(&out)
+    );
+    assert!(
+        case.lock_files_remain(),
+        "a lock file was removed:\n{}",
+        text(&out)
+    );
+
+    let out = case.discard(&[]);
+    assert!(out.status.success(), "discard failed:\n{}", text(&out));
+    assert!(
         !case.worktree().exists(),
-        "merged stateless worktree kept:\n{}",
+        "discard kept the derived worktree:\n{}",
+        text(&out)
+    );
+    assert_eq!(
+        case.tip_of(&case.branch()),
+        None,
+        "discard kept the derived branch:\n{}",
         text(&out)
     );
     assert!(
@@ -808,6 +1503,194 @@ fn cleanup_never_deletes_an_unmerged_branch() {
     }
 }
 
+/// The stdout line of `out` that names `path`, which must exist.
+fn line_naming(out: &Output, path: &Path) -> String {
+    let path = path.display().to_string();
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .find(|line| line.contains(&path))
+        .unwrap_or_else(|| panic!("no stdout line names {path}:\n{}", text(out)))
+        .to_string()
+}
+
+/// #177 (D-05): a recovery worktree under `.worktrees/` that no run record names
+/// survives cleanup with its branch, and cleanup names it.
+#[test]
+fn cleanup_keeps_a_recovery_worktree_under_worktrees() {
+    let case = Case::new(PhaseId::new(64));
+    git(
+        &case.root,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "recovery/x",
+            ".worktrees/recovery-x",
+            "develop",
+        ],
+    );
+    let recovery = case.root.join(".worktrees").join("recovery-x");
+    let tip = case
+        .tip_of("recovery/x")
+        .expect("premise: the branch exists");
+
+    let out = case.cleanup();
+    assert!(out.status.success(), "cleanup failed:\n{}", text(&out));
+    assert!(
+        recovery.is_dir(),
+        "the recovery worktree was removed:\n{}",
+        text(&out)
+    );
+    assert_eq!(
+        case.tip_of("recovery/x"),
+        Some(tip),
+        "the recovery branch was deleted or moved:\n{}",
+        text(&out)
+    );
+    assert!(
+        line_naming(&out, &recovery).contains("no DevFlow run record names it"),
+        "the keep line names the worktree and why:\n{}",
+        text(&out)
+    );
+}
+
+/// #177 (D-05): a finished run's recorded worktree that has a hand-made `feature/*`
+/// branch checked out is removed with its state, and takes no branch with it: only the
+/// phase's derived branch goes with a removed worktree.
+#[test]
+fn cleanup_keeps_another_branch_a_recorded_worktree_holds() {
+    let case = Case::new(PhaseId::new(67));
+    let hand_made = "feature/hand-made";
+    git(&case.root, &["branch", hand_made, "develop"]);
+    devflow_core::worktree::add(&case.root, &case.worktree(), hand_made, hand_made, false).unwrap();
+    case.save_state(finish);
+    let tip = case.tip_of(hand_made).expect("premise: the branch exists");
+
+    let out = case.cleanup();
+    assert!(out.status.success(), "cleanup failed:\n{}", text(&out));
+    assert!(
+        !case.worktree().exists() && !case.state_file().exists(),
+        "premise: the recorded worktree and its state were removed:\n{}",
+        text(&out)
+    );
+    assert_eq!(
+        case.tip_of(hand_made),
+        Some(tip),
+        "the hand-made branch the worktree held was deleted or moved:\n{}",
+        text(&out)
+    );
+}
+
+/// #177 (D-05, review finding 1): cleanup removes a worktree only at the exact path a
+/// loaded run state recorded. Phase 68's recorded `.worktrees/phase-68` goes with its
+/// branch and state; the hand-made `.worktrees/phase-68-manual` beside it, whose name
+/// only resembles the phase's, survives with its branch, and its keep line names
+/// `git worktree remove`, not `devflow discard`.
+#[test]
+fn cleanup_removes_only_the_worktree_path_the_run_record_names() {
+    let case = Case::finished_merged(PhaseId::new(68));
+    git(
+        &case.root,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "manual/phase-68",
+            ".worktrees/phase-68-manual",
+            "develop",
+        ],
+    );
+    let manual = case.root.join(".worktrees").join("phase-68-manual");
+    let tip = case
+        .tip_of("manual/phase-68")
+        .expect("premise: the branch exists");
+
+    let out = case.cleanup();
+    assert!(out.status.success(), "cleanup failed:\n{}", text(&out));
+    assert!(
+        !case.worktree().exists() && !case.state_file().exists(),
+        "the recorded worktree or its state was kept:\n{}",
+        text(&out)
+    );
+    assert_eq!(
+        case.tip_of(&case.branch()),
+        None,
+        "the recorded phase's branch was kept:\n{}",
+        text(&out)
+    );
+    assert!(
+        manual.is_dir(),
+        "the hand-made worktree was removed:\n{}",
+        text(&out)
+    );
+    assert_eq!(
+        case.tip_of("manual/phase-68"),
+        Some(tip),
+        "the hand-made worktree's branch was deleted or moved:\n{}",
+        text(&out)
+    );
+    let line = line_naming(&out, &manual);
+    assert!(
+        line.contains("no DevFlow run record names it") && line.contains("git worktree remove"),
+        "the keep line names the worktree, why, and `git worktree remove`:\n{}",
+        text(&out)
+    );
+    assert!(
+        !String::from_utf8_lossy(&out.stdout).contains("devflow discard --phase 68"),
+        "cleanup names discard for a worktree discard does not remove:\n{}",
+        text(&out)
+    );
+}
+
+/// #177 (D-05, review finding 1): a worktree that only has a recorded phase's derived
+/// branch checked out is not joined to that phase. The dead start's state of phase 69 is
+/// removed; `.worktrees/scratch-69` and `feature/phase-69` survive.
+#[test]
+fn cleanup_keeps_a_worktree_joined_to_a_record_only_by_its_branch() {
+    let case = Case::new(PhaseId::new(69));
+    case.save_state(|state| state.verification_baseline_captured = false);
+    git(
+        &case.root,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            &case.branch(),
+            ".worktrees/scratch-69",
+            "develop",
+        ],
+    );
+    let scratch = case.root.join(".worktrees").join("scratch-69");
+    let tip = case.tip();
+
+    let out = case.cleanup();
+    assert!(out.status.success(), "cleanup failed:\n{}", text(&out));
+    assert!(
+        !case.state_file().exists(),
+        "premise: the dead start's state was removed:\n{}",
+        text(&out)
+    );
+    assert!(
+        scratch.is_dir(),
+        "the worktree joined by its branch was removed:\n{}",
+        text(&out)
+    );
+    assert_eq!(
+        case.tip_of(&case.branch()),
+        Some(tip),
+        "the branch it holds was deleted or moved:\n{}",
+        text(&out)
+    );
+    assert!(
+        line_naming(&out, &scratch).contains("git worktree remove"),
+        "the keep line names `git worktree remove`:\n{}",
+        text(&out)
+    );
+}
+
 /// D-10: discard without `--delete-unmerged-branch` refuses an unmerged branch and
 /// removes nothing, naming the flag with the branch.
 #[test]
@@ -847,6 +1730,63 @@ fn discard_with_a_wrong_branch_name_refuses() {
     assert!(
         String::from_utf8_lossy(&out.stderr).contains("names feature/phase-99"),
         "the refusal names the wrong branch:\n{}",
+        text(&out)
+    );
+}
+
+/// #495 (D-14, REVIEWS finding 3): discard prints its listing before it removes
+/// anything, and a closed stdout must not stop it part-way. With stdout closed it
+/// removes the whole phase and exits 0, as the stdout-open control does on the same
+/// fixture.
+#[test]
+fn discard_with_a_closed_stdout_removes_the_whole_phase() {
+    let control = Case::finished_unmerged(PhaseId::new(70));
+    let control_branch = control.branch();
+    let out = control.discard(&["--delete-unmerged-branch", &control_branch]);
+    assert!(
+        out.status.success(),
+        "control discard failed:\n{}",
+        text(&out)
+    );
+    assert!(
+        !control.worktree().exists() && !control.state_file().exists(),
+        "control discard kept part of the phase:\n{}",
+        text(&out)
+    );
+    assert_eq!(
+        control.tip_of(&control_branch),
+        None,
+        "control discard kept the branch:\n{}",
+        text(&out)
+    );
+
+    let case = Case::finished_unmerged(PhaseId::new(71));
+    let branch = case.branch();
+    let out = case.discard_with_a_closed_stdout(&["--delete-unmerged-branch", &branch]);
+    assert!(
+        !case.worktree().exists() && !case.state_file().exists(),
+        "discard with a closed stdout kept part of the phase (worktree {}, state {}):\n{}",
+        case.worktree().exists(),
+        case.state_file().exists(),
+        text(&out)
+    );
+    assert_eq!(
+        case.tip_of(&branch),
+        None,
+        "discard with a closed stdout kept the branch:\n{}",
+        text(&out)
+    );
+    assert_ended_quietly(&out);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "discard with a closed stdout did not exit 0:\n{}",
+        text(&out)
+    );
+    assert_eq!(
+        case.lock_files_remain(),
+        control.lock_files_remain(),
+        "the lock files differ from the control's:\n{}",
         text(&out)
     );
 }

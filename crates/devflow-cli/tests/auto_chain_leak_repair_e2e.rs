@@ -340,15 +340,20 @@ impl Fixture {
         value["workflow"]["_auto_chain_active"].to_string()
     }
 
-    fn repair_events(&self) -> Vec<serde_json::Value> {
+    /// Every line named `name` in the project's event log.
+    fn events_named(&self, name: &str) -> Vec<serde_json::Value> {
         let path = devflow_core::events::events_path(&self.root);
         let Ok(raw) = fs::read_to_string(path) else {
             return Vec::new();
         };
         raw.lines()
             .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-            .filter(|line| line["event"] == "auto_chain_flag_repaired")
+            .filter(|line| line["event"] == name)
             .collect()
+    }
+
+    fn repair_events(&self) -> Vec<serde_json::Value> {
+        self.events_named("auto_chain_flag_repaired")
     }
 
     fn child_pid(&self) -> Option<u32> {
@@ -449,22 +454,26 @@ fn auto_chain_flag_survives_sigkill_and_is_repaired_on_the_next_start() {
 
     let output = fixture.run_resume(path_dir.path());
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
 
     assert_eq!(
         fixture.flag_now(),
         "false",
         "the next devflow resume must clear the leaked value before any agent \
-         is launched\nresume stdout:\n{stdout}\nresume stderr:\n{}",
-        String::from_utf8_lossy(&output.stderr)
+         is launched\nresume stdout:\n{stdout}\nresume stderr:\n{stderr}"
     );
 
-    // D-03, channel 1: stdout. The notice must say what a stale flag MEANS —
-    // that a previous run for this phase was killed — not merely that a value
-    // changed.
+    // D-03, channel 1: stderr (Plan 13 moved the note there on both `start` and
+    // `resume`). The notice must say what a stale flag MEANS — that a previous run
+    // for this phase was killed — not merely that a value changed.
     assert!(
-        stdout.contains("was killed before it could clear it"),
-        "the repair must announce itself on stdout, saying what the stale flag \
-         means\nstdout:\n{stdout}"
+        stderr.contains("was killed before it could clear it"),
+        "the repair must announce itself on stderr, saying what the stale flag \
+         means\nstderr:\n{stderr}\nstdout:\n{stdout}"
+    );
+    assert!(
+        !stdout.contains("was killed before it could clear it"),
+        "the repair note is not on stdout:\n{stdout}"
     );
 
     // D-03, channel 2: the event log, naming which entry point found it.
@@ -519,13 +528,14 @@ fn a_leak_that_reached_the_branch_tip_is_repaired_in_the_commit_too() {
 
     let output = fixture.run_resume(path_dir.path());
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
 
     assert_eq!(
         fixture.flag_at_head(),
         "false",
         "a leak that reached the branch tip must be repaired in the commit too \
          — a working-tree-only repair leaves the branch → merge → develop → \
-         next-phase-chains path open\nresume stdout:\n{stdout}"
+         next-phase-chains path open\nresume stdout:\n{stdout}\nresume stderr:\n{stderr}"
     );
     assert_eq!(
         fixture.flag_now(),
@@ -798,7 +808,8 @@ fn assert_no_recording_or_killed_run_note(printed: &str) {
 }
 
 /// The recording commit fails (a pre-commit hook rejects it). `resume` warns
-/// in the foreground, naming the recording commit and git's own reason.
+/// in the foreground, naming the recording commit and git's own reason, and
+/// logs the refusal as `auto_chain_record_refused`, never as a repair (#303).
 #[test]
 fn a_recording_commit_that_fails_is_warned_about_at_resume() {
     let fixture = Fixture::new(false);
@@ -827,6 +838,25 @@ fn a_recording_commit_that_fails_is_warned_about_at_resume() {
         "the warning must carry git's own reason: {warning}"
     );
     assert_no_recording_or_killed_run_note(&printed);
+    // #303 (54.8 D-13): the event log names what happened.
+    let repairs = fixture.repair_events();
+    assert!(
+        repairs.is_empty(),
+        "nothing was repaired, so no auto_chain_flag_repaired event may be written: {repairs:?}"
+    );
+    let refused = fixture.events_named("auto_chain_record_refused");
+    assert_eq!(
+        refused.len(),
+        1,
+        "exactly one auto_chain_record_refused event: {refused:?}"
+    );
+    assert_eq!(refused[0]["entry_point"], "resume");
+    assert!(
+        refused[0]["commit_refused"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("the hook says no")),
+        "the event must carry the hook's refusal: {refused:?}"
+    );
 }
 
 /// The recording commit lands and the file then differs from the branch tip

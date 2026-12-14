@@ -60,6 +60,20 @@ pub enum WorkflowError {
         /// the recorded start time.
         holder: Option<u32>,
     },
+    /// The state was renamed into place at `path`, so readers see it, but the
+    /// directory sync after the rename failed: the write is not known durable
+    /// (#374, D-12). A power loss before the next sync could lose it.
+    #[error(
+        "state was written to {path} but its directory sync failed ({source}), so the write \
+         is not known durable"
+    )]
+    NotDurable {
+        /// The state file that holds the new bytes.
+        path: PathBuf,
+        /// The directory sync's error.
+        #[source]
+        source: std::io::Error,
+    },
 }
 
 /// A timed-out wait's description of who holds the lock.
@@ -234,12 +248,20 @@ pub(crate) fn create_unique_temp(
 
 /// Write state through [`crate::durable::replace_durably`], so readers never
 /// observe a truncated file and a power loss cannot lose the rename (D-09).
+///
+/// A write renamed into place whose directory sync failed is
+/// [`WorkflowError::NotDurable`]; any earlier failure is [`WorkflowError::Io`].
 fn write_state_atomic(path: &Path, contents: &str) -> Result<(), WorkflowError> {
     if let Some(parent) = path.parent() {
         ensure_devflow_dir(parent)?;
     }
-    crate::durable::replace_durably(path, contents.as_bytes())?;
-    Ok(())
+    crate::durable::replace_durably(path, contents.as_bytes()).map_err(|error| match error {
+        crate::durable::ReplaceError::NotDurable(source) => WorkflowError::NotDurable {
+            path: path.to_path_buf(),
+            source,
+        },
+        crate::durable::ReplaceError::NotWritten(error) => WorkflowError::Io(error),
+    })
 }
 
 /// Load workflow state for a phase from `.devflow/state-{NN}.json`.
@@ -407,7 +429,7 @@ pub fn update_state_with<T, E: From<WorkflowError>>(
     phase: PhaseId,
     apply: impl FnOnce(Existing) -> Result<(Option<State>, T), E>,
 ) -> Result<T, E> {
-    update_state_with_wait(project_root, phase, None, apply)
+    update_state_with_wait(project_root, phase, None, apply, |_| ())
 }
 
 /// [`update_state_with`] for the verbs whose job is to diagnose a wedge: `stop`,
@@ -422,7 +444,28 @@ pub fn update_state_with_within<T, E: From<WorkflowError>>(
     wait: Duration,
     apply: impl FnOnce(Existing) -> Result<(Option<State>, T), E>,
 ) -> Result<T, E> {
-    update_state_with_wait(project_root, phase, Some(wait), apply)
+    update_state_with_wait(project_root, phase, Some(wait), apply, |_| ())
+}
+
+/// [`update_state_with_within`] with an `after_write` step: once the state `apply`
+/// returned has been written durably, `after_write` runs with the write lock still
+/// held and is given `apply`'s value. A caller that records something about the
+/// write (an event) uses it so the record exists only for a write that landed, and
+/// no other writer can act on the new state before the record is made.
+///
+/// `after_write` is not run when `apply` returns `None` (nothing is written) or
+/// when the write fails. A write renamed into place whose directory sync failed
+/// is on disk, so `after_write` runs for it and the call then returns
+/// [`WorkflowError::NotDurable`] (#374). Like `apply`, it must not block, spawn or
+/// take another lock.
+pub fn update_state_with_within_after_write<T, E: From<WorkflowError>>(
+    project_root: &Path,
+    phase: PhaseId,
+    wait: Duration,
+    apply: impl FnOnce(Existing) -> Result<(Option<State>, T), E>,
+    after_write: impl FnOnce(&T),
+) -> Result<T, E> {
+    update_state_with_wait(project_root, phase, Some(wait), apply, after_write)
 }
 
 /// What is on disk for `phase`, as a caller holding the write lock sees it.
@@ -439,6 +482,7 @@ fn update_state_with_wait<T, E: From<WorkflowError>>(
     phase: PhaseId,
     wait: Option<Duration>,
     apply: impl FnOnce(Existing) -> Result<(Option<State>, T), E>,
+    after_write: impl FnOnce(&T),
 ) -> Result<T, E> {
     let _lock = lock_for_write(project_root, phase, wait)?;
     let (next, value) = apply(read_existing(project_root, phase))?;
@@ -451,7 +495,16 @@ fn update_state_with_wait<T, E: From<WorkflowError>>(
             .into());
         }
         let contents = serde_json::to_string_pretty(&state).map_err(WorkflowError::from)?;
-        write_state_atomic(&state_path(project_root, phase), &contents)?;
+        match write_state_atomic(&state_path(project_root, phase), &contents) {
+            Ok(()) => after_write(&value),
+            // #374: the new state is in place, so what records the write is made;
+            // the caller is still told the write is not known durable.
+            Err(error @ WorkflowError::NotDurable { .. }) => {
+                after_write(&value);
+                return Err(error.into());
+            }
+            Err(error) => return Err(error.into()),
+        }
     }
     Ok(value)
 }
@@ -625,6 +678,70 @@ pub fn state_file_phases(project_root: &Path) -> Vec<PhaseId> {
     phases
 }
 
+/// Every phase with an orphaned state write temp (`.state-NN.json.<pid>.<seq>.tmp`) and
+/// no `state-NN.json`, sorted and deduplicated: the phases [`state_file_phases`] cannot
+/// name, so a caller sweeping by state file still reaches their temps (#291). Named by
+/// file, so no content is read.
+pub fn state_temp_phases(project_root: &Path) -> Vec<PhaseId> {
+    let mut phases = Vec::new();
+    let Ok(entries) = std::fs::read_dir(devflow_dir(project_root)) else {
+        return phases;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(phase) = name.to_str().and_then(state_temp_phase) else {
+            continue;
+        };
+        if !phases.contains(&phase) && !state_path(project_root, phase).exists() {
+            phases.push(phase);
+        }
+    }
+    phases.sort();
+    phases
+}
+
+/// The phase a state write temp's name (`.state-NN.json.<pid>.<seq>.tmp`) belongs to:
+/// the names [`remove_state_temps`] removes for that phase.
+fn state_temp_phase(name: &str) -> Option<PhaseId> {
+    if !name.ends_with(".tmp") {
+        return None;
+    }
+    let (phase, _) = name
+        .strip_prefix('.')?
+        .strip_prefix(STATE_FILE_PREFIX)?
+        .split_once(".json.")?;
+    phase.parse().ok()
+}
+
+/// Remove `phase`'s orphaned state write temps, and only them, under the phase's state
+/// write lock, waiting for it at most `wait` as [`clear_state_within`] does (#291).
+///
+/// `Ok(None)` when `state-NN.json` exists under the lock: a run created it after the
+/// caller's scan, so its temps may be its own and nothing is removed. Otherwise the
+/// temps removed, each named. Every state writer creates its temp under this lock, so a
+/// temp seen under it is no writer's work in progress. The state file is never removed
+/// here; [`clear_state`] is the call that removes one. A temp that cannot be removed is
+/// [`WorkflowError::StateTempRemoval`]; on [`WorkflowError::WriteLockTimeout`] nothing
+/// was removed.
+pub fn clear_orphaned_state_temps(
+    project_root: &Path,
+    phase: PhaseId,
+    wait: Duration,
+) -> Result<Option<Vec<PathBuf>>, WorkflowError> {
+    // Nothing to remove, so no lock file to leave behind in a project DevFlow has not
+    // touched.
+    if !devflow_dir(project_root).exists() {
+        return Ok(Some(Vec::new()));
+    }
+    let _lock = lock_for_write(project_root, phase, Some(wait))?;
+    if state_path(project_root, phase).try_exists()? {
+        return Ok(None);
+    }
+    let mut removed = Vec::new();
+    remove_state_temps(project_root, phase, true, &mut removed)?;
+    Ok(Some(removed))
+}
+
 /// Remove a phase's persisted state if present, with its orphaned write temps.
 /// Returns whether this call removed any file, so a caller can report only what
 /// it cleaned.
@@ -682,37 +799,52 @@ fn remove_state_files(
             Err(error) => return (removed, Err(error.into())),
         }
     }
+    let mut temps = Vec::new();
+    let result = remove_state_temps(project_root, phase, report_temp_removal_failure, &mut temps);
+    (removed || !temps.is_empty(), result)
+}
+
+/// Remove `phase`'s orphaned state write temps, pushing each removed path to `removed`.
+/// The caller holds the write lock. A temp that cannot be removed is
+/// [`WorkflowError::StateTempRemoval`] when `report_temp_removal_failure`, else a
+/// warning.
+fn remove_state_temps(
+    project_root: &Path,
+    phase: PhaseId,
+    report_temp_removal_failure: bool,
+    removed: &mut Vec<PathBuf>,
+) -> Result<(), WorkflowError> {
+    let path = state_path(project_root, phase);
     let temp_prefix = format!(
         ".{}.",
         path.file_name().unwrap_or_default().to_string_lossy()
     );
-    if let Ok(entries) = std::fs::read_dir(devflow_dir(project_root)) {
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let Some(name) = name.to_str() else { continue };
-            if !name.starts_with(&temp_prefix) || !name.ends_with(".tmp") {
-                continue;
+    let Ok(entries) = std::fs::read_dir(devflow_dir(project_root)) else {
+        return Ok(());
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if !name.starts_with(&temp_prefix) || !name.ends_with(".tmp") {
+            continue;
+        }
+        let temp = entry.path();
+        match crate::durable::remove_durably(&temp) {
+            Ok(true) => removed.push(temp),
+            Ok(false) => {}
+            Err(error) if report_temp_removal_failure => {
+                return Err(WorkflowError::StateTempRemoval {
+                    path: temp,
+                    source: error,
+                });
             }
-            let temp = entry.path();
-            match crate::durable::remove_durably(&temp) {
-                Ok(was_removed) => removed |= was_removed,
-                Err(error) if report_temp_removal_failure => {
-                    return (
-                        removed,
-                        Err(WorkflowError::StateTempRemoval {
-                            path: temp,
-                            source: error,
-                        }),
-                    );
-                }
-                Err(error) => warn!(
-                    "could not remove orphaned state temp {}: {error}",
-                    temp.display()
-                ),
-            }
+            Err(error) => warn!(
+                "could not remove orphaned state temp {}: {error}",
+                temp.display()
+            ),
         }
     }
-    (removed, Ok(()))
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1135,6 +1267,104 @@ mod tests {
 
         assert!(unloadable);
         assert_eq!(std::fs::read(&path).unwrap(), b"{not json");
+    }
+
+    #[test]
+    fn after_write_runs_after_the_write_with_the_lock_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, phase) = (dir.path(), PhaseId::new(50));
+        save_state(&state_in(root, phase, Stage::Code)).unwrap();
+        let mut calls = Vec::new();
+
+        let value = update_state_with_within_after_write(
+            root,
+            phase,
+            Duration::from_secs(5),
+            |existing| {
+                let Existing::Loaded(mut state) = existing else {
+                    panic!("the saved state must load, got {existing:?}");
+                };
+                state.stage = Stage::Validate;
+                Ok::<_, WorkflowError>((Some(state), 7_u32))
+            },
+            |value| {
+                assert_eq!(
+                    load_state(root, phase).unwrap().stage,
+                    Stage::Validate,
+                    "after_write must see the written state on disk"
+                );
+                assert!(
+                    !write_lock_is_free(root, phase),
+                    "after_write must run with the write lock held"
+                );
+                calls.push(*value);
+            },
+        )
+        .unwrap();
+
+        assert_eq!(value, 7);
+        assert_eq!(calls, vec![7], "after_write runs once with apply's value");
+    }
+
+    #[test]
+    fn after_write_does_not_run_when_the_write_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, phase) = (dir.path(), PhaseId::new(50));
+        let path = state_path(root, phase);
+        std::fs::create_dir_all(&path).unwrap();
+        let mut ran = false;
+
+        let result = update_state_with_within_after_write(
+            root,
+            phase,
+            Duration::from_secs(5),
+            |_| Ok::<_, WorkflowError>((Some(state_in(root, phase, Stage::Code)), ())),
+            |()| ran = true,
+        );
+
+        assert!(
+            result.is_err(),
+            "renaming a file onto a directory must fail the write"
+        );
+        assert!(!ran, "after_write must not run for a write that failed");
+        assert!(path.is_dir());
+    }
+
+    /// #374 (D-12): a state write renamed into place whose directory sync failed is on
+    /// disk, so `after_write` runs once for it, and the call returns `NotDurable`.
+    /// Control: `after_write_does_not_run_when_the_write_fails`.
+    #[test]
+    fn a_state_write_not_known_durable_runs_after_write_and_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, phase) = (dir.path(), PhaseId::new(50));
+        save_state(&state_in(root, phase, Stage::Code)).unwrap();
+        let path = state_path(root, phase);
+        let mut calls = 0_u32;
+
+        crate::durable::fail_next_dir_fsync_of(path.parent().unwrap());
+        let result = update_state_with_within_after_write(
+            root,
+            phase,
+            Duration::from_secs(5),
+            |existing| {
+                let Existing::Loaded(mut state) = existing else {
+                    panic!("the saved state must load, got {existing:?}");
+                };
+                state.stage = Stage::Validate;
+                Ok::<_, WorkflowError>((Some(state), ()))
+            },
+            |()| calls += 1,
+        );
+
+        assert!(
+            matches!(&result, Err(WorkflowError::NotDurable { path: at, .. }) if *at == path),
+            "a write not known durable must say so: {result:?}"
+        );
+        assert_eq!(
+            calls, 1,
+            "after_write runs once for a write that is on disk"
+        );
+        assert_eq!(load_state(root, phase).unwrap().stage, Stage::Validate);
     }
 
     #[test]
@@ -1710,6 +1940,99 @@ mod tests {
 
         assert!(!orphan_48.exists());
         assert!(orphan_49.exists());
+    }
+
+    /// An orphaned state write temp of `phase`, named as [`create_unique_temp`] names one.
+    fn plant_state_temp(root: &Path, phase: PhaseId, pid: u32, sequence: u64) -> PathBuf {
+        let temp = unique_temp_path_with(&state_path(root, phase), pid, sequence);
+        std::fs::create_dir_all(temp.parent().unwrap()).unwrap();
+        std::fs::write(&temp, "orphan").unwrap();
+        temp
+    }
+
+    /// #291 R-7: a phase whose only state artifact is an orphaned write temp is named; a
+    /// phase with its state file beside a temp is not, nor is an empty `.devflow/`.
+    #[test]
+    fn state_temp_phases_names_a_phase_with_only_an_orphaned_temp() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(devflow_dir(root)).unwrap();
+        assert_eq!(state_temp_phases(root), Vec::<PhaseId>::new());
+
+        let (seven, eight) = (PhaseId::new(7), PhaseId::new(8));
+        let temp = plant_state_temp(root, seven, 123, 0);
+        assert!(
+            temp.ends_with(".state-07.json.123.0.tmp"),
+            "{}",
+            temp.display()
+        );
+        plant_state_temp(root, eight, 123, 1);
+        std::fs::write(state_path(root, eight), "{}").unwrap();
+
+        assert_eq!(state_temp_phases(root), vec![seven]);
+    }
+
+    /// codex S10: a state file a run wrote after the scan named the phase survives the
+    /// sweep, and so does that run's temp; the sweep removes temps only, under the lock.
+    #[test]
+    fn clearing_orphaned_temps_keeps_a_state_file_written_after_the_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(7);
+        let temp = plant_state_temp(root, phase, 123, 0);
+        let scanned = state_temp_phases(root);
+        // A run that started after the scan writes its state.
+        std::fs::write(state_path(root, phase), "{}").unwrap();
+
+        let cleared = clear_orphaned_state_temps(root, phase, WRITE_LOCK_REPAIR_WAIT);
+
+        assert!(
+            state_path(root, phase).exists(),
+            "the state file written after the scan was removed"
+        );
+        assert!(temp.exists(), "a temp beside a state file was removed");
+        assert_eq!(cleared.expect("clear"), None);
+        assert_eq!(scanned, vec![phase], "the scan named the stateless phase");
+    }
+
+    /// #291 R-7: only the named phase's temps go, and they are what the call reports; a
+    /// held write lock with no wait removes nothing and names the timeout.
+    #[test]
+    fn clearing_orphaned_temps_removes_only_the_temps_of_a_stateless_phase() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (seven, eight) = (PhaseId::new(7), PhaseId::new(8));
+        let first = plant_state_temp(root, seven, 123, 0);
+        let second = plant_state_temp(root, seven, 456, 3);
+        let other = plant_state_temp(root, eight, 123, 1);
+
+        let mut removed = clear_orphaned_state_temps(root, seven, WRITE_LOCK_REPAIR_WAIT)
+            .expect("clear")
+            .expect("phase 07 has no state file, so its temps are removed");
+        removed.sort();
+        let mut expected = vec![first.clone(), second.clone()];
+        expected.sort();
+        assert_eq!(removed, expected);
+        assert!(!first.exists() && !second.exists());
+        assert!(other.exists(), "another phase's temp was removed");
+
+        let (held_tx, held_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                let _lock = lock_for_write(root, eight, None).expect("hold the write lock");
+                held_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            });
+            held_rx.recv().unwrap();
+            let error = clear_orphaned_state_temps(root, eight, Duration::ZERO).unwrap_err();
+            release_tx.send(()).unwrap();
+            assert!(
+                matches!(error, WorkflowError::WriteLockTimeout { phase, .. } if phase == eight),
+                "got {error}"
+            );
+        });
+        assert!(other.exists(), "a timed-out sweep removed a temp");
     }
 
     #[test]

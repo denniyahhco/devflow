@@ -244,11 +244,21 @@ fn config_key_alone_is_persisted_in_the_run_state() {
     let path = format!("{}:{}", fake.path.display(), host_path.to_string_lossy());
     let output = run_start(&home, &root, phase, &path, &["--until", "plan"]);
 
-    assert_success(&output, "a key-only start");
+    // Rule case 2 (#376): the agent waits, so start follows its run to 75 with the
+    // still-running line as its only stdout line.
+    assert_eq!(
+        output.status.code(),
+        Some(common::STILL_RUNNING),
+        "a key-only start must launch and follow its run\nstdout: {}\nstderr: {}",
+        stdout(&output),
+        stderr(&output)
+    );
+    common::the_still_running_line(&output, &phase.to_string());
+    // Plan 13: a real start writes the fallback note on stderr.
     assert!(
-        stdout(&output).contains("note: fallback agent codex set by devflow.toml (fallback_agent)"),
-        "the real start names the key as the source\nstdout: {}",
-        stdout(&output)
+        stderr(&output).contains("note: fallback agent codex set by devflow.toml (fallback_agent)"),
+        "the real start names the key as the source\nstderr: {}",
+        stderr(&output)
     );
     let saved: serde_json::Map<String, serde_json::Value> =
         serde_json::from_str(&fs::read_to_string(&state_path).expect("start saved the state"))
@@ -308,6 +318,10 @@ fn config_key_equal_to_the_agent_refuses_start_and_names_the_key() {
     assert!(
         refused.contains("--fallback-agent <other>") && refused.contains("remove fallback_agent"),
         "the refusal says how to override the key\nstderr: {refused}"
+    );
+    assert!(
+        !refused.contains("--fallback-agent claude"),
+        "config-key refusal must not cite --fallback-agent claude as the source\nstderr: {refused}"
     );
 }
 
@@ -378,4 +392,138 @@ fn a_valid_flag_does_not_mask_an_invalid_config_key() {
             );
         }
     }
+}
+
+/// A fresh git repository nested below a directory holding `.devflow/` and a
+/// `devflow.toml` resolves to itself rather than crossing its git boundary
+/// into the outer project. Control: a plain subdirectory (no `.git`) under the
+/// same outer directory still resolves to the outer project and reads its
+/// `devflow.toml`.
+#[test]
+fn a_nested_fresh_repo_does_not_read_an_outer_devflow_toml() {
+    let dir = tempfile::tempdir().unwrap();
+    let outer = dir.path().join("outer");
+    fs::create_dir_all(outer.join(".devflow")).unwrap();
+    let phase = PhaseId::new(5157);
+    init_repo(&outer, phase);
+    fs::write(outer.join("devflow.toml"), "fallback_agent = \"nosuch\"\n").unwrap();
+
+    let inner = outer.join("scratch/nested-fresh");
+    fs::create_dir_all(&inner).unwrap();
+    init_repo(&inner, phase);
+    let fake = stub_dir(&[("claude", AGENT_STUB)]);
+
+    let inner_out = dry_run(&inner, phase, &fake, &[]);
+    assert_success(&inner_out, "nested fresh repo dry run");
+
+    let plain_sub = outer.join("plain-sub");
+    fs::create_dir_all(&plain_sub).unwrap();
+    let control = dry_run(&plain_sub, phase, &fake, &[]);
+    assert!(
+        !control.status.success(),
+        "control: plain subdir should resolve to outer project and hit its broken devflow.toml\nstdout: {}\nstderr: {}",
+        stdout(&control),
+        stderr(&control)
+    );
+    let control_err = stderr(&control);
+    assert!(
+        control_err.contains("fallback_agent") && control_err.contains("devflow.toml"),
+        "control: expected outer devflow.toml refusal\nstderr: {control_err}"
+    );
+}
+
+/// A missing fallback binary supplied via `--fallback-agent` names the flag
+/// prefix so the operator does not mistake it for the primary `--agent`.
+#[test]
+fn a_missing_fallback_binary_from_flag_names_the_fallback_flag() {
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    let phase = PhaseId::new(5158);
+    init_repo(root, phase);
+    let fake = stub_dir(&[("claude", AGENT_STUB)]);
+
+    let output = dry_run(root, phase, &fake, &["--fallback-agent", "codex"]);
+    assert!(
+        !output.status.success(),
+        "missing fallback binary must refuse start\nstdout: {}\nstderr: {}",
+        stdout(&output),
+        stderr(&output)
+    );
+    let refused = stderr(&output);
+    assert!(
+        refused.contains("--fallback-agent codex is not ready: agent binary `codex` not found"),
+        "missing fallback binary refusal must prefix the error with --fallback-agent codex\nstderr: {refused}"
+    );
+}
+
+/// A missing fallback binary supplied via `devflow.toml`'s `fallback_agent`
+/// names the config key and does not cite `--fallback-agent <name>` as the
+/// source of the refusal.
+#[test]
+fn a_missing_fallback_binary_from_config_names_the_config_key_not_the_flag() {
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    let phase = PhaseId::new(5159);
+    init_repo(root, phase);
+    fs::write(root.join("devflow.toml"), "fallback_agent = \"codex\"\n").unwrap();
+    let fake = stub_dir(&[("claude", AGENT_STUB)]);
+
+    let output = dry_run(root, phase, &fake, &[]);
+    assert!(
+        !output.status.success(),
+        "missing config fallback binary must refuse start\nstdout: {}\nstderr: {}",
+        stdout(&output),
+        stderr(&output)
+    );
+    let refused = stderr(&output);
+    assert!(
+        refused.contains(
+            "devflow.toml's fallback_agent (codex) is refused: codex is not ready: agent binary `codex` not found"
+        ),
+        "refusal must name the config key and prefix the missing-binary error\nstderr: {refused}"
+    );
+    assert!(
+        !refused.contains("--fallback-agent codex"),
+        "config-key refusal must not cite --fallback-agent codex as the source\nstderr: {refused}"
+    );
+}
+
+/// A driver-health (`health()`) refusal for a fallback supplied via
+/// `devflow.toml` names the config key rather than `--fallback-agent <name>`.
+/// Control: the same fixture with a ready `pi` stub passes `--dry-run`.
+#[test]
+fn a_not_ready_fallback_from_config_names_the_config_key_not_the_flag() {
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    let phase = PhaseId::new(5160);
+    init_repo(root, phase);
+    fs::write(root.join("devflow.toml"), "fallback_agent = \"pi\"\n").unwrap();
+
+    let not_ready = stub_dir(&[
+        ("claude", AGENT_STUB),
+        ("pi", "printf '{\"status\":\"not_ready\"}\\n'"),
+    ]);
+    let output = dry_run(root, phase, &not_ready, &[]);
+    assert!(
+        !output.status.success(),
+        "not-ready config fallback must refuse start\nstdout: {}\nstderr: {}",
+        stdout(&output),
+        stderr(&output)
+    );
+    let refused = stderr(&output);
+    assert!(
+        refused.contains("devflow.toml's fallback_agent (pi) is refused: pi is not ready:"),
+        "refusal must name the config key and readiness reason\nstderr: {refused}"
+    );
+    assert!(
+        !refused.contains("--fallback-agent pi"),
+        "config-key readiness refusal must not cite --fallback-agent pi\nstderr: {refused}"
+    );
+
+    let ready = stub_dir(&[
+        ("claude", AGENT_STUB),
+        ("pi", "printf '{\"status\":\"ready\"}\\n'"),
+    ]);
+    let control = dry_run(root, phase, &ready, &[]);
+    assert_success(&control, "control: ready pi config fallback passes dry run");
 }

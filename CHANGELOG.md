@@ -1,5 +1,91 @@
 # Changelog
 
+## 4.0.0-alpha.4 — 2026-12-14
+
+The fourth pre-release of the v4.0 line, carrying Phases 54.1 to 54.8 and the backlog fixes merged since 4.0.0-alpha.3.
+A run can now be paused at a stage boundary, the driving agent learns of every stop point without polling, Claude's idle
+timeout sizes each silence by what is running, and auto-answer proposes its own recalibration. The bug burn-down (54.5
+to 54.8) closed the test-isolation, auto-answer, unattended-run and stop/state integrity defects found while dogfooding.
+
+`devflow-core` is a published library; `cargo semver-checks` against 4.0.0-alpha.3 reports 7 major checks failed, all
+from the `triage` to `auto_answer` rename listed under Changed.
+
+### Breaking
+
+- Decision triage is renamed auto-answer (#380, accepted for the 4.0 alpha), with no aliases:
+  - `devflow.toml`: the table is `[auto_answer]`. A leftover `[triage]` table is ignored with a `warning:` line (and
+    auto-answer is off unless `[auto_answer]` is present); `devflow status` names it
+  - `start` and `resume`: `--no-triage` is `--no-auto-answer`. A run saved by 4.0.0-alpha.3 with `triage_off` loads
+    with auto-answer on again once `[auto_answer]` is configured
+  - `devflow ledger --json`: the `triage` key is `auto_answer` and the `not_triaged` reason is `not_auto_answered`; the
+    hidden `__triage-score` verb is `__auto-answer-score`
+  - `devflow-core`: module `devflow_core::triage` is `devflow_core::auto_answer`, and `TriageConfig`, `TriageOutcome`,
+    `AnswererKind::Triage`, `config::triage_config(_to)`, `TRIAGE_ANSWERER`, `events::ANSWERING_POLICY_TRIAGE`,
+    `events::TRIAGE_FALLBACK`, `LedgerEntry.triage` and `State.triage_off` take auto-answer names
+- `start`, `resume`, `gate approve`, `gate reject`, `gate signoff` and `gate answer` now follow the run for up to 8 s
+  and exit 75 when it is still running (1 at a failure stop); `devflow wait --phase N` follows it from there. Scripts
+  that expected exit 0 after a launch or an answer need the new contract. `gate abort` does not follow (Phase 54.3, #376)
+- `DEVFLOW_GATE_NOTIFY_CMD` is no longer saved in the run's state: it comes only from the environment of the `start` or
+  `resume` that launched the runner, so a `resume` from a shell without it runs without notification (#321)
+- Codex, pi, OpenCode and Hermes no longer read `DEVFLOW_CLAUDE_IDLE_TIMEOUT_SECS` (#378)
+
+### Added
+
+- Phase 54.1: `devflow pause --phase N` stops a live run after its running stage completes; `devflow resume` continues at
+  the next stage. A pause is refused at a stage gate and during Validate in supervise mode, accepted while a stage waits
+  on a `devflow_ask` question, and the `--until` cap wins at the same boundary (#342)
+- Phase 54.3: `devflow wait --phase N` reports the run's next stop point (a gate or question opens, or the run finishes,
+  pauses, hits its `--until` cap, fails or stops), and the launching and answering verbs follow the run to it.
+  `DEVFLOW_GATE_NOTIFY_CMD` fires once at every stop point; desktop notification stays optional and off by default
+- Phase 54.4: standing answers (`[[standing_answer]]` in `devflow.toml`) answer matching agent questions without a gate,
+  except a `blocking-human` question or one whose recommendation differs from the rule (#379). Auto-answer writes
+  threshold proposals from a running window of the operator's answers; `devflow calibration approve <proposal-id>` puts
+  one in force, and explicit thresholds in `devflow.toml` still win. An audit sample of questions Jev would answer goes
+  to the operator anyway so its mistakes are measured
+- `devflow ledger N` is an audit view: who decided each question (Jev, a standing rule, the operator, an agent), answers
+  near the threshold or against the recommendation flagged, and why each question came to the operator (#501)
+- `devflow gate signoff` records the operator's sign-off at a `human_needed` verification gate and runs
+  `/gsd-verify-work`; `gate reject` there runs the quick pass like any other verification reject (Phase 54.7, #484)
+
+### Changed
+
+- Phase 54.2: Claude's idle timeout bounds each continuous silence by what is running: 120 s when nothing longer is open
+  (down from the 900 s stopgap), a Bash call's declared timeout plus 60 s (capped at 30 minutes), and 30 minutes while a
+  subagent, background task, compaction, MCP call other than `devflow_ask` or web fetch is open; a `devflow_ask`
+  question has its own hold. A kill names the budget it used. `DEVFLOW_CLAUDE_IDLE_TIMEOUT_SECS` sets the short budget
+  only (#362, #352)
+- Phase 54.7: Codex gets a fixed 1800 s idle window on the capture shape; pi, which writes only when it exits, gets none,
+  and OpenCode and Hermes are tracked in #492 (#378). Verification gaps route to the gaps plan, and a relaunch is no
+  longer refused for work already answered
+- Phase 54.5: every test runs in its own process (cargo-nextest is the gate's runner); each known flaky test was fixed at
+  its cause or closed with the conditions under which it no longer reproduced
+
+### Fixed
+
+- Phase 54.6: auto-answer strips recommendation markers before sending a question to Jev, refuses an empty question,
+  never records Jev's answer as the operator's, and no longer turns off or skips a proposal silently; the phase
+  close-out tools no longer drop fix commits or refuse valid cuts (#350, #355, #356, #358, #359, #382, #383, #425-#430,
+  #445, #451-#453, #457, #458, #464, #472, #473)
+- Phase 54.8: stop, discard, cleanup, gate approval and resume no longer lose state or recovery refs or misreport what
+  they did. Validate's prompt keeps `NN-VALIDATION.md` out of the verifier's covered files, so its rewrite no longer
+  stales GSD's verification and loops the run (#517)
+- `devflow gate answer` no longer reports "no registered waiter" for an answer the question server took: the server
+  keeps a pickup receipt while it closes the question (a failed receipt write can still give the old message).
+  `devflow discard` removes a leftover receipt and refuses while that stage's question server may still be closing;
+  `devflow cleanup` prints its summary after the merged-branch sweep (#557, #559, #560, #561; residual risks in #563)
+- A quota denial followed by a torn JSON line and a parsed event reads as torn for both the monitor and the verdict,
+  never as a rate limit (#384)
+- A stopped runner's exit 143 counts as success for the service unit (#279)
+- The pipeline no longer advances over uncommitted plans or a silent last turn (#305, #292); discard deregisters the
+  roots-registry entry (#336); `project_root` stops at the git repository boundary (#335); a fallback refusal names its
+  source (#260)
+- `parse_reset_time` validates calendar month-end days (#313); OpenCode's agent list is parsed after stripping ANSI
+  escapes (#290); `devflow doctor` drops the obsolete GitHub CLI check
+- Dependency advisories for serde_json and pin-project-lite cleared (#488)
+- Tooling: `cut-release.sh` detects `BREAKING CHANGE` footers (#268); container checks are locked, orphaned CI volumes
+  pruned, `check-in-container.sh` is shellcheck-clean (#332), and `backlog-worktree.sh` claims safely (#395); the flake
+  harness is hardened (#442, #443, #444, #446)
+
 ## 4.0.0-alpha.3 — 2026-11-29
 
 The third pre-release of the v4.0 line, carrying Phase 54 and the #352 idle-timeout fix. DevFlow can now answer a

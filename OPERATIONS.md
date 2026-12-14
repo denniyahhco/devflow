@@ -14,7 +14,11 @@ Plan → Code → Validate
 ```
 
 - **Plan / Code** launch a headless coding agent with the stage's
-  GSD command.
+  GSD command. A Plan that reports success moves on to Code only when every
+  `NN-*-PLAN.md` of the phase is committed in the run's tree: an untracked
+  or changed plan, or git failing to answer, stops at Plan's
+  `stage_failure` gate naming the files. Plans under a `.planning/` that
+  git ignores are not checked.
 - **Validate** passes only when the agent reports an explicit
   `verdict: pass` **and** GSD's own reader, `gsd query verification status`,
   reports `passed` for the phase ([How Validate decides](#how-validate-decides)).
@@ -34,23 +38,27 @@ Plan → Code → Validate
 
 | Command | Purpose |
 |---|---|
-| `devflow start --phase N --agent claude\|codex\|opencode --mode auto\|supervise [--no-worktree] [--dry-run] [--until plan\|code\|validate] [--reviews] [--fallback-agent <agent>] [--no-triage]` | Begin a phase: launches the run as the phase's systemd user unit and returns once the unit is ready ([Run shape](#run-shape)); the unit's runner owns the agent and auto-advances. It runs only a new phase and removes or replaces nothing (52.1 D-09.1, D-20), refusing in this order: a live run (its runner lock is held), naming `devflow stop --phase N`; a finished run, naming the close-out and `devflow discard --phase N`; an incomplete run, naming `devflow resume --phase N`; a state file that does not load, gate files left with no run, or a leftover phase worktree or branch, each naming `devflow discard --phase N`. A state that only a killed `start` left (it never prepared the run) counts as no run, and `start` proceeds over it. `--dry-run` makes the same checks in the same order, read-only: the user-manager probe, these refusals (with no phase holder, write lock or reservation), the agent-binary check and the base branch's resolution, so it prints the refusal a real `start` would print; it never fetches, fast-forwards, creates a worktree or writes under `.devflow/`. A dry run that passes prints one line naming the start checks it skipped (base currency, phase reachability, and the CONTEXT.md/PLAN.md checks on the base), then the pipeline (52.1 D-26, D-27). `--until <stage>` runs through `<stage>` then halts cleanly (no orphaned monitor, no `doctor` false positive) instead of continuing; `--until validate` halts nothing, prints a note saying so and records an `until_noop` event: the run ends as one without `--until` does ([How a run ends](#how-a-run-ends)). `--until define` and `--until ship` are rejected by clap as invalid values: there is no Define or Ship stage. Refuses before scaffolding anything if phase N is not reachable from `develop` (see Preflight refusals below). `--reviews` runs Plan as `/gsd-plan-phase N --reviews`, replanning from the phase's review: it is refused, before anything is scaffolded, unless exactly `.planning/phases/NN-<slug>/NN-REVIEWS.md` is on the base the run forks from (a copy only in the primary checkout, or a REVIEWS.md elsewhere under the phase directory, does not count; a base git cannot list, or two `NN-*` phase directories on it, refuse too, naming git's error or both directories; the dry run names this check as one it skips), kept across `resume`, and ended when Plan completes or the run leaves Plan. `--fallback-agent <agent>` names one agent that takes over if the Code stage is rate-limited: one hop per run, at Code only (a rate limit at any other stage waits at the stage's gate), relaunching Code in the same worktree on the same branch. It is saved in `state-NN.json`, and refused when it equals `--agent`, when its binary is missing or its driver unhealthy, and in `--mode auto` unless it is `claude` or `antigravity`. That launch check is best effort: the full preflight runs again at the handoff, a refusal there leaves the run waiting at the Code gate, and a relaunch that fails after the handoff stops at a Code gate (see [Rate-limit failover](#rate-limit-failover)). Without the flag, `start` uses `devflow.toml`'s `fallback_agent` key and prints a note naming it; the flag wins the value, and no environment variable selects a fallback. After every refusal, `start` (a dry run too) warns on stderr, and does not refuse, when git does not ignore GSD's derived files `.planning/state.json`, `.planning/milestone.lock` or `.gsd/`, naming the `.gitignore` lines to add, and names `git rm --cached` for every tracked file under them (every file under `.gsd/`, not only one); a check git could not answer is listed under its own header. A real start reads the ignore rules of the tree the run forks (its worktree, or the primary checkout on the new feature branch with `--no-worktree`), a dry run those of the primary checkout; outside a git work tree it says nothing. `--no-triage` turns decision triage off for this run (`triage_off` in `state-NN.json`): every question goes to the operator; it is refused, a dry run included, when `devflow.toml`'s `[triage] enabled` is not true |
-| `devflow resume --phase N [--agent <agent>] [--fallback-agent <agent>] [--reviews] [--no-triage]` | Resume a rate-limited or infra-paused phase from its saved stage (loads `state-NN.json`, does not recreate the branch/worktree or reset to Plan) and launches it as a new unit, returning once the unit is ready, as `start` does ([Run shape](#run-shape)) — the command a rate-limit gate names for after the reset. A run halted by `--until` resumes at the stage the halted move was going to, with the counters a normal advance resets: a plain `--until plan` halt resumes at Code, and a halt reached through a Plan→Validate move (a Plan gate's answer that runs Validate again) resumes at Validate. A run the operator stopped resumes at its saved stage. A run that finished (its Validate passed) is refused, naming `devflow start`, and nothing is launched. It reruns the stage, so a pending gate is asked again: it sets any unused answer aside and reports it, and reports an answer that was claimed with no record that it was applied (see [Answering gates](#answering-gates)). `--agent <agent>` hands the run to another agent (an `agent_handoff` event with reason `resume --agent`); naming the run's saved, unused fallback is refused unless `--fallback-agent` names another. `--fallback-agent <agent>` sets the fallback or re-arms a spent one, checked as on `start`; like any resume it is accepted only on a run that is not live. Without it the saved fallback is kept as it is, spent or not: `resume` does not re-read `devflow.toml`. `--reviews` reruns Plan as a reviews pass (`/gsd-plan-phase N --reviews`) on a run its `--until plan` cap halted after Plan, instead of advancing; the cap still holds, so the run halts again after Plan and a plain `resume` then advances. It is refused, before anything is written, in any other state, naming why, and when the phase's `NN-REVIEWS.md` is missing from the run's checkout, naming the path, or the run's checkout has two `NN-*` phase directories, naming both. `--no-triage` turns decision triage off for the resumed run; it is refused, before anything is written, when `devflow.toml`'s `[triage] enabled` is not true or the run already has triage off. A resume without it keeps the run's setting. |
-| `devflow status` | Every phase with a state: the header lists the active runs and names each other phase's kind (finished, stopped, worktree missing). Per phase: `run: active`, `run: stopped`, `run: finished`, or `run: not active` when its recorded worktree no longer exists (the worktree line is marked `(missing)`); a stopped or finished run's `stop reason:` verbatim; `fallback: armed` (configured, not used), `spent` (already handed off) or `none`; stage, gate state, elapsed, last action; and, when `devflow.toml` has a `[triage]` table, a `triage:` line (see [Decision triage](#decision-triage)). Each phase's first line is its run's liveness answer from the runner lock (`live`, `live (stopping)`, `finished`, `stopped`, `crashed`, …) with the verb that applies; see [Run liveness](#run-liveness). Also shows a held state write lock with its holder, and lists set-aside gate answers |
+| `devflow start --phase N --agent claude\|codex\|opencode --mode auto\|supervise [--no-worktree] [--dry-run] [--until plan\|code\|validate] [--reviews] [--fallback-agent <agent>] [--no-auto-answer]` | Begin a phase: launches the run as the phase's systemd user unit, then waits up to 8 s for the run's next stop and exits 0, 1 or 75 like `devflow wait`, printing that one line ([Run shape](#run-shape)); the unit's runner owns the agent and auto-advances. It runs only a new phase and removes or replaces nothing (52.1 D-09.1, D-20), refusing in this order: a live run (its runner lock is held), naming `devflow stop --phase N`; a finished run, naming the close-out and `devflow discard --phase N`; an incomplete run, naming `devflow resume --phase N`; a state file that does not load, gate files left with no run, or a leftover phase worktree or branch, each naming `devflow discard --phase N`. A state that only a killed `start` left (it never prepared the run) counts as no run, and `start` proceeds over it. `--dry-run` makes the same checks in the same order, read-only: the user-manager probe, these refusals (with no phase holder, write lock or reservation), the agent-binary check and the base branch's resolution, so it prints the refusal a real `start` would print; it never fetches, fast-forwards, creates a worktree or writes under `.devflow/`. A dry run that passes prints one line naming the start checks it skipped (base currency, phase reachability, and the CONTEXT.md/PLAN.md checks on the base), then the pipeline (52.1 D-26, D-27). `--until <stage>` runs through `<stage>` then halts cleanly (no orphaned monitor, no `doctor` false positive) instead of continuing; `--until validate` halts nothing, prints a note saying so and records an `until_noop` event: the run ends as one without `--until` does ([How a run ends](#how-a-run-ends)). `--until define` and `--until ship` are rejected by clap as invalid values: there is no Define or Ship stage. Refuses before scaffolding anything if phase N is not reachable from `develop` (see Preflight refusals below). `--reviews` runs Plan as `/gsd-plan-phase N --reviews`, replanning from the phase's review: it is refused, before anything is scaffolded, unless exactly `.planning/phases/NN-<slug>/NN-REVIEWS.md` is on the base the run forks from (a copy only in the primary checkout, or a REVIEWS.md elsewhere under the phase directory, does not count; a base git cannot list, or two `NN-*` phase directories on it, refuse too, naming git's error or both directories; the dry run names this check as one it skips), kept across `resume`, and ended when Plan completes or the run leaves Plan. `--fallback-agent <agent>` names one agent that takes over if the Code stage is rate-limited: one hop per run, at Code only (a rate limit at any other stage waits at the stage's gate), relaunching Code in the same worktree on the same branch. It is saved in `state-NN.json`, and refused when it equals `--agent`, when its binary is missing, when it has no `devflow_ask` registration (only `claude`, `codex` and `pi` have one), or when its driver is unhealthy. That launch check is best effort: the full preflight runs again at the handoff, a refusal there leaves the run waiting at the Code gate, and a relaunch that fails after the handoff stops at a Code gate (see [Rate-limit failover](#rate-limit-failover)). Without the flag, `start` uses `devflow.toml`'s `fallback_agent` key and prints a note naming it; the flag wins the value, and no environment variable selects a fallback. After every refusal, `start` (a dry run too) warns on stderr, and does not refuse, when git does not ignore GSD's derived files `.planning/state.json`, `.planning/milestone.lock` or `.gsd/`, naming the `.gitignore` lines to add, and names `git rm --cached` for every tracked file under them (every file under `.gsd/`, not only one); a check git could not answer is listed under its own header. A real start reads the ignore rules of the tree the run forks (its worktree, or the primary checkout on the new feature branch with `--no-worktree`), a dry run those of the primary checkout; outside a git work tree it says nothing. `--no-auto-answer` turns auto-answer (Jev) off for this run (`auto_answer_off` in `state-NN.json`): every question goes to the operator; it is refused, a dry run included, when `devflow.toml`'s `[auto_answer] enabled` is not true |
+| `devflow resume --phase N [--agent <agent>] [--fallback-agent <agent>] [--reviews] [--no-auto-answer]` | Resume a rate-limited or infra-paused phase from its saved stage (loads `state-NN.json`, does not recreate the branch/worktree or reset to Plan) and launches it as a new unit, then, as `start` does, waits up to 8 s for the run's next stop and exits 0, 1 or 75 like `devflow wait`, printing that one line ([Run shape](#run-shape)) — the command a rate-limit gate names for after the reset. A run halted by `--until` resumes at the stage the halted move was going to, with the counters a normal advance resets: a plain `--until plan` halt resumes at Code, and a halt reached through a Plan→Validate move (a Plan gate's answer that runs Validate again) resumes at Validate. A run halted by `devflow pause` resumes the same way, at the stage the halted move was going to (after an auto fix-pass loop-back it relaunches Code with its fix), and keeps an `--until` cap the pause did not fire. Every resume clears a pause request still pending, recording `pause_cleared` with reason `resume` and printing a line. A paused run whose runner and holder have exited (after a reboot) is not live and resumes the same way. A run the operator stopped resumes at its saved stage. A run that finished (its Validate passed) is refused, naming `devflow start`, and nothing is launched. It reruns the stage, so a pending gate is asked again: it sets any unused answer aside and reports it, and reports an answer that was claimed with no record that it was applied (see [Answering gates](#answering-gates)). `--agent <agent>` hands the run to another agent (an `agent_handoff` event with reason `resume --agent`); naming the run's saved, unused fallback is refused unless `--fallback-agent` names another. `--fallback-agent <agent>` sets the fallback or re-arms a spent one, checked as on `start`; like any resume it is accepted only on a run that is not live. Without it the saved fallback is kept as it is, spent or not: `resume` does not re-read `devflow.toml`. `--reviews` reruns Plan as a reviews pass (`/gsd-plan-phase N --reviews`) on a run its `--until plan` cap halted after Plan, instead of advancing; the cap still holds, so the run halts again after Plan and a plain `resume` then advances. It is refused, before anything is written, in any other state, naming why, and when the phase's `NN-REVIEWS.md` is missing from the run's checkout, naming the path, or the run's checkout has two `NN-*` phase directories, naming both. `--no-auto-answer` turns auto-answer (Jev) off for the resumed run; it is refused, before anything is written, when `devflow.toml`'s `[auto_answer] enabled` is not true or the run already has auto-answer off. A resume without it keeps the run's setting. |
+| `devflow status` | Every phase with a state: the header lists the active runs and names each other phase's kind (finished, stopped, worktree missing). Per phase: `run: active`, `run: stopped`, `run: finished`, or `run: not active` when its recorded worktree no longer exists (the worktree line is marked `(missing)`); a stopped or finished run's `stop reason:` verbatim; `fallback: armed` (configured, not used), `spent` (already handed off) or `none`; stage, gate state, elapsed, last action; and, when `devflow.toml` has an `[auto_answer]` table, the `auto-answer:` lines (see [Auto-answer (Jev)](#auto-answer-jev)). Each phase's first line is its run's liveness answer from the runner lock (`live`, `live (stopping)`, `finished`, `stopped`, `crashed`, …) with the verb that applies; see [Run liveness](#run-liveness). Also shows a held state write lock with its holder, and lists set-aside gate answers |
 | `devflow logs [-f] [--phase N] [--stderr]` | Print/follow a phase's captured agent output |
-| `devflow history [N]` | Show chronological events with retained capture and review evidence for a phase |
-| `devflow ledger <phase> [PROJECT] [--json]` | List a phase's questions from `.devflow/events.jsonl` (no other file is read or written) in two sections, in log order. **Decided**: the questions triage answered. **Escalated**: every other question, with its reason: a score below a threshold (`pre_check_below_threshold`, `top_probability_below_threshold`), `blocking_human`, `no_threshold`, `single_option` (a question with a single option), a triage fallback reason (such as `timeout` or `ledger_unwritable`), or `not_triaged` when triage did not run. Each entry shows the question id, stage, kind and gate, the question, the options, the triage scores and the thresholds in force, the answer with its policy and `answered_by`, and any overrides in log order with the effective (last) answer. An escalated question has no answer until the operator answers it (`devflow gate answer`); in `--json` it has no `answer` key at all, not an empty one. A phase with no questions prints both sections as `none` (`--json`: `decided: []`, `escalated: []`) |
-| `devflow ledger override <phase> --question-id <id> (--option <id> \| --text <answer>) [--project PATH]` | Replace the answer of one answered question in the phase's ledger (D-15, D-18): it appends one `question_overridden` event (`question_id`, `override_id`, `answer`, `was`, `overridden_by`, `run_started_at`) to `.devflow/events.jsonl`, and `devflow ledger` then shows the original answer, the override and the effective answer. Any answered question can be overridden, whoever answered it (triage, the operator or an agent), and again: the last override is the effective answer. The override re-opens the question to the agent: for a question of the phase's current run the next stage DevFlow launches for that run receives it in its prompt; otherwise the reply says it is recorded in the ledger and the corpus and no launch of that run remains to carry it. It is the operator's verb: `overridden_by` is the operator name an unmarked `gate answer` records. **Refuses, writing nothing:** `DEVFLOW_ANSWERED_BY` set (an `agent:` marker included); a question id not in the ledger; a question of a run `devflow discard` removed; a question still open, naming `devflow gate answer <phase> --gate-id <gate id>`; a question closed without an answer; an option the question did not offer; an empty `--text`; and an answer equal to the effective one. `--option` and `--text` are exclusive and one is required. An override the event log cannot take is refused too: it exits non-zero, says the override was not recorded, and acknowledges nothing |
+| `devflow wait --phase N [--for <seconds>] [PROJECT]` | Wait for a phase's run to reach its next stop point and report it in one line on stdout with one exit code, returning within 8 s by default, so an agent whose harness hands commands back after about 10 s learns of every stop by calling it in a loop. `--for <seconds>` sets this call's bound to a whole number of seconds from 1 to 600, for a harness that allows a longer command (Claude Code allows 600 s); `--for 0` is refused with "--for must be at least 1 second (1-600)", a value over 600 with "--for is capped at 600 seconds (1-600); call devflow wait again to wait longer", and a value that is not a whole number with "--for takes whole seconds (1-600)", each before anything is waited on. When `start`, `resume` or a gate answer follows the run the same way, the bound is always 8 s and takes neither `--for` nor an environment variable, it covers that follow only, and the launch has its own bound. A stop already reached is reported at once. It exits 0 at an expected stop, naming the commands that answer or continue it: an open approval gate (naming only the answers its kind accepts, each with `--stage` and `--gate-id`), an open question gate (naming `devflow gate answer N --stage S --gate-id ID`), a finished run, a run halted at its `--until` cap or by `devflow pause`, and a run the operator stopped (`devflow stop`). It exits 1 at a failure: a `stage_failure` gate, a rate-limit gate, a gate whose kind cannot be read, a run stopped for any other reason (such as a refused relaunch or a failed resume launch, with its reason), an aborted run (read from the event log once its state is gone), a runner that is gone while the run neither finished nor stopped, a state file that does not load on two polls in a row, a liveness read that failed, and a phase with no run and no record of one. It exits 75 while the run is still running, with a line naming its stage and `devflow wait --phase N` to call again; a gate that is still opening, or whose answer is already on disk, is still running. A finished or stopped run whose runner is still exiting is reported with its own code and the note `(its runner is still exiting)`. `wait` only reads: it answers, pauses or stops nothing and writes nothing, so killing it leaves the run untouched |
+| `devflow history [N] [--verbose]` | Show a phase's run grouped by stage at the local clock, with gate causes, one line per question and `devflow logs --phase N --attempt K` for each kept launch output; `--verbose` shows every event with retained capture and review evidence |
+| `devflow ledger <phase> [PROJECT] [--json]` | List a phase's questions from `.devflow/events.jsonl` (no other file is read or written) as an audit you can read at a glance (#501). The first line after the title counts who decided them (`9 questions: 2 by Jev, 1 by standing rule, 6 by you (2 against the recommendation)`). Then one section per way a question was settled, in log order, an empty one left out: **Decided by Jev** (auto-answer decided it), **Standing rule** (a `[[standing_answer]]` rule answered it; see [Standing answers](#standing-answers)), **Answered by you**, **Answered by an agent**, **Answered by another answerer**, **Waiting for you** and **Closed without an answer**. Each question leads with its outcome by option label and who chose it (`→ Stay additive (new types only) · Jev 96%, needs 92%`), with a flag on what deserves a look: a Jev decision within 2 points at or above its threshold (`⚑ at the threshold`, `⚑ near the threshold`) and your answer against the recommendation (`⚑ against the recommendation (<label>)`). Below it, once and in plain words, why auto-answer sent the question to you (`Jev was unsure: 91% for Add OpenCode and Hermes, needs 92%`, `Jev's pre-check failed: 30%, needs 37%`, `every question came to you (calibration: escalate all)`, `only you may answer it (blocking-human)`, `Jev could not answer: it timed out`, …); for a question the audit draw sent to you (see [Auto-answer (Jev)](#auto-answer-jev)), `audit: Jev agreed` or `audit: Jev disagreed: it would have chosen <label>`, `audit: open, Jev's pick is hidden until you answer`, or `audit: answered by agent:<name>, not scored`; each override (`overridden Dec 8 16:00 by you → <label> (was <label>)`); and when it was asked and answered (`asked Dec 8 15:38 · answered 16:09 (31 m)`, `answered at once`), at the local clock. A question's stage and kind show only when they differ between questions; the pre-check shows only when it failed. The view ends with every question id by group and the command that overrides an answer (`devflow ledger override <phase> --question-id <id> --option <option>`), and the id of every past override. A phase with no questions prints `no questions`. `--json` is the full fold, unchanged by the view: four arrays `decided`, `standing`, `audited` and `escalated`, each entry with its question id, stage, kind and gate, the question, the options, the auto-answer object (scores, the pinned model id and the thresholds in force), the escalation `reason` as its code (`pre_check_below_threshold`, `top_probability_below_threshold`, `blocking_human`, `no_threshold`, `single_option`, `not_sendable`, `calibrated_escalate_all`, `unmeasured_model`, an auto-answer fallback reason such as `timeout` or `ledger_unwritable`, or `not_auto_answered`), the answer with its policy and `answered_by`, `jev_agreed` for an audit, and any overrides in log order with the effective (last) answer. A question nobody has answered has no `answer` key at all, not an empty one; a phase with no questions has four empty arrays |
+| `devflow ledger override <phase> --question-id <id> (--option <id> \| --text <answer>) [--project PATH]` | Replace the answer of one answered question in the phase's ledger (D-15, D-18): it appends one `question_overridden` event (`question_id`, `override_id`, `answer`, `was`, `overridden_by`, `run_started_at`) to `.devflow/events.jsonl`, and `devflow ledger` then shows the original answer, the override and the effective answer. Any answered question can be overridden, whoever answered it (auto-answer, a standing answer, the operator or an agent), and again: the last override is the effective answer. The override re-opens the question to the agent: for a question of the phase's current run the next stage DevFlow launches for that run receives it in its prompt; otherwise the reply says it is recorded in the ledger and the corpus and no launch of that run remains to carry it. It is the operator's verb: `overridden_by` is the operator name an unmarked `gate answer` records. **Refuses, writing nothing:** `DEVFLOW_ANSWERED_BY` set (an `agent:` marker included); a question id not in the ledger; a question of a run `devflow discard` removed; a question still open, naming `devflow gate answer <phase> --gate-id <gate id>`; a question closed without an answer; an option the question did not offer; an empty `--text`; and an answer equal to the effective one. `--option` and `--text` are exclusive and one is required. An override the event log cannot take is refused too: it exits non-zero, says the override was not recorded, and acknowledges nothing |
+| `devflow calibration approve <proposal-id> [--project PATH]` | Put a pending auto-answer calibration proposal in force (D-16): it appends one approval line (`record` `approval`, `proposal_id`, `approved_by`, `ts`) to `.devflow/calibration.jsonl`, and from the next question the proposal's thresholds are in force (see [Calibration](#calibration)). It reports the pair now in force and both keys' counts at it, and says when a `devflow.toml` threshold key still wins. It is the operator's verb: `approved_by` is the operator name an unmarked `gate answer` records. It runs under the calibration lock `.devflow/.calibration.lock` that proposals take. **Refuses, writing nothing:** `DEVFLOW_ANSWERED_BY` set (an `agent:` marker included); an id that is not 16 lowercase hex digits; a `devflow.toml` without an enabled `[auto_answer]` table or with an `[auto_answer]` error; an unreadable history, or one with an unreadable line (`the calibration history is damaged (<n> unreadable line(s) in .devflow/calibration.jsonl)`); an unknown id; a proposal for another model than `devflow.toml` configures; an unreadable event log; a proposal made before the model last changed (`proposal <id> was made before the model last changed`); an already-approved proposal; a superseded proposal (naming the pending one); a proposal older than the approved one when none is pending (naming the approved one); a proposal measured with other `devflow.toml` thresholds than those set now (`measured with other devflow.toml thresholds than those set now`, judged by the `devflow.toml` read under the calibration lock, so a pin added while the approval waited is refused); a proposal that sets a threshold outside its floor or [0, 1] (`outside its floor`; only a hand-edited history holds one, because generated proposals stay inside the floors); thresholds in force that cannot be resolved again under the calibration lock (`could not be resolved again under the calibration lock`: `devflow.toml` became unreadable or gained an `[auto_answer]` error, now configures another model, or a calibration source became unreadable while the approval waited; the refusal names the warning of that read, such as `devflow.toml does not parse (...)`); and a proposal that would loosen a threshold by more than 0.05 from the value in force under the calibration lock when it is approved. On success it reports the thresholds of the `devflow.toml` read under the lock. An approval the history cannot take exits non-zero, says it was not recorded, and acknowledges nothing. When a question scored by another model reaches the event log while the approval is written, approve exits non-zero with `the approval of proposal <id> was recorded, but ...`: the line is written, but a new calibration began and it is not in force |
 | `devflow gate list` | Gates awaiting a response |
-| `devflow gate approve <phase> [--stage S] [--note ...] [--gate-id ID]` | Approve a gate — the workflow advances |
-| `devflow gate reject <phase> --note ... [--stage S] [--gate-id ID]` | Reject — the stage is fixed and relaunched; the run stays alive, whatever the note says |
-| `devflow gate abort <phase> [--note ...] [--stage S] [--gate-id ID]` | Abort — the only answer that ends the run |
-| `devflow gate answer <phase> --gate-id <id> (--option <id> \| --text <answer>) [--stage S]` | Answer a question gate with one of the options it offers, or with free text; the agent's `devflow_ask` call returns that answer. `--gate-id` is required, exactly one of `--option` and `--text` is given, an option id must match an offered id exactly (no case folding), and `--text ""` is an empty answer, not an unanswered question. `gate approve` and `gate reject` are refused on a question gate; `gate abort` still ends the run |
-| `DEVFLOW_ANSWERED_BY=agent:<name>` (environment, on any `gate answer`, `approve`, `reject` or `abort`) | Records who answered (#343). Unset, the answer is the operator's: `$USER`, or `devflow-cli` when `USER` is unset or empty. A delegated agent session sets it once, to `agent:<name>` (`<name>` is 1-32 lowercase letters, digits, `-` or `_`, starting with a letter or digit), and every answer it gives is recorded as that agent's in the gate response, the `question_answered` event, the agent's `devflow_ask` reply, `devflow history` and `gate show`. Any other value is refused and nothing is written; `triage:*` is refused because only DevFlow's own triage records a triage answer. The marker is cooperative: an agent that does not set it is recorded as the operator, and nothing detects that. Only operator answers count as triage reference labels |
+| `devflow gate approve <phase> [--stage S] [--note ...] [--gate-id ID]` | Approve a gate — the workflow advances. After the answer it then waits up to 8 s for the run's next stop and exits 0, 1 or 75 like `devflow wait`, printing one line: it opens with the answer taken (`<answer> taken at the <stage> gate <id>`), then, after `; `, the run's next stop as `devflow wait` reports it; when the answer was written but no waiter will act, the line names the repair instead and the verb exits 1. The gate it answered is named only as the answer taken, never reported back as the stop |
+| `devflow gate reject <phase> --note ... [--stage S] [--gate-id ID]` | Reject — the stage is fixed and relaunched; the run stays alive, whatever the note says. After the answer it then waits up to 8 s for the run's next stop and exits 0, 1 or 75 like `devflow wait`, printing one line: it opens with the answer taken (`<answer> taken at the <stage> gate <id>`), then, after `; `, the run's next stop as `devflow wait` reports it; when the answer was written but no waiter will act, the line names the repair instead and the verb exits 1. The gate it answered is named only as the answer taken, never reported back as the stop, and after a refused answer only the gate that reopens is |
+| `devflow gate signoff <phase> --stage validate [--gate-id <id>] --note "<sign-offs>"` | Sign off a Validate gate where GSD reads `human_needed` (#484): accepted at either `human_needed` gate (`human_needed` or `disagreement_over_human_needed`) only while a fresh GSD read at the moment of the verb returns `human_needed`. The run then takes `/gsd-verify-work` with the note as the sign-off results, then Validate. `--stage` and `--note` are required. Without `--gate-id` it signs off the gate open now at that stage; with it, a gate opened since is refused (#512). **Refuses, writing nothing:** another GSD status or a failed GSD read (naming what was read), a stage other than `validate`, a blank note, a malformed or stale gate id, a gate that is not a verification gate (a question gate's refusal names its `devflow gate answer` line), and a gate with no registered waiter; each refusal names the answers that apply. After the answer it then waits up to 8 s for the run's next stop and exits 0, 1 or 75 like `devflow wait`, printing one line: it opens with `signoff taken at the validate gate <id>`, then, after `; `, the run's next stop as `devflow wait` reports it; when the answer was written but no waiter will act, the line names the repair instead and the verb exits 1 |
+| `devflow gate abort <phase> [--note ...] [--stage S] [--gate-id ID]` | Abort — the only answer that ends the run. It exits 0 once it has published the abort and follows nothing; `devflow wait` exits 1 once it observes the finished abort: each code describes its own operation |
+| `devflow gate answer <phase> [--gate-id <id>] (--option <id> \| --text <answer>) [--stage S]` | Answer a question gate with one of the options it offers, or with free text; the agent's `devflow_ask` call returns that answer. Without `--gate-id` it answers the one gate open now, as `gate approve` does; with it, a gate opened since is refused (#512). Exactly one of `--option` and `--text` is given, an option id must match an offered id exactly (no case folding), and `--text ""` is an empty answer, not an unanswered question. `gate approve` and `gate reject` are refused on a question gate; `gate abort` still ends the run. After the answer it then waits up to 8 s for the run's next stop and exits 0, 1 or 75 like `devflow wait`, printing one line: it opens with the answer taken (`<answer> taken at the <stage> gate <id>`), then, after `; `, the run's next stop as `devflow wait` reports it; when the answer was written but no waiter will act, the line names the repair instead and the verb exits 1. The question it answered is named only as the answer taken, never reported back as the stop |
+| `DEVFLOW_ANSWERED_BY=agent:<name>` (environment, on any `gate answer`, `approve`, `reject` or `abort`) | Records who answered (#343). Unset, the answer is the operator's: `$USER`, or `devflow-cli` when `USER` is unset or empty. A delegated agent session sets it once, to `agent:<name>` (`<name>` is 1-32 lowercase letters, digits, `-` or `_`, starting with a letter or digit), and every answer it gives is recorded as that agent's in the gate response, the `question_answered` event, the agent's `devflow_ask` reply, `devflow history` and `gate show`. Any other value is refused and nothing is written; `auto:*` (and the pre-rename `triage:*`) is refused because only DevFlow's own auto-answer records an auto-answer, and `rule:*` because only an operator-written standing answer in `devflow.toml` records a rule answer. The marker is cooperative: an agent that does not set it is recorded as the operator, and nothing detects that. Only operator answers count as auto-answer reference labels |
 | `devflow gate sweep [--max-age-secs N] [--dry-run] [--root PATH]` | Answer or report aged, unattended gates across every registered root (or one `--root`) — bounds an abandoned run's lifetime without `kill(1)`. On-demand only; nothing schedules it. Never writes an approval, and leaves a question gate alone at any age: it ends at its own timeout, by `gate answer` or by `gate abort` |
+| `devflow pause --phase N [PROJECT] [--root PATH]` | Ask a phase's live run to stop at the next stage boundary instead of mid-stage. It records a pause request on the run and returns at once, printing one line naming the stage that will finish; that stage finishes, then the run stops at its boundary (stopped, stop reason `paused after <stage> completed (devflow pause)`, see [How a run ends](#how-a-run-ends)), and `devflow resume --phase N` continues at the next stage. A run that is not live (stopped, finished, crashed, or no run) is refused in one line naming its liveness and the verb that applies, as `devflow status` words it, and a phase another DevFlow verb holds is refused naming that verb's pid. A run waiting at a gate is refused in one line naming that gate, only the answers that gate's kind accepts and `devflow gate abort` (each with `--stage` and `--gate-id`), and `devflow stop --phase N`: no gate sits between a finished stage and the next, so there is no boundary to wait for. A supervise-mode run in Validate is refused in one line saying Validate ends at a gate in supervise mode, naming the same approve, reject and stop commands. In auto mode a pause in Validate is accepted; its line says it is cleared if Validate passes (the run finishes) or ends at a gate, and names an open question gate as any stage does. If the request is renamed into place but its directory sync fails, the request is in effect (the runner reads it), so the pause is still accepted with its `pause_requested` event and exits 0, and its line says the request is on disk but its durability is not confirmed, naming the error. A stage waiting on a `devflow_ask` question accepts the pause; the line says the question stays open, and the pause takes effect when that stage finishes. A pause made just after a gate was answered stops the run before the stage the answer launches, keeping the answer for `devflow resume`. This also holds when the answer relaunches the same stage (a retry or relaunch, a reject with a note, Validate again, the gaps Plan pass again): the run stops before that relaunch, keeping a reject's note, and `devflow resume --phase N` relaunches that stage. A second pause while one is pending changes nothing and says so, and a gate the run opens after the pause was accepted clears it (see [How a run ends](#how-a-run-ends)). `pause` signals nothing, answers no gate and writes only the request; `devflow stop --phase N` still ends a run mid-stage. `--root` overrides the positional project root |
 | `devflow stop --phase N [PROJECT] [--root PATH]` | End a phase's run by stopping its user unit ([Run shape](#run-shape)) with `systemctl --user stop`, which returns once the unit is down: the manager sends SIGTERM to every process in the unit, the runner and the agent alike, and SIGKILL to any still there after 10 s. The runner records `stopped` and its stop reason; a run waiting at a gate has that gate closed and stays resumable. `stop` then reports how the run ended, from the state: **stopped**, quoting the stop reason and naming `devflow resume --phase N`; **already finished**; **stopped during launch**, when the runner had recorded nothing yet, naming `devflow start --phase N` (these three exit 0); **crashed**, when the runner ended without recording a stop, naming `devflow resume --phase N` and `devflow discard --phase N`; or a state that does not load, naming `devflow discard --phase N` (these two exit non-zero). With no live run it says there is nothing to stop and exits 0. Otherwise `stop` holds the phase holder while it stops the unit and reads the outcome, so a `resume` cannot rewrite the state in between. While another DevFlow verb (`start`, `resume`, `discard` or `cleanup`) holds the phase, live runner or not, including `start`'s launch window, it stops nothing, names that verb's pid and exits non-zero: run `devflow stop --phase N` again once that verb returns. `stop` signals no pid itself, answers no gate and writes no state; the runner records its own stop. `--root` overrides the positional project root. `stop` adds no exit codes |
-| `devflow cleanup [PROJECT]` | Remove, phase by phase, only what is safe to remove, and say why it keeps the rest (52.1 D-09.5). A finished run's worktree and its `.devflow/state-NN.json`, a worktree with no run state or one that does not load, and a dead start's reservation (a state whose `start` never prepared the run) are removed only when the branch is merged into the base (the base the run recorded, else the project's), the worktree is clean (untracked files count) and no run is live; a removed worktree's merged `feature/phase-NN` branch is deleted with it. Everything else is kept, with one line naming what keeps it and the verb that removes it: a branch with commits not merged into the base, or uncommitted changes, name `devflow discard --phase N`; a run that stopped or did not complete is kept whatever its branch, naming `devflow resume --phase N` and `devflow discard --phase N`; a run state with no worktree, other than a dead start's reservation, names `devflow discard --phase N`. No cleanup path deletes a branch with commits not merged into the base: only `discard --delete-unmerged-branch feature/phase-NN` does. Each phase is handled under its foreground holder, claimed first: a phase another foreground verb holds, including a `devflow stop` still waiting for its unit, is kept with that verb's pid named, the pass goes on, and cleanup exits non-zero at the end, so the wait below applies only when no verb holds the phase. Then, after its liveness read, a unit still stopping is waited out, for up to 15 s, as `discard` does; a held runner lock (also on a phase with no run state or worktree), or a liveness answer that cannot be read (with systemctl's stderr), keeps that phase and names `devflow stop --phase N`, the pass goes on to the next phase, and cleanup exits non-zero at the end. It then deletes the branches merged into the base that no checkout has checked out. `.devflow/.holder-NN` and `.devflow/.runner-NN` are never removed |
-| `devflow discard --phase N [PROJECT] [--delete-unmerged-branch BRANCH]` | Remove one phase's worktree (`.worktrees/phase-NN`, with everything in it: uncommitted and ignored files too), its run state (`.devflow/state-NN.json`) and its feature branch (`feature/phase-NN`). It first lists what it will remove: the worktree with its count of uncommitted changes, the state file, and the branch with whether it is merged into the base (the base the run recorded, else the project's). Each of the three is listed and removed only if it exists, so it also clears a leftover branch or worktree that has no state, and a state file that does not load. It also lists and removes the debris a killed run leaves (D-06): the phase's files under `.devflow/gates/` (gate requests, answers, claims, unheld waiter registrations and write temps), each stage's through its gate close, which sets an unclaimed answer aside rather than deleting it; and the phase's `*.hold-tmp` temps whose creator has exited, through the orphan sweep, which then also removes any other orphan temp in `.devflow/` and `.devflow/gates/` and names each. A temp whose creator still runs is kept and named. So a phase with nothing but gate files or temps is discarded too. Nothing else under `.devflow/` is removed (never `.holder-NN`, `.runner-NN` or a set-aside answer), and no other phase or branch is touched. **Refuses, removing nothing:** a live run, whatever the state names: its runner lock is held, or whether it is cannot be read (a unit still stopping is waited out first; see [Run liveness](#run-liveness)), each naming `devflow stop --phase N`. A gate of the phase whose waiter registration is held, or cannot be probed: something may still wait on it. A phase another foreground DevFlow process holds, including a `devflow stop` still waiting for its unit to go down: run `devflow discard` again once that verb returns. A branch with commits not merged into the base, unless `--delete-unmerged-branch` names it: the value must be exactly `feature/phase-NN`, and a different name is refused. A branch whose merge state cannot be read. A branch checked out in the primary checkout (`start --no-worktree`): it names `git switch <base>` and never switches itself. A branch checked out in any other worktree than the phase's own. A directory at `.worktrees/phase-NN` that git does not list as a worktree. A phase worktree that is not on `feature/phase-NN` (another branch, or a detached HEAD, whose commits no branch may keep). A phase worktree whose status cannot be read (after its directory was deleted by hand, run `git worktree prune` first). A phase with no state, worktree, branch, gate file or hold temp. It holds the phase's foreground holder from its first check to its last removal, so a `start` cannot begin in between. A removal that fails prints a `warning:` line and the exit is non-zero. `.devflow/events.jsonl` is kept, so `devflow ledger` still lists the discarded run's questions, and `devflow ledger override` refuses them (D-16). When a run state loads, discard first appends `run_discarded` with its `started_at` to the event log; if that append fails, it removes nothing and exits non-zero, and if a removal fails after it, the error says the discard is recorded and `devflow discard --phase N` can be rerun to finish it |
+| `devflow cleanup [PROJECT]` | Remove, phase by phase, only what is safe to remove and what a run record names, and say why it keeps the rest (52.1 D-09.5; #177, D-05). A run record is a run's `.devflow/state-NN.json`, or a machine-global registry entry for this project. Cleanup removes a worktree only at the exact path a run's `.devflow/state-NN.json` recorded, and a run state and a `feature/phase-NN` branch only for a phase a run record names; it never chooses a branch or a worktree by its name or by its merge state. A finished run's recorded worktree and its state, and a dead start's reservation (a state whose `start` never prepared the run), are removed only when the branch is merged into the base (the base the run recorded, else the project's), the worktree is clean (untracked files count) and no run is live; a removed worktree takes only its phase's merged `feature/phase-NN` with it, and any other branch it had checked out is kept. A worktree or branch no run record names is kept and named: a recovery ref, a hand-made branch or worktree, a worktree left after `gate abort`, a worktree whose state does not load, and a phase worktree made outside DevFlow (for example by `scripts/phase-worktree.sh`, which never had a run). A kept worktree at a phase's derived `.worktrees/phase-NN` with its derived `feature/phase-NN` checked out names `devflow discard --phase N`, which is the verb that removes a phase's derived worktree (an explicit operator verb naming the phase; the unattended cleanup does not); any other kept worktree names `git worktree remove <path>`. Everything else is kept, with one line naming what keeps it and the verb that removes it: a branch with commits not merged into the base, or uncommitted changes, name `devflow discard --phase N`; a run that stopped or did not complete is kept whatever its branch, naming `devflow resume --phase N` and `devflow discard --phase N`; a run state with no worktree, other than a dead start's reservation, names `devflow discard --phase N`. A phase whose only state artifact is an orphaned state write temp (`.devflow/.state-NN.json.<pid>.<seq>.tmp` with no `state-NN.json`) has those temps removed when no run is live, and one line names them; this step never removes a state file, and removes nothing when a state file appeared after cleanup's scan (#291). No cleanup path deletes a branch with commits not merged into the base: only `discard --delete-unmerged-branch feature/phase-NN` does. Each phase is handled under its foreground holder, claimed first: a phase another foreground verb holds, including a `devflow stop` still waiting for its unit, is kept with that verb's pid named, the pass goes on, and cleanup exits non-zero at the end, so the wait below applies only when no verb holds the phase. Then, after its liveness read, a unit still stopping is waited out, for up to 15 s, as `discard` does. A held runner lock (also on a phase with no run state or worktree) is a live run: that phase is kept, its line names `devflow stop --phase N` (and the runner's pid when it reads), and keeping it does not make the exit non-zero (#497). A liveness answer that cannot be read (with systemctl's stderr), a unit that does not read inactive within the wait, a runner lock that cannot be probed, or a removal that fails also keeps that item and names why (when the worktree was already removed and its branch then fails to go, the branch and the run state are both kept and named, so `devflow discard --phase N`, once the branch can be deleted, still reads the run's base; a run state that fails to go is named, #552), the pass goes on to the next phase, and cleanup exits non-zero at the end. It then deletes the merged `feature/phase-NN` branch of each recorded phase that has no run state left and that the pass did not keep, when no checkout has it checked out, under that phase's foreground holder and after its liveness read (#553): a live run's branch is kept, and a phase another verb holds, a liveness answer that cannot be read, or a delete that fails keeps the branch, names why and makes cleanup exit non-zero. Claiming that holder can create `.devflow/`, `.devflow/.gitignore`, the phase's `.devflow/.holder-NN` and its `.devflow/.state-NN.lock`. `.devflow/.holder-NN` and `.devflow/.runner-NN` are never removed |
+| `devflow discard --phase N [PROJECT] [--delete-unmerged-branch BRANCH]` | Remove one phase's worktree (`.worktrees/phase-NN`, with everything in it: uncommitted and ignored files too), its run state (`.devflow/state-NN.json`) and its feature branch (`feature/phase-NN`). It first lists what it will remove: the worktree with its count of uncommitted changes, the state file, and the branch with whether it is merged into the base (the base the run recorded, else the project's). Each of the three is listed and removed only if it exists, so it also clears a leftover branch or worktree that has no state, and a state file that does not load. It also lists and removes the debris a killed run leaves (D-06): the phase's files under `.devflow/gates/` (gate requests, answers, claims, unheld waiter registrations and write temps), each stage's through its gate close, which sets an unclaimed answer aside rather than deleting it, and a question server's pickup receipt (`NN-{stage}.{gate_id}.taken.json`), which discard removes itself; and the phase's `*.hold-tmp` temps whose creator has exited, through the orphan sweep, which then also removes any other orphan temp in `.devflow/` and `.devflow/gates/` and names each. A temp whose creator still runs is kept and named. So a phase with nothing but gate files or temps is discarded too. Nothing else under `.devflow/` is removed (never `.holder-NN`, `.runner-NN` or a set-aside answer), and no other phase or branch is touched. **Refuses, removing nothing:** a live run, whatever the state names: its runner lock is held, or whether it is cannot be read (a unit still stopping is waited out first; see [Run liveness](#run-liveness)), each naming `devflow stop --phase N`. A gate of the phase whose waiter registration is held, or cannot be probed: something may still wait on it. A pickup receipt (`gates/NN-{stage}.{gate_id}.taken.json`) whose stage's ask lock (`.devflow/.ask-NN-{stage}`) is held, or cannot be probed: its question server may still be closing the question it answered. A phase another foreground DevFlow process holds, including a `devflow stop` still waiting for its unit to go down: run `devflow discard` again once that verb returns. A branch with commits not merged into the base, unless `--delete-unmerged-branch` names it: the value must be exactly `feature/phase-NN`, and a different name is refused. A branch whose merge state cannot be read. A branch checked out in the primary checkout (`start --no-worktree`): it names `git switch <base>` and never switches itself. A branch checked out in any other worktree than the phase's own. A directory at `.worktrees/phase-NN` that git does not list as a worktree. A phase worktree that is not on `feature/phase-NN` (another branch, or a detached HEAD, whose commits no branch may keep). A phase worktree whose status cannot be read (after its directory was deleted by hand, run `git worktree prune` first). A phase with no state, worktree, branch, gate file or hold temp. It holds the phase's foreground holder from its first check to its last removal, so a `start` cannot begin in between. A removal that fails prints a `warning:` line and the exit is non-zero. `.devflow/events.jsonl` is kept, so `devflow ledger` still lists the discarded run's questions, and `devflow ledger override` refuses them (D-16). When a run state loads, discard first appends `run_discarded` with its `started_at` to the event log; if that append fails, it removes nothing and exits non-zero, and if a removal fails after it, the error says the discard is recorded and `devflow discard --phase N` can be rerun to finish it |
 | `devflow doctor [--json]` | Environment audit (agents installed, versions, RUST_LOG) plus per-phase reconciliation, including each phase's runner liveness (see [Run liveness](#run-liveness)); `--json` emits one object with the keys `environment`, `reconciliation`, `planning_doc_staleness`, `stray_processes` and `set_aside_gate_answers` |
 
 (`devflow runner` is internal and registered as the hidden `__runner`
@@ -66,16 +74,17 @@ tool, `devflow_ask`. A call opens a `question` gate at the stage's
 `.devflow/gates/NN-<stage>.json` and returns once the operator answers it with
 `devflow gate answer`. Never run it by hand.)
 
-(`devflow score` is internal and registered as the hidden `__triage-score`
-subcommand: `devflow __triage-score --project <name>=<path> [--project …]
+(`devflow score` is internal and registered as the hidden `__auto-answer-score`
+subcommand: `devflow __auto-answer-score --project <name>=<path> [--project …]
 [--exclude <name>:<phase> …] [--model <id>]` measures Jev on the operator's
 own past answers. It mines each named project's event log and DISCUSSION-LOG
 files, prints the mining counts per project, then, only when
 `TYPESAFE_API_KEY` is set, scores each question against its own project's
 other answers and writes `corpus.jsonl`, `scores.jsonl` and `report.md` under
 `triage/` in the user data dir: `DEVFLOW_DATA_DIR`, else
-`$XDG_DATA_HOME/devflow`, else `~/.local/share/devflow`. The directory is
-mode 0700 and each file 0600. The corpus and the scores hold question and
+`$XDG_DATA_HOME/devflow`, else `~/.local/share/devflow`; the directory
+keeps its pre-4.0 name so data scored before the rename is found. It is mode
+0700 and each file 0600. The corpus and the scores hold question and
 answer text and never belong in a repository; the report holds counts and
 scores only.)
 
@@ -145,8 +154,9 @@ usual `v`, `ts`, `phase` and `event` fields, and these:
 | Event | When | Fields |
 |---|---|---|
 | `question_asked` | the question's gate opened | `stage`, `question_id`, `gate_id`, `kind` (`decision`, `blocking-human` or `discuss`), `question`, `options` (each `{id, label, description?}`), `context`, `recommended` |
-| `question_answered` | `gate answer` reached the agent | `stage`, `question_id`, `gate_id`, `answer` (`{option_id}` or `{text}`), `policy` (always `operator_via_gate`), `answered_by` |
-| `triage_fallback` | triage could not score the question, beside its `question_asked` once the gate opened | `stage`, `question_id`, `run_started_at`, `reason`, `detail` |
+| `question_answered` | `gate answer` reached the agent | `stage`, `question_id`, `gate_id`, `answer` (`{option_id}` or `{text}`), `policy` (`operator_via_gate`; `auto_answer` for an auto-answer, `standing_answer` for a standing answer, both with no `gate_id`), `answered_by` |
+| `standing_answer_skipped` | standing answers matched the question but did not answer it, after its `question_asked` | `stage`, `question_id`, `reason` (`conflict`, `option_not_offered` or `recommendation_differs`), `rules` (rule names in file order: for `recommendation_differs`, the rules whose recommended option differs; otherwise every matching rule) |
+| `auto_answer_fallback` | auto-answer could not score the question, beside its `question_asked` once the gate opened | `stage`, `question_id`, `run_started_at`, `reason`, `detail` |
 | `question_closed` | the question ended without an answer | `stage`, `question_id`, `gate_id`, `reason`, `closed_by` (the responder for `aborted_by_operator`, otherwise null) |
 
 The `question_closed` reasons:
@@ -188,18 +198,18 @@ touches a gate of any other kind.
 and context in `.devflow/events.jsonl`. That file stays on this machine,
 in the project's `.devflow/` directory. It is also the record Phase 54 reads its question corpus from.
 
-## Decision triage
+## Auto-answer (Jev)
 
-With triage on (`devflow.toml`'s `[triage]` table; its keys are in
-[the configuration guide](docs/guides/configuration.md#decision-triage-triage)),
+With auto-answer on (`devflow.toml`'s `[auto_answer]` table; its keys are in
+[the configuration guide](docs/guides/configuration.md#auto-answer-auto_answer)),
 `devflow __ask` sends a `decision` or `discuss` question to TypeSafe's Jev
 model before it opens a gate. A `blocking-human` question is never sent: it
 always goes to you. A question with only one option is not sent either, since
 Jev could only pick that option: it goes to you as `single_option`. Jev returns two scores: the probability that you would
 take an offered option at all (checked against `pre_check_threshold`) and the
 probability of the option it picks (checked against `threshold`). When both
-scores are at or above their thresholds, triage answers the question with that
-option and no gate opens; a score equal to its threshold decides. Any other
+scores are at or above their thresholds, auto-answer answers the question with
+that option and no gate opens; a score equal to its threshold decides. Any other
 result opens the question gate as before. An unset threshold sends every
 question to you without a request.
 
@@ -218,10 +228,10 @@ back as `unreachable`. A redirect is not followed: it falls back as
 gets at most the question's time left less a reserve kept for the gate, and a
 question with too little time left is not sent (`ask_budget_spent`).
 
-**When triage cannot answer.** Every failure sends the question to you, and
-appends a `triage_fallback` event naming the reason, beside the question's
-`question_asked` once its gate opens (a call that times out waiting for the
-stage's ask lock opens no gate and writes neither). The reasons:
+**When auto-answer cannot answer.** Every failure sends the question to you,
+and appends an `auto_answer_fallback` event naming the reason, beside the
+question's `question_asked` once its gate opens (a call that times out waiting
+for the stage's ask lock opens no gate and writes neither). The reasons:
 
 | Reason | Meaning |
 |---|---|
@@ -233,23 +243,202 @@ stage's ask lock opens no gate and writes neither). The reasons:
 | `unparsable` | the reply is not JSON, or lacks a field or a probability it must carry |
 | `model_mismatch` | the reply names a model other than the configured `model` |
 | `ask_budget_spent` | too little of the question's time was left for the call |
-| `ledger_unwritable` | triage's answer could not be appended to the event log, so it was not given |
+| `ledger_unwritable` | auto-answer's answer could not be appended to the event log, so it was not given |
 
-**In `status`.** A phase whose `devflow.toml` has a `[triage]` table gets one
-`triage:` line; without the table there is none. It reads, by precedence:
-`fell back to the operator N time(s) this run; last: <reason> (<detail>)` when
-this run (the `triage_fallback` events whose `run_started_at` is the run's
-`started_at`) fell back; `off (enabled = false in devflow.toml)`; `off for this
-run (--no-triage)`; `on, escalating every question (no threshold)`; or `on
-(threshold T, pre-check P, model M)`. When `TYPESAFE_BASE_URL` names a host
-other than TypeSafe's, the line ends `via <host>`.
+**In `status`.** When `devflow.toml` has an `[auto_answer]` table (or a
+leftover `[triage]` table, or does not parse), `status` prints one
+`auto-answer:` line for the project: `on (Jev, threshold T, pre-check P)`;
+`on (Jev), escalating every question (no threshold)`; `off (enabled = false in
+devflow.toml)`; `off (devflow.toml does not parse)`; or `off (devflow.toml
+[triage] was renamed to [auto_answer])`. Without any of these there is no line.
+Each phase whose run fell back or has auto-answer off gets its own
+`auto-answer:` line, by precedence: `fell back to the operator N time(s) this
+run; last: <reason> (<detail>)` when this run (the `auto_answer_fallback` events
+whose `run_started_at` is the run's `started_at`) fell back; or `off for this
+run (--no-auto-answer)`. When `TYPESAFE_BASE_URL` names a host other than
+TypeSafe's, an `on` or `fell back` line ends `via <host>`.
 
-**The record.** A question triage answered has a `question_asked` with no
-`gate_id` and a `question_answered` with policy `triage` and `answered_by`
-`triage:jev`; every `question_asked` triage scored carries a `triage` object
-with its outcome and scores. `devflow ledger <phase>` lists the decided and
-escalated questions, and `devflow ledger override` replaces an answer (see
+**The record.** A question auto-answer answered has a `question_asked` with no
+`gate_id` and a `question_answered` with policy `auto_answer` and `answered_by`
+`auto:jev`; every `question_asked` auto-answer scored carries an `auto_answer`
+object with its outcome, scores and the pinned model id. `devflow ledger
+<phase>` lists the decided and escalated questions with Jev's scores (`--json`
+adds the model id), and `devflow ledger override` replaces an answer (see
 [Commands](#commands)).
+
+**Audits.** A share of the questions auto-answer would decide (`audit_rate`,
+10% by default) goes to you at a normal gate anyway, so Jev keeps being
+measured on exactly the questions it answers. Every question auto-answer would
+decide records its `audit_draw` and the `audit_rate` in force on its
+`auto_answer` object, audited or not; an audited one has outcome `audit`. The
+gate never shows Jev's pick, and while the audit is open `devflow ledger` (text
+and `--json`) and `devflow history` hide it too (`top_option`,
+`top_probability`, `pre_check`), so the pick cannot anchor your answer; the
+event log itself still holds it. Once you answer, `devflow ledger` lists the
+question under who answered it with `audit: Jev agreed` or `audit: Jev
+disagreed: it would have chosen <label>` (`--json`: under `audited`, with
+`jev_agreed`), judged on the effective answer, overrides included.
+An audit gate a delegated agent answered (`agent:<name>`) is not scored: it
+reads `audit: answered by agent:<name>, not scored` and has no `jev_agreed`,
+even after an override, because only your unanchored answer measures Jev. A
+`blocking-human` question and a question a standing answer decides are never
+audited.
+
+**Renamed in 4.0.** A `devflow.toml` still holding `[triage]` gets a warning
+and the status line above, and the old table is never read. Event logs written
+before the rename (`triage` object, `triage:jev`, policy `triage`,
+`triage_fallback`) are still read, so their answers stay out of the labels.
+
+### Calibration
+
+Auto-answer measures its two thresholds against your own answers and proposes
+new ones, but nothing changes until you approve a proposal.
+
+**Labels.** A label is your answer to a question Jev scored with the
+configured `model`: your answer at its gate, your answer to an audit, or your
+`devflow ledger override` of its answer. A rule answer, an auto-answer, an
+agent's answer (`agent:<name>`) and an answer by an unknown answerer are never
+labels. The window is the last 200 labels; every 20 new labels, DevFlow
+measures the window against the rule (at least 20 answered with 95% agreeing,
+for each key) and writes a proposal.
+
+**Outcomes.** With fewer than 20 labels there is no proposal, and `status`
+shows `calibration: N of 20 labels`. When a pair of thresholds meets the rule,
+the proposal names the lowest pair that does, with each key's counts at it.
+With 20 or more labels and no pair meeting the rule, the proposal is to send
+every question to you while Jev keeps scoring it.
+
+**Guardrails.** A proposal loosens a threshold by at most 0.05 from the value
+in force, and never below the floors 0.90 (option) and 0.30 (pre-check);
+tightening is not bounded. When the rule's pair lies past the cap or a floor
+and no pair within them meets the rule, the window is held: no proposal is
+written, and `status` names the failing key and the counts at the lowest
+allowed pair. The cap is checked again under the calibration lock when a
+proposal is written and when one is approved, against the thresholds in force
+at that moment, so a proposal measured before another approval is not
+written, or not approved, when it would loosen more than 0.05 from the new
+values. The `devflow.toml` pins are checked again there too: a proposal
+measured with other `threshold` or `pre_check_threshold` keys than those read
+under the lock is not written. When the thresholds in force cannot be
+resolved again under the lock (`devflow.toml` unreadable or with an
+`[auto_answer]` error, another model, or an unreadable calibration source),
+no proposal is written and no approval is recorded, and the refusal names
+the warning of that read (for example `devflow.toml does not parse (...)`).
+A proposal refused under the lock (changed pins, the cap after an approval,
+thresholds that cannot be resolved) prints its reason as `could not record a
+calibration proposal (...)` and writes nothing; the next label tries again.
+A proposal that cannot take
+the calibration lock (`.devflow/.calibration.lock`) within 5 s is not
+written either: the ask server prints `could not record a calibration
+proposal (...)` naming the busy lock, and the next label retries it.
+
+**Explicit keys.** A `threshold` or `pre_check_threshold` set in
+`devflow.toml` pins that half of every proposal, which is measured with it. An
+approved calibration applies only while the keys it was measured with are
+unchanged, and `devflow calibration approve` refuses a proposal measured with
+others. The floors bind only the keys a calibration sets, so an explicit key
+below its floor does not stop the other key's approval from taking effect.
+
+**Unweighted audits.** An audited label counts once, though it stands for
+about 1/`audit_rate` auto-answered questions, because the rule stays
+unweighted (D-13): when Jev's accuracy stops rising with its score, the
+window's agreement at a lower threshold can differ from that over every
+question, so read a loosening proposal's counts before you approve it.
+
+**A config error stops calibration.** With an error in `devflow.toml`'s
+`[auto_answer]` table, no proposal is written or approved, and `status` says
+why.
+
+**Files.** `.devflow/calibration.jsonl` holds the proposals and approvals: it
+is append-only, survives `devflow discard` like the event log, and holds no
+question text. `.devflow/.calibration.lock` is the lock every writer of it
+takes, so two writers never both pass a check the other's line would fail.
+
+**Approval.** `devflow calibration approve <proposal-id>` puts the pending
+proposal in force from the next question (see [Commands](#commands) for its
+refusals). It runs under the same lock as proposals, and it is your verb: an
+agent-marked caller is refused. If a question scored by another model reaches
+the event log while the approval is written, approve exits non-zero and says
+the approval was recorded but is not in force, because a new calibration began.
+
+**Precedence.** For each key: an explicit `devflow.toml` value, then the
+approved calibration for the configured model in its current calibration,
+then, only for the model the defaults were measured for (the default
+`model`), the defaults 0.92 (option) and 0.37 (pre-check); any other model has
+no value for the key (see Model change).
+
+**Model change.** The defaults 0.92 and 0.37 were measured for one model and
+are in force only for it. Another model with no explicit or approved threshold
+sends every question to you while Jev scores it (`status` shows the key as
+`not measured for this model`), until a calibration for that model is approved
+or `devflow.toml` sets thresholds. Its first proposal is
+bounded only by the floors 0.90 and 0.30, because no value measured for it is
+in force to cap a step from. Each model change starts a new calibration: the window, proposals
+and approvals of the earlier model stay in the history but never count again,
+even after switching back, and `devflow calibration approve` refuses a
+proposal that was made before the model last changed. A change is seen from
+the first question the new model scores (switching away and back before then
+changes nothing), so switch the model while no question waits at a gate: a
+question queued under the old model is logged when its gate opens and moves
+the start of the new calibration past labels given after the switch. Those
+labels stop counting, which is fail-safe and visible in `status`. An
+unreadable `.devflow/events.jsonl`, or any line in it that is not a JSON
+object, leaves the calibration unknown, so no approved calibration is applied,
+every question goes to you unscored, and `status` names the event log as the
+reason (`event log unreadable (<n> unreadable line(s) in
+.devflow/events.jsonl (lines <a>, <b>, …))`), naming the first five unreadable
+lines by their 1-based numbers. To repair the log, remove or fix those lines
+of `.devflow/events.jsonl`; a torn last line left by a killed writer is safe
+to delete, and an event written after it already starts on its own line. A
+damaged line in `.devflow/calibration.jsonl` is
+treated the same way, since it may be the approval in force: no approved
+calibration is applied, the keys `devflow.toml` does not set send every
+question to you, and `status` shows `history unreadable (<n> unreadable
+line(s) in .devflow/calibration.jsonl)` until the line is repaired or removed.
+It stops proposals as well as approvals: no proposal is written over it, and
+the ask server prints `could not record a calibration proposal (the
+calibration history is damaged (<n> unreadable line(s) in
+.devflow/calibration.jsonl); nothing was written. ...)`; fix or remove the
+named line and the next label writes the proposal.
+
+**In `status`.** With auto-answer on, `status` prints `auto-answer
+thresholds: option from <source>, pre-check from <source>`, where the source is
+`default`, `devflow.toml` or `calibration <id>` (a key with no value measured
+for the model reads `not measured for this model`), and one `calibration:`
+line, counting only the current calibration's labels:
+the pending proposal ending `; approve with devflow calibration approve <id>`,
+the count of new labels since the latest proposal, `N of 20 labels`, the held
+window, or the error that stopped calibration.
+
+## Standing answers
+
+A `[[standing_answer]]` rule in `devflow.toml` (its keys and matching are in
+[the configuration guide](docs/guides/configuration.md#standing-answers-standing_answer))
+answers a matching question before auto-answer, with no gate and no Jev call,
+whether auto-answer is on or off. A `blocking-human` question is never answered
+by a rule.
+
+**The record.** A question a rule answered has a `question_asked` with no
+`gate_id` and a `standing_answer` object (`name`, `option_id`: the rule and the
+option it chose), and a `question_answered` with policy `standing_answer` and
+`answered_by` `rule:<name>`. `devflow ledger <phase>` lists it in its own
+**Standing answers** section (`--json` key `standing`), with a `standing
+answer: <name> chose <option>` line; `devflow history` shows the answer row.
+
+**When a rule does not answer.** A question whose text matches a `recommended`
+rule but whose recommendation is another option, or none, goes to you at a
+gate and is never auto-answered. When matching rules disagree (`conflict`) or
+a rule's option is not offered (`option_not_offered`), the question goes on as
+if no rule matched. Each case appends a `standing_answer_skipped` event
+(`recommendation_differs` for the first) naming the reason and the matching
+rules, shown in `devflow history --verbose` as `standing answer skipped for <id>:
+<reason> (<rules>)`.
+
+**Undo.** `devflow ledger override <phase> --question-id <id>` replaces a
+rule's answer like any other. Rule answers never teach auto-answer (D-01): a
+`rule:<name>` answer is never a corpus label or a precedent; your override of
+one is. No shell verb can record a rule answer: `DEVFLOW_ANSWERED_BY=rule:*` is
+refused.
 
 ## Run shape
 
@@ -257,8 +446,10 @@ Every run is a systemd user unit named from the project and the phase,
 `devflow-<digest>-NN.service`, where `<digest>` is 16 hex digits derived from
 the canonical project root. One project's phase therefore always names the same
 unit, and systemd refuses a second active one. `devflow start` and `devflow
-resume` launch it with `systemd-run --user` and return once the unit's runner
-holds the phase's run lock and has reported ready. A unit whose last run
+resume` launch it with `systemd-run --user`, which returns once the unit's runner
+holds the phase's run lock and has reported ready; each then waits up to 8 s for
+the run's next stop and exits 0, 1 or 75 like `devflow wait`, printing that one
+line (the bound covers that wait, not the launch). A unit whose last run
 failed stays loaded, reading `failed`, until systemd collects it, and
 systemd-run refuses a unit still loaded, so the launch first runs
 `systemctl --user reset-failed` on a unit that reads `failed` (a reset that
@@ -316,7 +507,7 @@ applies (`phase N: <word> — …`):
 
 | Answer | Meaning | Verb |
 |---|---|---|
-| `live` | The runner lock is held. The line gives the runner's pid when its record reads, and the stage; a run waiting at a gate says so | At a gate, `devflow gate approve N` or `devflow gate reject N --note <reason>`; at a question gate, `devflow gate answer N --gate-id <id> (--option <id> \| --text <answer>)`, with the ids `devflow status` prints; otherwise watch it with `devflow logs --phase N -f`. End it with `devflow stop --phase N` |
+| `live` | The runner lock is held. The line gives the runner's pid when its record reads, and the stage; a run waiting at a gate says so | At a gate, `devflow gate approve N` or `devflow gate reject N --note <reason>`, and at a `human_needed` or `disagreement_over_human_needed` gate also `devflow gate signoff N --stage validate --gate-id <id> --note <sign-offs>`; at a question gate, `devflow gate answer N --gate-id <id> (--option <id> \| --text <answer>)`, with the ids `devflow status` prints; otherwise watch it with `devflow logs --phase N -f`. End it with `devflow stop --phase N` |
 | `live (stopping)` | The lock is free and the unit is not yet inactive: the runner is exiting | Wait for it to stop, or `devflow stop --phase N` |
 | `finished` | The run finished (its Validate passed) | Close the phase out, then remove the run with `devflow discard --phase N` |
 | `stopped` | The run recorded a stop | `devflow resume --phase N` (`--agent <other>` while its recorded delivery canary refuses the agent), or `devflow discard --phase N` |
@@ -335,11 +526,15 @@ How the other verbs use it:
   holds `.devflow/.holder-NN`.
 - **`devflow cleanup`** reads each phase under its holder. A unit still stopping
   is waited out as `discard` waits, then read again. A phase whose runner lock is
-  held (naming the runner's pid when it reads), or whose answer cannot be read, is
-  kept and named on stderr with `devflow stop --phase N`; cleanup goes on to the
-  next phase and exits non-zero at the end. What it removes from a phase no run
+  held is a live run: it is kept and named on stderr with `devflow stop --phase N`
+  (and the runner's pid when it reads), and keeping it is not a failure, so it does
+  not make the exit non-zero (#497). A phase whose answer cannot be read, whose
+  unit does not read inactive within the wait, or that another verb holds is kept
+  and named on stderr too; cleanup goes on to the next phase and exits non-zero at
+  the end, as it does when a removal fails. What it removes from a phase no run
   holds is the `devflow cleanup` row's rule; the rest it keeps names
-  `devflow discard --phase N`.
+  `devflow discard --phase N`, or `git worktree remove <path>` for a worktree no
+  run record names that is not a phase's derived worktree.
 - **`devflow discard`** refuses the same, removing nothing, after waiting out a
   stopping unit as `start` does.
 - **`devflow doctor`** reports a phase whose answer could not be read
@@ -364,6 +559,20 @@ directory for this launch`).
 launches no next stage, and records `stopped`. A runner waiting at a gate
 closes the gate and records `stopped`, so the run stays resumable. `devflow
 stop` sends them through the unit's manager.
+
+`devflow stop` records a stop intent for the launch it stops
+(`.devflow/stop-intent-NN.json`, removed when it returns), and the runner reads
+it when it records the stop (#531). A stop no such intent names (systemd
+ending the unit, a hand `systemctl --user stop`, a raw `kill`) reads as
+unexpected: the reason names systemd's unit `Result` when it is not `success`
+(`stopped by systemd (oom-kill), not by devflow stop: …`). Otherwise the reason
+names the signal that ended the run, as in `stopped by SIGTERM from outside DevFlow: no devflow stop was running`
+or the same message with `SIGINT`. The
+`runner_stopped` event carries `unexpected`, `cause` and `unit_result`, `wait`
+reports it as a failure, and the notify hook fires once with `unexpected` set.
+The runner unit sets `OOMPolicy=continue`, so the kernel OOM-killing one of
+the agent's children (an MCP server) does not stop the run; the agent sees
+that tool die.
 
 **Platform.** A run needs a systemd user manager ([Run shape](#run-shape)).
 DevFlow is unverified on macOS: no macOS host or CI has run it.
@@ -399,7 +608,9 @@ There are three answers. `gate approve` advances. `gate reject` always means
 fix and relaunch: the run stays alive. `gate abort` is the only answer that
 ends the run. A note's wording never changes which one it is, so a rejection
 that reads "do not abort, fix the test" relaunches the stage. An answer that
-both approves and aborts is refused when it is written.
+both approves and aborts is refused when it is written. A Validate gate where
+GSD reads `human_needed` also takes `gate signoff`, which records the
+operator's sign-offs (below).
 
 ### What each answer runs
 
@@ -472,8 +683,12 @@ held no such write at start, needs the one manual commit. DevFlow makes no
 other write for it and exempts no path.
 
 Reject with a note runs `/gsd-quick` with the note, then Validate, on every
-verification gate. A reject whose note is empty or only whitespace is refused.
-Abort ends the run.
+verification gate, `human_needed` included (#484). A reject whose note is empty
+or only whitespace is refused. At either `human_needed` gate (`human_needed`
+or `disagreement_over_human_needed`) the sign-off answer is `gate signoff`: it
+runs `/gsd-verify-work`, GSD's own route for that status, with the note as the
+sign-off results, then Validate (#409), and is refused with nothing written
+unless a fresh GSD read returns `human_needed`. Abort ends the run.
 
 Accepted limits, fixed upstream: a `gaps_found` report gone stale runs the
 gap-closure loop, whose execute-phase re-verifies (open-gsd/gsd-core#6078); and
@@ -550,9 +765,10 @@ A rate-limited stage gets one of two answers.
   at `devflow start`) and the rate limit hit the Code stage. The supervisor
   hands the run to the fallback and relaunches Code in the same worktree, on the
   same branch, with the tree as it is: nothing is reset, stashed or cleaned. The
-  hop happens once per run, because it marks the fallback used in
-  `state-NN.json`; `devflow resume --phase N --fallback-agent <agent>` re-arms it
-  on a run that is not live. A hop does not count toward the infra ceiling.
+  hop marks the fallback used in `state-NN.json`. After that, a stopped run can
+  take another hop once you re-arm its fallback with
+  `devflow resume --phase N --fallback-agent <agent>`. A hop does not count
+  toward the infra ceiling.
 - **Rate-limit gate.** Otherwise the run waits at the stage's never-silent
   gate: no fallback configured, the fallback already used, a rate limit at any
   stage but Code, or a handoff refused before it happened. The full preflight
@@ -572,9 +788,9 @@ A rate-limited stage gets one of two answers.
   reset time` when the denial named none), then the cause. `devflow gate abort`
   ends the run and clears its state, so it is not a way to another agent:
   `resume` refuses afterwards. On a `--mode auto` run, `devflow resume --agent`
-  admits only an agent with the unattended launch shape (`claude` or
-  `antigravity`), because the handoff is preflighted as an unattended launch
-  and `resume` takes no `--mode`. `devflow gate approve N` relaunches the stage
+  admits any agent with a `devflow_ask` registration (`claude`, `codex` or
+  `pi`) that passes the handoff's preflight. `devflow gate approve N`
+  relaunches the stage
   now, on the same agent, into the same limit until it resets
   (`relaunch_now`); `devflow gate reject N
   --note <text>` relaunches it with the note in the stage's prompt
@@ -624,9 +840,13 @@ denial in its capture ends as an idle timeout, which takes neither answer. Its
 failure names the last top-level `result` event's `terminal_reason`, `origin`
 and `errors` when the capture carries them, as in
 `idle timeout (last result: terminal_reason aborted_tools; origin task-notification; …)`.
-When the capture ends in a torn final line, the clause starts with
-`torn final line after the last parsed event`, and the verdict stays an idle
-timeout. For a Claude capture the torn line may have been a quota denial; the
+When the capture has a torn JSON line with no parsed result after it (a torn
+final line, or one after a quota denial), the clause starts with
+`torn JSON line with no parsed result after it`, and the verdict stays an idle
+timeout. After the torn-line segment the clause names the idle budget class in
+force and its budget, as in `idle timeout (extended budget 1800s)`; the
+reason's body adds the silence and the open item that set the budget, or
+`nothing open`, and `devflow gate show` prints all of it. For a Claude capture the torn line may have been a quota denial; the
 classifier reads only Claude's denials, so for other agents it says nothing
 about one either way. A torn final line outranks a quota denial parsed before
 it, because the torn line may be a later event that replaced the denial: the
@@ -758,10 +978,26 @@ over a fresh `human_needed`, name the route: install the phase head to a
 separate root while the gate waits, `cargo install --path crates/devflow-cli
 --locked --root <scratch>`, and run `<scratch>/bin/devflow` for the proofs,
 while the parked run keeps the installed binary. Then answer with
-`devflow gate reject N --note "<sign-offs done and results>"`, which runs
-`/gsd-quick` with the note and Validate again. Name `gate reject`: `gate
-approve` also takes `--note`, and an approve reads GSD again and reopens the
-gate without it. DevFlow does not judge the sign-offs itself (Phase 52
+`devflow gate signoff N --stage validate --gate-id <id> --note "<sign-offs done
+and results>"` (`devflow status` prints it with the gate's id filled in), which
+runs `/gsd-verify-work` with the note and Validate again. `gate signoff` is
+refused with nothing written unless a fresh GSD read returns `human_needed`.
+A `gate reject` here runs the quick pass, `/gsd-quick` with the note, like a
+reject at any other verification gate, and records no sign-off. The pass records each
+sign-off in the phase's UAT file. A check that can only run after the run ends
+is recorded as a skip whose reason starts `Deferred follow-up:`, the one form
+GSD's UAT predicate accepts as deferred, and GSD then sets the report to
+`passed` itself; no one edits VERIFICATION.md by hand (#409). If GSD then reads
+`stale`, the re-verify pass runs before the gate opens (#389): in either mode,
+that Validate outcome goes straight to the re-verify pass with no gate and
+counts no Validate failure, even over an ambiguous verdict or a failure counter
+at its cap, and the re-verify pass's own Validate gates as usual. It applies
+only after a `gate signoff` at either `human_needed` Validate gate whose
+sign-off pass completed, or a reject at the `human_needed` Validate gate whose
+quick pass completed; a reject at any other Validate gate or at a gaps Plan
+gate does not take it. Name `gate signoff`: a reject records no sign-off, and
+`gate approve` also takes `--note`, but an approve reads GSD again and reopens
+the gate without it. DevFlow does not judge the sign-offs itself (Phase 52
 D-45/D-46): GSD's next read decides.
 
 What a run records:
@@ -795,6 +1031,28 @@ complete](#gsd-marks-the-phase-complete)).
 |---|---|---|
 | `{"reason":"finished","shipped":false}` | Validate passed: on the pass in auto mode, on the approved Validate gate in supervise mode | kept, with `stopped: true`, `finished: true` and a stop reason naming the finish |
 | `{"reason":"stopped_at","stage":"<stage>"}` | `--until plan` or `--until code` halted the run after that stage | kept, with `stopped: true`, `finished: false` |
+| `{"reason":"paused","stage":"<stage>"}` | `devflow pause` halted the run after that stage completed | kept, with `stopped: true`, `finished: false` and stop reason `paused after <stage> completed (devflow pause)` |
+
+A pause that halts the run before a gate answer relaunches the same stage
+(a retry, a reject with a note, Validate again, the gaps Plan pass again)
+records the same `paused` payload and stop reason although that stage did
+not complete this time, and `devflow resume --phase N` reruns that stage
+with the answer kept.
+
+A pause and an `--until` cap due at the same boundary end as the cap
+(`stopped_at`), recording `pause_cleared` with reason `until` first. Unlike
+`--until`, a pause also halts after Validate when the run moves on to the
+gap-closure Plan or an auto fix pass.
+
+A pending pause is cleared, with a `pause_cleared` event naming the stage
+and the reason, when the run opens a failed-stage, rate-limit, preflight or
+Validate gate (`gate`; a pause is then refused at that gate), when Validate
+passes and the run finishes (`finished`; the finish line and the notify
+context say so), or when an `--until` cap halts at the same boundary
+(`until`). A question gate a stage opens through `devflow_ask` keeps it, and
+the pause takes effect when that stage finishes. In supervise mode a pause
+is refused for the whole of Validate, since that stage always ends at the
+Validate gate.
 
 Validate is the last stage, so `--until validate` halts nothing: a run whose
 Validate passes ends as `finished`, exactly like a run without `--until`, and
@@ -845,7 +1103,11 @@ edits no planning file itself; it runs GSD's own tools, each bounded to 60 s:
    `gsd_run query phase.complete N` by hand in that scope.
 2. `gsd_run query phase.complete N --json-errors`, which updates ROADMAP.md,
    STATE.md and REQUIREMENTS.md and commits nothing.
-3. When GSD reports it updated files, GSD's own commit of exactly those files:
+3. `gsd_run query roadmap.update-plan-progress N --json-errors`, which sets the
+   phase's `## Progress` row in ROADMAP.md to Complete with its date (#381;
+   `phase.complete` can leave that row unedited). When GSD reports it updated
+   ROADMAP.md, that file joins the commit.
+4. When GSD reports it updated files, GSD's own commit of exactly those files:
    `gsd_run query commit "docs(phase-N): complete phase execution" --json-errors --files …`
    (STATE.md and STATE-ARCHIVE.md as well when GSD's STATE prune ran). The
    commit runs the repository's git hooks, as any commit does.
@@ -857,11 +1119,15 @@ success; a refusal or failure is printed to stderr with GSD's full text. The
 
 | `gsd_phase_complete` payload | When |
 |---|---|
-| `{"ok":true,"committed":true,"commit_failure":null}` | GSD marked the phase complete and committed what it wrote |
-| `{"ok":true,"committed":false,"commit_failure":null}` | GSD marked the phase complete but updated no file, or its commit committed nothing |
-| `{"ok":true,"committed":false,"commit_failure":"<label>"}` | GSD marked the phase complete and its commit failed (a hook, signing or a timeout): commit its files by hand |
+| `{"ok":true,"committed":true,"commit_failure":null,"progress_row_failure":null}` | GSD marked the phase complete and committed what it wrote |
+| `{"ok":true,"committed":false,"commit_failure":null,"progress_row_failure":null}` | GSD marked the phase complete but updated no file, or its commit committed nothing |
+| `{"ok":true,"committed":false,"commit_failure":"<label>","progress_row_failure":null}` | GSD marked the phase complete and its commit failed (a hook, signing or a timeout): commit its files by hand |
 | `{"ok":false,"failure":"scoped_planning_dir","reason":null,"message":"<dir>"}` | GSD resolves a scoped planning directory; nothing ran after the read |
 | `{"ok":false,"failure":"<label>","reason":"<GSD's reason or null>","message":"<GSD's text or null>"}` | `phase.complete` refused (for example `phase_verification_incomplete` when the verification went stale), or GSD could not be read; no commit runs |
+
+A non-null `progress_row_failure` is the label of a failed Progress-row update,
+after which the commit still ran with what `phase.complete` wrote and the
+repository's hooks judged it.
 
 The `message` is only GSD's own text, cut to 450 characters, with the
 evidence root replaced by `.` and the GSD home by `~` (each as given and as
@@ -876,11 +1142,18 @@ re-verify step of its own.
 
 ## Notify hook (never miss a gate)
 
-Set `DEVFLOW_GATE_NOTIFY_CMD` to any shell command; it runs on every gate
-with metadata in env vars — never interpolated into the command. It also
-runs once when a run ends ([How a run ends](#how-a-run-ends)): for a
-finish `DEVFLOW_GATE_STAGE` is `validate`, for an `--until` halt it is the
-stage the run stopped after, and `DEVFLOW_GATE_CONTEXT` names the end.
+Set `DEVFLOW_GATE_NOTIFY_CMD` to any shell command; it runs once at every
+stop point `devflow wait` reports, with metadata in env vars — never
+interpolated into the command: an open approval gate, an agent's question
+gate, a stage-failure or rate-limit gate, a finish, an `--until` halt, a
+`devflow pause` halt, a `devflow stop`, a failure stop (a refused relaunch,
+a failed `devflow resume` launch) and an abort. `DEVFLOW_GATE_CONTEXT` names
+which, and the `notify_fired` event records it as `stop`. For a finish
+`DEVFLOW_GATE_STAGE` is `validate`, for an `--until` halt it is the stage
+the run stopped after ([How a run ends](#how-a-run-ends)). A runner that is
+gone cannot run the hook; `devflow wait` reports that one. A question gate
+an agent opens and the operator closes before the runner's next look, half a
+second later, is not notified, since that stop no longer exists.
 
 ```bash
 # ntfy.sh example
@@ -894,7 +1167,13 @@ only because a stage failed unexpectedly).
 Each hook run is bounded by `NOTIFY_HOOK_TIMEOUT` (30 s): at the bound, or on
 a cancel (the gate's wait ended first), DevFlow kills and reaps the hook's
 process group and writes a failure line naming the timeout or the cancel, so
-no hook can hold up a gate.
+no hook can hold up a gate. A `devflow stop` cancels a gate's hook still
+running, and the stop's own notification is cut off after 2 s, so the
+runner's unit stops within its 10 s stop timeout with 2 s to spare. A
+failed `devflow resume` launch runs the hook in the `devflow resume` process
+before that verb exits 1, cut off after the same 2 s, so a slow hook holds
+that verb at most 2 s longer; the 8 s bound covers only a follow, which a
+failed launch never reaches.
 
 `DEVFLOW_GATE_CONTEXT` holds the first 450 characters of the gate's context,
 the same start the pending-gate banner and `devflow gate list` show; a longer
@@ -903,37 +1182,53 @@ with the way-on sentence, so the start names each answer's route. The gate
 file stores a failure's reason whole (up to 4096 characters), and `devflow
 gate show <phase>` prints all of it.
 
-The command is saved in the run's state file (`gate_notify_cmd` in
-`.devflow/state-NN.json`), so gates fired by the run's unit use it
-without your shell's environment. `devflow start` and `resume`
-update the saved command from the variable: unset keeps it, a new value
-replaces it, and an empty value (`DEVFLOW_GATE_NOTIFY_CMD= devflow resume …`)
-turns notification off for the run.
+The command comes only from `DEVFLOW_GATE_NOTIFY_CMD` in the runner's own
+environment, which it inherits from the `devflow start` or `devflow resume`
+that launched it, or, for a failed `devflow resume` launch, from that
+verb's own environment, the caller's. A `resume` from a shell without the variable runs without
+notification, as a fresh start does; an empty value
+(`DEVFLOW_GATE_NOTIFY_CMD= devflow resume …`) also runs none. DevFlow never
+runs a command read from a file: a `gate_notify_cmd` value in
+`.devflow/state-NN.json`, from an older release or an edit, is ignored, and
+nothing writes one (#321). To change the hook, stop the run and resume it
+from a shell with the new value.
 
-`resume` refuses while a run is live (an agent running or a gate waiting), so
-it changes the hook only for a stopped run. To change the hook of a live run,
-edit `gate_notify_cmd` in the state file. An edit made while a gate is waiting
-is kept when the gate is answered. An edit made while a stage is still running
-is kept too: the gate reloads the state file when it opens and fires the edited
-command. The coding agent never receives the variable.
+The runner notifies every gate, an agent's question gate included: while a
+stage runs, the runner looks for its question gate every half second and
+runs the hook once per question. The `devflow __ask` server that opens a
+question gate runs no hook: the coding agent, and so the server it starts,
+never receives the variable.
 
 ## Environment variables
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `DEVFLOW_GATE_NOTIFY_CMD` | unset | Shell command fired when a gate is written, and once when a run ends; each run is bounded by `NOTIFY_HOOK_TIMEOUT` (30 s) |
+| `DEVFLOW_GATE_NOTIFY_CMD` | unset | Shell command fired once at every stop point `devflow wait` reports (a gate, a question, a run's end, a stop, a failure stop, an abort); read only from the runner's environment, or a failed `devflow resume`'s, never from a file; each run is bounded by `NOTIFY_HOOK_TIMEOUT` (30 s), a stop's and a failed resume launch's by 2 s |
 | `DEVFLOW_GATE_TIMEOUT_SECS` | 259200 (3d) | How long a monitor waits at a gate, holding its gate registration rather than a lock. Not a deadline for answering: the gate request and phase state are files that never expire, and timing out is a clean resumable stop. Past it the run has ended at that gate: `devflow resume` reruns the stage and asks again, setting any unused answer aside |
 | `DEVFLOW_GATE_MAX_UNATTENDED_AGE_SECS` | 259200 (3d) | Age threshold `devflow gate sweep` uses to decide a gate is abandoned. Held **equal to** `DEVFLOW_GATE_TIMEOUT_SECS`, never shorter: `gate sweep` writes an abort response, so a threshold below the poll timeout lets a sweep reap gates a live monitor is still polling — turning a clean resumable timeout into an `abort()` that clears state, machine-wide across every registered root. An unparsable value or explicit `0` falls back to the default rather than reaping every gate on the machine |
 | `DEVFLOW_CACHE_DIR` | unset (falls back to `$XDG_CACHE_HOME/devflow`, then `$HOME/.cache/devflow`) | Test/override hook for the machine-global registry directory (`devflow gate list --all-roots`) |
 | `DEVFLOW_CAPTURE_RETENTION` | 5 | Capture generations retained per phase; overrides `devflow.toml` |
 | `DEVFLOW_EXTERNAL_VERIFY_ENABLED` | true | Enable PLAN-declared external post-condition probes; overrides `devflow.toml`. Accepts `true` or `false`; an invalid value prints a `warning:` line at `start` and `resume` and falls back to `devflow.toml` or the default |
 | `DEVFLOW_BASE_BRANCH` | `develop` | The branch phase worktrees fork **from** and phase work merges back **into** (D-01, `45-CONTEXT.md`); overrides `devflow.toml`'s `base_branch` key. Set it when your `.planning/` artifacts live on a branch other than `develop` — a worktree forked from `develop` does not carry a `.planning/config.json` that exists only on a planning branch, and the unattended preflight then refuses every launch (999.110/AUTO-01). **An explicitly supplied value that is `main`, blank, or begins with `-` is a hard error, not a silent fallback to `develop`**, and the value must name an existing local branch — a remote-tracking name, a `refs/heads/` path, `HEAD` or a commit SHA is refused. A resolved base other than `develop` is announced at `devflow start`, naming the source |
-| `DEVFLOW_ANTIGRAVITY_IDLE_TIMEOUT_SECS` | 900 | The per-agent idle timeout for the pipe-owning Antigravity monitor (phase 41, D-08): how long the monitor waits with NO output on the child's `stream-json` stream before recording an `idle_timeout` verdict and terminating it. Same 120s floor, clamp semantics and 900s stopgap default as `DEVFLOW_CLAUDE_IDLE_TIMEOUT_SECS` (#352): the CLI writes nothing while a tool runs (201s silent for a 200s shell command, antigravity-cli 1.5.16) and opens no task, so it gets no extension; at 120s, Phase 42's Validate and Ship stages were killed this way. Claude's variable is never read for Antigravity and vice versa. While the stage's question gate is open, a silence of up to 16 minutes (960 s, the codex hold cap plus its client margin) does not count toward the idle timeout; a longer silence, or silence after the question is answered, does |
-| `DEVFLOW_CLAUDE_IDLE_TIMEOUT_SECS` | 900 | How long the pipe-owning Claude monitor waits with NO output on the child's stream before recording an `idle_timeout` verdict and terminating it. The 900s default is a stopgap (#352): a tool call inside a subagent writes nothing to the parent's stream, and the extension allowed while a task is open was budgeted per stage, so separate long subagent calls added up to a kill at 120s; it now resets on every stream line and bounds one continuous silence. An unset or unparseable value gets the default. Clamped to a 120s floor: a lower value is raised and the clamp is printed loudly at `devflow start`. The floor is 4x the CLI's measured `tool_progress` keepalive interval (a fixed 30.00s, measured 2026-08-03 over five workload-controlled trials on CLI 2.1.220), so it survives three consecutive missed keepalives; the earlier 30s floor sat exactly ON the keepalive interval and would have killed healthy stages running any tool call longer than ~30s, including `cargo test --workspace`. Every stream line resets the window, so a healthy long-running stage is never bounded by wall clock. While the stage's question gate is open, a silence of up to 16 minutes (960 s, the codex hold cap plus its client margin) does not count toward the idle timeout; a longer silence, or silence after the question is answered, does |
+| `DEVFLOW_ANTIGRAVITY_IDLE_TIMEOUT_SECS` | 900 | The idle timeout for the pipe-owning Antigravity monitor (phase 41, D-08): how long the monitor waits with NO output on the child's `stream-json` stream before recording an `idle_timeout` verdict and terminating it. Antigravity has one window and no budget classes (D-01; its own class table is #353): the CLI writes nothing while a tool runs (201s silent for a 200s shell command, antigravity-cli 1.5.16) and opens no task the monitor can read, so the window must cover the longest tool call; at 120s, Phase 42's Validate and Ship stages were killed this way. Every stream line restarts the window. While the stage's question gate is open, the gate holds the window one window at a time up to 16 minutes of silence (960 s, the codex hold cap plus its client margin); a longer silence, or silence after the question is answered, is killed naming the gate. An unset or unparseable value gets the default. Same 120s floor and clamp semantics as `DEVFLOW_CLAUDE_IDLE_TIMEOUT_SECS`. Claude's variable is never read for Antigravity and vice versa |
+| `DEVFLOW_CLAUDE_IDLE_TIMEOUT_SECS` | 120 | Sets Claude's short budget only: how long the pipe-owning Claude monitor waits with NO output on the child's stream, while nothing longer is running, before recording an `idle_timeout` verdict and terminating it (#362). The other budgets are fixed: a Bash call's declared `timeout` plus 60 s (180 s with none); an API retry's delay plus 120 s; each of those at most 30 minutes; 30 minutes while a subagent, background task, compaction, MCP call other than `devflow_ask`, web fetch, unknown event or a stream joined partway is open; and the 960 s question hold (16 minutes, the codex hold cap plus its client margin) while the stage's question gate is open. When several are open the largest applies, and no budget is below the short one. Each bounds one continuous silence, because every stream line restarts the window, so a healthy long-running stage is never bounded by wall clock. `stream_event` lines from `--include-partial-messages` count as output but are not captured. The default is the lowest short budget at which every recorded replay stream survives, never below the floor (D-12). An unset or unparseable value gets the default. Clamped to a 120s floor: a lower value is raised and the clamp is printed loudly at `devflow start`. The floor is 4x the CLI's measured `tool_progress` keepalive interval (a fixed 30.00s, measured 2026-08-03 over five workload-controlled trials on CLI 2.1.220), so it survives three consecutive missed keepalives; the earlier 30s floor sat exactly ON the keepalive interval and would have killed healthy stages running any tool call longer than ~30s, including `cargo test --workspace`. An idle kill names its class, budget, silence and open item, for example `extended budget 1800s, silent 1800s, open: task local_agent <id>, age <n>s` |
 | `RUST_LOG` | `off` | Tracing verbosity (stderr). Unset or empty prints no tracing lines; set a level such as `info` or `debug` to see them |
 | `DEVFLOW_LOG_FORMAT` | plain | `json` for machine-readable log lines |
 | `DEVFLOW_E2E_CHILD_TIMEOUT_SECS` | 90 | Test-only: bounds `gate_sweep_e2e.rs`'s patience with a spawned `devflow __runner` child so CI cannot hang indefinitely; not read by any production code path |
 | `DEVFLOW_E2E_POLL_BUDGET_SECS` | 10 (30 when CI is set) | Test-only: the polling budget of `phase7_cli.rs`'s wait helpers; a timeout names the budget used; not read by any production code path |
+
+Only Claude and Antigravity read an idle-timeout variable, each its own. Codex, pi,
+OpenCode and Hermes read none, Claude's included (#378). Codex, whose capture-shape
+output was measured to grow at each tool call's start and end, gets a fixed 1800 s
+(30 minute) idle window on the capture shape: a stage whose stdout and stderr captures
+both stop growing for that long is ended and recorded as an idle timeout, its reason naming
+`single window budget 1800s`. 1800 s is the stream shape's extended budget, above the
+longest declared Bash timeout measured in real stages (1550 s, 1610 s with its margin).
+An open question gate for the stage never shortens it. pi gets no window: it writes
+only when it exits, so capture growth cannot tell a long healthy run from a hung one,
+and in the trial it ended a never-returning tool call on its own after 31 s (a hung
+tool call only, not a hung model turn). OpenCode and Hermes are out of scope here,
+tracked in #492.
 
 ## `.devflow/` file inventory
 
@@ -953,6 +1248,7 @@ command. The coding agent never receives the variable.
 | `gates/NN-<stage>.json` | Gate request, naming its `gate_id` |
 | `gates/NN-{stage}.{gate_id}.response.json` | The answer to that one gate |
 | `gates/NN-{stage}.{gate_id}.ack.json` | The claim: the first process to publish it consumes the answer |
+| `gates/NN-{stage}.{gate_id}.taken.json` | A question server's pickup receipt (#557): written once the server has taken the operator's answer or abort, before it closes the gate, and removed once `question_answered` or `question_closed` is on the event log. While it exists `devflow gate answer` and `devflow gate abort` read the answer as taken; if it could not be written (the server says so on stderr), an answer taken during the server's close can still read as "no registered waiter". One is left behind when that event could not be appended, when the receipt could not be removed after it was, or when a part-written one could not be removed (the server says so on stderr each time); while one is left, `devflow start` refuses the phase over it, and `devflow discard --phase N` removes it, refusing while the stage's ask lock is held or cannot be probed (its question server may still be closing). It is an advisory marker, not written durably: only its existence is read |
 | `gates/NN-{stage}.{gate_id}.waiter` | The waiter's registration: its held lock says something waits on that gate. An abandoned one is removed by the stage's next gate close, and so by `devflow discard --phase N` |
 | `gates/NN-{stage}.{gate_id\|noid}.{secs}.{pid}.{seq}.quarantined.json` | An answer set aside. It persists until removed by hand |
 | `events.jsonl` | Append-only event log (schema v1, one JSON object per line, phase id on every line) — tail it from any tool |

@@ -2,7 +2,7 @@
 //!
 //! Every test here that talks to a unit is `#[ignore]` and runs only under `scripts/check.sh
 //! service`, which needs a running systemd user manager; the container suite has none. The
-//! three pure tests of [`settle_unit_reads`] are not ignored, so they run in every `cargo
+//! pure tests of [`settle_unit_reads`] and [`stop_outcome`] are not ignored, so they run in every `cargo
 //! test` and container run, and `scripts/check.sh service` (which runs only the ignored
 //! tests) does not count them. Each host test's first assertion is that `systemctl --user show -p Version --value` succeeds, so a host with
 //! no manager fails the test instead of skipping it.
@@ -232,9 +232,13 @@ impl RunnerFixture {
             "-p",
             "KillMode=control-group",
             "-p",
+            "OOMPolicy=continue",
+            "-p",
             "TimeoutStopSec=10s",
             "-p",
             "TimeoutStartSec=30s",
+            "-p",
+            "SuccessExitStatus=143",
             "--expand-environment=no",
         ]
         .iter()
@@ -598,6 +602,35 @@ impl StartFixture {
             .expect("run devflow start")
     }
 
+    /// Rule case 2 (#376): `out`, a start whose agent parks, exits 75 with the
+    /// still-running line as its only stdout line.
+    fn assert_still_running(&self, out: &Output, unit: &str) {
+        assert_eq!(
+            out.status.code(),
+            Some(common::STILL_RUNNING),
+            "start did not follow its parked run to 75:\n{}\njournal:\n{}",
+            text(out),
+            journal_of(unit)
+        );
+        common::the_still_running_line(out, &self.phase.to_string());
+    }
+
+    /// Rule case 3 (#376): `first`, a following verb's output, followed to the run's
+    /// next stop with `devflow wait` under the real user manager.
+    fn follow(&self, first: Output, answered: Option<&str>) -> (i32, String) {
+        common::follow_to_a_stop_with(
+            || {
+                let mut command = common::host_service_devflow(&self.home);
+                command.env("PATH", self.path(None));
+                command
+            },
+            &self.root,
+            &self.phase.to_string(),
+            first,
+            answered,
+        )
+    }
+
     /// Whether the runner lock probes Live.
     fn runner_lock_live(&self) -> bool {
         devflow_core::liveness::probe(&devflow_core::liveness::runner_lock_path(
@@ -622,9 +655,9 @@ fn text(out: &Output) -> String {
     )
 }
 
-/// D-01: `devflow start` launches the phase's unit through the real `systemd-run`,
-/// prints the unit name and the `devflow status` and `devflow logs --phase N -f` lines,
-/// and returns with the runner lock held.
+/// D-01: `devflow start` launches the phase's unit through the real `systemd-run`, the
+/// unit is active, and the start follows its parked run to 75 with the still-running
+/// line as its only stdout line (#376), returning with the runner lock held.
 #[test]
 #[ignore = "needs a systemd user manager; run by scripts/check.sh service"]
 fn start_launches_a_unit_and_returns_with_the_run_live() {
@@ -636,25 +669,26 @@ fn start_launches_a_unit_and_returns_with_the_run_live() {
         common::host_service_devflow(&fixture.home),
         &fixture.path(None),
     );
+    fixture.assert_still_running(&out, &guard.unit);
+    let active = systemctl(&["is-active", &guard.unit]);
     assert!(
-        out.status.success(),
-        "start failed:\n{}\njournal:\n{}",
-        text(&out),
+        active.status.success(),
+        "start launched no active unit {}:\n{}\njournal:\n{}",
+        guard.unit,
+        text(&active),
         journal_of(&guard.unit)
-    );
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(
-        stdout.contains(&guard.unit)
-            && stdout.contains("devflow status")
-            && stdout.contains(&format!("devflow logs --phase {} -f", fixture.phase)),
-        "start did not print the unit, status and logs lines:\n{}",
-        text(&out)
     );
     assert!(
         fixture.runner_lock_live(),
         "lock not held after start returned:\n{}\njournal:\n{}",
         text(&out),
         journal_of(&guard.unit)
+    );
+    // #531 (D-41.2): a child's OOM kill does not stop the unit `start` launched.
+    assert_eq!(
+        unit_property(&guard.unit, "OOMPolicy"),
+        "continue",
+        "the unit's OOMPolicy"
     );
 }
 
@@ -671,13 +705,8 @@ fn status_reads_live_for_a_service_run_after_start_returned() {
         common::host_service_devflow(&fixture.home),
         &fixture.path(None),
     );
-    assert!(
-        out.status.success(),
-        "start failed:\n{}\njournal:\n{}",
-        text(&out),
-        journal_of(&guard.unit)
-    );
-    let status = devflow_in(&fixture, &["status"]);
+    fixture.assert_still_running(&out, &guard.unit);
+    let status = devflow_in(&fixture, &["status", "--verbose"]);
     let row = format!("phase {}: live", fixture.phase);
     assert!(
         status.status.success() && String::from_utf8_lossy(&status.stdout).contains(&row),
@@ -689,7 +718,7 @@ fn status_reads_live_for_a_service_run_after_start_returned() {
     // Control: once the unit is stopped the same read no longer says live.
     let stopped = systemctl(&["stop", &guard.unit]);
     assert!(stopped.status.success(), "{}", text(&stopped));
-    let status = devflow_in(&fixture, &["status"]);
+    let status = devflow_in(&fixture, &["status", "--verbose"]);
     assert!(
         !String::from_utf8_lossy(&status.stdout).contains(&row),
         "control: status reads live after the unit stopped:\n{}",
@@ -721,12 +750,7 @@ fn the_agent_sees_the_callers_path_and_devflow_variables_but_not_an_invalid_name
         .env("DEVFLOW_GATE_NOTIFY_CMD", notify)
         .env("BAD%NAME", "bad-value");
     let out = fixture.start(command, &fixture.path(Some(extra.path())));
-    assert!(
-        out.status.success(),
-        "start failed:\n{}\njournal:\n{}",
-        text(&out),
-        journal_of(&guard.unit)
-    );
+    fixture.assert_still_running(&out, &guard.unit);
     let deadline = Instant::now() + UNIT_FINISH_WAIT;
     while !env_file.is_file() {
         assert!(
@@ -894,7 +918,7 @@ fn a_stopped_run_resumes_as_a_unit_and_finishes() {
         common::host_service_devflow(&fixture.home),
         &fixture.path(None),
     );
-    assert!(out.status.success(), "start failed:\n{}", text(&out));
+    fixture.assert_still_running(&out, &guard.unit);
     let argv_log = fixture.logs.path().join(common::AGENT_ARGV_LOG);
     wait_until(
         || argv_log.is_file(),
@@ -918,10 +942,15 @@ fn a_stopped_run_resumes_as_a_unit_and_finishes() {
     let number = phase.to_string();
     let root = fixture.root.display().to_string();
     let resumed = devflow_in(&fixture, &["resume", "--phase", &number, &root]);
+    // Rule case 3 (#376): the resumed run follows to its Validate gate.
+    let (code, line) = fixture.follow(resumed, None);
+    assert_eq!(code, 0, "{line}\njournal:\n{}", journal_of(&guard.unit));
     assert!(
-        resumed.status.success() && String::from_utf8_lossy(&resumed.stdout).contains(&guard.unit),
-        "resume did not launch a unit:\n{}",
-        text(&resumed)
+        line.starts_with(&format!("phase {phase}: waiting at its validate gate — "))
+            && line.contains(&format!(
+                "`devflow gate approve {phase} --stage validate --gate-id "
+            )),
+        "resumed run did not stop at its Validate gate: {line}"
     );
     let gate = devflow_core::gates::Gates::gate_path(&fixture.root, phase, Stage::Validate);
     wait_until(
@@ -929,11 +958,20 @@ fn a_stopped_run_resumes_as_a_unit_and_finishes() {
         &guard.unit,
         "resumed run did not finish: no Validate gate",
     );
+    let answered: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&gate).expect("the Validate gate file"))
+            .expect("the gate file parses");
+    let answered = answered["gate_id"]
+        .as_str()
+        .expect("the answered gate's id")
+        .to_string();
     let approved = devflow_in(&fixture, &["gate", "approve", &number, "--project", &root]);
+    // Rule case 3: the approve follows the run to its finish.
+    let (code, line) = fixture.follow(approved, Some(&answered));
+    assert_eq!(code, 0, "{line}\njournal:\n{}", journal_of(&guard.unit));
     assert!(
-        approved.status.success(),
-        "gate approve failed:\n{}",
-        text(&approved)
+        line.starts_with(&format!("phase {phase}: finished — ")),
+        "gate approve did not follow to the finish: {line}"
     );
     if let Err(state) = wait_inactive(&guard.unit) {
         panic!(
@@ -977,7 +1015,7 @@ fn stop_on_a_live_unit_records_stopped() {
         common::host_service_devflow(&fixture.home),
         &fixture.path(None),
     );
-    assert!(out.status.success(), "start failed:\n{}", text(&out));
+    fixture.assert_still_running(&out, &guard.unit);
     let argv_log = fixture.logs.path().join(common::AGENT_ARGV_LOG);
     wait_until(
         || argv_log.is_file(),
@@ -1000,7 +1038,200 @@ fn stop_on_a_live_unit_records_stopped() {
         "state not stopped: {state:?}\njournal:\n{}",
         journal_of(&guard.unit)
     );
+    assert_stopped_cleanly(&guard.unit);
     wait_for_unit_inactive(&guard.unit, STOPPED_UNIT_INACTIVE_WAIT);
+}
+
+/// `devflow start` `fixture`'s phase under the real user manager and wait until its
+/// agent runs.
+fn start_until_the_agent_runs(fixture: &StartFixture, unit: &str) {
+    let out = fixture.start(
+        common::host_service_devflow(&fixture.home),
+        &fixture.path(None),
+    );
+    fixture.assert_still_running(&out, unit);
+    let argv_log = fixture.logs.path().join(common::AGENT_ARGV_LOG);
+    wait_until(|| argv_log.is_file(), unit, "the agent never started");
+}
+
+/// The one `runner_stopped` event of `fixture`'s run.
+fn the_runner_stopped_event(fixture: &StartFixture, unit: &str) -> serde_json::Value {
+    let stopped = events_of(&fixture.root, "runner_stopped");
+    assert_eq!(
+        stopped.len(),
+        1,
+        "not one runner_stopped event: {stopped:?}\njournal:\n{}",
+        journal_of(unit)
+    );
+    stopped[0].clone()
+}
+
+/// #531 (D-41.1, pi S4/S5): the production `systemctl --user show -p LoadState,Result`
+/// read meets a real unit. An outside `systemctl --user stop` of a live run (no stop
+/// intent) records the no-cause unexpected reason and a `runner_stopped` whose
+/// `unit_result` is `success`, the value the read took from the loaded unit (a failed
+/// read leaves it out). `devflow stop` of a second live run records its stop intent, so
+/// the stop reads as the operator's.
+#[test]
+#[ignore = "needs a systemd user manager; run by scripts/check.sh service"]
+fn an_outside_unit_stop_reads_as_unexpected_and_devflow_stop_as_the_operators() {
+    assert_manager_answers();
+    let outside = StartFixture::new(PhaseId::new(91), "sleep 120");
+    let outside_guard = UnitGuard::named(outside.unit());
+    start_until_the_agent_runs(&outside, &outside_guard.unit);
+    let stopped = systemctl(&["stop", &outside_guard.unit]);
+    assert!(
+        stopped.status.success(),
+        "systemctl stop failed: {}",
+        text(&stopped)
+    );
+    let state = devflow_core::workflow::load_state(&outside.root, outside.phase).unwrap();
+    assert_eq!(
+        state.stop_reason.as_deref(),
+        Some("stopped by SIGTERM from outside DevFlow: no devflow stop was running"),
+        "an outside unit stop's reason: {state:?}\njournal:\n{}",
+        journal_of(&outside_guard.unit)
+    );
+    let event = the_runner_stopped_event(&outside, &outside_guard.unit);
+    assert_eq!(
+        (event["unexpected"].as_bool(), event["unit_result"].as_str()),
+        (Some(true), Some("success")),
+        "the outside stop's runner_stopped: {event}"
+    );
+
+    let operator = StartFixture::new(PhaseId::new(92), "sleep 120");
+    let operator_guard = UnitGuard::named(operator.unit());
+    start_until_the_agent_runs(&operator, &operator_guard.unit);
+    let number = operator.phase.to_string();
+    let root = operator.root.display().to_string();
+    let stopped = devflow_in(&operator, &["stop", "--phase", &number, &root]);
+    assert!(
+        stopped.status.success(),
+        "devflow stop failed:\n{}\njournal:\n{}",
+        text(&stopped),
+        journal_of(&operator_guard.unit)
+    );
+    let state = devflow_core::workflow::load_state(&operator.root, operator.phase).unwrap();
+    assert_eq!(
+        state.stop_reason.as_deref(),
+        Some("stopped by SIGTERM to the runner"),
+        "devflow stop's reason: {state:?}\njournal:\n{}",
+        journal_of(&operator_guard.unit)
+    );
+    let event = the_runner_stopped_event(&operator, &operator_guard.unit);
+    assert_eq!(
+        event["unexpected"].as_bool(),
+        Some(false),
+        "devflow stop's runner_stopped: {event}"
+    );
+    assert!(
+        !operator.root.join(".devflow/stop-intent-92.json").exists(),
+        "devflow stop left its stop intent behind"
+    );
+}
+
+/// systemd's "unit stopped" journal message: a stop job finished (`JOB_TYPE=stop`).
+const STOP_JOB_DONE_MESSAGE_ID: &str = "9d1aaa27d60140bd96365438aad20286";
+
+/// The manager's journal records for `unit`, with the structured fields the stop
+/// check reads. Fails the test if `journalctl` cannot read the journal.
+fn manager_records(unit: &str) -> Vec<serde_json::Value> {
+    let out = manager_tool("journalctl")
+        .args([
+            "--user",
+            "--no-pager",
+            "-o",
+            "json",
+            "--output-fields=MESSAGE_ID,UNIT_RESULT,JOB_TYPE,JOB_RESULT",
+            "-u",
+            unit,
+        ])
+        .output()
+        .expect("spawn journalctl");
+    assert!(
+        out.status.success(),
+        "journalctl could not read the journal of {unit}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str(line).expect("a journal record in JSON"))
+        .collect()
+}
+
+/// How a stop ended, from the unit's journal records: `None` until the stop job is
+/// recorded done; then an error if any record carries a `UNIT_RESULT` (systemd's
+/// "Failed with result" message, logged before the stop job's own).
+fn stop_outcome(records: &[serde_json::Value]) -> Option<Result<(), String>> {
+    let stopped = records
+        .iter()
+        .any(|record| record["MESSAGE_ID"] == STOP_JOB_DONE_MESSAGE_ID);
+    if !stopped {
+        return None;
+    }
+    match records.iter().find_map(|record| record.get("UNIT_RESULT")) {
+        Some(result) => Some(Err(format!("ended failed on a stop: UNIT_RESULT={result}"))),
+        None => Some(Ok(())),
+    }
+}
+
+/// #279: a stop must not leave the unit `failed` (its `OnFailure=` would fire). The
+/// journal keeps the unit's ending after `--collect` unloads it, so this reads the
+/// journal's structured fields rather than racing the collection with a show. It needs
+/// the manager to log at info level, where systemd records a finished stop job.
+fn assert_stopped_cleanly(unit: &str) {
+    let deadline = Instant::now() + STOPPED_UNIT_INACTIVE_WAIT;
+    loop {
+        match stop_outcome(&manager_records(unit)) {
+            Some(Ok(())) => return,
+            Some(Err(error)) => panic!("unit {unit} {error}\njournal:\n{}", journal_of(unit)),
+            None if Instant::now() >= deadline => panic!(
+                "the journal of {unit} recorded no finished stop job within {STOPPED_UNIT_INACTIVE_WAIT:?}:\n{}",
+                journal_of(unit)
+            ),
+            None => std::thread::sleep(SETTLE_POLL),
+        }
+    }
+}
+
+/// Journal records as a stop of a runner unit wrote them on systemd 262 (#279).
+fn recorded_stop(failed: bool) -> Vec<serde_json::Value> {
+    let mut records = vec![serde_json::json!({
+        "MESSAGE_ID": "de5b426a63be47a7b6ac3eaac82e2f6f", "JOB_TYPE": "stop"
+    })];
+    if failed {
+        records.push(serde_json::json!({
+            "MESSAGE_ID": "d9b373ed55a64feb8242e02dbe79a49c", "UNIT_RESULT": "exit-code"
+        }));
+    }
+    records.push(serde_json::json!({
+        "MESSAGE_ID": STOP_JOB_DONE_MESSAGE_ID, "JOB_TYPE": "stop", "JOB_RESULT": "done"
+    }));
+    records
+}
+
+#[test]
+fn a_stop_recorded_with_a_unit_result_reads_as_failed() {
+    let outcome = stop_outcome(&recorded_stop(true));
+    assert_eq!(
+        outcome,
+        Some(Err(
+            "ended failed on a stop: UNIT_RESULT=\"exit-code\"".to_string()
+        ))
+    );
+}
+
+#[test]
+fn a_stop_recorded_without_a_unit_result_reads_as_clean() {
+    assert_eq!(stop_outcome(&recorded_stop(false)), Some(Ok(())));
+}
+
+#[test]
+fn a_stop_not_yet_recorded_done_is_still_pending() {
+    let mut records = recorded_stop(true);
+    records.retain(|record| record["MESSAGE_ID"] != STOP_JOB_DONE_MESSAGE_ID);
+    assert_eq!(stop_outcome(&records), None);
 }
 
 /// #279 negative control: the stopped-unit wait, run on a live unit that is never
@@ -1016,7 +1247,7 @@ fn a_unit_that_never_reads_inactive_fails_naming_result_and_exec_main_status() {
         common::host_service_devflow(&fixture.home),
         &fixture.path(None),
     );
-    assert!(out.status.success(), "start failed:\n{}", text(&out));
+    fixture.assert_still_running(&out, &guard.unit);
     let argv_log = fixture.logs.path().join(common::AGENT_ARGV_LOG);
     wait_until(
         || argv_log.is_file(),
@@ -1055,7 +1286,7 @@ fn a_hard_killed_runner_leaves_no_agent_and_the_unit_inactive() {
         common::host_service_devflow(&fixture.home),
         &fixture.path(None),
     );
-    assert!(out.status.success(), "start failed:\n{}", text(&out));
+    fixture.assert_still_running(&out, &guard.unit);
     wait_until(
         || agent_pid.is_file(),
         &guard.unit,
@@ -1107,7 +1338,7 @@ fn start_a_run_with_a_straggler(fixture: &StartFixture) -> UnitGuard {
         &fixture.path(None),
         &[],
     );
-    assert!(out.status.success(), "start failed:\n{}", text(&out));
+    fixture.assert_still_running(&out, &guard.unit);
     let argv_log = fixture.logs.path().join(common::AGENT_ARGV_LOG);
     wait_until(
         || argv_log.is_file(),

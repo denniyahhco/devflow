@@ -65,44 +65,131 @@ pub(crate) fn tool(name: &str) -> Command {
     panic!("a CLI unit test reached {name}; use the service test double")
 }
 
+/// How long a timed-out call waits for each reader thread once the child's process
+/// group is killed.
+const READER_END_BOUND: Duration = Duration::from_secs(1);
+
 /// Run `command` with its stdout and stderr piped, and return its output once it exits.
-/// A child still running at `deadline` is killed and reaped, and the call is an
-/// [`std::io::ErrorKind::TimedOut`] error naming the program (codex-7). The output is
-/// read after exit, which suits the one-line answers `systemctl` gives.
+/// The child runs in its own process group, and its output is read on threads inside
+/// the deadline, so a grandchild that keeps a pipe open after the child exits cannot
+/// hold the call past it (R2-C5). At the deadline, with the child still running or a
+/// pipe still open, the group is killed with SIGKILL, the child reaped, and the call is
+/// an [`std::io::ErrorKind::TimedOut`] error naming the program (codex-7). The killed
+/// group closes the pipes, so the reader threads end and a long-lived caller strands
+/// nothing.
 ///
 /// # Errors
-/// The child could not be spawned or waited on, or it outlived `deadline`.
+/// The child could not be spawned or waited on, or it or its output outlived `deadline`.
 pub(crate) fn run_bounded(mut command: Command, deadline: Duration) -> std::io::Result<Output> {
+    use std::os::unix::process::CommandExt as _;
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        .process_group(0);
     let mut child = command.spawn()?;
     let until = Instant::now() + deadline;
+    let readers = PipeReader::spawn(child.stdout.take())
+        .and_then(|stdout| PipeReader::spawn(child.stderr.take()).map(|stderr| (stdout, stderr)));
+    let (mut stdout, mut stderr) = match readers {
+        Ok(readers) => readers,
+        Err(error) => {
+            kill_group(&mut child);
+            return Err(error);
+        }
+    };
+    if let Some(status) = exit_before(&mut child, until)? {
+        let out = stdout.receive(until.saturating_duration_since(Instant::now()));
+        let err = stderr.receive(until.saturating_duration_since(Instant::now()));
+        if let (Some(stdout), Some(stderr)) = (out, err) {
+            return Ok(Output {
+                status,
+                stdout,
+                stderr,
+            });
+        }
+    }
+    kill_group(&mut child);
+    stdout.receive(READER_END_BOUND);
+    stderr.receive(READER_END_BOUND);
+    Err(std::io::Error::new(
+        std::io::ErrorKind::TimedOut,
+        format!(
+            "{} or its output did not end within {} ms, and its process group was killed",
+            command.get_program().to_string_lossy(),
+            deadline.as_millis()
+        ),
+    ))
+}
+
+/// The child's exit status once it exits before `until`, `None` when it is still
+/// running then.
+///
+/// # Errors
+/// The child could not be waited on; its group is killed first.
+fn exit_before(
+    child: &mut std::process::Child,
+    until: Instant,
+) -> std::io::Result<Option<std::process::ExitStatus>> {
     loop {
         match child.try_wait() {
-            Ok(Some(_)) => return child.wait_with_output(),
+            Ok(Some(status)) => return Ok(Some(status)),
             Ok(None) => {}
             Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_group(child);
                 return Err(error);
             }
         }
         let now = Instant::now();
         if now >= until {
-            let _ = child.kill();
-            child.wait()?;
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                format!(
-                    "{} did not exit within {} ms and was killed",
-                    command.get_program().to_string_lossy(),
-                    deadline.as_millis()
-                ),
-            ));
+            return Ok(None);
         }
         std::thread::sleep(BOUNDED_CALL_POLL.min(until - now));
+    }
+}
+
+/// SIGKILL `child`'s process group (it leads its own, [`run_bounded`]) and reap it.
+fn kill_group(child: &mut std::process::Child) {
+    if let Ok(pgid) = libc::pid_t::try_from(child.id()) {
+        // SAFETY: killpg only signals the group this call's own child leads.
+        unsafe { libc::killpg(pgid, libc::SIGKILL) };
+    }
+    let _ = child.wait();
+}
+
+/// One child pipe read to its end on its own thread.
+struct PipeReader {
+    received: std::sync::mpsc::Receiver<Vec<u8>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl PipeReader {
+    /// Start reading `pipe`; a missing pipe reads as empty.
+    fn spawn(pipe: Option<impl std::io::Read + Send + 'static>) -> std::io::Result<Self> {
+        let (send, received) = std::sync::mpsc::channel();
+        let thread = std::thread::Builder::new()
+            .name("bounded-call-pipe".to_string())
+            .spawn(move || {
+                let mut bytes = Vec::new();
+                if let Some(mut pipe) = pipe {
+                    let _ = pipe.read_to_end(&mut bytes);
+                }
+                let _ = send.send(bytes);
+            })?;
+        Ok(Self {
+            received,
+            thread: Some(thread),
+        })
+    }
+
+    /// The pipe's bytes once it closes within `bound`, joining its thread; `None` when it
+    /// is still open then.
+    fn receive(&mut self, bound: Duration) -> Option<Vec<u8>> {
+        let bytes = self.received.recv_timeout(bound).ok()?;
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+        Some(bytes)
     }
 }
 
@@ -279,20 +366,52 @@ pub(crate) fn active_state_reading(unit: &str, stdout: &str) -> Result<String, S
     }
 }
 
+/// Why [`manager_available_within`] got no answer: the probe ran out of time, or the
+/// manager answered that it is unavailable. Kept apart so `wait` reads a slow manager
+/// as still running and a failed one as an error (R2-C5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ManagerProbeError {
+    /// The probe did not answer within its bound; sorted as Failed, never Absent.
+    TimedOut(ManagerUnavailable),
+    /// The probe answered: no manager, or one that failed.
+    Unavailable(ManagerUnavailable),
+}
+
+impl ManagerProbeError {
+    /// The [`ManagerUnavailable`] either way.
+    pub(crate) fn into_unavailable(self) -> ManagerUnavailable {
+        match self {
+            ManagerProbeError::TimedOut(unavailable)
+            | ManagerProbeError::Unavailable(unavailable) => unavailable,
+        }
+    }
+}
+
 /// D-03: whether the systemd user manager answers
-/// `systemctl --user show -p Version --value` (never `is-system-running`), and its
-/// major version when it does.
+/// `systemctl --user show -p Version --value` (never `is-system-running`) within
+/// [`SYSTEMCTL_CALL_BOUND`], and its major version when it does.
 ///
 /// # Errors
-/// It did not answer, or exited 0 without a version ([`manager_major_version`]):
-/// [`classify_unanswered`]'s sort of `XDG_RUNTIME_DIR`. A probe that timed out is
+/// It did not answer, or exited 0 without a version: [`ManagerProbeError`]'s
+/// [`ManagerUnavailable`]; a probe that timed out is
 /// [`ManagerUnavailableKind::Failed`], never Absent.
-#[cfg(not(test))]
 pub(crate) fn manager_available() -> Result<u32, ManagerUnavailable> {
+    manager_available_within(SYSTEMCTL_CALL_BOUND).map_err(ManagerProbeError::into_unavailable)
+}
+
+/// [`manager_available`] within `bound`, telling a probe that timed out apart from one
+/// that answered.
+///
+/// # Errors
+/// [`ManagerProbeError::TimedOut`] for a probe past `bound`;
+/// [`ManagerProbeError::Unavailable`] with [`classify_unanswered`]'s sort of
+/// `XDG_RUNTIME_DIR` otherwise ([`manager_major_version`]).
+#[cfg(not(test))]
+pub(crate) fn manager_available_within(bound: Duration) -> Result<u32, ManagerProbeError> {
     let mut command = tool("systemctl");
     command.args(["--user", "show", "-p", "Version", "--value"]);
     let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR");
-    let stderr = match run_bounded(command, SYSTEMCTL_CALL_BOUND) {
+    let stderr = match run_bounded(command, bound) {
         Ok(output) if output.status.success() => {
             let stdout = String::from_utf8_lossy(&output.stdout);
             if let Some(version) = manager_major_version(&stdout) {
@@ -302,26 +421,45 @@ pub(crate) fn manager_available() -> Result<u32, ManagerUnavailable> {
         }
         Ok(output) => String::from_utf8_lossy(&output.stderr).trim().to_string(),
         Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {
-            return Err(ManagerUnavailable {
+            return Err(ManagerProbeError::TimedOut(ManagerUnavailable {
                 kind: ManagerUnavailableKind::Failed,
                 runtime_dir,
                 own_runtime_dir: own_runtime_dir(),
                 stderr: error.to_string(),
-            });
+            }));
         }
         Err(error) => format!("could not run systemctl: {error}"),
     };
-    Err(classify_unanswered(
+    Err(ManagerProbeError::Unavailable(classify_unanswered(
         runtime_dir.as_deref(),
         &own_runtime_dir(),
         stderr,
-    ))
+    )))
 }
 
-/// The cfg(test) build: the manager answer the [`double`] holds.
+/// The cfg(test) build: the manager answer the [`double`] holds, recording `bound`.
 #[cfg(test)]
-pub(crate) fn manager_available() -> Result<u32, ManagerUnavailable> {
-    double::manager()
+pub(crate) fn manager_available_within(bound: Duration) -> Result<u32, ManagerProbeError> {
+    double::manager_within(bound)
+}
+
+/// Why [`unit_active_state_within`] read no state: the call ran out of time, or it
+/// answered with an error (R2-C5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum UnitStateError {
+    /// The call did not answer within its bound.
+    TimedOut(String),
+    /// The call failed, exited non-zero, or answered outside systemd's set.
+    Failed(String),
+}
+
+impl UnitStateError {
+    /// The description either way.
+    pub(crate) fn into_text(self) -> String {
+        match self {
+            UnitStateError::TimedOut(text) | UnitStateError::Failed(text) => text,
+        }
+    }
 }
 
 /// The `ActiveState` text of `unit` (`inactive`, `deactivating`, `active`, ...), read
@@ -332,29 +470,98 @@ pub(crate) fn manager_available() -> Result<u32, ManagerUnavailable> {
 /// The call failed, exited non-zero or timed out: a description naming the unit and
 /// carrying systemctl's stderr, never "inactive". An answer outside systemd's
 /// `ActiveState` set is an error too ([`active_state_reading`]).
-#[cfg(not(test))]
 pub(crate) fn unit_active_state(unit: &str, bound: Duration) -> Result<String, String> {
+    unit_active_state_within(unit, bound).map_err(UnitStateError::into_text)
+}
+
+/// [`unit_active_state`], telling a call that timed out apart from one that answered
+/// with an error.
+///
+/// # Errors
+/// [`UnitStateError::TimedOut`] past `bound`, [`UnitStateError::Failed`] otherwise,
+/// each with [`unit_active_state`]'s text.
+#[cfg(not(test))]
+pub(crate) fn unit_active_state_within(
+    unit: &str,
+    bound: Duration,
+) -> Result<String, UnitStateError> {
     let mut command = tool("systemctl");
     command.args(["--user", "show", "-p", "ActiveState", "--value", unit]);
     match run_bounded(command, bound) {
         Ok(output) if output.status.success() => {
             active_state_reading(unit, &String::from_utf8_lossy(&output.stdout))
+                .map_err(UnitStateError::Failed)
         }
-        Ok(output) => Err(format!(
+        Ok(output) => Err(UnitStateError::Failed(format!(
             "`systemctl --user show -p ActiveState {unit}` failed ({}); systemctl: {}",
             output.status,
             String::from_utf8_lossy(&output.stderr).trim()
-        )),
-        Err(error) => Err(format!(
-            "`systemctl --user show -p ActiveState {unit}` did not answer: {error}"
-        )),
+        ))),
+        Err(error) => {
+            let text =
+                format!("`systemctl --user show -p ActiveState {unit}` did not answer: {error}");
+            Err(if error.kind() == std::io::ErrorKind::TimedOut {
+                UnitStateError::TimedOut(text)
+            } else {
+                UnitStateError::Failed(text)
+            })
+        }
     }
 }
 
-/// The cfg(test) build: the unit state the [`double`] holds, counting the read.
+/// The cfg(test) build: the unit state the [`double`] holds, counting the read and
+/// recording `bound`.
 #[cfg(test)]
-pub(crate) fn unit_active_state(unit: &str, _bound: Duration) -> Result<String, String> {
-    double::read_unit(unit)
+pub(crate) fn unit_active_state_within(
+    unit: &str,
+    bound: Duration,
+) -> Result<String, UnitStateError> {
+    double::read_unit_within(unit, bound)
+}
+
+/// How long the runner's read of its unit's `Result` may take on an unasked stop
+/// (#531, D-41.1): inside the stop budget's headroom with the two stop-record waits.
+pub(crate) const UNIT_RESULT_READ_BOUND: Duration = Duration::from_millis(500);
+
+/// #531 (D-41.1): systemd's `Result` for `unit` (`oom-kill`, `timeout`, `success`, ...),
+/// read with `systemctl --user show -p LoadState,Result` within `bound`. `Some` only when
+/// systemctl exits 0, the unit reads `LoadState=loaded` and the value is non-empty:
+/// systemctl prints `Result=success` for a unit that does not exist (`LoadState=not-found`),
+/// which must not read as a real `success`. Anything else, a timeout included, is `None`.
+#[cfg(not(test))]
+pub(crate) fn unit_result_within(unit: &str, bound: Duration) -> Option<String> {
+    let mut command = tool("systemctl");
+    command.args(["--user", "show", "-p", "LoadState,Result", unit]);
+    let output = run_bounded(command, bound).ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    unit_result_reading(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// The cfg(test) build (D-07b keeps CLI unit tests off real service tools): D-34's seam
+/// `DEVFLOW_TEST_UNIT_RESULT`, empty read as `None`. The parent test sets it on the
+/// runner child it spawns.
+#[cfg(test)]
+pub(crate) fn unit_result_within(_unit: &str, _bound: Duration) -> Option<String> {
+    std::env::var("DEVFLOW_TEST_UNIT_RESULT")
+        .ok()
+        .filter(|value| !value.is_empty())
+}
+
+/// The `Result` value of a `systemctl show -p LoadState,Result` answer, only for a loaded
+/// unit with a non-empty value.
+fn unit_result_reading(text: &str) -> Option<String> {
+    let mut loaded = false;
+    let mut result = None;
+    for line in text.lines() {
+        match line.trim().split_once('=') {
+            Some(("LoadState", value)) => loaded = value == "loaded",
+            Some(("Result", value)) if !value.is_empty() => result = Some(value.to_string()),
+            _ => {}
+        }
+    }
+    result.filter(|_| loaded)
 }
 
 /// D-07a: wait until `unit` reads `inactive` or `failed`, reading its state every
@@ -398,6 +605,10 @@ pub(crate) mod double {
         unit_state: Result<String, String>,
         /// How many times the unit was read.
         unit_reads: usize,
+        /// Every bound a manager probe or unit read was given, in order.
+        bounds: Vec<std::time::Duration>,
+        /// Whether the manager probe and unit reads time out.
+        timed_out: bool,
         /// Whether a launch runs the whole runner rather than an idle lock holder.
         full_runner: bool,
         /// Every runner launch on this thread: the unit and its runner child.
@@ -430,6 +641,8 @@ pub(crate) mod double {
             manager: Ok(DOUBLE_MANAGER_VERSION),
             unit_state: Ok("inactive".to_string()),
             unit_reads: 0,
+            bounds: Vec::new(),
+            timed_out: false,
             full_runner: false,
             launches: Vec::new(),
             stop_targets: Vec::new(),
@@ -585,8 +798,26 @@ pub(crate) mod double {
         });
     }
 
-    pub(super) fn manager() -> Result<u32, super::ManagerUnavailable> {
-        DOUBLE.with_borrow(|double| double.manager.clone())
+    pub(super) fn manager_within(
+        bound: std::time::Duration,
+    ) -> Result<u32, super::ManagerProbeError> {
+        DOUBLE.with_borrow_mut(|double| {
+            double.bounds.push(bound);
+            if double.timed_out {
+                return Err(super::ManagerProbeError::TimedOut(
+                    super::ManagerUnavailable {
+                        kind: super::ManagerUnavailableKind::Failed,
+                        runtime_dir: Some("/run/user/0".into()),
+                        own_runtime_dir: "/run/user/0".into(),
+                        stderr: "systemctl did not answer in time (test double)".to_string(),
+                    },
+                ));
+            }
+            double
+                .manager
+                .clone()
+                .map_err(super::ManagerProbeError::Unavailable)
+        })
     }
 
     /// Make the manager on this thread answer with major version `version`.
@@ -601,15 +832,37 @@ pub(crate) mod double {
         });
     }
 
+    /// Make the manager probe and every unit read on this thread time out (`true`).
+    pub(crate) fn set_timed_out(timed_out: bool) {
+        DOUBLE.with_borrow_mut(|double| double.timed_out = timed_out);
+    }
+
+    /// Every bound a manager probe or unit read on this thread was given, in order.
+    pub(crate) fn bounds_given() -> Vec<std::time::Duration> {
+        DOUBLE.with_borrow(|double| double.bounds.clone())
+    }
+
     /// How many times a unit was read on this thread.
     pub(crate) fn unit_reads() -> usize {
         DOUBLE.with_borrow(|double| double.unit_reads)
     }
 
-    pub(super) fn read_unit(_unit: &str) -> Result<String, String> {
+    pub(super) fn read_unit_within(
+        unit: &str,
+        bound: std::time::Duration,
+    ) -> Result<String, super::UnitStateError> {
         DOUBLE.with_borrow_mut(|double| {
             double.unit_reads += 1;
-            double.unit_state.clone()
+            double.bounds.push(bound);
+            if double.timed_out {
+                return Err(super::UnitStateError::TimedOut(format!(
+                    "`systemctl --user show -p ActiveState {unit}` did not answer (test double)"
+                )));
+            }
+            double
+                .unit_state
+                .clone()
+                .map_err(super::UnitStateError::Failed)
         })
     }
 }
@@ -677,10 +930,24 @@ pub(crate) fn runner_unit_argv(
         "NotifyAccess=main".into(),
         "-p".into(),
         "KillMode=control-group".into(),
+        // #531 (D-41.2): systemd's default `OOMPolicy=stop` ends the whole unit when the
+        // kernel OOM-kills one child (an MCP server); a child's OOM death must not end the
+        // run. The agent sees a dead tool instead.
+        "-p".into(),
+        "OOMPolicy=continue".into(),
         "-p".into(),
         format!("TimeoutStopSec={}s", TIMEOUT_STOP_SEC.as_secs()).into(),
         "-p".into(),
         format!("TimeoutStartSec={}s", TIMEOUT_START.as_secs()).into(),
+        // #279: the runner exits STOPPED_EXIT_CODE (143) when a stop ends it; without
+        // this the manager counts that clean stop as a failure and fires OnFailure=. A
+        // stop that outlives TimeoutStopSec still reads failed (Result=timeout).
+        "-p".into(),
+        format!(
+            "SuccessExitStatus={}",
+            devflow_core::stop::STOPPED_EXIT_CODE
+        )
+        .into(),
         "--expand-environment=no".into(),
     ];
     let mut working = OsString::from("--working-directory=");
@@ -1229,6 +1496,70 @@ mod tests {
         );
     }
 
+    /// R2-C5: a grandchild that keeps the output pipe open after the child exits cannot
+    /// hold the call past its deadline.
+    #[test]
+    fn a_grandchild_holding_the_output_pipe_cannot_outlive_the_deadline() {
+        let mut command = Command::new("sh");
+        command.arg("-c").arg("sleep 3 & exit 0");
+        let started = Instant::now();
+        let error = run_bounded(command, Duration::from_millis(300))
+            .expect_err("the held pipe kept the call past its deadline and returned output");
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut, "{error}");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "the call took {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// The control for the drain: a prompt child's output is read as before.
+    #[test]
+    fn a_child_that_exits_promptly_returns_its_output() {
+        let mut command = Command::new("sh");
+        command.arg("-c").arg("echo ok");
+        let output = run_bounded(command, Duration::from_secs(5)).expect("a prompt answer");
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "ok");
+    }
+
+    /// A timed-out call kills the child's process group, so a grandchild holding its
+    /// pipe dies and nothing is left behind in a long-lived runner.
+    #[test]
+    fn a_timed_out_call_leaves_no_grandchild_holding_its_pipe() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("pid");
+        let mut command = Command::new("sh");
+        command
+            .arg("-c")
+            .arg("sleep 30 & echo $! > \"$1\"; exit 0")
+            .arg("sh")
+            .arg(&pid_file);
+        let error = run_bounded(command, Duration::from_millis(300))
+            .expect_err("the held pipe kept the call past its deadline and returned output");
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut, "{error}");
+        let returned = Instant::now();
+        let pid: libc::pid_t = std::fs::read_to_string(&pid_file)
+            .expect("the child recorded the grandchild's pid")
+            .trim()
+            .parse()
+            .expect("a pid");
+        loop {
+            // SAFETY: signal 0 only checks that `pid` exists; nothing is delivered.
+            let found = unsafe { libc::kill(pid, 0) };
+            let errno = std::io::Error::last_os_error().raw_os_error();
+            if found == -1 && errno == Some(libc::ESRCH) {
+                break;
+            }
+            if returned.elapsed() > Duration::from_secs(1) {
+                // SAFETY: the grandchild this test's own child started.
+                unsafe { libc::kill(pid, libc::SIGKILL) };
+                panic!("the grandchild {pid} outlived the call by a second");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     /// The control for the kill: a child that exits in time keeps its output.
     #[test]
     fn a_bounded_call_returns_the_output_of_a_child_that_exits_in_time() {
@@ -1271,6 +1602,85 @@ mod tests {
             passable,
             ["DEVFLOW_GATE_NOTIFY_CMD", "PATH"],
             "control: valid caller names are kept"
+        );
+    }
+
+    /// #531: the Result read keeps a value only for a loaded unit; systemctl answers
+    /// `Result=success` for a unit that does not exist, with `LoadState=not-found`.
+    #[test]
+    fn unit_result_reading_keeps_a_value_only_for_a_loaded_unit() {
+        let rows = [
+            ("LoadState=loaded\nResult=oom-kill\n", Some("oom-kill")),
+            ("Result=success\nLoadState=loaded\n", Some("success")),
+            ("LoadState=not-found\nResult=success\n", None),
+            ("LoadState=loaded\nResult=\n", None),
+            ("", None),
+        ];
+        for (text, expected) in rows {
+            assert_eq!(unit_result_reading(text).as_deref(), expected, "{text:?}");
+        }
+    }
+
+    /// #279: the runner exits [`STOPPED_EXIT_CODE`] on a stop, so the unit must count
+    /// that code as success; otherwise every stop leaves it `failed` and fires
+    /// `OnFailure=`.
+    #[test]
+    fn runner_unit_argv_counts_the_stopped_exit_code_as_success() {
+        let dir = tempfile::tempdir().expect("create a temp dir");
+        let argv = runner_unit_argv(
+            dir.path(),
+            PhaseId::new(3),
+            Path::new("/usr/bin/devflow"),
+            &[],
+        )
+        .expect("build the argv");
+        let options = argv
+            .iter()
+            .position(|arg| arg == "--")
+            .map_or(&argv[..], |end| &argv[..end]);
+        let properties: Vec<String> = options
+            .windows(2)
+            .filter(|pair| pair[0] == "-p")
+            .map(|pair| pair[1].to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            properties.contains(&format!(
+                "SuccessExitStatus={}",
+                devflow_core::stop::STOPPED_EXIT_CODE
+            )),
+            "unit properties {properties:?}"
+        );
+        assert!(
+            properties.contains(&"KillMode=control-group".to_string()),
+            "control: the property reader sees the unit's other properties: {properties:?}"
+        );
+    }
+
+    /// #531 (D-41.2): the kernel OOM-killing one of the runner's children (an MCP
+    /// server) must not end the run, so the unit sets `OOMPolicy=continue` instead of
+    /// systemd's default `stop`.
+    #[test]
+    fn runner_unit_argv_keeps_the_run_when_a_child_is_oom_killed() {
+        let dir = tempfile::tempdir().expect("create a temp dir");
+        let argv = runner_unit_argv(
+            dir.path(),
+            PhaseId::new(3),
+            Path::new("/usr/bin/devflow"),
+            &[],
+        )
+        .expect("build the argv");
+        let options = argv
+            .iter()
+            .position(|arg| arg == "--")
+            .map_or(&argv[..], |end| &argv[..end]);
+        let properties: Vec<String> = options
+            .windows(2)
+            .filter(|pair| pair[0] == "-p")
+            .map(|pair| pair[1].to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            properties.contains(&"OOMPolicy=continue".to_string()),
+            "unit properties {properties:?}"
         );
     }
 

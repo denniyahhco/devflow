@@ -29,6 +29,7 @@ use devflow_core::mode::Mode;
 use devflow_core::phase_id::PhaseId;
 use devflow_core::stage::Stage;
 use devflow_core::state::{AgentKind, State};
+use devflow_core::test_support::gate_answer_files;
 use std::path::PathBuf;
 
 /// The DEBUG line `workflow::load_state` emits for the fixture's phase.
@@ -188,7 +189,7 @@ struct ApproveRun {
 
 /// Approve phase 15's one open Validate gate with `RUST_LOG` set to `rust_log`
 /// (`None` removes it) and `DEVFLOW_LOG_FORMAT` to `log_format`. Every variable
-/// is set on the child, never on this process. Asserts the approval succeeded,
+/// is set on the child, never on this process. Asserts the approval was written,
 /// so a quiet stderr below means "filtered", not "never got there".
 fn approve_one_gate(rust_log: Option<&str>, log_format: Option<&str>) -> ApproveRun {
     let home = common::HermeticHome::new();
@@ -214,12 +215,23 @@ fn approve_one_gate(rust_log: Option<&str>, log_format: Option<&str>) -> Approve
     let output = cmd.output().expect("run devflow gate approve");
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    // Rule case 1 (#376): the approve writes its answer, then follows; this
+    // project plants a gate with no run state, so the follow reports no run.
+    // #475 (D-13): the line confirms the approve before the follow's stop.
+    let line = common::the_one_stdout_line(&output);
     assert!(
-        output.status.success(),
-        "devflow gate approve should succeed against a single open gate\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        line.contains(&format!("approve taken at the validate gate {gate_id}; ")),
+        "{line}\nstderr:\n{stderr}"
     );
-    assert!(
-        stdout.contains("response was written"),
+    assert_eq!(
+        common::the_stop_clause(&line, "15"),
+        "phase 15: no run and no record of one",
+        "stderr:\n{stderr}"
+    );
+    assert_eq!(output.status.code(), Some(1), "stderr:\n{stderr}");
+    assert_eq!(
+        gate_answer_files(dir.path(), PhaseId::new(15), Stage::Validate).len(),
+        1,
         "the approval must have been written, or a quiet stderr proves nothing\nstdout:\n{stdout}"
     );
     registration.finish();

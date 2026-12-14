@@ -47,6 +47,16 @@ reason = "Test-only: #[cfg(test)] hold points in the CLI stage handoff (50-13, 5
 
 [[exceptions]]
 kind = "source_to_docs"
+token = "DEVFLOW_TEST_FAIL_STOP_WRITE"
+reason = "Test-only: read under #[cfg(test)] by the CLI's stop_record fault seam; while it is set, the runner's stop-record write fails before anything is written, so a test can show an unrecorded stop exits non-zero (#527); compiled out of release builds, so it is not an operator setting (Phase 54.8, plan 54.8-05)."
+
+[[exceptions]]
+kind = "source_to_docs"
+token = "DEVFLOW_TEST_UNIT_RESULT"
+reason = "Test-only: read under #[cfg(test)] by the CLI's service::unit_result_within in place of `systemctl --user show -p LoadState,Result`; it fakes the runner unit's systemd Result (oom-kill, success) so a test can show an unasked stop names its cause (#531); compiled out of release builds, so it is not an operator setting (Phase 54.8, plan 54.8-21)."
+
+[[exceptions]]
+kind = "source_to_docs"
 token = "DEVFLOW_TEST_SKIP_WRITE_LOCK"
 reason = "Test-only: under the devflow-core test-support feature, workflow::lock_for_write takes no lock while it is set, used only for the negative control that two launchers both reserve once the state write lock is skipped; compiled out of release builds, so it is not an operator setting (Phase 50.1, plan 50.1-04)."
 
@@ -64,3 +74,13 @@ reason = "Test-only: #[cfg(test)] hold points in a launcher's reservation (reser
 kind = "source_to_docs"
 token = "DEVFLOW_TEST_GSD_HOME"
 reason = "Test-only: the CLI #[cfg(test)] build reads GSD's verification status under the stub home a unit test passes to its child process (and the supervisors it spawns) through this variable, so no unit test reaches a real GSD install; a release build reads HOME and never this variable, so it is not an operator setting (Phase 52, plan 52-22)."
+
+[[exceptions]]
+kind = "background_child"
+token = 'crates/devflow-cli/src/service.rs: sleep 3 & exit 0'
+reason = "Test of run_bounded (crates/devflow-cli/src/service.rs), which sets .process_group(0) on the command it is handed and kills that group on timeout; the backgrounded sleep is the grandchild the test needs, and it runs in the call's own group."
+
+[[exceptions]]
+kind = "background_child"
+token = 'crates/devflow-cli/src/service.rs: sleep 30 & echo $! > \"$1\"; exit 0'
+reason = "Test of run_bounded (crates/devflow-cli/src/service.rs), which sets .process_group(0) on the command it is handed and kills that group on timeout; the backgrounded sleep is the grandchild the test needs, and it runs in the call's own group."

@@ -1233,6 +1233,13 @@ fn last_top_level_result(events: &[serde_json::Value]) -> Option<&serde_json::Va
     })
 }
 
+/// A top-level Claude `result` event: the session's final verdict. The
+/// verdict's torn check and the monitor's denial answer scope a torn line by
+/// this one predicate, so they agree on the same capture bytes (#384).
+fn is_top_level_result(event: &serde_json::Value) -> bool {
+    event.get("type").and_then(serde_json::Value::as_str) == Some("result") && is_top_level(event)
+}
+
 /// Whether a declared canary `token` came back inside a TOP-LEVEL `result`
 /// event of this capture (D-13).
 ///
@@ -1612,15 +1619,14 @@ fn parse_claude_event_result(stdout: &str) -> Option<AgentResult> {
     // JSON lines and resurrect it through the back door. The cost is a false
     // failure when the torn trailing line was a quiet task-notification turn;
     // that reads as loop-back noise, not a silent wrong advance.
-    if capture.torn_json_after_last_matching(|v| {
-        v.get("type").and_then(serde_json::Value::as_str) == Some("result") && is_top_level(v)
-    }) {
+    if capture.torn_json_after_last_matching(is_top_level_result) {
         return Some(indeterminate_capture_failure());
     }
 
     // The torn guard above already returns for every capture the shared rule
-    // reads as torn; going through it anyway keeps one precedence rule for the
-    // verdict and the monitor (D-16).
+    // reads as torn (#384: the rule uses the same result-scoped torn check);
+    // going through it anyway keeps one precedence rule for the verdict and
+    // the monitor (D-16).
     if let (CaptureDenial::Denied, Some(retry)) = classify_capture_denial(&capture) {
         return Some(rate_limited_result(retry));
     }
@@ -1662,7 +1668,36 @@ fn parse_claude_event_result(stdout: &str) -> Option<AgentResult> {
         return Some(failure);
     }
 
+    // #292: a last turn that states no outcome (a task-notification wake-up)
+    // does not erase an earlier turn's failure or declared checkpoint. Only a
+    // non-success can be read back this way, so it can gate a run, never
+    // advance one.
+    if held_success.is_none()
+        && let Some(earlier) = latest_earlier_stated_failure(&capture.events)
+    {
+        return Some(earlier);
+    }
+
     held_success
+}
+
+/// The newest marker stated by a top-level `result` event before the last
+/// one, when that marker is not a success (#292). `None` when no earlier
+/// turn stated an outcome, or the newest one that did stated success.
+fn latest_earlier_stated_failure(events: &[serde_json::Value]) -> Option<AgentResult> {
+    events
+        .iter()
+        .rev()
+        .filter(|event| is_top_level_result(event))
+        .skip(1)
+        .find_map(|event| {
+            event
+                .get("result")
+                .and_then(serde_json::Value::as_str)
+                .and_then(parse_marker_lines)
+        })
+        .map(normalise_stream_marker_provenance)
+        .filter(|result| result.status != AgentStatus::Success)
 }
 
 /// Whether parsed JSONL lines are an Antigravity `stream-json` event stream.
@@ -2066,10 +2101,13 @@ const MAX_CAUSE_TEXT_CHARS: usize = 160;
 /// Public so the CLI can pin this budget to its display bound in a test.
 pub const MAX_IDLE_TIMEOUT_CLAUSE_CHARS: usize = 200;
 
+/// The bound on the class label read back from an idle-timeout record.
+const MAX_CLASS_LABEL_CHARS: usize = 64;
+
 /// Make agent-authored cause text bounded and terminal-safe: every control
 /// character becomes a space, and text longer than `max_chars` characters is
 /// cut to fit, ending in `…`.
-fn bound_text(text: &str, max_chars: usize) -> String {
+pub(crate) fn bound_text(text: &str, max_chars: usize) -> String {
     let clean: String = text
         .chars()
         .map(|character| {
@@ -2121,6 +2159,21 @@ pub(crate) struct IdleTimeoutRecordOnDisk {
     /// could not be ruled out. Written only when true.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) capture_torn_final_line: bool,
+    /// The class of the idle budget in force at the kill, as its key
+    /// (`short`, `bounded`, `extended`, ...) (D-10).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) budget_class: Option<String>,
+    /// The idle budget in force at the kill, in whole seconds (D-10).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) budget_secs: Option<u64>,
+    /// The continuous silence that reached the budget, in whole seconds; the
+    /// reason reads the silence from here (D-10).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) silence_secs: Option<u64>,
+    /// The open item that set the budget, `open: ...`, or `nothing open`
+    /// (D-10).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) open_item: Option<String>,
 }
 
 impl IdleTimeoutRecordOnDisk {
@@ -2132,7 +2185,29 @@ impl IdleTimeoutRecordOnDisk {
             errors: cause.errors,
             origin_kind: cause.origin_kind,
             capture_torn_final_line: false,
+            budget_class: None,
+            budget_secs: None,
+            silence_secs: None,
+            open_item: None,
         }
+    }
+
+    /// The class label and the budget in seconds, when the record names both.
+    /// The class is read back as untrusted text, so it is bounded.
+    fn class_and_budget(&self) -> Option<(String, u64)> {
+        let class = self.budget_class.as_deref()?;
+        let budget_secs = self.budget_secs?;
+        Some((
+            bound_text(&class.replace('_', " "), MAX_CLASS_LABEL_CHARS),
+            budget_secs,
+        ))
+    }
+
+    /// The `{class} budget {n}s` segment of the reason's clause, or `None` for
+    /// a record written before per-class idle budgets (D-10).
+    fn class_segment(&self) -> Option<String> {
+        self.class_and_budget()
+            .map(|(label, budget_secs)| format!("{label} budget {budget_secs}s"))
     }
 
     /// The `last result: …` segment of the reason's clause, short fields first
@@ -2293,21 +2368,23 @@ pub fn capture_shows_rate_limit_denial(project_root: &Path, phase: PhaseId) -> b
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CaptureDenial {
     /// [`detect_claude_stream_rate_limit`] finds an explicit denial, and no
-    /// torn JSON line follows the last parsed event.
+    /// torn JSON line follows the last top-level `result` (or sits anywhere,
+    /// when there is none).
     Denied,
     /// No denial, and no torn JSON line after the last parsed event (a missing
     /// capture also answers this).
     NotDenied,
-    /// A torn JSON line sits after the last parsed event, whether or not a
-    /// denial was parsed before it: the torn line may be the one that said
-    /// "denied", or a later event that replaced an earlier denial.
-    TornAfterLastEvent,
+    /// A torn JSON line sits after the last parsed event, or, when a denial
+    /// was parsed, after the last top-level `result` (#384): the torn line may
+    /// be the one that said "denied", or a later event that replaced an
+    /// earlier denial.
+    Torn,
 }
 
 /// The three-way denial answer for the phase's capture, from ONE parse.
 ///
 /// The monitor's idle path calls this to decide between suppressing the
-/// idle-timeout record (`Denied`), writing it flagged (`TornAfterLastEvent`)
+/// idle-timeout record (`Denied`), writing it flagged (`Torn`)
 /// and writing it as before (`NotDenied`); [`parse_idle_timeout_side_channel`]
 /// calls it again at read time, because the partial line of a killed child
 /// reaches the capture only at EOF, after the monitor's check. That re-check
@@ -2329,16 +2406,23 @@ pub(crate) fn capture_rate_limit_denial(project_root: &Path, phase: PhaseId) -> 
 /// idle-timeout record, so the verdict sees the torn line and returns an
 /// indeterminate `Failed` (a gate, no failover, no cron; known residual,
 /// backlog 999.207). The rule itself: a torn
-/// JSON line after the last parsed event wins over a parsed denial, because
+/// JSON line after the last parsed event, or anywhere after the last top-level
+/// `result` when a denial was parsed (the verdict's own torn check, #384),
+/// wins over a parsed denial, because
 /// [`detect_claude_stream_rate_limit`] takes the last rate-limit event and the
 /// torn line may be a later one, or a result, that replaced the denial. Nothing
 /// that survives before the tear stands in for it. The retry text comes back
 /// only with [`CaptureDenial::Denied`].
 fn classify_capture_denial(capture: &ParsedCapture) -> (CaptureDenial, Option<String>) {
     if capture.torn_json_after_last_matching(|_| true) {
-        return (CaptureDenial::TornAfterLastEvent, None);
+        return (CaptureDenial::Torn, None);
     }
     match detect_claude_stream_rate_limit(&capture.events) {
+        // #384: the verdict's own torn check, so a torn line mid-stream with
+        // no result after it is torn for both, whatever parsed event follows.
+        Some(_) if capture.torn_json_after_last_matching(is_top_level_result) => {
+            (CaptureDenial::Torn, None)
+        }
         Some(retry) => (CaptureDenial::Denied, Some(retry)),
         None => (CaptureDenial::NotDenied, None),
     }
@@ -2352,7 +2436,7 @@ fn classify_capture_denial(capture: &ParsedCapture) -> (CaptureDenial, Option<St
 /// but only Claude's `rate_limit_event` is a denial the classifier can read, so
 /// "a quota denial cannot be ruled out" would claim a gap that an Antigravity
 /// capture has whether or not its last line is torn.
-const TORN_FINAL_LINE_SEGMENT: &str = "torn final line after the last parsed event";
+const TORN_FINAL_LINE_SEGMENT: &str = "torn JSON line with no parsed result after it";
 
 fn parse_idle_timeout_side_channel(project_root: &Path, phase: PhaseId) -> Option<AgentResult> {
     let path = idle_timeout_path(project_root, phase);
@@ -2398,10 +2482,13 @@ fn parse_idle_timeout_side_channel(project_root: &Path, phase: PhaseId) -> Optio
     // child's partial line is teed at EOF, after the monitor checked), leads
     // the clause. It changes the wording only; the verdict stays IdleTimeout.
     let torn = on_disk.capture_torn_final_line
-        || capture_rate_limit_denial(project_root, phase) == CaptureDenial::TornAfterLastEvent;
+        || capture_rate_limit_denial(project_root, phase) == CaptureDenial::Torn;
+    // D-10: the class segment sits after the torn segment and before the last
+    // result, so it survives the clause cap when the last result is long.
     let segments: Vec<String> = torn
         .then(|| TORN_FINAL_LINE_SEGMENT.to_string())
         .into_iter()
+        .chain(on_disk.class_segment())
         .chain(on_disk.last_result_segment())
         .collect();
     let lead = match idle_timeout_clause(&segments) {
@@ -2409,12 +2496,28 @@ fn parse_idle_timeout_side_channel(project_root: &Path, phase: PhaseId) -> Optio
         None => "idle timeout:".to_string(),
     };
 
+    // D-10: a record that names its class reads the silence from its own key
+    // and names the budget and the open item; an older record reads as before.
+    let silence = match on_disk.class_and_budget() {
+        Some((label, budget_secs)) => {
+            let open_item = on_disk
+                .open_item
+                .as_deref()
+                .map(|item| format!(" ({})", bound_text(item, MAX_IDLE_TIMEOUT_CLAUSE_CHARS)))
+                .unwrap_or_default();
+            format!(
+                "{}s under the {label} budget of {budget_secs}s{open_item}",
+                on_disk.silence_secs.unwrap_or(record.idle_secs)
+            )
+        }
+        None => format!("{}s", record.idle_secs),
+    };
     Some(idle_timeout_result(
         format!(
-            "{lead} the agent's output stream was silent for {}s, so DevFlow \
+            "{lead} the agent's output stream was silent for {silence}, so DevFlow \
              terminated it (agent pid {}). {commit_phrase} Review the branch before deciding \
              what to keep — this run is TERMINAL and is not retried automatically.",
-            record.idle_secs, record.agent_pid
+            record.agent_pid
         ),
         Some(record.commits.len() as u32),
     ))
@@ -3893,7 +3996,9 @@ mod tests {
         let escaped_after = serde_json::to_string(&after).unwrap();
         let escaped_after = &escaped_after[1..escaped_after.len() - 1];
         let after_stream = v3_stream_capture(MARKER_FAILED, MARKER_FAILED, escaped_after);
-        assert_eq!(status_for(&after_stream), None);
+        // The last turn states nothing readable, so the earlier turns' failed
+        // marker stands (#292) rather than the success outside the tail.
+        assert_eq!(status_for(&after_stream), Some(AgentStatus::Failed));
 
         // The parser permits short trailing text within TAIL_BUDGET_CHARS;
         // only the long control above measures the prompt contract's tail.
@@ -4186,6 +4291,41 @@ mod tests {
         let last = format!("{V3_INIT_EVENT}\n{ordinary}\n{declared}\n");
         let result = parse_claude_event_result(&last).expect("stream parses");
         assert!(result.declares_blocking_human_checkpoint());
+    }
+
+    /// A Claude stream result event whose `result` text is `text`.
+    fn stream_result_event(text: &str) -> String {
+        let escaped = text.replace('\n', "\\n").replace('"', "\\\"");
+        format!(
+            "{{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"{escaped}\",\"session_id\":\"sess-dc\"}}"
+        )
+    }
+
+    /// #292: a turn that declared a blocking-human checkpoint, followed by a
+    /// later turn that states no outcome at all (a task-notification wake-up),
+    /// still declares the checkpoint: a silent turn does not supersede it.
+    #[test]
+    fn a_declared_checkpoint_survives_a_later_turn_with_no_marker() {
+        let declared = stream_result_event(
+            "Stopped.\n\nDEVFLOW_RESULT: {\"status\": \"failed\", \"checkpoint\": \"blocking-human\"}",
+        );
+        let silent = stream_result_event("Acknowledged; nothing to report.");
+        let capture = format!("{V3_INIT_EVENT}\n{declared}\n{silent}\n");
+        let result = parse_claude_event_result(&capture).expect("the earlier marker decides");
+        assert_eq!(result.status, AgentStatus::Failed);
+        assert!(result.declares_blocking_human_checkpoint());
+    }
+
+    /// #292, the fail-safe direction: an earlier turn's success marker never
+    /// stands in for a last turn that states nothing, so the stream still
+    /// defers to Layer 2 exactly as before.
+    #[test]
+    fn an_earlier_success_marker_does_not_decide_a_stream_whose_last_turn_has_none() {
+        let succeeded = stream_result_event("Done.\n\nDEVFLOW_RESULT: {\"status\": \"success\"}");
+        let silent = stream_result_event("Acknowledged; nothing to report.");
+        let capture = format!("{V3_INIT_EVENT}\n{succeeded}\n{silent}\n");
+        let result = parse_claude_event_result(&capture);
+        assert!(result.is_none(), "{result:?}");
     }
 
     /// R5: an absent checkpoint is not written when a result is serialized,
@@ -6240,6 +6380,98 @@ mod tests {
         );
     }
 
+    /// A record that names its class reads the silence from `silence_secs`,
+    /// not from `idle_secs`, and names the class, the budget and the open item
+    /// (D-10).
+    #[test]
+    fn an_idle_timeout_record_names_its_class_and_open_item() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".devflow")).unwrap();
+        let phase = PhaseId::new(67);
+        write_idle_timeout_record_with(
+            dir.path(),
+            phase,
+            &[],
+            serde_json::json!({
+                "budget_class": "extended",
+                "budget_secs": 1800,
+                "silence_secs": 1800,
+                "open_item": "open: task local_agent a42e6aab129ba09d7, age 1801s",
+            }),
+        );
+        let reason = evaluate_layer1(dir.path(), phase).unwrap().reason.unwrap();
+        assert!(
+            reason.contains("idle timeout (extended budget 1800s)"),
+            "reason: {reason}"
+        );
+        assert!(reason.contains("silent for 1800s"), "reason: {reason}");
+        assert!(
+            reason.contains(
+                "under the extended budget of 1800s (open: task local_agent \
+                 a42e6aab129ba09d7, age 1801s)"
+            ),
+            "reason: {reason}"
+        );
+    }
+
+    /// A record without the class keys keeps the reason it had before
+    /// per-class idle budgets, byte for byte (D-10).
+    #[test]
+    fn an_idle_timeout_record_without_class_keys_keeps_its_old_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".devflow")).unwrap();
+        let phase = PhaseId::new(68);
+        write_idle_timeout_record(dir.path(), phase, &[]);
+        let reason = evaluate_layer1(dir.path(), phase).unwrap().reason.unwrap();
+        let commit_phrase = "No commits were found on the phase branch.";
+        let expected = format!(
+            "{lead} the agent's output stream was silent for {}s, so DevFlow \
+             terminated it (agent pid {}). {commit_phrase} Review the branch before deciding \
+             what to keep — this run is TERMINAL and is not retried automatically.",
+            30,
+            4242,
+            lead = "idle timeout:"
+        );
+        assert_eq!(reason, expected);
+    }
+
+    /// The class segment sits after the torn segment and before the last
+    /// result, so the clause cap cuts the last result, never the class (D-10).
+    #[test]
+    fn the_class_segment_follows_the_torn_segment_and_survives_a_long_last_result() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".devflow")).unwrap();
+        let phase = PhaseId::new(69);
+        let long_error = "e".repeat(150);
+        write_idle_timeout_record_with(
+            dir.path(),
+            phase,
+            &[],
+            serde_json::json!({
+                "capture_torn_final_line": true,
+                "budget_class": "extended",
+                "budget_secs": 1800,
+                "silence_secs": 1800,
+                "open_item": "nothing open",
+                "errors": [long_error, long_error],
+            }),
+        );
+        let reason = evaluate_layer1(dir.path(), phase).unwrap().reason.unwrap();
+        let clause = reason
+            .strip_prefix("idle timeout (")
+            .and_then(|rest| rest.split_once("): the agent's"))
+            .map(|(clause, _)| clause)
+            .unwrap_or_else(|| panic!("the reason has no clause: {reason}"));
+        assert!(
+            clause.starts_with(
+                "torn JSON line with no parsed result after it; extended budget 1800s; \
+                 last result:"
+            ),
+            "clause: {clause}"
+        );
+        assert!(clause.ends_with('…'), "clause: {clause}");
+    }
+
     /// A record written before Phase 51 has none of the cause keys. It must
     /// parse into the ordinary reason, not fall into the unreadable branch.
     #[test]
@@ -6301,7 +6533,9 @@ mod tests {
     /// new field anywhere would change the on-disk contract silently; both
     /// fail here instead, naming the key. `capture_torn_final_line` (51-05) is
     /// written only when set, so a record with an intact capture keeps the
-    /// shape without it.
+    /// shape without it. The four class keys (`budget_class`, `budget_secs`,
+    /// `silence_secs`, `open_item`, D-10) are written by every idle kill and
+    /// skipped when unset, so a record without them is the older shape.
     #[test]
     fn the_on_disk_idle_timeout_record_key_set_is_pinned() {
         let cause_keys: std::collections::BTreeSet<String> = [
@@ -6309,6 +6543,10 @@ mod tests {
             "errors",
             "origin_kind",
             "capture_torn_final_line",
+            "budget_class",
+            "budget_secs",
+            "silence_secs",
+            "open_item",
         ]
         .into_iter()
         .map(str::to_string)
@@ -6328,6 +6566,10 @@ mod tests {
             },
         );
         full.capture_torn_final_line = true;
+        full.budget_class = Some("extended".to_string());
+        full.budget_secs = Some(1800);
+        full.silence_secs = Some(1800);
+        full.open_item = Some("nothing open".to_string());
         let expected: std::collections::BTreeSet<String> =
             record_keys.union(&cause_keys).cloned().collect();
         assert_eq!(
@@ -6365,7 +6607,7 @@ mod tests {
 
     /// The torn segment's fixed text, pinned here as a literal so a change to
     /// the production wording fails a test.
-    const TORN_SEGMENT_TEXT: &str = "torn final line after the last parsed event";
+    const TORN_SEGMENT_TEXT: &str = "torn JSON line with no parsed result after it";
 
     /// A torn line cut inside a `result` event's type, as a killed child
     /// leaves it.
@@ -6390,7 +6632,7 @@ mod tests {
 
         assert_eq!(
             capture_rate_limit_denial(root, phase),
-            CaptureDenial::TornAfterLastEvent,
+            CaptureDenial::Torn,
             "the monitor read a denial with a torn line after it as a proven denial"
         );
         let verdict = parse_claude_event_result(&lines.join("\n"))
@@ -6402,6 +6644,37 @@ mod tests {
         );
         let layer1 = evaluate_layer1(root, phase).expect("the capture yields a verdict");
         assert_ne!(layer1.status, AgentStatus::RateLimited, "{layer1:?}");
+    }
+
+    /// #384: a quota denial, a torn line, then a later parsed event and no
+    /// `result` is torn for the monitor and an indeterminate `Failed` for the
+    /// verdict, over the same bytes: the torn line may be a later event or the
+    /// result that replaced the denial, and a later parsed event does not
+    /// restore what was lost.
+    #[test]
+    fn a_denial_a_torn_line_and_a_later_event_is_torn_for_the_monitor_and_the_verdict() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join(".devflow")).unwrap();
+        let phase = PhaseId::new(76);
+        let lines = [
+            V3_INIT_EVENT.to_string(),
+            v3_rate_limit_event("rejected"),
+            TORN_RESULT_LINE.to_string(),
+            r#"{"type":"stream_event","event":{"type":"message_start"},"session_id":"s-rl"}"#
+                .to_string(),
+        ];
+        write_capture_lines(root, phase, &lines);
+
+        assert_eq!(
+            capture_rate_limit_denial(root, phase),
+            CaptureDenial::Torn,
+            "the monitor read a denial with a torn line after it as a proven denial"
+        );
+        let verdict = parse_claude_event_result(&lines.join("\n"))
+            .expect("a Claude stream capture yields a verdict");
+        assert_eq!(verdict.status, AgentStatus::Failed, "{verdict:?}");
+        assert_eq!(verdict.reason, indeterminate_capture_failure().reason);
     }
 
     /// The control for the test above: the same denial with no torn tail is a
@@ -6446,7 +6719,7 @@ mod tests {
         );
         assert_eq!(
             capture_rate_limit_denial(root, torn),
-            CaptureDenial::TornAfterLastEvent,
+            CaptureDenial::Torn,
             "a capture ending in a torn rate-limit line read as a clean ending"
         );
 
@@ -6465,7 +6738,7 @@ mod tests {
             "the torn segment must open the clause; got: {reason}"
         );
         assert_eq!(
-            reason.matches("torn final line").count(),
+            reason.matches("torn JSON line").count(),
             1,
             "the torn text belongs in one place; got: {reason}"
         );

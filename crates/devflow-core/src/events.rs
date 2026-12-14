@@ -15,7 +15,10 @@
 //! Emission is **fail-soft**: an unwritable log warns and returns — recording
 //! an event must never abort the workflow it records. Appends are a single
 //! `write_all` of a complete line on an `O_APPEND` handle, so concurrent
-//! phase monitors' lines interleave without tearing.
+//! phase monitors' lines interleave without tearing. When the log ends in a
+//! torn line (a writer killed mid-line), the repair newline goes out in that
+//! same single write; a racing appender can at worst add one blank line,
+//! which readers skip.
 
 use crate::phase_id::PhaseId;
 use std::io::Write;
@@ -39,7 +42,7 @@ pub fn emit(project_root: &Path, phase: PhaseId, event: &str, fields: serde_json
 
 /// Append one event line exactly as [`emit`] does, returning the append's
 /// error instead of warning. A caller whose outcome depends on the record
-/// (a triage decision, an override, a discard) uses this and fails closed.
+/// (an auto-answer decision, an override, a discard) uses this and fails closed.
 pub fn try_emit(
     project_root: &Path,
     phase: PhaseId,
@@ -145,12 +148,48 @@ fn append_event(
             source,
         });
     }
+    // Write-only, so a log the process may only write still takes the event;
+    // the torn-line check reads through its own handle.
     std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(&path)
-        .and_then(|mut f| f.write_all(format!("{line}\n").as_bytes()))
+        .and_then(|mut f| {
+            let record = if ends_torn(&path, &f)? {
+                format!("\n{line}\n")
+            } else {
+                format!("{line}\n")
+            };
+            f.write_all(record.as_bytes())
+        })
         .map_err(|source| AppendError::Append { path, source })
+}
+
+/// Whether the log's last byte is not a newline: a writer killed mid-line
+/// left a torn last line that the next event must not be glued onto. The
+/// log is read through its own handle. A log the process may only write
+/// (the read open is refused) cannot show its last byte, so any non-empty
+/// one, measured through the `append` handle, counts as torn: a needless
+/// newline only leaves a blank line readers skip, while a missing one glues
+/// the event onto a torn line (#486 item 2). Any other open error is
+/// returned.
+fn ends_torn(path: &Path, append: &std::fs::File) -> std::io::Result<bool> {
+    use std::os::unix::fs::FileExt;
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+            return Ok(append.metadata()?.len() != 0);
+        }
+        Err(err) => return Err(err),
+    };
+    let len = file.metadata()?.len();
+    if len == 0 {
+        return Ok(false);
+    }
+    let mut last = [0_u8; 1];
+    // A log truncated since the length was read yields 0 bytes: nothing torn.
+    let read = file.read_at(&mut last, len - 1)?;
+    Ok(read == 1 && last[0] != b'\n')
 }
 
 /// A phase's latest event plus its newest matching `stage_launched`
@@ -265,13 +304,14 @@ pub fn has_event_for_phase(project_root: &Path, phase: PhaseId, event: &str) -> 
 ///   (`decision` | `blocking-human` | `discuss`), `question`, `options`
 ///   (array of `{id, label, description?}` in payload order), `context`
 ///   (string or null), `recommended` (option id or null), `run_started_at`
-///   (the run's `started_at`) and, when triage ran, `triage` (the object
-///   [`crate::triage::TriageOutcome::event_fields`] renders). `gate_id` is
-///   absent for a question triage decided, since no gate was written.
+///   (the run's `started_at`) and, when auto-answer ran, [`AUTO_ANSWER_KEY`]
+///   (the object [`crate::auto_answer::AutoAnswerOutcome::event_fields`] renders).
+///   `gate_id` is absent for a question auto-answer decided, since no gate
+///   was written.
 /// - `question_answered`: `stage`, `question_id`, `gate_id`, `answer`
 ///   (`{option_id}` or `{text}`), `policy`
-///   ([`ANSWERING_POLICY_OPERATOR_VIA_GATE`], or [`ANSWERING_POLICY_TRIAGE`]
-///   with `answered_by` [`crate::triage::TRIAGE_ANSWERER`]), `answered_by`.
+///   ([`ANSWERING_POLICY_OPERATOR_VIA_GATE`], or [`ANSWERING_POLICY_AUTO_ANSWER`]
+///   with `answered_by` [`crate::auto_answer::AUTO_ANSWERER`]), `answered_by`.
 /// - `question_closed`: `stage`, `question_id`, `gate_id`, `reason` (one of
 ///   `cancelled_by_client`, `client_disconnected`, `terminated`,
 ///   `run_stopped`, `runner_gone`, `timed_out`, `aborted_by_operator`,
@@ -284,18 +324,69 @@ pub const QUESTION_CLOSED: &str = "question_closed";
 /// The `policy` value of a `question_answered` event: the operator answered
 /// the question gate.
 pub const ANSWERING_POLICY_OPERATOR_VIA_GATE: &str = "operator_via_gate";
-/// The `policy` value of a `question_answered` event: triage answered the
-/// question.
-pub const ANSWERING_POLICY_TRIAGE: &str = "triage";
-/// Triage could not score a question, so it went to the operator. Fields:
+/// The `policy` value of a `question_answered` event: auto-answer answered
+/// the question.
+pub const ANSWERING_POLICY_AUTO_ANSWER: &str = "auto_answer";
+/// The `question_asked` key holding the object auto-answer scored.
+pub const AUTO_ANSWER_KEY: &str = "auto_answer";
+/// The `policy` value of a `question_answered` event: an operator standing
+/// answer (`[[standing_answer]]` in devflow.toml) answered the question, with
+/// `answered_by` `rule:<name>` and no `gate_id` (#379).
+pub const ANSWERING_POLICY_STANDING_ANSWER: &str = "standing_answer";
+/// The `question_asked` key of a question a standing answer answered:
+/// `{name, option_id}`, the rule's name and the option it chose. Such a
+/// `question_asked` has no `gate_id`.
+pub const STANDING_ANSWER_KEY: &str = "standing_answer";
+/// Standing answers matched a question but did not answer it: `stage`,
+/// `question_id`, `reason` ([`crate::standing_answer::SkipReason::as_str`]:
+/// `conflict`, `option_not_offered` or `recommendation_differs`) and `rules`
+/// (rule names in file order: for `recommendation_differs`,
+/// the rules whose recommended option differs; otherwise every matching rule).
+/// Written only after the question's `question_asked`, at gate open or after
+/// the auto-answer it led to.
+pub const STANDING_ANSWER_SKIPPED: &str = "standing_answer_skipped";
+/// Auto-answer could not score a question, so it went to the operator. Fields:
 /// `question_id`, `run_started_at`, `reason`
-/// ([`crate::triage::FallbackReason::as_str`]), `detail`. `detail` never
+/// ([`crate::auto_answer::FallbackReason::as_str`]), `detail`. `detail` never
 /// carries response-body text or the API key: an HTTP failure is
 /// `HTTP <code> <fixed reason>`.
-pub const TRIAGE_FALLBACK: &str = "triage_fallback";
-/// The operator replaced an answer triage gave. Fields: `question_id`,
+pub const AUTO_ANSWER_FALLBACK: &str = "auto_answer_fallback";
+/// The [`AUTO_ANSWER_KEY`] object a binary before the auto-answer rename
+/// recorded on `question_asked`. Read only, to fold event logs that binary
+/// wrote; never written.
+pub const LEGACY_AUTO_ANSWER_KEY: &str = "triage";
+/// The [`AUTO_ANSWER_FALLBACK`] event name a binary before the auto-answer rename
+/// wrote. Read only, to fold event logs that binary wrote; never written.
+pub const LEGACY_AUTO_ANSWER_FALLBACK: &str = "triage_fallback";
+/// The `policy` a binary before the auto-answer rename recorded for an
+/// auto-answer ([`ANSWERING_POLICY_AUTO_ANSWER`] today). Read only, to fold event
+/// logs that binary wrote; never written.
+pub const LEGACY_ANSWERING_POLICY: &str = "triage";
+
+/// The object auto-answer scored for a `question_asked` event: the
+/// [`AUTO_ANSWER_KEY`] object, else the [`LEGACY_AUTO_ANSWER_KEY`] one. A
+/// value that is not an object counts as absent.
+#[must_use]
+pub fn auto_answer_object(event: &serde_json::Value) -> Option<&serde_json::Value> {
+    [AUTO_ANSWER_KEY, LEGACY_AUTO_ANSWER_KEY]
+        .iter()
+        .find_map(|key| event.get(*key).filter(|object| object.is_object()))
+}
+
+/// Whether `event` is an auto-answer fallback, under its current
+/// ([`AUTO_ANSWER_FALLBACK`]) or its recorded ([`LEGACY_AUTO_ANSWER_FALLBACK`])
+/// name.
+#[must_use]
+pub fn is_auto_answer_fallback(event: &serde_json::Value) -> bool {
+    matches!(
+        event.get("event").and_then(|kind| kind.as_str()),
+        Some(AUTO_ANSWER_FALLBACK | LEGACY_AUTO_ANSWER_FALLBACK)
+    )
+}
+
+/// The operator replaced an answer auto-answer gave. Fields: `question_id`,
 /// `override_id` (a fresh [`crate::question::new_question_id`]), `answer`,
-/// `was` (the triage answer it replaces), `overridden_by`, `run_started_at`.
+/// `was` (the auto-answer it replaces), `overridden_by`, `run_started_at`.
 pub const QUESTION_OVERRIDDEN: &str = "question_overridden";
 /// A launched agent's prompt carried these overrides. Fields:
 /// `run_started_at`, `override_ids` (array of `override_id`).
@@ -304,11 +395,13 @@ pub const OVERRIDES_DELIVERED: &str = "overrides_delivered";
 pub const RUN_DISCARDED: &str = "run_discarded";
 
 /// Render an event as a short human-readable summary ("gate_fired (ship)").
+/// A fallback recorded under its old name is shown by its current one.
 pub fn describe(event: &serde_json::Value) -> String {
-    let kind = event
-        .get("event")
-        .and_then(|e| e.as_str())
-        .unwrap_or("unknown");
+    let kind = match event.get("event").and_then(|e| e.as_str()) {
+        Some(LEGACY_AUTO_ANSWER_FALLBACK) => AUTO_ANSWER_FALLBACK,
+        Some(kind) => kind,
+        None => "unknown",
+    };
     let detail = ["to", "stage", "status", "hook", "reason"]
         .iter()
         .find_map(|key| event.get(*key).and_then(|v| v.as_str()));
@@ -318,7 +411,7 @@ pub fn describe(event: &serde_json::Value) -> String {
     }
 }
 
-fn unix_now() -> u64 {
+pub(crate) fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -422,6 +515,84 @@ mod tests {
         assert_eq!(lines[0]["from"], "code");
         assert_eq!(lines[1]["phase"], 15);
         assert_eq!(lines[1]["stage"], "validate");
+    }
+
+    #[test]
+    fn an_event_after_a_torn_last_line_starts_its_own_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = events_path(dir.path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let complete = r#"{"v":1,"ts":4,"phase":54,"event":"question_asked"}"#;
+        let torn = r#"{"v":1,"ts":5,"phase":54,"event":"question_ask"#;
+        std::fs::write(&path, format!("{complete}\n{torn}")).unwrap();
+
+        emit(
+            dir.path(),
+            PhaseId::new(54),
+            "after_torn",
+            serde_json::json!({}),
+        );
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(
+            lines.len(),
+            3,
+            "the torn fragment and the event must be separate lines: {text:?}"
+        );
+        let first: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(first["event"], "question_asked");
+        assert_eq!(lines[1], torn, "the torn fragment must stand alone");
+        let last: serde_json::Value = serde_json::from_str(lines[2]).unwrap();
+        assert_eq!(last["event"], "after_torn");
+    }
+
+    #[test]
+    fn an_intact_log_gains_no_blank_line() {
+        let dir = tempfile::tempdir().unwrap();
+        emit(dir.path(), PhaseId::new(7), "first", serde_json::json!({}));
+        emit(dir.path(), PhaseId::new(7), "second", serde_json::json!({}));
+
+        let text = std::fs::read_to_string(events_path(dir.path())).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(
+            lines.len(),
+            2,
+            "two events must be exactly two lines: {text:?}"
+        );
+        assert!(
+            lines.iter().all(|l| !l.is_empty()),
+            "no blank line: {text:?}"
+        );
+        let events: Vec<serde_json::Value> = read_lines(dir.path());
+        assert_eq!(events[0]["event"], "first");
+        assert_eq!(events[1]["event"], "second");
+    }
+
+    #[test]
+    fn an_empty_log_gets_no_leading_newline() {
+        let missing = tempfile::tempdir().unwrap();
+        emit(
+            missing.path(),
+            PhaseId::new(7),
+            "probe",
+            serde_json::json!({}),
+        );
+        let bytes = std::fs::read(events_path(missing.path())).unwrap();
+        assert_eq!(bytes.first(), Some(&b'{'), "missing log: {bytes:?}");
+
+        let empty = tempfile::tempdir().unwrap();
+        let path = events_path(empty.path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "").unwrap();
+        emit(
+            empty.path(),
+            PhaseId::new(7),
+            "probe",
+            serde_json::json!({}),
+        );
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(bytes.first(), Some(&b'{'), "zero-byte log: {bytes:?}");
     }
 
     #[test]
@@ -673,6 +844,48 @@ mod tests {
     }
 
     #[test]
+    fn the_auto_answer_object_is_read_under_either_name() {
+        use serde_json::json;
+        let decided = json!({"outcome": "decided"});
+        let escalated = json!({"outcome": "escalated"});
+        let new_name = json!({"event": QUESTION_ASKED, "auto_answer": decided});
+        assert_eq!(auto_answer_object(&new_name), Some(&decided));
+        let old_name = json!({"event": QUESTION_ASKED, "triage": escalated});
+        assert_eq!(auto_answer_object(&old_name), Some(&escalated));
+        let both = json!({"auto_answer": decided, "triage": escalated});
+        assert_eq!(auto_answer_object(&both), Some(&decided));
+        assert_eq!(auto_answer_object(&json!({"event": QUESTION_ASKED})), None);
+        assert_eq!(auto_answer_object(&json!({"auto_answer": "x"})), None);
+        assert_eq!(auto_answer_object(&json!({"triage": "x"})), None);
+    }
+
+    #[test]
+    fn both_fallback_names_are_auto_answer_fallbacks() {
+        use serde_json::json;
+        assert!(is_auto_answer_fallback(
+            &json!({"event": "auto_answer_fallback"})
+        ));
+        assert!(is_auto_answer_fallback(
+            &json!({"event": "triage_fallback"})
+        ));
+        // Control: another question event is not a fallback.
+        assert!(!is_auto_answer_fallback(&json!({"event": QUESTION_ASKED})));
+    }
+
+    #[test]
+    fn describe_names_a_legacy_fallback_by_its_current_name() {
+        assert_eq!(
+            describe(&serde_json::json!({"event": "triage_fallback", "reason": "timeout"})),
+            "auto_answer_fallback (timeout)"
+        );
+        // Control: any other event keeps its recorded name.
+        assert_eq!(
+            describe(&serde_json::json!({"event": "gate_fired", "stage": "validate"})),
+            "gate_fired (validate)"
+        );
+    }
+
+    #[test]
     fn describe_names_a_question_event_by_its_stage() {
         assert_eq!(
             describe(&serde_json::json!({
@@ -685,6 +898,9 @@ mod tests {
         assert_eq!(QUESTION_ANSWERED, "question_answered");
         assert_eq!(QUESTION_CLOSED, "question_closed");
         assert_eq!(ANSWERING_POLICY_OPERATOR_VIA_GATE, "operator_via_gate");
+        assert_eq!(ANSWERING_POLICY_AUTO_ANSWER, "auto_answer");
+        assert_eq!(AUTO_ANSWER_KEY, "auto_answer");
+        assert_eq!(AUTO_ANSWER_FALLBACK, "auto_answer_fallback");
         // Control: a gate event still describes by its stage.
         assert_eq!(
             describe(&serde_json::json!({"event": "gate_fired", "stage": "validate"})),
@@ -726,5 +942,147 @@ mod tests {
         assert_eq!(lines.len(), 1);
         assert_eq!(lines[0]["event"], "probe");
         assert_eq!(lines[0]["question_id"], "q-1");
+    }
+
+    /// The unprivileged uid and gid the root branch of the write-only tests
+    /// switches to, so that mode bits stop a read.
+    #[cfg(target_os = "linux")]
+    const NOBODY: u32 = 65534;
+
+    /// Root reads through any mode bits. As root, hand the test's tree to
+    /// [`NOBODY`] and switch this thread's filesystem uid to it until the
+    /// guard drops, so a 0o200 log really refuses a read; as anyone else,
+    /// do nothing. `setfsuid` is Linux-only (#486 item 1), so are its users.
+    #[cfg(target_os = "linux")]
+    struct FsuidGuard;
+
+    #[cfg(target_os = "linux")]
+    impl FsuidGuard {
+        fn unprivileged(root: &Path, log: &Path) -> Option<Self> {
+            use std::os::unix::fs::PermissionsExt;
+            // SAFETY: geteuid has no preconditions and cannot fail.
+            if unsafe { libc::geteuid() } != 0 {
+                return None;
+            }
+            let devflow_dir = log.parent().unwrap();
+            for owned in [root, devflow_dir, log] {
+                std::os::unix::fs::chown(owned, Some(NOBODY), Some(NOBODY)).unwrap();
+            }
+            for traversable in [root, devflow_dir] {
+                std::fs::set_permissions(traversable, std::fs::Permissions::from_mode(0o755))
+                    .unwrap();
+            }
+            // SAFETY: setfsuid changes only this test thread's filesystem uid;
+            // `Drop` restores it to 0, on a panic too.
+            unsafe { libc::setfsuid(NOBODY) };
+            Some(Self)
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Drop for FsuidGuard {
+        fn drop(&mut self) {
+            // SAFETY: restores the filesystem uid `unprivileged` changed.
+            unsafe { libc::setfsuid(0) };
+        }
+    }
+
+    /// A project whose event log holds `contents` and is write-only (0o200).
+    #[cfg(target_os = "linux")]
+    fn write_only_log(contents: &str) -> (tempfile::TempDir, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = events_path(dir.path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, contents).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o200)).unwrap();
+        (dir, path)
+    }
+
+    /// Restore read access to a [`write_only_log`] and read it back.
+    #[cfg(target_os = "linux")]
+    fn read_back(path: &Path) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::read_to_string(path).unwrap()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_write_only_event_log_takes_the_append() {
+        let intact = r#"{"v":1,"ts":4,"phase":7,"event":"intact"}"#;
+        let (dir, path) = write_only_log(&format!("{intact}\n"));
+
+        let fsuid = FsuidGuard::unprivileged(dir.path(), &path);
+        let read_write = std::fs::OpenOptions::new()
+            .read(true)
+            .append(true)
+            .open(&path);
+        let emitted = try_emit(
+            dir.path(),
+            PhaseId::new(7),
+            "probe",
+            serde_json::json!({"question_id": "q-1"}),
+        );
+        drop(fsuid);
+        assert_eq!(
+            read_write.map(|_| ()).unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied,
+            "precondition: the log must refuse a read-write open"
+        );
+        emitted.expect("a write-only log takes the append");
+
+        let text = read_back(&path);
+        let lines: Vec<&str> = text.lines().collect();
+        // An unreadable non-empty log cannot show whether it ends torn, so the
+        // event takes one newline prefix (#486 item 2): one blank line, which
+        // readers skip, and no more.
+        assert_eq!(lines.len(), 3, "intact, one blank, the event: {text:?}");
+        assert_eq!(lines[0], intact);
+        assert_eq!(lines[1], "", "exactly one blank line: {text:?}");
+        let last: serde_json::Value = serde_json::from_str(lines[2]).unwrap();
+        assert_eq!(last["event"], "probe");
+        let latest = last_event_for_phase(dir.path(), PhaseId::new(7)).unwrap();
+        assert_eq!(latest["event"], "probe", "readers skip the blank line");
+    }
+
+    /// #486 item 2: a writer killed mid-line leaves a torn last line, and a
+    /// log the process may only write cannot be read to see it. The next
+    /// event must still start on its own line, not be glued onto the tear.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_torn_write_only_log_keeps_the_next_event_on_its_own_line() {
+        let complete = r#"{"v":1,"ts":4,"phase":54,"event":"question_asked"}"#;
+        let torn = r#"{"v":1,"ts":5,"phase":54,"event":"question_ask"#;
+        let (dir, path) = write_only_log(&format!("{complete}\n{torn}"));
+
+        let fsuid = FsuidGuard::unprivileged(dir.path(), &path);
+        let readable = std::fs::File::open(&path);
+        let emitted = try_emit(
+            dir.path(),
+            PhaseId::new(54),
+            "after_torn",
+            serde_json::json!({}),
+        );
+        drop(fsuid);
+        assert_eq!(
+            readable.map(|_| ()).unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied,
+            "precondition: the log must refuse a read open"
+        );
+        emitted.expect("a write-only log takes the append");
+
+        let text = read_back(&path);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(
+            lines.len(),
+            3,
+            "the torn fragment and the event must be separate lines: {text:?}"
+        );
+        let first: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(first["event"], "question_asked");
+        assert_eq!(lines[1], torn, "the torn fragment must stand alone");
+        let last: serde_json::Value = serde_json::from_str(lines[2]).unwrap();
+        assert_eq!(last["event"], "after_torn");
     }
 }
