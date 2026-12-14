@@ -2861,7 +2861,7 @@ fn close_question_gate(project_root: &Path, phase: PhaseId, stage: Stage) {
                 phase,
                 stage,
                 question,
-                "aborted_by_operator",
+                crate::ask_server::ABORTED_BY_OPERATOR_REASON,
                 closed_by,
             );
         }

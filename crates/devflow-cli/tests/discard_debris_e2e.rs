@@ -162,6 +162,157 @@ fn discard_removes_the_orphan_gate_files_of_a_gate_only_phase() {
     case.assert_lock_files_remain(&out);
 }
 
+/// #557: a question server's pickup receipt (`NN-{stage}.{gate_id}.taken.json`), left
+/// behind when its event could not be appended, is a gate file `start` refuses over and
+/// points at discard for. No gate close removes it (core does not own it), so discard
+/// removes it itself: a phase with nothing else is discarded, exit 0, the file gone and
+/// named as removed.
+#[test]
+fn discard_removes_a_pickup_receipt_left_behind() {
+    let case = Case::new(PhaseId::new(72));
+    let gates = Gates::dir(&case.root);
+    fs::create_dir_all(&gates).unwrap();
+    let name = format!("{}-code.00000000000000a1.taken.json", case.phase.padded());
+    let receipt = gates.join(&name);
+    fs::write(&receipt, "{}\n").unwrap();
+    assert_eq!(case.gate_files(), [name], "fixture: only the receipt");
+
+    let out = case.discard();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        !stdout.contains("is still there"),
+        "discard left the receipt it listed:\n{}",
+        text(&out)
+    );
+    assert!(out.status.success(), "discard failed:\n{}", text(&out));
+    assert!(
+        stdout.contains(&format!("removed gate file {}", receipt.display())),
+        "the removed receipt is not named:\n{}",
+        text(&out)
+    );
+    assert!(
+        case.gate_files().is_empty(),
+        "gate file left: {:?}\n{}",
+        case.gate_files(),
+        text(&out)
+    );
+    case.assert_lock_files_remain(&out);
+}
+
+/// #557 (review round 2): a file that only ends like a pickup receipt
+/// (`NN-{stage}.notes.taken.json`: `notes` is no gate id) is not one DevFlow wrote, so
+/// discard does not delete it. It is reported as still there, as any other file of the
+/// phase a gate close leaves, and discard exits non-zero.
+#[test]
+fn discard_leaves_a_taken_json_that_is_not_a_pickup_receipt() {
+    let case = Case::new(PhaseId::new(73));
+    let gates = Gates::dir(&case.root);
+    fs::create_dir_all(&gates).unwrap();
+    let name = format!("{}-code.notes.taken.json", case.phase.padded());
+    let notes = gates.join(&name);
+    fs::write(&notes, "an operator's file\n").unwrap();
+
+    let out = case.discard();
+    assert!(
+        notes.is_file(),
+        "discard deleted a file that is not a pickup receipt:\n{}",
+        text(&out)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains(&format!(
+            "warning: the gate file {} is still there",
+            notes.display()
+        )),
+        "the file left is not reported:\n{}",
+        text(&out)
+    );
+    assert!(!out.status.success(), "discard exited 0:\n{}", text(&out));
+}
+
+/// #557 (review round 2): a question server closing its question has finished its
+/// waiter registration but still holds the stage's ask lock, with its pickup receipt
+/// on disk. Discard must not unlink that receipt under it: while the stage's ask lock
+/// is held, discard refuses, names the receipt, and removes nothing. Once the lock is
+/// free the receipt is a leftover, and discard removes it.
+#[test]
+fn discard_refuses_a_pickup_receipt_whose_question_server_is_still_closing() {
+    let case = Case::new(PhaseId::new(74));
+    let gates = Gates::dir(&case.root);
+    fs::create_dir_all(&gates).unwrap();
+    let name = format!("{}-code.00000000000000a1.taken.json", case.phase.padded());
+    let receipt = gates.join(&name);
+    fs::write(&receipt, "{}\n").unwrap();
+    let closing = liveness::claim_ask_lock(&case.root, case.phase, Stage::Code)
+        .expect("probe the ask lock")
+        .expect("hold the stage's ask lock, as a closing question server does");
+
+    let out = case.discard();
+    assert!(
+        receipt.is_file(),
+        "discard removed the receipt of a question server still closing:\n{}",
+        text(&out)
+    );
+    assert!(
+        !out.status.success(),
+        "discard exited 0 with a question server still closing:\n{}",
+        text(&out)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("refusing to discard phase 74")
+            && stderr.contains(&receipt.display().to_string())
+            && stderr.contains("question server")
+            && stderr.contains("nothing was removed"),
+        "the refusal does not name the receipt and the closing question server:\n{}",
+        text(&out)
+    );
+
+    drop(closing);
+    let out = case.discard();
+    assert!(
+        out.status.success() && !receipt.exists(),
+        "control: with the ask lock free, discard removes the leftover receipt:\n{}",
+        text(&out)
+    );
+}
+
+/// #557 (review round 2): a pickup receipt discard cannot remove is a failure with
+/// one warning naming it: no "removed gate file" line for it, no second warning, and a
+/// non-zero exit. The fixture is a non-empty directory under the receipt's name, which
+/// no user can unlink, so the test does not depend on file permissions.
+#[test]
+fn a_pickup_receipt_discard_cannot_remove_is_one_warning_and_a_failure() {
+    let case = Case::new(PhaseId::new(75));
+    let gates = Gates::dir(&case.root);
+    let name = format!("{}-code.00000000000000a1.taken.json", case.phase.padded());
+    let receipt = gates.join(&name);
+    fs::create_dir_all(&receipt).unwrap();
+    fs::write(receipt.join("held"), "").unwrap();
+
+    let out = case.discard();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let about_it: Vec<&str> = stdout
+        .lines()
+        .filter(|line| line.contains(&name))
+        .filter(|line| line.starts_with("warning:") || line.starts_with("removed "))
+        .collect();
+    assert!(
+        matches!(about_it[..], [line] if line.starts_with(&format!(
+            "warning: could not remove the pickup receipt {}",
+            receipt.display()
+        ))),
+        "expected exactly one warning about the receipt and no removed line, found \
+         {about_it:?}:\n{}",
+        text(&out)
+    );
+    assert!(
+        !out.status.success(),
+        "discard exited 0 with a receipt it could not remove:\n{}",
+        text(&out)
+    );
+    assert!(receipt.is_dir(), "the fixture is gone:\n{}", text(&out));
+}
+
 /// D-06: discard removes the phase's hold temps whose creator died, in `.devflow/` and
 /// in the gates directory, on a phase with nothing else. Control: a temp of the same
 /// phase whose creator is this live test process is kept.

@@ -200,7 +200,8 @@ A gate is a pause point where DevFlow writes a request to
 `.devflow/gates/` and waits for a human (or the Hermes cron poller) to drop an
 answer (`crates/devflow-core/src/gates.rs`, struct `Gates`). Phase and stage are
 a gate's location; its `gate_id`, fresh for every gate opened, is its identity.
-Files per gate (the waiter's registration is an advisory marker, the rest are
+Files per gate (the waiter's registration and the question server's pickup receipt
+are advisory markers, of which only the existence or held lock is read; the rest are
 written durably):
 
 - `.devflow/gates/{phase:02}-{stage}.json` — the request (`GateFile`, which must
@@ -212,6 +213,17 @@ written durably):
 - `.devflow/gates/{phase:02}-{stage}.{gate_id}.ack.json` — the consumption claim
   (`GateAck`, `Gates::claim()`): the first process to publish it consumes the
   answer.
+- `.devflow/gates/{phase:02}-{stage}.{gate_id}.taken.json` — a question server's
+  pickup receipt (`ask_server::pickup_receipt_path`): it spans the server's close of a
+  question whose answer it took, from before the claim is removed until
+  `question_answered` (or `question_closed`, for an abort) is appended, and stays when
+  that append fails. While it exists, the post-write check of `gate answer` and
+  `gate abort` reads the answer as taken instead of "no registered waiter"; a receipt
+  that could not be written leaves that window open (a part-written one that could
+  not be removed is left behind and still reads as taken). It is a plain `std::fs::write`,
+  neither fsynced nor renamed into place; `devflow discard` removes one left behind,
+  and refuses while the stage's ask lock is held or cannot be probed (its question server
+  may still be closing).
 - `.devflow/gates/{phase:02}-{stage}.{gate_id}.waiter` — the waiter's registration
   (`Gates::register_waiter()`).
 - `.devflow/gates/{phase:02}-{stage}.{gate_id|noid}.{secs}.{pid}.{seq}.quarantined.json`

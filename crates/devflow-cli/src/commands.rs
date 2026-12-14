@@ -1841,25 +1841,9 @@ pub(crate) fn cleanup(project_root: &Path) -> Result<(), CliError> {
     }
 
     worktree::prune(project_root)?;
-    if !outcomes.iter().any(|outcome| {
-        matches!(
-            outcome,
-            CleanupOutcome::Removed | CleanupOutcome::PartlyRemoved
-        )
-    }) {
-        let kept = outcomes
-            .iter()
-            .filter(|outcome| matches!(outcome, CleanupOutcome::Kept | CleanupOutcome::Unsettled))
-            .count();
-        if kept == 0 {
-            println!("no worktrees to clean up");
-        } else {
-            println!("removed nothing; kept {kept} (each listed above with its reason)");
-        }
-    }
     // #553: the sweep passes over every phase the per-phase pass kept, and takes each
     // other phase's holder and liveness check before it deletes that phase's branch.
-    let sweep_failures = crate::run_ownership::sweep_recorded_merged_branches(
+    let sweep = crate::run_ownership::sweep_recorded_merged_branches(
         project_root,
         &git,
         &recorded,
@@ -1871,6 +1855,27 @@ pub(crate) fn cleanup(project_root: &Path) -> Result<(), CliError> {
             Ok(hold)
         },
     )?;
+    // #561: the summary follows the sweep and counts it, so a run whose only work was
+    // the sweep is never summed up as "no worktrees to clean up".
+    let removed_any = sweep.deleted > 0
+        || outcomes.iter().any(|outcome| {
+            matches!(
+                outcome,
+                CleanupOutcome::Removed | CleanupOutcome::PartlyRemoved
+            )
+        });
+    if !removed_any {
+        let kept = outcomes
+            .iter()
+            .filter(|outcome| matches!(outcome, CleanupOutcome::Kept | CleanupOutcome::Unsettled))
+            .count()
+            + sweep.kept();
+        if kept == 0 {
+            println!("no worktrees to clean up");
+        } else {
+            println!("removed nothing; kept {kept} (each listed above with its reason)");
+        }
+    }
     let unsettled = outcomes
         .iter()
         .filter(|outcome| {
@@ -1880,7 +1885,7 @@ pub(crate) fn cleanup(project_root: &Path) -> Result<(), CliError> {
             )
         })
         .count()
-        + sweep_failures;
+        + sweep.failed;
     if unsettled > 0 {
         return Err(CliError::Message(format!(
             "cleanup kept {unsettled} item(s) whose run may still be live or that could not be \
@@ -2453,7 +2458,8 @@ impl DiscardDebris {
 
 /// Read the phase's gate files and hold temps, removing nothing. Refuses a gate whose
 /// waiter registration is held, or cannot be probed: something may still wait on it
-/// (T-52.2-22). The lock files `.holder-NN` and `.runner-NN` are never listed.
+/// (T-52.2-22). Refuses a pickup receipt whose stage's ask lock is held, or cannot be
+/// probed: its question server may still be closing (#557). The lock files `.holder-NN` and `.runner-NN` are never listed.
 fn discard_debris(project_root: &Path, phase: PhaseId) -> Result<DiscardDebris, CliError> {
     let gates = Gates::dir(project_root);
     let gate_prefix = format!("{}-", phase.padded());
@@ -2471,6 +2477,9 @@ fn discard_debris(project_root: &Path, phase: PhaseId) -> Result<DiscardDebris, 
         };
         if name.ends_with(GATE_WAITER_SUFFIX) {
             refuse_discard_of_a_live_waiter(phase, stage, &path)?;
+        }
+        if let Some(stage) = crate::ask_server::pickup_receipt_stage(project_root, phase, &path) {
+            refuse_discard_of_a_closing_question(project_root, phase, stage, &path)?;
         }
         if !debris.gate_stages.contains(&stage) {
             debris.gate_stages.push(stage);
@@ -2562,6 +2571,32 @@ fn refuse_discard_of_a_live_waiter(
     )))
 }
 
+/// Refuse discard when the pickup receipt at `receipt` may belong to a question server
+/// still closing its question (#557): that server has finished its waiter registration,
+/// so [`refuse_discard_of_a_live_waiter`] no longer sees it, but it holds `stage`'s ask
+/// lock until its close is done. A held ask lock, or one that cannot be probed, refuses.
+fn refuse_discard_of_a_closing_question(
+    project_root: &Path,
+    phase: PhaseId,
+    stage: Stage,
+    receipt: &Path,
+) -> Result<(), CliError> {
+    let lock = liveness::ask_lock_path(project_root, phase, stage);
+    let why = match liveness::probe(&lock) {
+        Ok(liveness::Held::Live) => "is held".to_string(),
+        Ok(liveness::Held::Abandoned | liveness::Held::Missing) => return Ok(()),
+        Err(error) => format!("could not be probed ({error})"),
+    };
+    Err(CliError::Message(format!(
+        "refusing to discard phase {phase} — its {stage} stage has a pickup receipt ({}) and \
+         that stage's ask lock ({}) {why}, so a question server may still be closing the \
+         question it answered; run `devflow status` to see the run and end it, then run \
+         `devflow discard --phase {phase}` again; nothing was removed",
+        receipt.display(),
+        lock.display()
+    )))
+}
+
 /// Remove what [`discard_debris`] found: each stage's gate files through
 /// [`Gates::close`], then the hold temps whose creator died through
 /// [`liveness::remove_orphan_hold_temps`]. A `removed` line for each file gone, a
@@ -2592,7 +2627,29 @@ fn remove_discarded_debris(
             }
         }
     }
+    // #557: a question server's pickup receipt is the CLI's own file, which no gate
+    // close removes; one its server left behind goes here. A removal that fails is a
+    // failure with its own warning, whatever the path then reads as.
+    let mut unremoved_receipts = Vec::new();
     for path in &debris.gate_files {
+        let is_receipt =
+            crate::ask_server::pickup_receipt_stage(project_root, phase, path).is_some();
+        if is_receipt
+            && let Err(err) = std::fs::remove_file(path)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            failed = true;
+            println!(
+                "warning: could not remove the pickup receipt {}: {err}",
+                path.display()
+            );
+            unremoved_receipts.push(path);
+        }
+    }
+    for path in &debris.gate_files {
+        if unremoved_receipts.contains(&path) {
+            continue;
+        }
         if path.exists() {
             failed = true;
             println!("warning: the gate file {} is still there", path.display());
@@ -5373,6 +5430,7 @@ pub(crate) fn gate_respond(
         note,
         observed_gate_id,
         answerer(),
+        &cursor,
     )?;
     if kind == GateAnswerKind::Abort {
         print!("{report}");
@@ -5438,6 +5496,7 @@ fn gate_respond_report_by(
     observed_gate_id: Option<String>,
     answerer: Result<String, CliError>,
 ) -> Result<String, CliError> {
+    let since = crate::wait::LogCursor::at_end(project_root);
     gate_respond_answered_by(
         project_root,
         phase,
@@ -5446,6 +5505,7 @@ fn gate_respond_report_by(
         note,
         observed_gate_id,
         answerer,
+        &since,
     )
     .map(|(report, _)| report)
 }
@@ -5453,7 +5513,9 @@ fn gate_respond_report_by(
 /// [`gate_respond`]'s work as `answerer`, returning its report and the confirmation of
 /// the answer it wrote. An answer the supervisor's own answer screen would refuse is refused
 /// here, before anything is written (D-10); a refused answerer is returned before
-/// anything is written.
+/// anything is written. `since` is the event log's end before the answer: the
+/// post-write pickup reads the log from there (#559).
+#[allow(clippy::too_many_arguments)]
 fn gate_respond_answered_by(
     project_root: &Path,
     phase: PhaseId,
@@ -5462,6 +5524,7 @@ fn gate_respond_answered_by(
     note: Option<String>,
     observed_gate_id: Option<String>,
     answerer: Result<String, CliError>,
+    since: &crate::wait::LogCursor,
 ) -> Result<(String, Confirmation), CliError> {
     // A malformed id is refused before anything is read, so it can never name a
     // path (T-50.1-42).
@@ -5523,7 +5586,7 @@ fn gate_respond_answered_by(
             "via": "cli",
         }),
     );
-    let pickup = written_pickup(project_root, phase, stage, &observed);
+    let pickup = written_pickup(project_root, phase, stage, &observed, since);
     let mut report = format!(
         "{} gate for phase {phase} {stage} — response was written; {} (response at {})\n",
         kind.past_tense(),
@@ -5559,8 +5622,15 @@ pub(crate) fn gate_answer(
     // A malformed id is refused before anything is read (T-50.1-42).
     gate_id.map(GateId::parse).transpose()?;
     let (cursor, launch) = follow_start(project_root, phase);
-    let (_, confirmation) =
-        gate_answer_report_by(project_root, phase, stage, gate_id, choice, answerer())?;
+    let (_, confirmation) = gate_answer_report_by(
+        project_root,
+        phase,
+        stage,
+        gate_id,
+        choice,
+        answerer(),
+        &cursor,
+    )?;
     let answered = confirmation.gate_id().clone();
     Ok(Some((
         confirmation,
@@ -5605,6 +5675,7 @@ pub(crate) fn gate_answer_report(
         Some(gate_id),
         choice,
         answerer(),
+        &crate::wait::LogCursor::at_end(project_root),
     )
     .map(|(report, _)| report)
 }
@@ -5620,6 +5691,7 @@ fn gate_answer_report_by(
     gate_id: Option<&str>,
     choice: &QuestionChoice,
     answerer: Result<String, CliError>,
+    since: &crate::wait::LogCursor,
 ) -> Result<(String, Confirmation), CliError> {
     let given_gate_id = gate_id.map(GateId::parse).transpose()?;
     let open = Gates::list_open(project_root);
@@ -5706,7 +5778,7 @@ fn gate_answer_report_by(
     });
     written[choice_key] = serde_json::Value::from(choice_value.as_str());
     events::emit(project_root, phase, "gate_response_written", written);
-    let pickup = written_pickup(project_root, phase, stage, &observed);
+    let pickup = written_pickup(project_root, phase, stage, &observed, since);
     let report = format!(
         "answered the question gate for phase {phase} {stage} with {answered_with} — {} \
          (response at {})\n",
@@ -5731,8 +5803,9 @@ fn written_pickup(
     phase: PhaseId,
     stage: Stage,
     observed: &GateId,
+    since: &crate::wait::LogCursor,
 ) -> (Pickup, String) {
-    let pickup = crate::verb_line::pickup_after_write(project_root, phase, stage, observed);
+    let pickup = crate::verb_line::pickup_after_write(project_root, phase, stage, observed, since);
     let wording = match pickup {
         Pickup::Live => response_pickup_message(WaiterStatus::Live).to_owned(),
         Pickup::NoWaiter => format!(
@@ -6011,13 +6084,23 @@ pub(crate) fn waiter_is_live(
     match Gates::waiter_status(project_root, phase, stage, observed) {
         Ok(status) => status == WaiterStatus::Live,
         Err(error) => {
-            eprintln!(
-                "warning: could not probe the waiter registration of phase {phase} {stage} \
-                 gate {observed}: {error}"
-            );
+            eprintln!("{}", waiter_probe_warning(phase, stage, observed, &error));
             false
         }
     }
+}
+
+/// The stderr line for a waiter registration that could not be probed.
+pub(crate) fn waiter_probe_warning(
+    phase: PhaseId,
+    stage: Stage,
+    observed: &GateId,
+    error: &dyn std::fmt::Display,
+) -> String {
+    format!(
+        "warning: could not probe the waiter registration of phase {phase} {stage} gate \
+         {observed}: {error}"
+    )
 }
 
 pub(crate) fn no_waiter_repair(phase: PhaseId) -> String {
@@ -13183,6 +13266,7 @@ mod tests {
                 option_id: "budget-30".into(),
             },
             answerer_from(Some("auto:jev".into()), Some("op".into())),
+            &crate::wait::LogCursor::at_end(root),
         )
         .expect_err("an answer given as auto-answer is refused")
         .to_string();
@@ -13257,6 +13341,7 @@ mod tests {
                 option_id: "budget-30".into(),
             },
             Ok("agent:claude".into()),
+            &crate::wait::LogCursor::at_end(root),
         )
         .unwrap();
 
@@ -14342,6 +14427,56 @@ mod tests {
         check(PhaseId::new(5010), &|root| {
             gate_sweep(Some(0), false, Some(root.to_path_buf()))
         });
+    }
+
+    /// #557: a pickup receipt left behind (its event could not be appended) is one of
+    /// the phase's gate files, so `start`'s guard refuses over it and names discard.
+    /// Discard's debris pass must then remove it, after which the guard has nothing
+    /// to name. The receipt's path is the question server's own
+    /// ([`crate::ask_server::pickup_receipt_path`]), so the two cannot drift apart.
+    #[test]
+    fn discard_removes_a_left_behind_pickup_receipt_and_clears_starts_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (phase, stage) = (PhaseId::new(5571), Stage::Plan);
+        let gate = GateId::parse("00000000000000a1").unwrap();
+        let receipt = crate::ask_server::pickup_receipt_path(root, phase, stage, &gate);
+        std::fs::create_dir_all(receipt.parent().unwrap()).unwrap();
+        std::fs::write(&receipt, "{}\n").unwrap();
+        let guard = |root: &Path| {
+            launch_guards(
+                phase,
+                &GuardFacts {
+                    orphan_gate_files: phase_gate_files(root, phase).unwrap(),
+                    ..GuardFacts::default()
+                },
+            )
+        };
+        let refusal = guard(root).expect_err("premise: start refuses over the receipt");
+        assert!(
+            refusal.to_string().contains(&receipt.display().to_string()),
+            "premise: the refusal names the receipt: {refusal}"
+        );
+
+        let debris = discard_debris(root, phase).unwrap();
+        assert_eq!(
+            debris.gate_files,
+            std::slice::from_ref(&receipt),
+            "discard lists it"
+        );
+        let removed = remove_discarded_debris(root, phase, &debris);
+
+        assert!(
+            removed.is_ok(),
+            "discard could not remove the receipt it listed: {:?}",
+            removed.err().map(|err| err.to_string())
+        );
+        assert!(!receipt.exists(), "the receipt is still there");
+        assert!(
+            guard(root).is_ok(),
+            "start's guard still refuses after the discard: {:?}",
+            guard(root).err().map(|err| err.to_string())
+        );
     }
 
     /// D-04: only the registration counts. A live lock record alone reads not live.
