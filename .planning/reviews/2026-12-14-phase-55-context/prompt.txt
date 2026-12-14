@@ -1,0 +1,15 @@
+You are a skeptical reviewer. Challenge the following document. Do not summarize or praise it. Find, with the exact file and the exact line/quoted text for each:
+1. Contradictions between the document and the requirements, roadmap or earlier phase decisions it cites.
+2. Unstated assumptions that would break under real use or edge loads.
+3. Decisions or steps that do not survive contact with the actual codebase or tools.
+4. Scope leaks (work that belongs in another phase, item, or abstraction layer).
+5. Acceptance criteria that are not falsifiable or have no negative control.
+6. Missing edge cases, concurrency hazards, or unhandled failure modes.
+
+Be specific and unsparing. Prefer 5 sharp, reproducible findings with file:line citations to 20 vague ones. Where a finding is speculation, label it explicitly as speculation.
+
+Target: .planning/phases/55-failover-generalized/55-CONTEXT.md (Phase 55 "Failover Generalized" of the DevFlow Rust workspace in this directory).
+Read it against: .planning/ROADMAP.md (section "Phase 55"), .planning/REQUIREMENTS.md (FAIL-01..FAIL-06), .planning/milestones/v3.0.0-phases/51-rate-limit-agent-failover/51-CONTEXT.md, .planning/phases/52-subtract-and-stabilize/52-CONTEXT.md (D-15..D-17), OPERATIONS.md "Rate-limit failover", and the code it names (crates/devflow-cli/src/pipeline_launch.rs, pipeline_gate.rs, crates/devflow-core/src/state.rs, config.rs, agent_result.rs).
+Give particular attention to the five decisions marked "[auto, needs operator]" (D-01, D-02, D-06, D-08, D-13): for each, say whether it is consistent with the requirements and code, what it breaks, and whether a simpler option exists.
+This is a read-only review: do not modify, create or delete any file, and do not run cargo builds or tests.
+Output: a "## CONFIRMED" section (findings verified against a cited file and line) and a "## SUSPECTED" section.
