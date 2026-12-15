@@ -93,3 +93,33 @@ heading, so #434's removal applies. MEMORY-RECALL.md gained a D-19 section (carg
   heavy-run check refused a `git commit` heredoc because a line of the message body began with `cargo mutants`. It
   read the heredoc body as a command. Filed as denniyahh/agent-hooks#18. Smallest bypass: the commit message was
   reworded. 55-13 Task 2 edits the same file (removing the Before Code guard), so the executor may hit this guard too.
+
+## #433 moved to the diff review (item 13, 2026-12-15)
+
+After reviewing 55-13 at 413c3ed, the operator took #433 (time cargo-mutants once on this phase's diff) out of the
+plan set (55-REVIEWS.md item 13). It goes back to where CONTEXT D-19 put it: the diff review after Code. It runs there
+in a Linux container (the project's pinned image) on the Mac, under the operator's 2026-12-15 rule that tests on the
+Mac run in a Linux container unless they are about macOS compatibility. It is not a plan task, and Code does not wait
+on it.
+
+Why 55-13's #433 path could not measure anything:
+- A native macOS baseline cannot pass: the devflow-core test
+  `proc_stat_parse_reads_ppid_pgid_and_start_time_after_the_last_paren` reads `/proc/self/stat` with no target gate
+  (crates/devflow-core/src/monitor.rs:5942, checked at 4eec40c), so cargo-mutants would exit 4 and test nothing.
+- The Mac's pinned toolchain has no `cargo`: a trial listing through mac-run failed with `'cargo' is not installed for
+  the toolchain '1.97.1-x86_64-apple-darwin'` (2026-12-15).
+- Every outcome but `measured` failed 55-13's gates on purpose, so a run that could not measure would have stopped
+  Code and could have surfaced as a Validate gap.
+
+What the diff review does for #433, per D-19: time cargo-mutants `--in-diff` once on this phase's diff (base
+`workspace/denniyahh` at 997aa31 to the final Code commit, `-p devflow-core -p devflow`), record the wall time and the
+surviving mutants on changed lines, and leave whether it runs on every Tier A review to the operator. Not checked:
+whether the pinned image (`.devcontainer/devcontainer.json`, `mcr.microsoft.com/devcontainers/rust:2.0.13-1-bookworm`)
+carries cargo-mutants; no tracked file outside `.planning/` installs it. 55-RESEARCH.md's mac-run lines for
+cargo-mutants (183, 258, 754) predate this rule.
+
+What changed in the plan set: 55-13 keeps only #434, as one task (old Task 2, with the operator's `push-and-pr`
+answer), still in wave 7 after the twelve Code plans. Its tracer, the timed run, `55-MUTANTS.md`, the #433 comment,
+the long-run procedure and their threats and waivers are gone, and the "Expected at Code" note in the D-19 replan
+result above no longer applies. 55-VALIDATION.md's 55-13 rows cover #434 only and say #433 is measured at the diff
+review, not in Code; it still has no heading the launch guard reads. 55-01..55-12 are unchanged.

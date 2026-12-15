@@ -44,3 +44,8 @@ directory supersedes it.
   gated command to one `cargo nextest run ... --no-tests=fail` per invocation (54-05 SUMMARY,
   drawer_devflow_milestones_c90b9c5a2ac693a210d79063).
 - The palace has nothing on the "Before Code" launch guard (#434).
+
+## Item 13 recall (added 2026-12-15 for the #433 move-out replan)
+- Search "bash-command-guard Before Code guard removal agent-hooks #434" (wing devflow, MCP) returned only drawers
+  filed from the current 55-13-PLAN.md (2026-12-15T20:22Z). No new prior decision; the plan's #434 Task 2 is the
+  palace's latest record.

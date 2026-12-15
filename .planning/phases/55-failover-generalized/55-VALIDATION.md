@@ -45,7 +45,7 @@ Recorded by the planner in revision round 1 (2026-12-14) after the plan checker'
 | Pre-commit `cargo semver-checks check-release -p devflow-core --baseline-rev origin/develop --release-type minor` | 55-01 T1, 55-04 T1, 55-05 T1, 55-06 T1, 55-07 T1 and T2, 55-09 T1 and T2 | CLAUDE.md requires it before every commit that changes devflow-core's `pub` surface. It runs in the task's action as a gate before the commit (exit 0 with a non-zero `Checked N checks` count, quoted in the SUMMARY), not as the task's feedback check |
 | `scripts/check.sh clippy` | 55-07 T3 | A gate-only task: its deliverable is the workspace clippy result under `-D warnings` after the `#[deprecated]` on `capture_shows_rate_limit_denial` |
 | `scripts/check.sh clippy` and the semver-checks command | 55-12 T1 | A gate task: its deliverable is the deprecation of the scalar items, proven clippy-clean and additive |
-| `cargo mutants --list` and a tracer run over one listed position per package through mac-run (tracer capped at 3000 s); `cargo mutants --in-diff` through mac-run on the tracer's host (capped at 6300 s); the agent-hooks pytest suite (about 25 s) and the PR's CI | 55-13 T1, T3, T2 | D-19 (#433, #434), added by the 2026-12-15 replan and revised after its plan checks (iterations 1 and 2): the mutation listing, tracer and run and the hook suite run in the task's action as its deliverable, the long runs in the background with foreground polls of at most 540 s (a refused poll leaves the run to its cap and is recorded); each task's `<automated>` gate only reads the record they leave (55-MUTANTS.md, the agent-hooks PR and its CI checks on GitHub, the issue comments) |
+| The agent-hooks pytest suite (about 25 s) and the PR's CI (two foreground `gh pr checks --watch` calls of at most 540 s) | 55-13 T1 | D-19 (#434), added by the 2026-12-15 replan and cut to #434 by the item-13 replan (55-REVIEWS.md item 13, 2026-12-15): the hook suite and the CI wait run in the task's action as its deliverable; the task's two `<automated>` gates only read the record they leave (the agent-hooks PR, its CI checks and the #434 comment on GitHub). The mutation-timing waivers this row carried went with #433, which is measured at the diff review after Code, not in Code (see the D-19 row below) |
 
 ---
 
@@ -66,7 +66,12 @@ Filled in from the PLAN.md task `<automated>` commands. Requirement-level map (f
 | FAIL-06 | `resume --agent <same>` reruns a refused canary once and says so; second refusal ends at a gate | unit + e2e | `pipeline_launch::tests::resume_with_the_same_agent_*`, `failover_e2e` second-refusal test | ❌ W0 | ⬜ pending |
 | #272 / #274 / #287 / #323 / #548 | Classifier top-level only; wrapper deprecated; hung health probe fails closed; test gaps; #548 confirm | unit | see 55-RESEARCH.md map | ❌ W0 | ⬜ pending |
 | D-01 | `devflow-core` change additive | tool | `cargo semver-checks check-release -p devflow-core --baseline-rev origin/develop --release-type minor` | n/a | ⬜ pending |
-| D-19 (#433, #434) | One timed `cargo mutants --in-diff` run on the phase diff, after a tracer proved on the same host the baseline of every package the run baselines, recorded with its survivors for the diff review; the unused launch guard removed from the agent-hooks source on a pushed branch with a PR (operator answer `push-and-pr`, 2026-12-15), since this file has no heading the guard reads | process | the four `<automated>` gates of 55-13 (55-MUTANTS.md tracer fields, `listed_packages` equal to `tracer_packages`, and code_head; the agent-hooks PR's shape and head files and the #434 comment; the PR's CI checks; the measured run and the #433 comment) | ❌ (55-13) | ⬜ pending |
+| D-19 (#434) | The unused launch guard removed from the agent-hooks source on a pushed branch with a PR (operator answer `push-and-pr`, 2026-12-15), since this file has no heading the guard reads | process | the two `<automated>` gates of 55-13 Task 1 (the agent-hooks PR's shape and head files and the #434 comment; the PR's CI checks) | ❌ (55-13) | ⬜ pending |
+
+**#433 is measured at the diff review, not in Code** (55-REVIEWS.md item 13, operator 2026-12-15). The one timed
+cargo-mutants run on the phase diff (D-19) belongs to the diff review after Code, run in a Linux container (the
+project's pinned image) on the Mac. It is not a plan task, so it has no row in this map, no gate and no waiver here.
+The hand-off and its reasons are in 55-RUN-NOTES.md (entry "#433 moved to the diff review").
 
 *Status: ⬜ pending · ✅ green · ❌ red · ⚠️ flaky*
 
