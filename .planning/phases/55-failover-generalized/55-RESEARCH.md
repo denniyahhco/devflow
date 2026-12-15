@@ -698,7 +698,7 @@ fn codex_quota_retry(message: &str) -> Option<String> {
 | A4 | `devflow discard`/`cleanup` do not delete `.devflow/history/` | FAIL-05 | Archived denials lost on discard; checked only the first 80 lines of `discard_debris` (commands.rs:2463-2540) |
 | A5 | #548's stated ordering problem no longer exists at HEAD (`wait_owned_agent` kills same-group leftovers before `finish_stream_threads`) | Summary, Open Questions | #548 needs a code change after all; read from source, not run |
 
-## Open Questions
+## Open Questions (RESOLVED)
 
 1. **Old `fallback_agent` in a loaded state file.**
    - What we know: D-01 refuses the old toml key and keeps the old state fields, deprecated; new code reads a new list.
@@ -741,6 +741,7 @@ These settle Open Questions 1, 2, 3, 4 and 7. They are operator decisions, not r
 - **Q3 (stale telemetry): ignore windows with `resetsAt <= now`** when evaluating the utilization threshold at a boundary or resume.
 - **Q4 (`resume --agent X`, X an unused rotation member): allow, and drop X from the remaining rotation.** This replaces 51 D-02's refusal for rotation members. (Operator chose this over the recommended refusal.)
 - **Q7 (newer window-shape fixture): commit both shapes with provenance.** Copy one newer-shape line (`unifiedWindows.*.status`) from local captures into `crates/` after a content check for secrets/PII, alongside the phase 44 line; the D-14 field-set test covers both.
+- **Q2 refinement (resume time): refuse the resume before any write.** When a `resume` without `--agent` finds utilization over the threshold and every rotation member is refused, the resume is refused with the gate's facts; nothing is written, no timer, refused members stay unused. Chosen over a persisted marker that makes the runner open the plain gate first (a foreground resume holds no runner). In-run boundaries still end at the plain gate.
 - Q5 (#548) is settled by the one confirming test described above; Q6 (pi/Antigravity quota classification) stays out of scope as a follow-up.
 
 ## Environment Availability

@@ -1,0 +1,33 @@
+# Memory Recall (MemPalace)
+
+_Wing: devflow · Mode: augment · Transport: mcp_
+
+Supplementary to native memory (`.planning/graphs/`, STATE.md). The palace also holds a filed copy of an earlier
+55-CONTEXT.md draft (drawer_devflow_decisions_e9383fdfe736669664961bdd, 2026-12-13); the revised file in this
+directory supersedes it.
+
+## Prior decisions
+- Phase 51 failover is Code-only, one hop, in the same tree and branch under the fallback's own supervisor; refusal
+  is a value (`HandoffOutcome::Refused(HandoffRefusal::{Preflight, Unavailable})`), not a state-write error —
+  51-01-SUMMARY (drawer_devflow_milestones_4c277e67de782e2efac72735, 2026-11-08)
+- `--fallback-agent` on start/resume and `fallback_agent` in devflow.toml: flag wins, a broken key refuses start, no
+  env var — KG fact "DevFlow Phase 51 delivered", valid_from 2026-11-07
+- A handoff clears the canary/session id; a failed relaunch emits `agent_handoff_relaunch_failed` and stops at the
+  never-silent Code gate — KG fact, valid_from 2026-11-07
+- `State.code_fix` makes failover/resume/re-drive relaunch the in-flight audit-fix, gaps-only or full-execute pass —
+  KG fact, valid_from 2026-11-07
+- A torn final capture line is a third rate-limit answer; only top-level events decide a quota denial (999.71) —
+  KG fact, valid_from 2026-11-07
+
+## Patterns
+- Failover is reachable only from an explicit `AgentStatus::RateLimited` arm; the AutoResume wildcard still calls
+  `handle_rate_limited_outcome` and nothing else — 51-01-SUMMARY (drawer_devflow_milestones_a826447259e400e187682b3e)
+- Operator docs for the fallback are pinned by `doc_check::operations_md_documents_the_fallback_agent_and_its_events`;
+  any rename of the key/flag/events must update those fragments in the same change — 51-11-SUMMARY
+  (drawer_devflow_milestones_fd78f223403d73b105576fcf)
+- E2E "no successor" proofs wait for the supervisor socket to read Gone and count `stage_launched` events instead of
+  sleeping the full step wait — 51-01-SUMMARY key decisions
+
+## Surprises / gotchas
+- A control asserting a hop did NOT happen must check the zero-handoff condition before any later check, so the
+  hop is the failure it reports — 51-01-SUMMARY key decisions

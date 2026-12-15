@@ -34,6 +34,17 @@ created: "2026-12-14"
 - **After every plan wave:** `cargo nextest run -p devflow-core --lib`, `cargo nextest run -p devflow --bin devflow`, `cargo nextest run -p devflow --test failover_e2e`, `cargo nextest run -p devflow --test fallback_agent_config`
 - **Before `/gsd-verify-work`:** `scripts/check.sh all` must be green
 - **Max feedback latency:** 60 seconds per task-level check
+- **Where the whole suites run:** each plan's `<verification>` block (once, at the end of the plan) and the per-wave list above. No task's `<automated>` block runs a whole suite (revision round 1, 2026-12-14, after the plan checker's Nyquist 8b warning).
+
+### Latency waivers
+
+Recorded by the planner in revision round 1 (2026-12-14) after the plan checker's Nyquist 8b warning. Each item is outside the 60 s per-task feedback bound on purpose.
+
+| Item | Tasks | Why it is waived |
+|------|-------|------------------|
+| Pre-commit `cargo semver-checks check-release -p devflow-core --baseline-rev origin/develop --release-type minor` | 55-01 T1, 55-04 T1, 55-05 T1, 55-06 T1, 55-07 T1 and T2, 55-09 T1 and T2 | CLAUDE.md requires it before every commit that changes devflow-core's `pub` surface. It runs in the task's action as a gate before the commit (exit 0 with a non-zero `Checked N checks` count, quoted in the SUMMARY), not as the task's feedback check |
+| `scripts/check.sh clippy` | 55-07 T3 | A gate-only task: its deliverable is the workspace clippy result under `-D warnings` after the `#[deprecated]` on `capture_shows_rate_limit_denial` |
+| `scripts/check.sh clippy` and the semver-checks command | 55-12 T1 | A gate task: its deliverable is the deprecation of the scalar items, proven clippy-clean and additive |
 
 ---
 
@@ -72,7 +83,7 @@ Filled in from the PLAN.md task `<automated>` commands. Requirement-level map (f
 
 | Behavior | Requirement | Why Manual | Test Instructions |
 |----------|-------------|------------|-------------------|
-| Real (not synthetic) quota denial hands off live | FAIL-01 / FAIL-05 | Needs an actual exhausted quota | During dogfood, confirm a `.devflow/history/` denial archive and an `agent_handoff` event appear |
+| Real (not synthetic) quota denial hands off live | FAIL-01 / FAIL-05 | Needs an actual exhausted quota | During dogfood, confirm a `.devflow/history/` denial archive and an `agent_handoff` event appear. Plan 55-12 Task 1 lists `.devflow/history/rate-limit-events/` and adds a real denial found there as a further fixture (D-14), or records that none was archived |
 
 ---
 
