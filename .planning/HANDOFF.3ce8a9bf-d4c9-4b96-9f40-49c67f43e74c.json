@@ -1,0 +1,109 @@
+{
+  "version": "1.0",
+  "timestamp": "2026-12-15T12:29:00.851Z",
+  "session_id": "3ce8a9bf-d4c9-4b96-9f40-49c67f43e74c",
+  "role": null,
+  "role_id": null,
+  "phase": "55",
+  "phase_name": "failover-generalized",
+  "phase_dir": ".planning/phases/55-failover-generalized",
+  "plan": null,
+  "task": null,
+  "total_tasks": 12,
+  "status": "paused",
+  "completed_tasks": [
+    {
+      "id": 1,
+      "name": "Discuss (55-CONTEXT.md) and challenge review of the context",
+      "status": "done",
+      "commit": "997aa31"
+    },
+    {
+      "id": 2,
+      "name": "Plan stage via devflow start --phase 55 --mode auto --until plan (12 plans, 6 waves)",
+      "status": "done",
+      "commit": "0a34eff"
+    },
+    {
+      "id": 3,
+      "name": "Challenge-lens plan review on codex and Antigravity (55-REVIEWS.md)",
+      "status": "done",
+      "commit": "9cad08e"
+    },
+    {
+      "id": 4,
+      "name": "Replan via devflow resume --phase 55 --reviews",
+      "status": "done",
+      "commit": "bd4270f"
+    }
+  ],
+  "remaining_tasks": [
+    {
+      "id": 5,
+      "name": "Code stage: devflow resume --phase 55 (needs operator go)",
+      "status": "not_started"
+    },
+    {
+      "id": 6,
+      "name": "Validate, external diff review, close-out (D-19 #433/#434 at diff review)",
+      "status": "not_started"
+    }
+  ],
+  "blockers": [],
+  "async_jobs": [],
+  "human_actions_pending": [
+    {
+      "action": "Approve starting Code with `devflow resume --phase 55`",
+      "context": "Plan and replan done; run stopped after Plan (--until plan)",
+      "blocking": true
+    },
+    {
+      "action": "Decide whether to file a GitHub issue for the 55-11 resume --agent precheck-then-commit gap (pipeline_launch.rs:2967-3030)",
+      "context": "Plan checker INFO; deferred in 55-11's ledger with no issue",
+      "blocking": false
+    }
+  ],
+  "decisions": [
+    {
+      "decision": "D-01 old run state with a single unconsumed fallback_agent: ignore the old field",
+      "rationale": "no-migration rule",
+      "phase": "55"
+    },
+    {
+      "decision": "Utilization handoff with every remaining member refused: plain gate, refused members stay unused",
+      "rationale": "operator answer",
+      "phase": "55"
+    },
+    {
+      "decision": "Usage windows whose resetsAt has passed are ignored",
+      "rationale": "stale telemetry at resume",
+      "phase": "55"
+    },
+    {
+      "decision": "resume --agent X with X unused in the rotation: allowed, X dropped from the rotation (amends D-02)",
+      "rationale": "operator chose over the planner's refusal",
+      "phase": "55"
+    },
+    {
+      "decision": "Commit fixtures for both rate_limit_event shapes, rate-limit fields only",
+      "rationale": "operator answer",
+      "phase": "55"
+    },
+    {
+      "decision": "resume without --agent, utilization over threshold, all members refused: refuse before any write",
+      "rationale": "operator answer",
+      "phase": "55"
+    },
+    {
+      "decision": "Claude answers GSD planner stall alarms itself after checking the transcript is live",
+      "rationale": "operator 2026-12-14",
+      "phase": "55"
+    }
+  ],
+  "uncommitted_files": [
+    "?? .planning/notes/",
+    "?? .planning/user/2026-12-13-claude-phase-54.8-handoff.md"
+  ],
+  "next_action": "Ask the operator for the go, then run `devflow resume --phase 55` from the main checkout to start Code; watch with `devflow wait --phase 55`.",
+  "context_notes": "Phase work lives on local branch feature/phase-55 in .worktrees/phase-55 (not pushed). Run state is in the main checkout's .devflow/. Run notes: .worktrees/phase-55/.planning/phases/55-failover-generalized/55-RUN-NOTES.md. Auto-answer calibration is at 19/20, so planner questions come to the operator as gates; answering them oneself records as the operator's answer."
+}
