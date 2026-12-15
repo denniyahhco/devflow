@@ -7078,6 +7078,36 @@ mod tests {
         );
     }
 
+    /// FAIL-01 (D-02, D-04): a far rate-limit gate names the most recent agent the
+    /// rotation left that is not the run's agent: a run on pi that left claude, then
+    /// codex, names `--agent codex`. With nothing spent it names `<other>`.
+    #[test]
+    fn the_far_gate_names_the_last_spent_agent() {
+        let phase = PhaseId::with_minor(999, 252);
+        let now = 1_795_102_140;
+        let far = Some("rate limited until 1795294800".to_string());
+        let mut state = State::new(
+            phase,
+            AgentKind::Pi,
+            Mode::Supervise,
+            PathBuf::from("/nonexistent"),
+        );
+        state.fallback_spent = vec![AgentKind::Claude, AgentKind::Codex];
+        let context = rate_limit_gate_context(&state, phase, Stage::Code, far.clone(), Some(now));
+        assert!(
+            context.contains(&format!("`devflow resume --phase {phase} --agent codex`")),
+            "the last spent agent is named: {context}"
+        );
+        assert!(!context.contains("<other>"), "{context}");
+
+        state.fallback_spent.clear();
+        let context = rate_limit_gate_context(&state, phase, Stage::Code, far, Some(now));
+        assert!(
+            context.contains(&format!("`devflow resume --phase {phase} --agent <other>`")),
+            "nothing spent names the placeholder: {context}"
+        );
+    }
+
     /// A clock that cannot be read leaves the reset's distance unknown, so a
     /// reset two days out keeps the same-agent lead and names the reset time
     /// without a distance; the same reset with a readable clock is far.
