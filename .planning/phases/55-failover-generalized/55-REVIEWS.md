@@ -83,3 +83,21 @@ variant, devflow-core additions are additive, `lint-plan-bashisms.sh` passes on 
 - The installed `codex-cli 0.177.4` quota payload may differ from upstream 71f031f (RESEARCH A1).
 - Whether `cargo semver-checks --release-type minor` accepts the new `#[deprecated]` attributes (RESEARCH A2).
 - A real Claude `rejected` event's shape: none exists in local captures.
+
+## Operator-directed addition (2026-12-15)
+
+The operator asked for D-19 to be planned rather than left to the diff review and close-out. The replan adds it:
+
+12. **D-19 has no plan (#433, #434).** Add plan coverage for both:
+    - **#433:** once every Code plan has landed, time `cargo mutants --in-diff <phase.diff> -p devflow-core -p devflow`
+      once on this phase's diff (base `workspace/denniyahh` at 997aa31 to the final Code commit). Record the wall
+      time and the surviving mutants on changed lines in a phase document that the Tier A diff review reads. On this
+      host the bash-command guard refuses `cargo mutants`: run it through `mac-run` (or `AGENTS_LOCAL_HEAVY=1`
+      with a stated reason when `ssh mac` is unreachable). Whether it runs on every Tier A review is the operator's
+      call after the timing; the plan records the number, it does not decide.
+    - **#434:** 55-VALIDATION.md (at bd4270f) has no "Before Code" section. If the replanned VALIDATION.md still has
+      none, remove the launch guard (`BEFORE_CODE_HEADING`, `_before_code_variables`, the refusal text "this
+      devflow launch leaves unset what the phase's VALIDATION.md says to set before Code") and its tests from
+      `~/.config/agents/hooks/bash-command-guard.py` (`~/.claude/hooks/bash-command-guard.py` is a symlink to it).
+      That file is outside this repo, so there is nothing to commit for it here: the plan states that, runs the hook's
+      own tests, and comments on #434 with the result.

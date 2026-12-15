@@ -50,3 +50,8 @@ no question went to `devflow_ask`.
 - Open for the operator (checker INFO): 55-11's ledger defers the precheck-then-commit order on the `resume --agent`
   path (pipeline_launch.rs:2967-3030, documented as accepted in the code comment at 2977-2980) with no GitHub issue;
   D-19 (#433/#434) has no plan and belongs to the diff review and close-out.
+
+## D-19 replan (2026-12-15)
+
+The operator asked to replan for D-19 (#433/#434), which had no plan. Recorded as item 12 of 55-REVIEWS.md and rerun
+through DevFlow with `devflow resume --phase 55 --reviews`. The 55-11 `resume --agent` gap is filed as #569.
