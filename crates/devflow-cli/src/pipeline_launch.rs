@@ -9461,6 +9461,56 @@ mod tests {
         assert_eq!(handoffs[0]["reason"], "rate_limited", "{}", handoffs[0]);
     }
 
+    /// Operator answer Q1 (2026-12-14): a loaded state whose only fallback is the old
+    /// scalar `fallback_agent` (no `fallback_agents` key) has no rotation, so a rate
+    /// limit at Code waits at the gate and emits no `agent_handoff`. A `codex` stub is
+    /// on PATH, so the absent hop is not a missing binary's doing.
+    #[test]
+    fn a_state_with_only_the_old_scalar_fallback_has_no_rotation() {
+        const NAME: &str =
+            "pipeline_launch::tests::a_state_with_only_the_old_scalar_fallback_has_no_rotation";
+        enter_agent_free_child!(NAME, "codex");
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5105);
+        let mut state = State::new(
+            phase,
+            AgentKind::Claude,
+            Mode::Supervise,
+            root.to_path_buf(),
+        );
+        state.stage = Stage::Code;
+        workflow::save_state(&state).unwrap();
+        let path = workflow::state_path(root, phase);
+        let mut json: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        json.remove("fallback_agents");
+        json.remove("fallback_spent");
+        json.insert("fallback_agent".into(), serde_json::json!("codex"));
+        json.insert("fallback_consumed".into(), serde_json::json!(false));
+        std::fs::write(&path, serde_json::to_string(&json).unwrap()).unwrap();
+        assert!(
+            workflow::load_state(root, phase)
+                .unwrap()
+                .fallback_agents
+                .is_empty(),
+            "control: the old scalar loads as no rotation"
+        );
+        write_rate_limit_capture(root, phase);
+
+        let reloaded = state_on_disk_at_gate(root, phase, Stage::Code, || {
+            advance(root, Some(phase)).unwrap();
+        });
+
+        assert!(
+            events_named(root, "agent_handoff").is_empty(),
+            "no rotation, no hop: {:?}",
+            events_named(root, "agent_handoff")
+        );
+        assert_waited_at_the_gate(root, phase, Stage::Code);
+        assert_eq!(reloaded.agent, AgentKind::Claude);
+    }
+
     // ---- 51-06: what crosses the hop, and its boundaries at Code ----
 
     /// Ignore `.devflow/` in the repo at `root` and commit that on the current

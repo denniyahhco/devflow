@@ -3853,6 +3853,12 @@ fn fallback_line(state: &State) -> String {
     }
 }
 
+/// RED scaffold (55-01 Task 3): the rotation's status line, not yet implemented.
+#[cfg_attr(not(test), allow(dead_code))]
+fn rotation_line(_state: &State) -> String {
+    String::new()
+}
+
 /// `status`'s lines about what a phase's run did and what is left (OPS-02,
 /// OPS-04): its worktree (marked when it is gone), what the run is, a stopped
 /// run's recorded stop reason verbatim, and the fallback agent's state.
@@ -22388,6 +22394,36 @@ mod tests {
         let mut lines = vec![not_live_row(state)];
         lines.extend(status_write_lock_line(root, state.phase));
         lines.join("\n")
+    }
+
+    /// FAIL-01 (D-04): `status` shows the rotation on one line, the unused members in
+    /// order and the spent ones, `none` for an empty list, and the whole line
+    /// `  rotation: none` when the run has neither.
+    #[test]
+    fn status_shows_the_unused_and_spent_rotation() {
+        let mut state = State::new(
+            PhaseId::new(5255),
+            AgentKind::Claude,
+            Mode::Supervise,
+            PathBuf::from("/nonexistent"),
+        );
+        assert_eq!(rotation_line(&state), "  rotation: none");
+        state.fallback_agents = vec![AgentKind::Codex, AgentKind::Pi];
+        assert_eq!(
+            rotation_line(&state),
+            "  rotation: unused codex, pi; spent none"
+        );
+        state.agent = AgentKind::Codex;
+        state.fallback_agents = vec![AgentKind::Pi];
+        state.fallback_spent = vec![AgentKind::Claude];
+        assert_eq!(rotation_line(&state), "  rotation: unused pi; spent claude");
+        state.agent = AgentKind::Pi;
+        state.fallback_agents.clear();
+        state.fallback_spent = vec![AgentKind::Claude, AgentKind::Codex];
+        assert_eq!(
+            rotation_line(&state),
+            "  rotation: unused none; spent claude, codex"
+        );
     }
 
     /// OPS-04: `status` names the fallback agent's state as exactly one of `armed`,
