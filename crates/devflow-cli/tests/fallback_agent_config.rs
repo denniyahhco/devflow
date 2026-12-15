@@ -38,9 +38,9 @@ case "$turn" in
 esac
 sleep 120"#;
 
-/// The line `start` prints when it arms a fallback (51-04's notice).
+/// The line `start` prints when it arms a rotation of one (FAIL-01's notice).
 fn fallback_line(fallback: &str) -> String {
-    format!("fallback agent: {fallback} takes over the Code stage once if claude is rate-limited")
+    format!("fallback rotation after claude: {fallback} (in order, on a rate limit at any stage)")
 }
 
 fn git(root: &Path, args: &[&str]) {

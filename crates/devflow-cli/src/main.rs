@@ -222,19 +222,19 @@ enum Command {
         /// Hand the saved run to a different agent driver; omit to keep its saved agent.
         #[arg(long)]
         agent: Option<AgentKind>,
-        /// Re-arm the run's one-hop fallback for the Code stage (D-01,
-        /// `51-CONTEXT.md`): sets it to this agent and clears a spent mark, so a
-        /// run whose fallback was used can fail over once more. Accepted on a run
-        /// that is not live (stopped, or whose runner has ended);
-        /// refused over a live run like any resume.
+        /// An agent in the run's new fallback rotation (FAIL-01, D-03); repeatable.
+        /// The flags, in order, replace the unused rotation and re-arm it; the
+        /// agents the run already left stay recorded as spent. Accepted on a run
+        /// that is not live (stopped, or whose runner has ended); refused over a
+        /// live run like any resume.
         ///
-        /// Checked as on `devflow start`: it must differ from the agent the run
-        /// resumes under, its binary must be installed and its driver healthy, and
-        /// in `--mode auto` it must be `claude` or `antigravity`. Omit it to keep
-        /// the saved fallback as it is, spent or not. `resume` does not re-read the
-        /// `devflow.toml` key; only `start` does.
-        #[arg(long)]
-        fallback_agent: Option<AgentKind>,
+        /// Checked as on `devflow start`: no agent may be listed twice or be the
+        /// agent the run resumes under, and each member's binary must be installed,
+        /// with a `devflow_ask` registration and a healthy driver. Omit it to keep
+        /// the saved rotation as it is. `resume` does not read `devflow.toml`; only
+        /// `start` does.
+        #[arg(long = "fallback-agent", value_name = "AGENT")]
+        fallback_agents: Vec<AgentKind>,
         /// Rerun Plan as a reviews pass, `/gsd-plan-phase N --reviews`, on a run its
         /// `--until plan` cap halted after Plan; the cap still holds, so the run halts
         /// again after Plan. Refused in any other state and without the phase's
@@ -835,14 +835,20 @@ fn run() -> Result<(), CliError> {
         Command::Resume {
             phase,
             agent,
-            fallback_agent,
+            fallback_agents,
             reviews,
             no_auto_answer,
             project,
         } => {
             let root = project_root(project)?;
-            let follow =
-                resume_with_fallback(&root, phase, agent, fallback_agent, reviews, no_auto_answer)?;
+            let follow = resume_with_fallback(
+                &root,
+                phase,
+                agent,
+                fallback_agents,
+                reviews,
+                no_auto_answer,
+            )?;
             follow_and_exit(&root, phase, follow, wait::WAIT_BOUND)
         }
         Command::Gate { action } => match action {
@@ -1504,32 +1510,49 @@ mod tests {
         );
     }
 
+    /// The `fallback_agents` a `devflow resume --phase 51` command line with `extra`
+    /// parses to.
+    fn resume_fallback(extra: &[&str]) -> Result<Vec<AgentKind>, clap::Error> {
+        let mut args = vec!["devflow", "resume", "--phase", "51"];
+        args.extend_from_slice(extra);
+        let cli = Cli::try_parse_from(args)?;
+        let Command::Resume {
+            fallback_agents, ..
+        } = cli.command
+        else {
+            panic!(
+                "`devflow resume` parsed to another command: {:?}",
+                cli.command
+            );
+        };
+        Ok(fallback_agents)
+    }
+
     #[test]
     fn resume_accepts_a_fallback_agent_flag() {
-        let parse = |extra: &[&'static str]| {
-            let mut args = vec!["devflow", "resume", "--phase", "51"];
-            args.extend_from_slice(extra);
-            let cli = Cli::try_parse_from(args)?;
-            let Command::Resume { fallback_agent, .. } = cli.command else {
-                panic!(
-                    "`devflow resume` parsed to another command: {:?}",
-                    cli.command
-                );
-            };
-            Ok::<_, clap::Error>(fallback_agent)
-        };
         assert_eq!(
-            parse(&["--fallback-agent", "antigravity"]).expect("a known agent parses"),
-            Some(AgentKind::Antigravity)
+            resume_fallback(&["--fallback-agent", "antigravity"]).expect("a known agent parses"),
+            vec![AgentKind::Antigravity]
         );
         assert!(
-            parse(&["--fallback-agent", ""]).is_err(),
+            resume_fallback(&["--fallback-agent", ""]).is_err(),
             "an empty fallback is a parse error"
         );
         assert_eq!(
-            parse(&[]).expect("the flag is optional"),
-            None,
+            resume_fallback(&[]).expect("the flag is optional"),
+            Vec::<AgentKind>::new(),
             "omitting the flag re-arms nothing"
+        );
+    }
+
+    /// FAIL-01 (D-03): `--fallback-agent` is repeatable on `resume`, and the
+    /// replacement rotation keeps the order the flags were given.
+    #[test]
+    fn resume_accepts_a_repeated_fallback_agent_flag() {
+        assert_eq!(
+            resume_fallback(&["--fallback-agent", "codex", "--fallback-agent", "pi"])
+                .expect("a repeated flag parses"),
+            vec![AgentKind::Codex, AgentKind::Pi]
         );
     }
 

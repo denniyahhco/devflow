@@ -980,6 +980,32 @@ pub(crate) fn validate_fallback_agent_from_config(
     })
 }
 
+/// Where a fallback rotation came from, so a refusal names the flag or the config key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RotationSource {
+    /// The repeated `--fallback-agent` flag of `start` or `resume`.
+    Flag,
+    /// `devflow.toml`'s fallback key (`start` only).
+    Config,
+}
+
+/// RED scaffold (55-01 Task 2): the rotation check, not yet implemented.
+pub(crate) fn validate_fallback_rotation(
+    _state: &State,
+    _members: &[AgentKind],
+    _source: RotationSource,
+) -> Result<(), CliError> {
+    Ok(())
+}
+
+/// RED scaffold (55-01 Task 2): the rotation notice, not yet implemented.
+pub(crate) fn print_rotation_notice_to(
+    _out: &mut dyn std::io::Write,
+    _members: &[AgentKind],
+    _agent: AgentKind,
+) {
+}
+
 /// Print the line `start` and `resume` show when they arm a fallback (T-51-11): it
 /// names the fallback and the agent it stands behind.
 ///
@@ -3764,6 +3790,78 @@ mod tests {
             dir.path().to_path_buf(),
         );
         validate_fallback_agent(&state, fallback)
+    }
+
+    /// FAIL-01 (D-02): a rotation that lists an agent twice is refused naming it, and
+    /// one that names the run's own agent is refused naming that agent, both before any
+    /// per-member check. Control: a rotation of two different installed, healthy
+    /// agents is accepted, so the refusals are the duplicate's and the self member's.
+    #[test]
+    fn a_rotation_listing_an_agent_twice_is_refused_naming_it() {
+        const NAME: &str =
+            "preflight::tests::a_rotation_listing_an_agent_twice_is_refused_naming_it";
+        enter_path_isolated_child!(NAME, {
+            let dir = path_dir_with_a_ready_pi();
+            add_agent_stub(dir.path(), "codex");
+            dir
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let state = State::new(
+            PhaseId::new(92),
+            AgentKind::Claude,
+            Mode::Auto,
+            dir.path().to_path_buf(),
+        );
+
+        let twice = validate_fallback_rotation(
+            &state,
+            &[AgentKind::Codex, AgentKind::Codex],
+            RotationSource::Flag,
+        )
+        .expect_err("a member listed twice is refused")
+        .to_string();
+        assert!(twice.contains("codex"), "names the member: {twice}");
+        assert!(twice.contains("twice"), "says it is listed twice: {twice}");
+
+        let own = validate_fallback_rotation(&state, &[AgentKind::Claude], RotationSource::Flag)
+            .expect_err("the run's own agent is refused")
+            .to_string();
+        assert!(
+            own.contains("run's own agent (claude)"),
+            "names the run's own agent: {own}"
+        );
+
+        let accepted = validate_fallback_rotation(
+            &state,
+            &[AgentKind::Codex, AgentKind::Pi],
+            RotationSource::Flag,
+        );
+        assert!(
+            accepted.is_ok(),
+            "two different ready agents are accepted: {accepted:?}"
+        );
+    }
+
+    /// FAIL-01 (D-01, D-04): the rotation notice is exactly one line, naming the
+    /// members in order, or `none left` for an empty rotation.
+    #[test]
+    fn the_rotation_notice_names_the_members_in_order_or_none_left() {
+        let mut out = Vec::new();
+        print_rotation_notice_to(
+            &mut out,
+            &[AgentKind::Codex, AgentKind::Pi],
+            AgentKind::Claude,
+        );
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "fallback rotation after claude: codex, pi (in order, on a rate limit at any stage)\n"
+        );
+        let mut out = Vec::new();
+        print_rotation_notice_to(&mut out, &[], AgentKind::Codex);
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "fallback rotation after codex: none left\n"
+        );
     }
 
     /// #393: pi, installed and healthy, can stand behind an auto run.
