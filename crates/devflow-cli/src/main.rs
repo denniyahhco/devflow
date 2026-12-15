@@ -122,21 +122,21 @@ enum Command {
         /// incorporating the phase's REVIEWS.md; refused without that file.
         #[arg(long)]
         reviews: bool,
-        /// A second agent that takes over the Code stage once if the agent is
-        /// rate-limited there (D-01, `51-CONTEXT.md`). Failover happens only at
-        /// Code; at any other stage a rate limit waits at the stage's gate.
+        /// An agent in the fallback rotation (FAIL-01, D-01); repeatable. The
+        /// rotation is the ordered list of agents that follow `--agent`: a rate
+        /// limit at any stage hands the run to the next unused member, in the
+        /// order the flags were given, and each member is used at most once.
         ///
         /// Persisted in the run state (`state-NN.json`) before the first
-        /// runner launches, and checked here as far as launch can tell: it
-        /// must differ from `--agent`, its binary must be installed, it must
-        /// have a `devflow_ask` registration (claude, codex or pi) and its
-        /// driver must be healthy. The full preflight runs again at the handoff
-        /// itself.
+        /// runner launches, and each member is checked here as far as launch can
+        /// tell: it must differ from `--agent`, its binary must be installed, it
+        /// must have a `devflow_ask` registration (claude, codex or pi) and its
+        /// driver must be healthy. The full preflight runs again at each handoff.
         ///
-        /// Overrides a `fallback_agent` key in `devflow.toml` when both are
-        /// given. No environment variable selects it.
-        #[arg(long)]
-        fallback_agent: Option<AgentKind>,
+        /// Replaces the `fallback_agent` key in `devflow.toml` when given. No
+        /// environment variable selects a member.
+        #[arg(long = "fallback-agent", value_name = "AGENT")]
+        fallback_agents: Vec<AgentKind>,
         /// Turn auto-answer off for this run: every question goes to the
         /// operator. Refused when devflow.toml does not enable auto-answer.
         #[arg(long)]
@@ -772,7 +772,7 @@ fn run() -> Result<(), CliError> {
             dry_run,
             until,
             reviews,
-            fallback_agent,
+            fallback_agents,
             no_auto_answer,
             project,
         } => {
@@ -788,7 +788,7 @@ fn run() -> Result<(), CliError> {
                 dry_run,
                 until,
                 reviews,
-                commands::FallbackSource::FlagOrConfig(fallback_agent),
+                commands::FallbackSource::FlagOrConfig(fallback_agents),
                 no_auto_answer,
             )?;
             follow_and_exit(&root, phase, follow, wait::WAIT_BOUND)
@@ -1458,16 +1458,50 @@ mod tests {
         );
     }
 
-    /// The `fallback_agent` a `devflow start` command line parses to.
-    fn start_fallback(args: &[&str]) -> Result<Option<AgentKind>, clap::Error> {
+    /// The `fallback_agents` a `devflow start` command line parses to.
+    fn start_fallback(args: &[&str]) -> Result<Vec<AgentKind>, clap::Error> {
         let cli = Cli::try_parse_from(args)?;
-        let Command::Start { fallback_agent, .. } = cli.command else {
+        let Command::Start {
+            fallback_agents, ..
+        } = cli.command
+        else {
             panic!(
                 "`devflow start` parsed to another command: {:?}",
                 cli.command
             );
         };
-        Ok(fallback_agent)
+        Ok(fallback_agents)
+    }
+
+    /// The `devflow start` base command line the fallback flag tests extend.
+    const START_BASE: [&str; 8] = [
+        "devflow",
+        "start",
+        "--phase",
+        "51",
+        "--agent",
+        "claude",
+        "--mode",
+        "supervise",
+    ];
+
+    /// FAIL-01 (D-01): `--fallback-agent` is repeatable on `start`, and the
+    /// rotation keeps the order the flags were given.
+    #[test]
+    fn start_accepts_a_repeated_fallback_agent_flag() {
+        let mut args = START_BASE.to_vec();
+        args.extend_from_slice(&["--fallback-agent", "codex", "--fallback-agent", "pi"]);
+        assert_eq!(
+            start_fallback(&args).expect("a repeated flag parses"),
+            vec![AgentKind::Codex, AgentKind::Pi]
+        );
+        let mut reversed = START_BASE.to_vec();
+        reversed.extend_from_slice(&["--fallback-agent", "pi", "--fallback-agent", "codex"]);
+        assert_eq!(
+            start_fallback(&reversed).expect("a repeated flag parses"),
+            vec![AgentKind::Pi, AgentKind::Codex],
+            "the order is the flags' order"
+        );
     }
 
     #[test]
@@ -1501,24 +1535,14 @@ mod tests {
 
     #[test]
     fn start_accepts_a_fallback_agent_flag() {
-        let base = [
-            "devflow",
-            "start",
-            "--phase",
-            "51",
-            "--agent",
-            "claude",
-            "--mode",
-            "supervise",
-        ];
         let with = |extra: &[&'static str]| {
-            let mut args = base.to_vec();
+            let mut args = START_BASE.to_vec();
             args.extend_from_slice(extra);
             start_fallback(&args)
         };
         assert_eq!(
             with(&["--fallback-agent", "codex"]).expect("a known agent parses"),
-            Some(AgentKind::Codex)
+            vec![AgentKind::Codex]
         );
         assert!(
             with(&["--fallback-agent", ""]).is_err(),
@@ -1530,7 +1554,7 @@ mod tests {
         );
         assert_eq!(
             with(&[]).expect("the flag is optional"),
-            None,
+            Vec::<AgentKind>::new(),
             "omitting the flag leaves no fallback"
         );
     }
