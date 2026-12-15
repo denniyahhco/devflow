@@ -31,3 +31,16 @@ directory supersedes it.
 ## Surprises / gotchas
 - A control asserting a hop did NOT happen must check the zero-handoff condition before any later check, so the
   hop is the failure it reports — 51-01-SUMMARY key decisions
+
+## D-19 recall (added 2026-12-15 for the D-19 replan)
+- cargo-mutants was kept out of required PR checks because it rebuilds and retests for every mutant. It was meant to
+  run on a schedule or by hand, with surviving mutants tracked (backlog 999.17,
+  drawer_devflow_decisions_cc3b0526b22f13b74ffd833b, 2026-08-04).
+- Gotcha: cargo-mutants copies and builds the workspace under `TMPDIR`. On this host `/tmp` is RAM-backed, so give it
+  a disk `TMPDIR` and remove it afterwards. Some mutants are reported "unviable" (e.g. a type with no `Default`), and
+  those count as not built, not as caught (50-05/50-07 SUMMARY, drawer_devflow_milestones_29a9c7e21f998e5e946e5b38,
+  drawer_devflow_milestones_6654bcc68750b74670ea8f5c).
+- Gotcha: bash-command-guard has false positives (it read a subshell's `)` as a cargo test name filter). Keep each
+  gated command to one `cargo nextest run ... --no-tests=fail` per invocation (54-05 SUMMARY,
+  drawer_devflow_milestones_c90b9c5a2ac693a210d79063).
+- The palace has nothing on the "Before Code" launch guard (#434).

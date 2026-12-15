@@ -55,3 +55,37 @@ no question went to `devflow_ask`.
 
 The operator asked to replan for D-19 (#433/#434), which had no plan. Recorded as item 12 of 55-REVIEWS.md and rerun
 through DevFlow with `devflow resume --phase 55 --reviews`. The 55-11 `resume --agent` gap is filed as #569.
+
+### D-19 replan result (`devflow resume --phase 55 --reviews`, 2026-12-15)
+
+`/gsd-plan-phase 55 --reviews` added `55-13-PLAN.md` (wave 7, after all twelve Code plans) for 55-REVIEWS.md item 12;
+55-01..55-12 are byte-identical to bd4270f. 55-VALIDATION.md gained the 55-13 rows and still has no "Before Code"
+heading, so #434's removal applies. MEMORY-RECALL.md gained a D-19 section (cargo-mutants, guard false positives).
+
+- 55-13 Task 1 is a tracer: it lists the phase diff's mutants on the mac (mac-run) and runs a small baseline plus
+  one mutant position per package, recorded in a new `55-MUTANTS.md`. Task 2 removes the launch guard in a
+  worktree of `~/Github/agent-hooks` cut from origin/main, on branch `refactor/remove-before-code-guard`, then
+  pushes it and opens a PR (operator answer below) and comments on #434. Task 3 times one
+  `cargo mutants --in-diff` run and records wall time and survivors for the Tier A diff review. It does not decide
+  whether mutants run on every review.
+- The installed hook (`~/.config/agents/hooks`) is a chezmoi external of denniyahh/agent-hooks. Its README says to
+  develop in a separate clone, so item 12's literal path is not edited.
+- Question through `devflow_ask` (decision): where the #434 removal is made and how far it goes. Options: a local
+  unpushed branch, also push and open the agent-hooks PR, edit the installed copy, or keep the guard until #441.
+  **Answer: push-and-pr, answered_by denniyahh** (the operator). The executor pushes the branch and opens the PR
+  against agent-hooks main. The operator merges it and runs `chezmoi apply --refresh-externals`.
+- The plan notes the operator's 2026-12-06 #434 comment ("retire once #441 keeps the deadline with the run"; #441
+  still open) and follows the later 2026-12-13 triage and the 2026-12-15 direction.
+- GSD stall alarms at 10 min (planner, then the first revision), with no PLAN.md touched yet. The orchestrating
+  session answered both (operator rule 2026-12-14) after checking the transcript was live (written seconds
+  earlier) and kept waiting; there was no retry.
+- Plan check: iteration 1 had 0 blockers and 3 warnings: an outside-root verify target, a gate that accepted
+  mutants exit 4 (baseline failed), and no stated mechanism for the long wait against the 600 s foreground cap,
+  the 1800 s DevFlow silence kill and the 10-min execute-phase stall. Iteration 2 had 1 warning: the tracer's
+  baseline covered one package. Iteration 3 had 0 blockers and 0 warnings, with 1 info left open: when the run is
+  on this host and a poll is refused, `/var/tmp/d19-55-mutants` is not in the cleanup commands handed to the
+  operator.
+- Expected at Code: the mac baseline for the `devflow` package will likely fail, because its test helpers read
+  `/proc`. The tracer then stops 55-13 early with `baseline-failed`, and how #433 is measured becomes the
+  operator's call. During the long run, execute-phase will ask its stall question, and the plan's answer is
+  `continue waiting`.
