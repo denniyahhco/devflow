@@ -989,41 +989,74 @@ pub(crate) enum RotationSource {
     Config,
 }
 
-/// RED scaffold (55-01 Task 2): the rotation check, not yet implemented.
+/// The launch-time checks on a fallback rotation (FAIL-01, D-02), shared by `start`
+/// and `resume`. `state` is the run as it would launch: its `agent` is the agent the
+/// rotation follows.
+///
+/// Before any per-member check, it refuses a member listed twice (naming it) and a
+/// member equal to the run's own agent: a rotation is walked once in order, so a
+/// repeat could never be used and the run's agent is never in its own rotation. Then
+/// each member, in order, gets [`validate_fallback_agent`] (`source` the flag) or
+/// [`validate_fallback_agent_from_config`] (`source` the config key). Reads nothing
+/// from disk and writes nothing, so a refusal leaves the run as it was.
 pub(crate) fn validate_fallback_rotation(
-    _state: &State,
-    _members: &[AgentKind],
-    _source: RotationSource,
+    state: &State,
+    members: &[AgentKind],
+    source: RotationSource,
 ) -> Result<(), CliError> {
-    Ok(())
+    let check = |member: AgentKind| match source {
+        RotationSource::Flag => validate_fallback_agent(state, member),
+        RotationSource::Config => validate_fallback_agent_from_config(state, member),
+    };
+    for (index, &member) in members.iter().enumerate() {
+        if members[..index].contains(&member) {
+            return Err(CliError::Message(match source {
+                RotationSource::Flag => format!(
+                    "--fallback-agent {member} is listed twice; the fallback rotation is walked \
+                     once, so name each agent at most once"
+                ),
+                RotationSource::Config => format!(
+                    "devflow.toml's fallback rotation lists {member} twice; the rotation is \
+                     walked once, so name each agent at most once"
+                ),
+            }));
+        }
+    }
+    // The run's own agent: the per-member check reports it before any other check.
+    if let Some(&own) = members.iter().find(|member| **member == state.agent) {
+        return check(own);
+    }
+    members.iter().try_for_each(|&member| check(member))
 }
 
-/// RED scaffold (55-01 Task 2): the rotation notice, not yet implemented.
-pub(crate) fn print_rotation_notice_to(
-    _out: &mut dyn std::io::Write,
-    _members: &[AgentKind],
-    _agent: AgentKind,
-) {
-}
-
-/// Print the line `start` and `resume` show when they arm a fallback (T-51-11): it
-/// names the fallback and the agent it stands behind.
+/// Print the one line `start` and `resume` show for a fallback rotation (T-51-11,
+/// FAIL-01 D-04): the agent the rotation follows and its unused members in order, or
+/// `none left` for an empty rotation.
 ///
 /// Written to `out`, a stream the caller picks (D-04 as confirmed by operator decision
 /// 4): stderr for a `start` that launches and follows and for `resume`, stdout for
 /// `start --dry-run`. Written to the stream directly, not through `println!` or
 /// `eprintln!`: libtest captures those from a test thread, and the tests that pin this
 /// line read it from a child test process's output. A failed write is ignored: the
-/// fallback is already in the run state, which is the record that counts.
-pub(crate) fn print_fallback_notice_to(
+/// rotation is already in the run state, which is the record that counts.
+pub(crate) fn print_rotation_notice_to(
     out: &mut dyn std::io::Write,
-    fallback: AgentKind,
+    members: &[AgentKind],
     agent: AgentKind,
 ) {
-    let _ = writeln!(
-        out,
-        "fallback agent: {fallback} takes over the Code stage once if {agent} is rate-limited"
-    );
+    let _ = if members.is_empty() {
+        writeln!(out, "fallback rotation after {agent}: none left")
+    } else {
+        let members = members
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        writeln!(
+            out,
+            "fallback rotation after {agent}: {members} (in order, on a rate limit at any stage)"
+        )
+    };
 }
 
 /// C3: no plan for this phase declares a checkpoint GSD never auto-approves.

@@ -25,8 +25,8 @@ use crate::pipeline_outcomes::{
     handle_rate_limited_outcome, handle_stage_failure, handle_validate_outcome, truncate_reason,
 };
 use crate::preflight::{
-    PreflightOutcome, agent_program, ensure_agent_binary, print_fallback_notice_to, run_preflight,
-    validate_fallback_agent, worktree_writable_roots,
+    PreflightOutcome, RotationSource, agent_program, ensure_agent_binary, print_rotation_notice_to,
+    run_preflight, validate_fallback_rotation, worktree_writable_roots,
 };
 use crate::wait::StopKind;
 use devflow_core::config::capture_retention;
@@ -2190,15 +2190,17 @@ enum HandoffOutcome {
 /// (D-10): nothing here resets, stashes, cleans or checks out the worktree, and no
 /// commit count is required (D-08).
 ///
-/// `rearm` is a resume's `--fallback-agent`: with `Some(fallback)` the same commit sets
-/// it as the armed, unspent fallback, so a resume's re-arm is written with the switch
-/// (#299) and no state between two writes names the new agent as its own fallback.
+/// `rearm` is a resume's `--fallback-agent` list: with `Some(list)` the same commit
+/// replaces the unused rotation with it (D-03: replace, not append; the spent list is
+/// the run's hop history and is kept) before it removes `to`, so a resume's re-arm is
+/// written with the switch (#299) and no state between two writes names the new agent
+/// in its own rotation.
 fn hand_off_agent(
     project_root: &Path,
     state: &mut State,
     to: AgentKind,
     reason: HandoffReason,
-    rearm: Option<AgentKind>,
+    rearm: Option<Vec<AgentKind>>,
     report: &mut dyn std::io::Write,
 ) -> Result<HandoffOutcome, CliError> {
     let from = state.agent;
@@ -2229,10 +2231,9 @@ fn hand_off_agent(
         // on the previous agent's `Confirmed`.
         s.canary = None;
         s.session_id = None;
-        // D-13 (#299): a resume's re-arm rides the switch's commit.
-        if let Some(fallback) = rearm {
-            s.fallback_agent = Some(fallback);
-            s.fallback_consumed = false;
+        // D-13 (#299), D-03: a resume's re-arm rides the switch's commit.
+        if let Some(rotation) = rearm {
+            s.fallback_agents = rotation;
         }
         // D-02: whatever the reason, the run's agent is never in its own rotation.
         // Applied after any re-arm, so the rotation this commit leaves armed never
@@ -2937,8 +2938,6 @@ fn resume_loaded(
     reviews: bool,
     no_auto_answer: bool,
 ) -> Result<State, CliError> {
-    // RED scaffold (55-01 Task 2): the scalar re-arm until the rotation lands.
-    let fallback_agent = fallback_agents.first().copied();
     crate::commands::refuse_unprepared_run(&state)?;
     // D-04, restrictive verbs: `--reviews` is judged before any write, the state first,
     // so a wrong-state refusal never depends on the review file.
@@ -2974,7 +2973,7 @@ fn resume_loaded(
     }
     // D-01, D-02, D-03: every fallback check runs here, BEFORE any commit below, so a
     // refused resume commits nothing at all (review B-3).
-    refuse_fallback_for_resume(&judged, agent, fallback_agent)?;
+    refuse_fallback_for_resume(&judged, agent, &fallback_agents)?;
     refuse_recorded_canary_for_resume(&judged, agent)?;
     let handoff_to = agent.filter(|requested| *requested != state.agent);
     if let Some(requested) = handoff_to {
@@ -3007,16 +3006,22 @@ fn resume_loaded(
             }),
         );
     }
+    // #299: set once a handoff commit carried the re-arm, so the final commit below
+    // writes it only when no handoff did, and can never put back a member a handoff
+    // commit just removed.
+    let rearm = (!fallback_agents.is_empty()).then(|| fallback_agents.clone());
+    let mut rearm_written = false;
     if let Some(requested) = handoff_to {
         // The shared substitution (D-04): every check runs before anything is
         // mutated, so a refusal leaves the state byte-identical.
         let mut report = Vec::new();
+        let carries_rearm = rearm.is_some();
         let handed = hand_off_agent(
             project_root,
             &mut state,
             requested,
             HandoffReason::ResumeAgent,
-            fallback_agent,
+            rearm.clone(),
             &mut report,
         );
         write_handoff_report(
@@ -3025,6 +3030,7 @@ fn resume_loaded(
         );
         match handed? {
             HandoffOutcome::HandedOff { from } => {
+                rearm_written = carries_rearm;
                 eprintln!("handoff: {from} → {requested}");
                 #[cfg(test)]
                 {
@@ -3096,13 +3102,12 @@ fn resume_loaded(
             s.auto_answer_off = true;
         }
         s.gate_pending = false;
-        // D-01's re-arm, in the commit every resume makes, so it applies to a stopped
-        // run and one whose supervisor exited alike. A plain resume leaves a spent fallback
-        // spent (D-05). After a handoff, whose commit already wrote the re-arm (#299),
-        // this writes the same values.
-        if let Some(fallback) = fallback_agent {
-            s.fallback_agent = Some(fallback);
-            s.fallback_consumed = false;
+        // D-03's re-arm, in the commit every resume makes, so it applies to a stopped
+        // run and one whose supervisor exited alike. A plain resume leaves the saved
+        // rotation as it is (D-05). After a handoff whose commit already wrote the re-arm
+        // (#299), it is not written again.
+        if let Some(rotation) = rearm.filter(|_| !rearm_written) {
+            s.fallback_agents = rotation;
         }
     })?;
     if cleared_pause {
@@ -3120,8 +3125,10 @@ fn resume_loaded(
              --until plan cap still holds, so the run halts again after Plan"
         );
     }
-    if let Some(fallback) = fallback_agent {
-        print_fallback_notice_to(&mut std::io::stderr(), fallback, state.agent);
+    // D-04, review round 1 item 8: read from the rotation the state now holds, after
+    // any handoff commit removed its target, never from the flag list.
+    if !fallback_agents.is_empty() {
+        print_rotation_notice_to(&mut std::io::stderr(), &state.fallback_agents, state.agent);
     }
     Ok(state)
 }
@@ -3242,32 +3249,25 @@ fn refuse_recorded_canary_for_resume(
 
 /// The fallback checks `resume` makes before it writes anything (D-01, D-02, D-03).
 ///
-/// The run is judged as it would launch: its agent after `--agent`. Then:
-/// - a `--fallback-agent` is held to [`validate_fallback_agent`], as on `start`;
-/// - with none, a saved fallback that is still unused and equals that agent is refused
-///   (D-02): `--agent` onto the run's own fallback would leave the two coinciding.
+/// The run is judged as it would launch: its agent after `--agent`. A non-empty
+/// `--fallback-agent` list is held to [`validate_fallback_rotation`], as on `start`:
+/// no duplicate, no member equal to that agent, and each member ready. An empty list
+/// refuses nothing: `--agent` onto an unused rotation member is a handoff, and the
+/// handoff's commit drops that member from the rotation (operator answer Q4,
+/// 2026-12-14, superseding 51 D-02's refusal).
 ///
 /// Reads no file and writes nothing; `state` is the copy `resume` loaded.
 fn refuse_fallback_for_resume(
     state: &State,
     agent: Option<AgentKind>,
-    fallback_agent: Option<AgentKind>,
+    fallback_agents: &[AgentKind],
 ) -> Result<(), CliError> {
+    if fallback_agents.is_empty() {
+        return Ok(());
+    }
     let mut candidate = state.clone();
     candidate.agent = agent.unwrap_or(state.agent);
-    match fallback_agent {
-        Some(fallback) => validate_fallback_agent(&candidate, fallback),
-        None => match state.fallback_agent {
-            Some(saved) if !state.fallback_consumed && saved == candidate.agent => {
-                Err(CliError::Message(format!(
-                    "--agent {saved} is this run's saved unused fallback ({saved}); a run's agent \
-                     and its fallback must differ — pass --fallback-agent with another agent to \
-                     re-arm a different one"
-                )))
-            }
-            _ => Ok(()),
-        },
-    }
+    validate_fallback_rotation(&candidate, fallback_agents, RotationSource::Flag)
 }
 
 /// The single active phase: `Ok(Some)` when exactly one is active, `Ok(None)`

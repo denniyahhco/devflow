@@ -21,8 +21,8 @@ use crate::pipeline_gate::print_dry_run;
 use crate::pipeline_launch::single_active_phase;
 use crate::pipeline_outcomes::render_gate_context;
 use crate::preflight::{
-    agent_program, ensure_agent_binary, ensure_base_ref_current, ensure_phase_reachable_on_base,
-    print_fallback_notice_to, validate_fallback_agent, validate_fallback_agent_from_config,
+    RotationSource, agent_program, ensure_agent_binary, ensure_base_ref_current,
+    ensure_phase_reachable_on_base, print_rotation_notice_to, validate_fallback_rotation,
 };
 use crate::run_ownership::{LivenessKeep, same_path};
 use crate::staleness::{enforce_this_build_staleness, run_git_stdout};
@@ -396,29 +396,28 @@ pub(crate) fn start(
         }
     };
 
-    // D-01, D-02, D-03: each member is checked against the state as combined
-    // above (agent and mode) and the rotation is set before `dry_run`, the holder
-    // and the guards, so a refused member changes nothing and a dry run shows it.
-    for &fallback in &rotation {
-        // D-02 and D-03 apply to the key's value exactly as to the flag's; a refusal
-        // of a key-supplied fallback also names the key and how to override it.
-        if from_config {
-            validate_fallback_agent_from_config(&state, fallback)?;
-        } else {
-            validate_fallback_agent(&state, fallback)?;
-        }
+    // D-01, D-02, D-03: the rotation is checked against the state as combined
+    // above (agent and mode) and set before `dry_run`, the holder and the guards,
+    // so a refused member changes nothing and a dry run shows it. D-02 and D-03
+    // apply to the key's value exactly as to the flags'; a refusal of a
+    // key-supplied member also names the key and how to override it.
+    let source = if from_config {
+        RotationSource::Config
+    } else {
+        RotationSource::Flag
+    };
+    validate_fallback_rotation(&state, &rotation, source)?;
+    if !rotation.is_empty() {
+        print_rotation_notice_to(&mut *out, &rotation, state.agent);
     }
-    for &fallback in &rotation {
-        print_fallback_notice_to(&mut *out, fallback, state.agent);
-        // A standing default is never a silent one: name the key when it alone
-        // supplied the fallback.
-        if from_config {
-            let _ = writeln!(
-                out,
-                "note: fallback agent {fallback} set by devflow.toml (fallback_agent) — pass \
-                 --fallback-agent to choose another"
-            );
-        }
+    // A standing default is never a silent one: name the key when it alone
+    // supplied the fallback.
+    if let (true, Some(fallback)) = (from_config, rotation.first()) {
+        let _ = writeln!(
+            out,
+            "note: fallback agent {fallback} set by devflow.toml (fallback_agent) — pass \
+             --fallback-agent to choose another"
+        );
     }
     state.fallback_agents = rotation;
 
@@ -729,7 +728,7 @@ pub(crate) fn read_timed_out_launch(project_root: &Path, phase: PhaseId) -> Time
 
 /// The note `start` and `resume` print on stderr when the launch timed out but the
 /// runner is live. Written to the stream, not through `eprintln!`, as
-/// [`crate::preflight::print_fallback_notice_to`] is, so a test's child shows it.
+/// [`crate::preflight::print_rotation_notice_to`] is, so a test's child shows it.
 pub(crate) fn print_timed_out_live_note(why: &str) {
     use std::io::Write as _;
     let _ = writeln!(
