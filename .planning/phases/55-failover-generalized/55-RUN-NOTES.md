@@ -89,3 +89,7 @@ heading, so #434's removal applies. MEMORY-RECALL.md gained a D-19 section (carg
   `/proc`. The tracer then stops 55-13 early with `baseline-failed`, and how #433 is measured becomes the
   operator's call. During the long run, execute-phase will ask its stall question, and the plan's answer is
   `continue waiting`.
+- Tooling defect outside this phase's behaviour: while the replan commit was being made, bash-command-guard's
+  heavy-run check refused a `git commit` heredoc because a line of the message body began with `cargo mutants`. It
+  read the heredoc body as a command. Filed as denniyahh/agent-hooks#18. Smallest bypass: the commit message was
+  reworded. 55-13 Task 2 edits the same file (removing the Before Code guard), so the executor may hit this guard too.
