@@ -101,3 +101,22 @@ The operator asked for D-19 to be planned rather than left to the diff review an
       `~/.config/agents/hooks/bash-command-guard.py` (`~/.claude/hooks/bash-command-guard.py` is a symlink to it).
       That file is outside this repo, so there is nothing to commit for it here: the plan states that, runs the hook's
       own tests, and comments on #434 with the result.
+
+## Operator-directed amendment (2026-12-15, after reviewing 55-13 at 413c3ed)
+
+13. **Move #433 out of Code; keep #434 in 55-13.** Reviewing 55-13 found its #433 path cannot measure anything:
+    - The unmutated baseline cannot pass natively on macOS: `devflow-core` reads `/proc/self/stat` with no target
+      gate (`monitor.rs:5942`), so cargo-mutants exits 4 and tests nothing. **Verified** (source).
+    - The Mac's pinned toolchain has no `cargo`: a trial `mac-run cargo mutants --list` failed with
+      `'cargo' is not installed for the toolchain '1.97.1-x86_64-apple-darwin'`. **Verified** (run 2026-12-15).
+    - Every outcome but `measured` fails the plan's gates on purpose, so a measurement that cannot run would stop Code
+      and could surface as a Validate gap.
+    - Task 1 step 3 ("stop and report" on a failed listing) sets no status and can skip Task 2.
+
+    Operator rule (2026-12-15, now in `~/.config/agents/OPERATIONS.md`): tests run on the Mac go inside a Linux
+    container (the project's pinned image), natively on macOS only when the test is about macOS compatibility.
+
+    Fix: 55-13 keeps only #434 (Task 2 as written, with the operator's `push-and-pr` answer). #433 returns to where
+    CONTEXT D-19 put it: the diff review after Code, run in a Linux container on the Mac, not a plan task. Record that
+    hand-off in 55-RUN-NOTES.md and in VALIDATION.md, and drop the 55-MUTANTS.md artifact, the tracer, the timed run
+    and their waivers from the plan set.
