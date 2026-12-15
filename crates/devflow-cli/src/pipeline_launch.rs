@@ -9240,20 +9240,65 @@ mod tests {
         );
     }
 
-    /// R-2: a rate limit at Plan with an unused fallback configured waits at
-    /// the Plan gate and leaves the fallback alone. A `codex` stub is on PATH, so
-    /// the absence of a hop is not explained by a missing binary.
+    /// Run `advance` for `phase` on a scoped thread that records its stage launches,
+    /// and abort the `stage` gate if one opens first, so a run that waits at the gate
+    /// instead of handing off fails its caller's assertions rather than hanging.
+    /// Returns the launches recorded, whether the gate opened, and `advance`'s error.
+    fn advance_recording_launches(
+        root: &Path,
+        phase: PhaseId,
+        stage: Stage,
+    ) -> (Vec<(Stage, AgentKind)>, bool, Option<String>) {
+        const WITHIN: std::time::Duration = std::time::Duration::from_secs(30);
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                LAUNCH_PROBE.set(Some(Vec::new()));
+                let error = advance(root, Some(phase)).err().map(|err| err.to_string());
+                (LAUNCH_PROBE.take().expect("the probe was set"), error)
+            });
+            let started = std::time::Instant::now();
+            let mut gate_opened = false;
+            while !worker.is_finished() {
+                if Gates::gate_path(root, phase, stage).exists() {
+                    gate_opened = true;
+                    answer_open_gate(root, phase, stage, &abort_response("abort: test cleanup"))
+                        .unwrap();
+                    break;
+                }
+                assert!(
+                    started.elapsed() < WITHIN,
+                    "advance neither returned nor opened the {stage} gate within {WITHIN:?}"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            let (probe, error) = worker.join().unwrap();
+            (probe, gate_opened, error)
+        })
+    }
+
+    /// FAIL-01 (D-05, supersedes 51 R-2): a denial at Plan with the rotation
+    /// `[codex, pi]` hands the run to codex in the same worktree and relaunches
+    /// Plan under it. The handoff commit pops codex from the unused rotation and
+    /// records claude as spent (D-02, D-07), and one `agent_handoff` names the
+    /// reason `rate_limited`.
     ///
-    /// Supervise mode, so that with the stage term removed from
-    /// [`failover_target`] this run reaches a committed hop rather than a
-    /// preflight refusal (the RED-equivalent this control was checked with).
+    /// Supervise mode, so the candidate's preflight admits the codex launch; the
+    /// `claude` and `codex` stubs wait, so the relaunched stage writes nothing more.
     #[test]
-    fn a_rate_limit_at_plan_with_a_fallback_waits_at_the_plan_gate() {
+    fn a_denial_at_plan_hands_off_to_the_next_rotation_member() {
         const NAME: &str =
-            "pipeline_launch::tests::a_rate_limit_at_plan_with_a_fallback_waits_at_the_plan_gate";
-        enter_agent_free_child!(NAME, "codex");
+            "pipeline_launch::tests::a_denial_at_plan_hands_off_to_the_next_rotation_member";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            let path_dir = waiting_agents_dir();
+            let output =
+                crate::test_support::run_hermetic_test_in_child(NAME, path_dir.path(), &[]);
+            devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
+        init_repo(root);
+        ignore_devflow_dir(root);
         let phase = PhaseId::new(5104);
         let mut state = State::new(
             phase,
@@ -9262,29 +9307,41 @@ mod tests {
             root.to_path_buf(),
         );
         state.stage = Stage::Plan;
-        state.fallback_agent = Some(AgentKind::Codex);
+        state.fallback_agents = vec![AgentKind::Codex, AgentKind::Pi];
         workflow::save_state(&state).unwrap();
         write_rate_limit_capture(root, phase);
 
-        let reloaded = state_on_disk_at_gate(root, phase, Stage::Plan, || {
-            advance(root, Some(phase)).unwrap();
-        });
+        let (probe, gate_opened, error) = advance_recording_launches(root, phase, Stage::Plan);
 
-        // The hop checks come first so that a hop at Plan is the failure
-        // reported, not its knock-on missing gate.
         assert!(
-            events_named(root, "agent_handoff").is_empty(),
-            "no handoff at Plan: {:?}",
-            events_named(root, "agent_handoff")
+            !gate_opened,
+            "a denial at Plan with a rotation hands off instead of waiting at the Plan gate"
         );
-        assert!(
-            events_named(root, "agent_handoff_refused").is_empty(),
-            "Plan never attempts a handoff"
+        assert_eq!(error, None, "advance failed");
+        assert_eq!(
+            probe,
+            vec![(Stage::Plan, AgentKind::Codex)],
+            "Plan is relaunched once, under the first rotation member"
         );
-        assert_waited_at_the_gate(root, phase, Stage::Plan);
-        assert_eq!(reloaded.agent, AgentKind::Claude);
-        assert_eq!(reloaded.fallback_agent, Some(AgentKind::Codex));
-        assert!(!reloaded.fallback_consumed);
+        let reloaded = workflow::load_state(root, phase).unwrap();
+        assert_eq!(reloaded.agent, AgentKind::Codex);
+        assert_eq!(reloaded.stage, Stage::Plan, "the same stage, not the next");
+        assert_eq!(
+            reloaded.fallback_agents,
+            vec![AgentKind::Pi],
+            "the target is popped from the unused rotation"
+        );
+        assert_eq!(
+            reloaded.fallback_spent,
+            vec![AgentKind::Claude],
+            "the agent the hop left is spent"
+        );
+        let handoffs = events_named(root, "agent_handoff");
+        assert_eq!(handoffs.len(), 1, "one handoff: {handoffs:?}");
+        assert_eq!(handoffs[0]["stage"], "plan", "{}", handoffs[0]);
+        assert_eq!(handoffs[0]["from_agent"], "claude", "{}", handoffs[0]);
+        assert_eq!(handoffs[0]["to_agent"], "codex", "{}", handoffs[0]);
+        assert_eq!(handoffs[0]["reason"], "rate_limited", "{}", handoffs[0]);
     }
 
     // ---- 51-06: what crosses the hop, and its boundaries at Code ----

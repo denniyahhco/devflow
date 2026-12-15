@@ -304,6 +304,32 @@ pub struct State {
     /// written by a binary predating this field" — both behave identically.
     #[serde(default)]
     pub fallback_consumed: bool,
+    /// The run's unused fallback rotation (FAIL-01, D-01): the agents a denial
+    /// hands the run to, in the order the operator gave them, walked once at any
+    /// stage. The first member that differs from [`Self::agent`] takes the next
+    /// hop, and the handoff commit removes it from the list, so the agent the
+    /// run is on is never in its own rotation (D-02). There is no wrap-around.
+    ///
+    /// Empty means EITHER "no rotation was configured", "every member has been
+    /// used" OR "the state was written by a binary predating this field" — all
+    /// behave identically: a denial waits at the stage's gate. A state carrying
+    /// only the older [`Self::fallback_agent`] has no rotation (operator answer
+    /// Q1, 2026-12-14: no migration).
+    ///
+    /// Persisted for the reason [`Self::fallback_agent`] gives. Where it comes
+    /// from: `devflow start --fallback-agent` (repeatable) or `devflow.toml`,
+    /// and `devflow resume --fallback-agent`, which replaces it. It is never read
+    /// from an environment variable.
+    #[serde(default)]
+    pub fallback_agents: Vec<AgentKind>,
+    /// The agents a rotation hop left, in hop order (FAIL-01, D-02): the run's
+    /// hop history. A rate-limit hop appends the agent it leaves in the same
+    /// state write that removes its target from [`Self::fallback_agents`].
+    ///
+    /// Empty means EITHER "no rotation hop has happened" OR "the state was
+    /// written by a binary predating this field" — both behave identically.
+    #[serde(default)]
+    pub fallback_spent: Vec<AgentKind>,
     /// Whether this run's one automatic relaunch at a rate-limit gate has
     /// happened (D-16, D-27.3, D-38). Only the reset timer sets it, for the
     /// gate whose single claim takes the timer's answer; an operator's approve
@@ -552,6 +578,8 @@ impl State {
             gate_notify_cmd: None,
             fallback_agent: None,
             fallback_consumed: false,
+            fallback_agents: Vec::new(),
+            fallback_spent: Vec::new(),
             rate_limit_auto_relaunch_used: false,
             auto_answer_off: false,
             code_fix: None,
@@ -768,6 +796,60 @@ mod tests {
         let loaded: State = serde_json::from_str(predating).unwrap();
         assert_eq!(loaded.fallback_agent, None);
         assert!(!loaded.fallback_consumed);
+    }
+
+    /// FAIL-01 (D-01, D-02): the unused rotation and the spent agents are
+    /// persisted under their own keys, in order, and survive a round trip; a
+    /// state file written before either field existed loads with both empty, as
+    /// "no rotation, no hop".
+    #[test]
+    fn rotation_fields_round_trip_and_tolerate_states_predating_them() {
+        let mut state = State::new(
+            PhaseId::new(1),
+            AgentKind::Claude,
+            Mode::Auto,
+            PathBuf::from("/repo"),
+        );
+        state.fallback_agents = vec![AgentKind::Pi, AgentKind::Codex];
+        state.fallback_spent = vec![AgentKind::Antigravity];
+        let json = serde_json::to_string(&state).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            value.get("fallback_agents"),
+            Some(&serde_json::json!(["pi", "codex"])),
+            "fallback_agents must be persisted under its own key, in order: {json}"
+        );
+        assert_eq!(
+            value.get("fallback_spent"),
+            Some(&serde_json::json!(["antigravity"])),
+            "fallback_spent must be persisted under its own key: {json}"
+        );
+        let loaded: State = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            loaded.fallback_agents,
+            vec![AgentKind::Pi, AgentKind::Codex]
+        );
+        assert_eq!(loaded.fallback_spent, vec![AgentKind::Antigravity]);
+
+        let predating = r#"{
+            "stage": "code",
+            "phase": 1,
+            "agent": "claude",
+            "mode": "auto",
+            "started_at": "0",
+            "project_root": "/repo",
+            "fallback_agent": "codex",
+            "fallback_consumed": false
+        }"#;
+        let loaded: State = serde_json::from_str(predating).unwrap();
+        assert!(
+            loaded.fallback_agents.is_empty(),
+            "no rotation predates the field"
+        );
+        assert!(
+            loaded.fallback_spent.is_empty(),
+            "no hop predates the field"
+        );
     }
 
     /// D-38: the run's automatic-relaunch flag is persisted under its own key,
