@@ -1,0 +1,90 @@
+{
+  "version": "1.0",
+  "timestamp": "2026-12-15T21:09:08.840Z",
+  "session_id": "b6608fe6-bcc7-4dc0-be50-491992a72b65",
+  "role": null,
+  "role_id": null,
+  "phase": "55",
+  "phase_name": "Failover Generalized",
+  "phase_dir": ".worktrees/phase-55/.planning/phases/55-failover-generalized",
+  "plan": 0,
+  "task": 0,
+  "total_tasks": 13,
+  "status": "paused",
+  "completed_tasks": [
+    {
+      "id": 1,
+      "name": "Plan (12 plans) + challenge review + replan",
+      "status": "done",
+      "commit": "bd4270f"
+    },
+    {
+      "id": 2,
+      "name": "D-19 replan: 55-13 added (item 12)",
+      "status": "done",
+      "commit": "413c3ed"
+    },
+    {
+      "id": 3,
+      "name": "55-13 review; #433 moved to diff review, 55-13 = #434 only (item 13)",
+      "status": "done",
+      "commit": "bdce81d"
+    }
+  ],
+  "remaining_tasks": [
+    {
+      "id": 4,
+      "name": "Code: DEVFLOW_GATE_TIMEOUT_SECS=1209600 devflow resume --phase 55",
+      "status": "not_started"
+    },
+    {
+      "id": 5,
+      "name": "Validate",
+      "status": "not_started"
+    },
+    {
+      "id": 6,
+      "name": "External diff review before develop, incl. #433 cargo mutants in a Linux container on the Mac",
+      "status": "not_started"
+    },
+    {
+      "id": 7,
+      "name": "Close-out with scripts/close-phase.sh",
+      "status": "not_started"
+    }
+  ],
+  "blockers": [],
+  "async_jobs": [],
+  "human_actions_pending": [
+    {
+      "action": "Operator go to start Code",
+      "context": "Operator asked to clear context first; Mac (OrbStack) now confirmed working",
+      "blocking": true
+    }
+  ],
+  "decisions": [
+    {
+      "decision": "#434 removal via agent-hooks branch, executor pushes and opens PR, never merges (push-and-pr)",
+      "rationale": "operator answer at plan gate 18f0849718a7fdbf, 2026-12-15",
+      "phase": "55"
+    },
+    {
+      "decision": "#433 is not a plan task; runs at the diff review in the pinned Linux image on the Mac",
+      "rationale": "native macOS baseline cannot pass (/proc read ungated, monitor.rs:5942); operator rule 2026-12-15",
+      "phase": "55"
+    },
+    {
+      "decision": "Tests on the Mac run in a Linux container unless testing macOS compatibility",
+      "rationale": "operator 2026-12-15; in ~/.config/agents/OPERATIONS.md, RULES-CHANGELOG; enforcement tracked as denniyahh/agent-hooks#19",
+      "phase": "55"
+    },
+    {
+      "decision": "Resume Code with DEVFLOW_GATE_TIMEOUT_SECS=1209600",
+      "rationale": "question deadline is env-only until #441; 14 days as in 54.5",
+      "phase": "55"
+    }
+  ],
+  "uncommitted_files": [],
+  "next_action": "Confirm operator go, check devflow --version is 4.0.0-alpha.4, then from the main checkout run DEVFLOW_GATE_TIMEOUT_SECS=1209600 devflow resume --phase 55 and wait with devflow wait --phase 55",
+  "context_notes": "Run mode is auto (operator choice 2026-12-14). 55-01..55-12 unchanged since bd4270f; 55-13 (wave 7) is #434 only. Filed today: devflow#569 (resume --agent precheck gap), agent-hooks#18 (heredoc false positive, planner), agent-hooks#19 (Mac container enforcement). Mac check 2026-12-15 21:07Z: OrbStack docker 29.8.2 linux/amd64, pinned image runs, /proc readable; image cargo is 1.96.1 vs pinned 1.97.1 (rustup should install from rust-toolchain.toml, untested). Mac native 1.97.1 toolchain lacks cargo (partial rustup install from my probe on MiniMe-Backup)."
+}
