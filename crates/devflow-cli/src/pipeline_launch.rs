@@ -9321,7 +9321,7 @@ mod tests {
             root.to_path_buf(),
         );
         state.stage = Stage::Code;
-        state.fallback_agent = Some(AgentKind::Codex);
+        state.fallback_agents = vec![AgentKind::Codex];
         workflow::save_state(&state).unwrap();
         write_rate_limit_capture(root, phase);
 
@@ -9347,9 +9347,10 @@ mod tests {
             "a refused handoff is not a handoff"
         );
         assert_eq!(reloaded.agent, AgentKind::Claude);
-        assert!(
-            !reloaded.fallback_consumed,
-            "only a committed hop consumes it"
+        assert_eq!(
+            (reloaded.fallback_agents, reloaded.fallback_spent),
+            (vec![AgentKind::Codex], vec![]),
+            "only a committed hop pops the member"
         );
         assert_eq!(
             reloaded.infra_failures, 0,
@@ -9680,7 +9681,8 @@ mod tests {
     }
 
     /// D-13 (#299), the control: the rate-limit failover's handoff passes no re-arm, so
-    /// its one commit still spends the fallback and leaves the saved fallback as it was.
+    /// its one commit records the agent it leaves as spent and pops its target from the
+    /// rotation, leaving the rest of the rotation as it was.
     #[test]
     fn a_rate_limit_handoff_still_spends_the_fallback() {
         const NAME: &str = "pipeline_launch::tests::a_rate_limit_handoff_still_spends_the_fallback";
@@ -9696,8 +9698,7 @@ mod tests {
             root.to_path_buf(),
         );
         state.stage = Stage::Code;
-        state.fallback_agent = Some(AgentKind::Codex);
-        state.fallback_consumed = false;
+        state.fallback_agents = vec![AgentKind::Codex, AgentKind::Pi];
         workflow::save_state(&state).unwrap();
 
         let outcome = hand_off_agent(
@@ -9718,14 +9719,15 @@ mod tests {
 
         let reloaded = workflow::load_state(root, phase).unwrap();
         assert_eq!(reloaded.agent, AgentKind::Codex);
-        assert!(
-            reloaded.fallback_consumed,
-            "the failover spends the fallback"
+        assert_eq!(
+            reloaded.fallback_spent,
+            vec![AgentKind::Claude],
+            "the failover spends the agent it leaves"
         );
         assert_eq!(
-            reloaded.fallback_agent,
-            Some(AgentKind::Codex),
-            "the failover leaves the saved fallback as it was"
+            reloaded.fallback_agents,
+            vec![AgentKind::Pi],
+            "the failover pops its target and leaves the rest of the rotation"
         );
         let handoffs = events_named(root, "agent_handoff");
         assert_eq!(handoffs.len(), 1, "{handoffs:?}");
@@ -9763,7 +9765,7 @@ mod tests {
             root.to_path_buf(),
         );
         state.stage = Stage::Code;
-        state.fallback_agent = Some(AgentKind::Codex);
+        state.fallback_agents = vec![AgentKind::Codex];
         workflow::save_state(&state).unwrap();
         write_rate_limit_capture(root, phase);
 
@@ -9778,7 +9780,11 @@ mod tests {
         assert_eq!(handoff["commit_count"], 0, "{handoff}");
         assert_eq!(handoff["tree_dirty"], false, "{handoff}");
         assert_eq!(reloaded.agent, AgentKind::Codex);
-        assert!(reloaded.fallback_consumed);
+        assert_eq!(
+            (reloaded.fallback_agents, reloaded.fallback_spent),
+            (vec![], vec![AgentKind::Claude]),
+            "the hop popped codex and spent claude"
+        );
         assert_eq!(
             launch.map(|launch| (launch.state.stage, launch.state.agent)),
             Some((Stage::Code, AgentKind::Codex)),
@@ -9791,14 +9797,14 @@ mod tests {
     }
 
     /// A Supervise-mode Code run of `phase` under Claude in a fresh repo at `root`,
-    /// with `fallback` and `consumed` saved, its `infra_failures` at `infra`, and a
+    /// with `rotation` and `spent` saved, its `infra_failures` at `infra`, and a
     /// rate-limit capture for `advance` to read. Its delivery canary is recorded
     /// `Confirmed`, so a Claude relaunch runs none.
     fn save_rate_limited_code_run(
         root: &Path,
         phase: PhaseId,
-        fallback: Option<AgentKind>,
-        consumed: bool,
+        rotation: &[AgentKind],
+        spent: &[AgentKind],
         infra: u32,
     ) {
         init_repo(root);
@@ -9809,8 +9815,8 @@ mod tests {
             root.to_path_buf(),
         );
         state.stage = Stage::Code;
-        state.fallback_agent = fallback;
-        state.fallback_consumed = consumed;
+        state.fallback_agents = rotation.to_vec();
+        state.fallback_spent = spent.to_vec();
         state.infra_failures = infra;
         state.canary = Some(canary::CanaryOutcome::Confirmed);
         workflow::save_state(&state).unwrap();
@@ -9841,7 +9847,7 @@ mod tests {
         let with_fallback = tempfile::tempdir().unwrap();
         let root = with_fallback.path();
         let phase = PhaseId::new(5164);
-        save_rate_limited_code_run(root, phase, Some(AgentKind::Codex), false, below_ceiling);
+        save_rate_limited_code_run(root, phase, &[AgentKind::Codex], &[], below_ceiling);
         let result = advance(root, Some(phase));
         let reloaded = workflow::load_state(root, phase);
         result.unwrap();
@@ -9860,7 +9866,7 @@ mod tests {
         let without_fallback = tempfile::tempdir().unwrap();
         let control_root = without_fallback.path();
         let control_phase = PhaseId::new(5165);
-        save_rate_limited_code_run(control_root, control_phase, None, false, below_ceiling);
+        save_rate_limited_code_run(control_root, control_phase, &[], &[], below_ceiling);
         let at_gate = state_on_disk_at_gate(control_root, control_phase, Stage::Code, || {
             advance(control_root, Some(control_phase)).unwrap();
         });
@@ -9879,23 +9885,23 @@ mod tests {
         );
     }
 
-    /// D-05: one hop per run, no automatic switch back. Once the fallback is
-    /// consumed, a later Code rate limit waits at the Code gate on the current agent.
-    /// Second fixture, the adjacency edge at runtime: an unconsumed fallback equal
-    /// to the agent is no handoff either. A `codex` stub is on PATH, so a missing
+    /// D-02: the rotation is walked once, with no automatic switch back. Once it is
+    /// used up, a later Code rate limit waits at the Code gate on the current agent.
+    /// Second fixture, the adjacency edge at runtime: a rotation whose only member is
+    /// the run's agent is no handoff either. A `codex` stub is on PATH, so a missing
     /// binary does not explain the absent hop.
     #[test]
     fn a_rate_limit_after_the_one_hop_waits_at_the_gate() {
         const NAME: &str =
             "pipeline_launch::tests::a_rate_limit_after_the_one_hop_waits_at_the_gate";
         enter_agent_free_child!(NAME, "codex");
-        for (phase, fallback, consumed) in [
-            (PhaseId::new(5166), AgentKind::Codex, true),
-            (PhaseId::new(5167), AgentKind::Claude, false),
+        for (phase, rotation, spent) in [
+            (PhaseId::new(5166), vec![], vec![AgentKind::Codex]),
+            (PhaseId::new(5167), vec![AgentKind::Claude], vec![]),
         ] {
             let dir = tempfile::tempdir().unwrap();
             let root = dir.path();
-            save_rate_limited_code_run(root, phase, Some(fallback), consumed, 0);
+            save_rate_limited_code_run(root, phase, &rotation, &spent, 0);
 
             let reloaded = state_on_disk_at_gate(root, phase, Stage::Code, || {
                 advance(root, Some(phase)).unwrap();
@@ -9908,7 +9914,11 @@ mod tests {
             );
             assert_waited_at_the_gate(root, phase, Stage::Code);
             assert_eq!(reloaded.agent, AgentKind::Claude, "phase {phase}");
-            assert_eq!(reloaded.fallback_consumed, consumed, "phase {phase}");
+            assert_eq!(
+                (reloaded.fallback_agents, reloaded.fallback_spent),
+                (rotation, spent),
+                "phase {phase}: the rotation is unchanged"
+            );
         }
     }
 
@@ -9940,7 +9950,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let phase = PhaseId::new(5168);
-        save_rate_limited_code_run(root, phase, Some(AgentKind::Codex), false, 0);
+        save_rate_limited_code_run(root, phase, &[AgentKind::Codex], &[], 0);
         std::fs::write(
             devflow_core::agent_result::stdout_path(root, phase),
             AMBIGUOUS_CANCEL_CAPTURE,
@@ -9960,7 +9970,11 @@ mod tests {
             "an Ambiguous outcome never hands off: {:?}",
             events_named(root, "agent_handoff")
         );
-        assert!(!reloaded.fallback_consumed, "the fallback stays unused");
+        assert_eq!(
+            reloaded.fallback_agents,
+            vec![AgentKind::Codex],
+            "the rotation stays unused"
+        );
         assert_eq!(reloaded.agent, AgentKind::Claude);
         assert_eq!(
             launch.map(|launch| (launch.state.stage, launch.state.agent)),
@@ -10048,7 +10062,7 @@ mod tests {
         } else {
             Stage::Code
         };
-        state.fallback_agent = Some(AgentKind::Codex);
+        state.fallback_agents = vec![AgentKind::Codex];
         workflow::save_state(&state).unwrap();
         if let Some(fix) = fix {
             crate::pipeline_gate::prepare_loop_back_to_code(
