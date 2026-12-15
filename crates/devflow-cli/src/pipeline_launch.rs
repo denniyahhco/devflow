@@ -2411,7 +2411,7 @@ pub(crate) fn resume(
     phase: PhaseId,
     agent: Option<AgentKind>,
 ) -> Result<(), CliError> {
-    resume_with_fallback(project_root, phase, agent, None, false, false).map(|_| ())
+    resume_with_fallback(project_root, phase, agent, Vec::new(), false, false).map(|_| ())
 }
 
 /// Resume a rate-limited or infra-paused phase from its saved stage (review
@@ -2461,7 +2461,7 @@ pub(crate) fn resume_with_fallback(
     project_root: &Path,
     phase: PhaseId,
     agent: Option<AgentKind>,
-    fallback_agent: Option<AgentKind>,
+    fallback_agents: Vec<AgentKind>,
     reviews: bool,
     no_auto_answer: bool,
 ) -> Result<Option<crate::wait::WaitFrom>, CliError> {
@@ -2504,7 +2504,7 @@ pub(crate) fn resume_with_fallback(
         phase,
         reserved.state,
         agent,
-        fallback_agent,
+        fallback_agents,
         reviews,
         no_auto_answer,
     )?;
@@ -2933,10 +2933,12 @@ fn resume_loaded(
     phase: PhaseId,
     mut state: State,
     agent: Option<AgentKind>,
-    fallback_agent: Option<AgentKind>,
+    fallback_agents: Vec<AgentKind>,
     reviews: bool,
     no_auto_answer: bool,
 ) -> Result<State, CliError> {
+    // RED scaffold (55-01 Task 2): the scalar re-arm until the rotation lands.
+    let fallback_agent = fallback_agents.first().copied();
     crate::commands::refuse_unprepared_run(&state)?;
     // D-04, restrictive verbs: `--reviews` is judged before any write, the state first,
     // so a wrong-state refusal never depends on the review file.
@@ -4757,7 +4759,7 @@ mod tests {
         let state_file = workflow::state_path(root, phase);
         let before = std::fs::read(&state_file).unwrap();
 
-        let result = resume_with_fallback(root, phase, None, None, true, false);
+        let result = resume_with_fallback(root, phase, None, vec![], true, false);
         let _runners = crate::service::double::LaunchedRunners;
         let err = result.err().map(|err| err.to_string()).unwrap_or_default();
         assert!(
@@ -4807,7 +4809,7 @@ mod tests {
         let state_file = workflow::state_path(root, phase);
         let before = std::fs::read(&state_file).unwrap();
 
-        let result = resume_with_fallback(root, phase, None, None, true, false);
+        let result = resume_with_fallback(root, phase, None, vec![], true, false);
         let _runners = crate::service::double::LaunchedRunners;
         let err = result.err().map(|err| err.to_string()).unwrap_or_default();
         assert!(
@@ -4846,7 +4848,7 @@ mod tests {
         );
         write_reviews_file(root, phase);
         crate::service::double::set_launch_end(crate::service::double::LaunchEnd::Failed);
-        let error = resume_with_fallback(root, phase, None, None, true, false)
+        let error = resume_with_fallback(root, phase, None, vec![], true, false)
             .expect_err("a failed launch fails")
             .to_string();
         assert!(
@@ -4862,7 +4864,7 @@ mod tests {
         );
 
         crate::service::double::set_launch_end(crate::service::double::LaunchEnd::Started);
-        let retry = resume_with_fallback(root, phase, None, None, true, false);
+        let retry = resume_with_fallback(root, phase, None, vec![], true, false);
         let _runners = crate::service::double::LaunchedRunners;
         retry.expect("the retried resume --reviews launches");
     }
@@ -4900,7 +4902,7 @@ mod tests {
             .expect("the stand-in runner writes the state");
         });
 
-        let result = resume_with_fallback(root, phase, None, None, true, false);
+        let result = resume_with_fallback(root, phase, None, vec![], true, false);
         let _runners = crate::service::double::LaunchedRunners;
         let error = result
             .expect_err("a timed-out resume with no live runner fails")
@@ -5000,7 +5002,7 @@ mod tests {
         write_reviews_file(root, phase);
         let saved = workflow::load_state(root, phase).unwrap();
 
-        let result = resume_with_fallback(root, phase, None, None, true, false);
+        let result = resume_with_fallback(root, phase, None, vec![], true, false);
         let _runners = crate::service::double::LaunchedRunners;
         result.unwrap();
 
@@ -6790,15 +6792,33 @@ mod tests {
         true
     }
 
+    /// A `pi` stub that answers `pi auth check` ready, as the pi driver's health check
+    /// requires (the same stub `preflight`'s tests use).
+    const PI_READY_STUB: &str = "#!/bin/sh\ncase \"$1\" in\n  auth) printf '%s\\n' '{\"status\":\"ready\"}'; exit 0 ;;\nesac\nexit 0\n";
+
+    /// [`parent_of_a_claude_and_codex_child`] whose `PATH` also holds a ready `pi`, so a
+    /// rotation naming pi passes its per-member checks.
+    fn parent_of_a_claude_codex_and_pi_child(name: &str) -> bool {
+        if devflow_core::test_support::in_child_test(name) {
+            return false;
+        }
+        let path_dir = agent_free_dir_with_agent_stub("claude");
+        add_agent_stub(path_dir.path(), "codex");
+        devflow_core::test_support::write_executable(&path_dir.path().join("pi"), PI_READY_STUB);
+        let output = crate::test_support::run_hermetic_test_in_child(name, path_dir.path(), &[]);
+        devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, name);
+        true
+    }
+
     /// A stopped Code-stage run of `phase` under Claude, in a fresh repo at `root`, with
-    /// `fallback` saved as its fallback and `consumed` as its spent mark. Its delivery
-    /// canary is recorded `Confirmed`, so a stub `claude` relaunches on the stream shape
-    /// without running one.
+    /// `rotation` saved as its unused fallback rotation and `spent` as the agents it has
+    /// left. Its delivery canary is recorded `Confirmed`, so a stub `claude` relaunches on
+    /// the stream shape without running one.
     fn save_stopped_code_run(
         root: &Path,
         phase: PhaseId,
-        fallback: Option<AgentKind>,
-        consumed: bool,
+        rotation: &[AgentKind],
+        spent: &[AgentKind],
     ) -> State {
         init_repo(root);
         let mut state = State::new(
@@ -6811,8 +6831,8 @@ mod tests {
         state.stage = Stage::Code;
         state.stopped = true;
         state.stop_reason = Some("rate limited".to_string());
-        state.fallback_agent = fallback;
-        state.fallback_consumed = consumed;
+        state.fallback_agents = rotation.to_vec();
+        state.fallback_spent = spent.to_vec();
         // A stub `claude` cannot answer the stream launch's canary; a recorded outcome
         // is reused, never re-run.
         state.canary = Some(canary::CanaryOutcome::Confirmed);
@@ -6820,8 +6840,8 @@ mod tests {
         state
     }
 
-    /// D-01 (re-arm, stopped): `resume --fallback-agent` on a stopped run sets the
-    /// fallback and clears a spent mark.
+    /// D-01, D-03 (re-arm, stopped): `resume --fallback-agent` on a stopped run whose
+    /// rotation is used up arms a new one; the agent it already left stays spent.
     #[test]
     fn resume_with_a_fallback_agent_rearms_a_consumed_fallback() {
         const NAME: &str =
@@ -6832,15 +6852,19 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let phase = PhaseId::new(5144);
-        save_stopped_code_run(root, phase, Some(AgentKind::Codex), true);
+        save_stopped_code_run(root, phase, &[], &[AgentKind::Codex]);
 
-        let result = resume_with_fallback(root, phase, None, Some(AgentKind::Codex), false, false);
+        let result = resume_with_fallback(root, phase, None, vec![AgentKind::Codex], false, false);
         let _runners = crate::service::double::LaunchedRunners;
         result.unwrap();
 
         let reloaded = workflow::load_state(root, phase).unwrap();
-        assert!(!reloaded.fallback_consumed, "the spent mark is cleared");
-        assert_eq!(reloaded.fallback_agent, Some(AgentKind::Codex));
+        assert_eq!(reloaded.fallback_agents, vec![AgentKind::Codex], "re-armed");
+        assert_eq!(
+            reloaded.fallback_spent,
+            vec![AgentKind::Codex],
+            "the hop history is kept"
+        );
         assert!(!reloaded.stopped);
         assert_eq!(
             crate::service::double::launched_units().len(),
@@ -6870,8 +6894,7 @@ mod tests {
         );
         state.verification_baseline_captured = true;
         state.stage = Stage::Code;
-        state.fallback_agent = Some(AgentKind::Codex);
-        state.fallback_consumed = true;
+        state.fallback_spent = vec![AgentKind::Codex];
         // A stub `claude` cannot answer the stream launch's canary; a recorded outcome
         // is reused, never re-run.
         state.canary = Some(canary::CanaryOutcome::Confirmed);
@@ -6880,13 +6903,13 @@ mod tests {
         let paused = workflow::load_state(root, phase).unwrap();
         assert!(!paused.stopped, "the run is not stopped");
 
-        let result = resume_with_fallback(root, phase, None, Some(AgentKind::Codex), false, false);
+        let result = resume_with_fallback(root, phase, None, vec![AgentKind::Codex], false, false);
         let _runners = crate::service::double::LaunchedRunners;
         result.unwrap();
 
         let reloaded = workflow::load_state(root, phase).unwrap();
-        assert!(!reloaded.fallback_consumed, "the spent mark is cleared");
-        assert_eq!(reloaded.fallback_agent, Some(AgentKind::Codex));
+        assert_eq!(reloaded.fallback_agents, vec![AgentKind::Codex], "re-armed");
+        assert_eq!(reloaded.fallback_spent, vec![AgentKind::Codex]);
         assert_eq!(reloaded.agent, AgentKind::Claude);
         assert_eq!(
             crate::service::double::launched_units().len(),
@@ -6895,34 +6918,42 @@ mod tests {
         );
     }
 
-    /// D-13 (#299): `resume --agent codex --fallback-agent claude` on a run whose old
-    /// fallback is codex writes the switch and the re-arm in one commit. The state on
-    /// disk right after the handoff, where a kill would leave it, already names claude as
-    /// the armed fallback, never codex as the new agent's own unspent fallback.
+    /// D-03 (#299): `resume --agent codex --fallback-agent claude` on a run whose
+    /// rotation is `[codex]` writes the switch and the replacement rotation in one
+    /// commit: the state on disk right after the handoff, where a kill would leave it,
+    /// already names claude as the rotation, never codex as the new agent's own member.
+    /// The resume's final commit does not write the rotation again: a later write that
+    /// changed it after the handoff (here the hook, standing in for plan 55-11's
+    /// utilization handoff) is what the resume leaves.
     #[test]
-    fn a_resume_handoff_and_its_fallback_rearm_land_in_one_commit() {
+    fn a_resume_handoff_and_its_rotation_rearm_land_in_one_commit() {
         const NAME: &str =
-            "pipeline_launch::tests::a_resume_handoff_and_its_fallback_rearm_land_in_one_commit";
+            "pipeline_launch::tests::a_resume_handoff_and_its_rotation_rearm_land_in_one_commit";
         if parent_of_a_claude_and_codex_child(NAME, &[]) {
             return;
         }
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let phase = PhaseId::new(5831);
-        save_stopped_code_run(root, phase, Some(AgentKind::Codex), false);
+        save_stopped_code_run(root, phase, &[AgentKind::Codex], &[]);
 
         let snapshot: std::rc::Rc<std::cell::RefCell<Option<State>>> = std::rc::Rc::default();
         let seen = std::rc::Rc::clone(&snapshot);
         let hook_root = root.to_path_buf();
         set_after_handoff(move || {
             *seen.borrow_mut() = Some(workflow::load_state(&hook_root, phase).unwrap());
+            workflow::update_state(&hook_root, phase, |s| {
+                s.fallback_agents.clear();
+                Ok::<_, CliError>(())
+            })
+            .unwrap();
         });
 
         let result = resume_with_fallback(
             root,
             phase,
             Some(AgentKind::Codex),
-            Some(AgentKind::Claude),
+            vec![AgentKind::Claude],
             false,
             false,
         );
@@ -6935,23 +6966,22 @@ mod tests {
             .expect("the hook ran after the handoff");
         assert_eq!(between.agent, AgentKind::Codex, "the handoff committed");
         assert_eq!(
-            between.fallback_agent,
-            Some(AgentKind::Claude),
-            "the re-arm is in the handoff's commit"
-        );
-        assert!(
-            !between.fallback_consumed,
-            "the re-armed fallback is unspent"
+            between.fallback_agents,
+            vec![AgentKind::Claude],
+            "the re-arm is in the handoff's commit, without the handoff's target"
         );
 
         let reloaded = workflow::load_state(root, phase).unwrap();
         assert_eq!(reloaded.agent, AgentKind::Codex);
-        assert_eq!(reloaded.fallback_agent, Some(AgentKind::Claude));
-        assert!(!reloaded.fallback_consumed);
+        assert!(
+            reloaded.fallback_agents.is_empty(),
+            "the final commit did not write the rotation again: {:?}",
+            reloaded.fallback_agents
+        );
         assert!(!reloaded.stopped);
     }
 
-    /// D-05: a plain `resume` leaves a spent fallback spent.
+    /// D-05: a plain `resume` leaves a used-up rotation used up.
     #[test]
     fn resume_without_a_fallback_flag_keeps_a_consumed_fallback_spent() {
         const NAME: &str = "pipeline_launch::tests::resume_without_a_fallback_flag_keeps_a_consumed_fallback_spent";
@@ -6961,15 +6991,18 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let phase = PhaseId::new(5145);
-        save_stopped_code_run(root, phase, Some(AgentKind::Codex), true);
+        save_stopped_code_run(root, phase, &[], &[AgentKind::Codex]);
 
         let result = resume(root, phase, None);
         let _runners = crate::service::double::LaunchedRunners;
         result.unwrap();
 
         let reloaded = workflow::load_state(root, phase).unwrap();
-        assert!(reloaded.fallback_consumed, "a plain resume does not re-arm");
-        assert_eq!(reloaded.fallback_agent, Some(AgentKind::Codex));
+        assert!(
+            reloaded.fallback_agents.is_empty(),
+            "a plain resume does not re-arm"
+        );
+        assert_eq!(reloaded.fallback_spent, vec![AgentKind::Codex]);
         assert_eq!(
             crate::service::double::launched_units().len(),
             1,
@@ -6982,48 +7015,123 @@ mod tests {
     const SAVED_NOTIFY: &str = "old";
     const ENV_NOTIFY: &str = "new";
 
-    /// D-02 through `resume --agent`: handing the run to its own unused fallback is
-    /// refused before any write, the notify command included (review B-3).
+    /// Operator answer Q4 (2026-12-14, supersedes 51 D-02's refusal): `resume --agent
+    /// codex` on a run whose unused rotation is `[codex, pi]` hands off to codex, with
+    /// the reason `resume --agent`, and the handoff's own commit drops codex from the
+    /// unused rotation.
     #[test]
-    fn resume_refuses_an_agent_equal_to_the_saved_unused_fallback() {
+    fn resume_agent_onto_an_unused_rotation_member_drops_it() {
         const NAME: &str =
-            "pipeline_launch::tests::resume_refuses_an_agent_equal_to_the_saved_unused_fallback";
-        if parent_of_a_claude_and_codex_child(
-            NAME,
-            &[(
-                devflow_core::gates::GATE_NOTIFY_CMD_ENV,
-                std::ffi::OsStr::new(ENV_NOTIFY),
-            )],
-        ) {
+            "pipeline_launch::tests::resume_agent_onto_an_unused_rotation_member_drops_it";
+        if parent_of_a_claude_and_codex_child(NAME, &[]) {
             return;
         }
-        crate::gate_notify::arm();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let phase = PhaseId::new(5146);
-        let mut state = save_stopped_code_run(root, phase, Some(AgentKind::Codex), false);
-        state.gate_notify_cmd = Some(SAVED_NOTIFY.to_string());
-        workflow::save_state(&state).unwrap();
+        save_stopped_code_run(root, phase, &[AgentKind::Codex, AgentKind::Pi], &[]);
 
-        let result = resume_with_fallback(root, phase, Some(AgentKind::Codex), None, false, false);
+        let snapshot: std::rc::Rc<std::cell::RefCell<Option<State>>> = std::rc::Rc::default();
+        let seen = std::rc::Rc::clone(&snapshot);
+        let hook_root = root.to_path_buf();
+        set_after_handoff(move || {
+            *seen.borrow_mut() = Some(workflow::load_state(&hook_root, phase).unwrap());
+        });
+
+        let result =
+            resume_with_fallback(root, phase, Some(AgentKind::Codex), vec![], false, false);
+        let _runners = crate::service::double::LaunchedRunners;
+        result.expect("--agent onto an unused rotation member is a handoff");
+
+        let between = snapshot
+            .borrow_mut()
+            .take()
+            .expect("the hook ran after the handoff");
+        assert_eq!(
+            (between.agent, between.fallback_agents),
+            (AgentKind::Codex, vec![AgentKind::Pi]),
+            "the handoff's commit drops its target from the rotation"
+        );
+        let handoffs = events_named(root, "agent_handoff");
+        assert_eq!(handoffs.len(), 1, "one handoff: {handoffs:?}");
+        assert_eq!(handoffs[0]["to_agent"], "codex", "{}", handoffs[0]);
+        assert_eq!(handoffs[0]["reason"], "resume --agent", "{}", handoffs[0]);
         let reloaded = workflow::load_state(root, phase).unwrap();
-        let err = result
-            .expect_err("handing the run to its own unused fallback is refused")
-            .to_string();
+        assert_eq!(reloaded.agent, AgentKind::Codex);
+        assert_eq!(reloaded.fallback_agents, vec![AgentKind::Pi]);
+        assert!(
+            reloaded.fallback_spent.is_empty(),
+            "an operator's --agent is not a rate-limit hop"
+        );
+    }
 
-        assert!(
-            err.contains("--agent codex"),
-            "names the requested agent: {err}"
+    /// FAIL-01 (D-03): `resume --fallback-agent codex --fallback-agent pi` replaces the
+    /// unused rotation (not appends to it) and keeps the run's hop history. Second
+    /// fixture: `--fallback-agent claude` on the same shape names the run's own agent and
+    /// is refused before any write.
+    #[test]
+    fn resume_fallback_agents_replace_the_unused_rotation() {
+        const NAME: &str =
+            "pipeline_launch::tests::resume_fallback_agents_replace_the_unused_rotation";
+        if parent_of_a_claude_codex_and_pi_child(NAME) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5149);
+        save_stopped_code_run(root, phase, &[AgentKind::Pi], &[AgentKind::Codex]);
+
+        let result = resume_with_fallback(
+            root,
+            phase,
+            None,
+            vec![AgentKind::Codex, AgentKind::Pi],
+            false,
+            false,
         );
-        assert!(
-            err.contains("saved unused fallback (codex)"),
-            "names the saved fallback: {err}"
+        let _runners = crate::service::double::LaunchedRunners;
+        result.expect("the replacement rotation is accepted");
+        let reloaded = workflow::load_state(root, phase).unwrap();
+        assert_eq!(
+            reloaded.fallback_agents,
+            vec![AgentKind::Codex, AgentKind::Pi],
+            "replaced, in the flags' order, not appended"
         );
-        assert_eq!(reloaded.gate_notify_cmd.as_deref(), Some(SAVED_NOTIFY));
-        assert_eq!(reloaded.agent, AgentKind::Claude);
-        assert_eq!(reloaded.fallback_agent, Some(AgentKind::Codex));
-        assert!(!reloaded.fallback_consumed);
-        assert!(reloaded.stopped);
+        assert_eq!(reloaded.fallback_spent, vec![AgentKind::Codex]);
+
+        let refused_dir = tempfile::tempdir().unwrap();
+        let refused_root = refused_dir.path();
+        let refused_phase = PhaseId::new(5150);
+        let saved = save_stopped_code_run(
+            refused_root,
+            refused_phase,
+            &[AgentKind::Pi],
+            &[AgentKind::Codex],
+        );
+        let err = resume_with_fallback(
+            refused_root,
+            refused_phase,
+            None,
+            vec![AgentKind::Claude],
+            false,
+            false,
+        )
+        .expect_err("a rotation naming the run's own agent is refused")
+        .to_string();
+        assert!(
+            err.contains("run's own agent (claude)"),
+            "names the run's own agent: {err}"
+        );
+        let unchanged = workflow::load_state(refused_root, refused_phase).unwrap();
+        assert_eq!(
+            (
+                unchanged.fallback_agents,
+                unchanged.fallback_spent,
+                unchanged.stopped
+            ),
+            (saved.fallback_agents, saved.fallback_spent, true),
+            "a refused resume writes nothing"
+        );
     }
 
     /// D-02 through `resume --fallback-agent`: a fallback equal to the run's agent is
@@ -7045,11 +7153,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let phase = PhaseId::new(5147);
-        let mut state = save_stopped_code_run(root, phase, None, false);
+        let mut state = save_stopped_code_run(root, phase, &[], &[]);
         state.gate_notify_cmd = Some(SAVED_NOTIFY.to_string());
         workflow::save_state(&state).unwrap();
 
-        let result = resume_with_fallback(root, phase, None, Some(AgentKind::Claude), false, false);
+        let result = resume_with_fallback(root, phase, None, vec![AgentKind::Claude], false, false);
         let reloaded = workflow::load_state(root, phase).unwrap();
         let err = result
             .expect_err("a fallback equal to the run's agent is refused")
@@ -7065,8 +7173,8 @@ mod tests {
         );
         assert_eq!(reloaded.gate_notify_cmd.as_deref(), Some(SAVED_NOTIFY));
         assert_eq!(reloaded.agent, AgentKind::Claude);
-        assert_eq!(reloaded.fallback_agent, None);
-        assert!(!reloaded.fallback_consumed);
+        assert!(reloaded.fallback_agents.is_empty());
+        assert!(reloaded.fallback_spent.is_empty());
         assert!(reloaded.stopped);
     }
 
@@ -12054,7 +12162,7 @@ mod tests {
         state.launch_id = Some("00000000000000c1".to_string());
         workflow::save_state(&state).unwrap();
 
-        let resumed = resume_loaded(root, phase, state, None, None, false, false).unwrap();
+        let resumed = resume_loaded(root, phase, state, None, vec![], false, false).unwrap();
 
         let on_disk = workflow::load_state(root, phase).unwrap();
         let fresh = on_disk
@@ -12091,7 +12199,7 @@ mod tests {
         state.launch_failure = Some("no unit".to_string());
         workflow::save_state(&state).unwrap();
 
-        resume_loaded(root, phase, state, None, None, false, false).unwrap();
+        resume_loaded(root, phase, state, None, vec![], false, false).unwrap();
 
         assert_eq!(
             workflow::load_state(root, phase).unwrap().launch_failure,
@@ -12115,7 +12223,7 @@ mod tests {
         let phase = PhaseId::new(5450);
         planted_unrecorded_abort(root, phase, "00000000000000f9");
 
-        let resumed = resume_with_fallback(root, phase, None, None, false, false);
+        let resumed = resume_with_fallback(root, phase, None, vec![], false, false);
         let _runners = crate::service::double::LaunchedRunners;
         resumed.expect("resume reruns the stage");
 
@@ -12168,7 +12276,7 @@ mod tests {
         })
         .unwrap();
 
-        let result = resume_loaded(root, phase, state, None, None, false, false);
+        let result = resume_loaded(root, phase, state, None, vec![], false, false);
         result.unwrap();
 
         let after = workflow::load_state(root, phase).unwrap();
@@ -12218,7 +12326,7 @@ mod tests {
         let (state, before) = saved_run_for_no_auto_answer(root, phase, true);
         std::fs::write(root.join("devflow.toml"), "[auto_answer]\nenabled = true\n").unwrap();
 
-        let error = resume_loaded(root, phase, state, None, None, false, true)
+        let error = resume_loaded(root, phase, state, None, vec![], false, true)
             .expect_err("a run already off refuses --no-auto-answer")
             .to_string();
 
@@ -12243,7 +12351,7 @@ mod tests {
         let phase = PhaseId::new(5487);
         let (state, before) = saved_run_for_no_auto_answer(root, phase, false);
 
-        let error = resume_loaded(root, phase, state, None, None, false, true)
+        let error = resume_loaded(root, phase, state, None, vec![], false, true)
             .expect_err("a project without auto-answer refuses --no-auto-answer")
             .to_string();
 

@@ -21137,8 +21137,8 @@ mod tests {
             devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
             // D-04: a start that launches writes its pre-follow lines to stderr, so its
             // stdout is left to the follow's one line.
-            let line = "fallback agent: claude takes over the Code stage once if codex is \
-                        rate-limited";
+            let line =
+                "fallback rotation after codex: claude (in order, on a rate limit at any stage)";
             let stderr = String::from_utf8_lossy(&output.stderr);
             let stdout = String::from_utf8_lossy(&output.stdout);
             assert!(
@@ -21251,7 +21251,7 @@ mod tests {
                 "no test was filtered out{context}"
             );
             let fallback_line =
-                "fallback agent: claude takes over the Code stage once if codex is rate-limited";
+                "fallback rotation after codex: claude (in order, on a rate limit at any stage)";
             let note = "note: fallback agent claude set by devflow.toml (fallback_agent)";
             let report = "not checked by the dry run:";
             for line in [fallback_line, note, report] {
@@ -21385,7 +21385,7 @@ mod tests {
                 "fn repair_leaked_auto_chain_flag(",
                 &[PRINTLN, STDOUT],
             ),
-            (preflight, "fn print_fallback_notice_to(", &[STDOUT]),
+            (preflight, "fn print_rotation_notice_to(", &[STDOUT]),
             (preflight, "fn ensure_base_ref_current(", &[STDOUT]),
             (staleness, "fn enforce_build_staleness(", &[STDOUT]),
         ];
