@@ -335,12 +335,12 @@ fn set_aside_leftover_gates(
     }
 }
 
-/// Where `start` takes the run's rate-limit fallback agent from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Where `start` takes the run's fallback rotation from.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum FallbackSource {
-    /// `devflow start`: the `--fallback-agent` flag when given, else
-    /// `devflow.toml`'s `fallback_agent` key (R-3).
-    FlagOrConfig(Option<AgentKind>),
+    /// `devflow start`: the repeated `--fallback-agent` flags, in order, when any
+    /// is given, else `devflow.toml`'s fallback key (R-3, FAIL-01 D-01).
+    FlagOrConfig(Vec<AgentKind>),
 }
 
 /// What `devflow start --until validate` prints (52-27, pi S3): Validate is
@@ -377,27 +377,29 @@ pub(crate) fn start(
     state.stop_until = until;
     state.reviews_pass = reviews;
 
-    // R-3: `devflow.toml`'s `fallback_agent` key, combined with the flag: the
-    // flag wins when given, the key applies when it is absent. Resolved
-    // unconditionally, also when the flag is given, so a broken key refuses
-    // `start` whatever the flag says: the flag wins the value, it does not
-    // excuse a broken config file (stricter than `base_branch`, whose env
+    // R-3, FAIL-01 (D-01): `devflow.toml`'s fallback key, combined with the
+    // flags: a non-empty flag list wins, the key applies when no flag is given.
+    // Resolved unconditionally, also when a flag is given, so a broken key
+    // refuses `start` whatever the flags say: the flags win the value, they do
+    // not excuse a broken config file (stricter than `base_branch`, whose env
     // override skips the file).
-    let (fallback_agent, from_config) = match fallback {
-        FallbackSource::FlagOrConfig(flag) => {
+    let (rotation, from_config) = match fallback {
+        FallbackSource::FlagOrConfig(flags) => {
             let config_fallback =
                 config::fallback_agent(project_root).map_err(CliError::Message)?;
-            (
-                flag.or(config_fallback),
-                flag.is_none() && config_fallback.is_some(),
-            )
+            if flags.is_empty() {
+                let from_config = config_fallback.is_some();
+                (config_fallback.into_iter().collect::<Vec<_>>(), from_config)
+            } else {
+                (flags, false)
+            }
         }
     };
 
-    // D-01, D-02, D-03: the fallback is checked against the state as combined above
-    // (agent and mode) and set before `dry_run`, the holder and the
-    // guards, so a refused fallback changes nothing and a dry run shows it.
-    if let Some(fallback) = fallback_agent {
+    // D-01, D-02, D-03: each member is checked against the state as combined
+    // above (agent and mode) and the rotation is set before `dry_run`, the holder
+    // and the guards, so a refused member changes nothing and a dry run shows it.
+    for &fallback in &rotation {
         // D-02 and D-03 apply to the key's value exactly as to the flag's; a refusal
         // of a key-supplied fallback also names the key and how to override it.
         if from_config {
@@ -405,7 +407,8 @@ pub(crate) fn start(
         } else {
             validate_fallback_agent(&state, fallback)?;
         }
-        state.fallback_agent = Some(fallback);
+    }
+    for &fallback in &rotation {
         print_fallback_notice_to(&mut *out, fallback, state.agent);
         // A standing default is never a silent one: name the key when it alone
         // supplied the fallback.
@@ -417,6 +420,7 @@ pub(crate) fn start(
             );
         }
     }
+    state.fallback_agents = rotation;
 
     // D-09: judged with the other refusals before `dry_run`, so a dry run prints it too.
     // D-09: judged with the other refusals before `dry_run`, so a dry run prints it too.
@@ -12351,7 +12355,7 @@ mod tests {
                 false,
                 None,
                 false,
-                FallbackSource::FlagOrConfig(None),
+                FallbackSource::FlagOrConfig(vec![]),
                 false,
             )
             .map_err(|err| err.to_string())
@@ -19437,7 +19441,7 @@ mod tests {
             false,
             None,
             false,
-            FallbackSource::FlagOrConfig(None),
+            FallbackSource::FlagOrConfig(vec![]),
             false,
         )
         .map(|_| ())
@@ -19475,7 +19479,7 @@ mod tests {
             false,
             None,
             false,
-            FallbackSource::FlagOrConfig(fallback),
+            FallbackSource::FlagOrConfig(fallback.into_iter().collect()),
             false,
         )
         .map(|_| ())
@@ -21164,8 +21168,12 @@ mod tests {
         let state = workflow::load_state(root, phase).unwrap();
 
         assert_eq!(state.agent, AgentKind::Codex);
-        assert_eq!(state.fallback_agent, Some(AgentKind::Claude));
-        assert!(!state.fallback_consumed, "a new fallback is unused");
+        assert_eq!(
+            state.fallback_agents,
+            vec![AgentKind::Claude],
+            "the rotation is the flag's one member"
+        );
+        assert!(state.fallback_spent.is_empty(), "a new rotation has no hop");
         assert_eq!(
             crate::service::double::launched_units().len(),
             1,
@@ -21206,7 +21214,7 @@ mod tests {
             true,
             None,
             false,
-            FallbackSource::FlagOrConfig(None),
+            FallbackSource::FlagOrConfig(vec![]),
             false,
         )
         .expect("the dry run succeeds");
@@ -21269,7 +21277,7 @@ mod tests {
             true,
             None,
             false,
-            FallbackSource::FlagOrConfig(None),
+            FallbackSource::FlagOrConfig(vec![]),
             false,
         )
         .expect("the dry run succeeds");
@@ -21945,7 +21953,7 @@ mod tests {
             false,
             None,
             false,
-            FallbackSource::FlagOrConfig(None),
+            FallbackSource::FlagOrConfig(vec![]),
             false,
         )
         .map(|_| ())

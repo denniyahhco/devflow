@@ -266,12 +266,14 @@ fn config_key_alone_is_persisted_in_the_run_state() {
     // Indexed on the map, which panics on an absent key, so a missing field
     // fails here instead of reading as null.
     assert_eq!(
-        saved["fallback_agent"], "codex",
-        "the saved run carries the key's fallback: {saved:?}"
+        saved["fallback_agents"],
+        serde_json::json!(["codex"]),
+        "the saved run carries the key's fallback as its rotation: {saved:?}"
     );
     assert_eq!(
-        saved["fallback_consumed"], false,
-        "a new fallback is unused: {saved:?}"
+        saved["fallback_spent"],
+        serde_json::json!([]),
+        "a new rotation has no hop: {saved:?}"
     );
 }
 

@@ -689,10 +689,13 @@ fn a_rate_limited_claude_run_hands_off_to_codex_and_completes_code() {
     rig.assert_at_code_cap(rig.start(&["--fallback-agent", "codex"]));
     let branch = git_out(&rig.root, &["rev-parse", "--abbrev-ref", "HEAD"]);
     assert_eq!(branch, format!("feature/phase-{}", phase.padded()));
+    // The follow returns at the cap, after the hop: the rotation of one that
+    // start persisted has been walked, so its member is popped and claude spent.
+    let after_the_hop = rig.state();
     assert_eq!(
-        rig.state().fallback_agent,
-        Some(AgentKind::Codex),
-        "start persisted the fallback"
+        (after_the_hop.fallback_agents, after_the_hop.fallback_spent),
+        (vec![], vec![AgentKind::Claude]),
+        "start persisted the rotation of one and the run hopped once"
     );
 
     rig.wait_for_any(&[
@@ -736,7 +739,15 @@ fn a_rate_limited_claude_run_hands_off_to_codex_and_completes_code() {
 
     let state = rig.state();
     assert_eq!(state.agent, AgentKind::Codex);
-    assert!(state.fallback_consumed, "the one hop is spent");
+    assert!(
+        state.fallback_agents.is_empty(),
+        "the one member is popped from the rotation"
+    );
+    assert_eq!(
+        state.fallback_spent,
+        vec![AgentKind::Claude],
+        "the agent the hop left is spent"
+    );
 
     let claude_commit = rig.recorded_commit("claude-code-commit");
     let codex_commit = rig.recorded_commit("codex-code-commit");

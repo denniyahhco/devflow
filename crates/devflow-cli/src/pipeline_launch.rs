@@ -2099,20 +2099,22 @@ pub(crate) fn handle_ambiguous_outcome(
     launch_stage(state, None, Some(stage))
 }
 
-/// The agent a rate limit at `stage` hands off to (SUPV-02), or `None` when the
-/// run should wait at the rate-limit gate instead
-/// ([`handle_rate_limited_outcome`]).
+/// The rotation member a denial hands the run to (FAIL-01), or `None` when the run
+/// should wait at the rate-limit gate instead ([`handle_rate_limited_outcome`]).
 ///
-/// `stage` is the stage the supervisor launched. Only [`Stage::Code`] is
-/// eligible (operator ruling R-2): a Plan relaunch would meet the PLAN.md
-/// short-circuit in the idempotent stage prompt and could accept a partial plan
-/// (T-51-33), and no other stage was designed for a mid-stage driver change. The
-/// fallback must also be unused (D-05) and differ from the agent driving the run,
-/// since handing a stage to the agent that just hit the limit is no handoff.
-fn failover_target(state: &State, stage: Stage) -> Option<AgentKind> {
-    let fallback = state.fallback_agent?;
-    (stage == Stage::Code && !state.fallback_consumed && fallback != state.agent)
-        .then_some(fallback)
+/// The first member of [`State::fallback_agents`] that differs from the agent
+/// driving the run, since handing a stage to the agent that just hit the limit is
+/// no handoff. There is no stage term (D-05): Plan, Code and Validate each select
+/// the first unused member. This supersedes 51 R-2's Code-only rule; the Plan half
+/// of T-51-33 (a relaunch accepting a partial plan) is closed by #460's completion
+/// check in `prompt.rs`. A handoff commit removes its target from the list, so a
+/// member is never selected twice and the walk never wraps around (D-02).
+fn next_rotation_member(state: &State) -> Option<AgentKind> {
+    state
+        .fallback_agents
+        .iter()
+        .copied()
+        .find(|member| *member != state.agent)
 }
 
 /// Why [`hand_off_agent`] substitutes the agent. Its wire text is the
@@ -2121,7 +2123,7 @@ fn failover_target(state: &State, stage: Stage) -> Option<AgentKind> {
 enum HandoffReason {
     /// The operator's `devflow resume --agent`.
     ResumeAgent,
-    /// A rate limit at Code with an unused fallback (SUPV-02).
+    /// A rate limit at any stage with an unused rotation member (FAIL-01).
     RateLimited,
 }
 
@@ -2178,8 +2180,9 @@ enum HandoffOutcome {
 /// the phase "handed off" to a driver whose launch never actually ran
 /// (44-CORE-REVIEW-FINDINGS.md finding 2b).
 ///
-/// Then ONE commit sets the agent and, for a rate-limit hop, marks the fallback
-/// consumed in the same write (D-05). The same write clears the recorded delivery
+/// Then ONE commit sets the agent, removes `to` from the unused rotation and, for a
+/// rate-limit hop, appends the agent it leaves to the spent list in the same write
+/// (FAIL-01, D-02). The same write clears the recorded delivery
 /// canary and session id (D-04): both are evidence about the previous agent, so
 /// the new one proves its own delivery path. Then `agent_handoff` is emitted with
 /// the tree it hands over: `tree_dirty` and the phase branch's `commit_count`,
@@ -2216,8 +2219,9 @@ fn hand_off_agent(
 
     commit(state, |s| {
         s.agent = to;
+        // FAIL-01 (D-02): a rate-limit hop records the agent it leaves as spent.
         if reason == HandoffReason::RateLimited {
-            s.fallback_consumed = true;
+            s.fallback_spent.push(from);
         }
         // D-04: the canary outcome and the session id are evidence about the
         // agent that produced them. Cleared here, `canary_gate` runs the new
@@ -2230,6 +2234,10 @@ fn hand_off_agent(
             s.fallback_agent = Some(fallback);
             s.fallback_consumed = false;
         }
+        // D-02: whatever the reason, the run's agent is never in its own rotation.
+        // Applied after any re-arm, so the rotation this commit leaves armed never
+        // names `to`, and a reason added later gets the removal without code of its own.
+        s.fallback_agents.retain(|member| *member != to);
     })?;
     events::emit(
         project_root,
@@ -2316,10 +2324,10 @@ fn resume_handoff_refused(requested: AgentKind, stage: Stage, refusal: HandoffRe
     })
 }
 
-/// Continue a rate-limited Code stage under the unused fallback `to` (SUPV-02).
+/// Continue a rate-limited stage under the rotation member `to` (SUPV-02, FAIL-01).
 ///
 /// Reached only from the explicit `RateLimited` arm of `advance_with`, after
-/// [`failover_target`] selected `to`, instead of [`handle_rate_limited_outcome`]'s
+/// [`next_rotation_member`] selected `to`, instead of [`handle_rate_limited_outcome`]'s
 /// gate. A hop is not an infra fault, so a successful one leaves
 /// `infra_failures` alone (D-06). Once handed off, the same stage is relaunched
 /// under the new driver — the tail of [`handle_ambiguous_outcome`] without its
@@ -2329,8 +2337,8 @@ fn resume_handoff_refused(requested: AgentKind, stage: Stage, refusal: HandoffRe
 /// A refused handoff is never a silent skip (D-07): `agent_handoff_refused`
 /// names the fallback and the refusal, then the run waits at the rate-limit
 /// gate exactly as it would have with no fallback, given the ORIGINAL
-/// rate-limit reason so the gate still names its reset time. Only a committed hop consumes the fallback (D-05),
-/// so a refusal leaves it unused.
+/// rate-limit reason so the gate still names its reset time. Only a committed hop pops the
+/// member from the rotation (D-02), so a refusal leaves it unused.
 ///
 /// A relaunch that fails AFTER the handoff commit is never silent either (D-04,
 /// R2-D1): `agent_handoff_relaunch_failed` names the stage, both agents and the
@@ -3498,8 +3506,8 @@ pub(crate) fn advance_with(
         // handle_validate_outcome/handle_ship_failure, which would bump
         // consecutive_failures (review consensus #4, D-08).
         Action::GateInfra => handle_infra_outcome(project_root, &mut state, stage, result.reason),
-        // RateLimited / Ambiguous (D-09 / A2). RateLimited hands off to an
-        // unused fallback, or waits at the rate-limit gate without touching
+        // RateLimited / Ambiguous (D-09 / A2). RateLimited hands off to the
+        // next rotation member, or waits at the rate-limit gate without touching
         // the infra counter (D-20); Ambiguous (a transport cancel whose own
         // envelope still carried a success marker) re-drives the SAME stage
         // immediately, bounded by the shared infra-failure ceiling (D-08).
@@ -3510,7 +3518,7 @@ pub(crate) fn advance_with(
             // SUPV-02: the failover branch sits ahead of the rate-limit gate,
             // and only `RateLimited` reaches it; the wildcard below never fails
             // over.
-            agent_result::AgentStatus::RateLimited => match failover_target(&state, stage) {
+            agent_result::AgentStatus::RateLimited => match next_rotation_member(&state) {
                 Some(to) => fail_over_on_rate_limit(
                     project_root,
                     &mut state,
@@ -9108,48 +9116,49 @@ mod tests {
         String::from_utf8(output.stdout).unwrap().trim().to_string()
     }
 
-    /// R-2: the fallback is selected only at Code, and only while it is set,
-    /// unused and different from the agent driving the run. Every `Stage` is
-    /// named in the match, so a new stage is a compile error here rather than
-    /// a case nobody decided.
+    /// FAIL-01 (D-05, supersedes 51 R-2): the selector has no stage term. At Plan,
+    /// Code and Validate it returns the first unused rotation member, skipping a
+    /// member equal to the run's agent; an empty rotation selects nothing. Every
+    /// `Stage` is named in the loop, so a new stage is a decision made here.
     #[test]
-    fn failover_target_selects_the_fallback_only_at_code() {
+    fn the_next_rotation_member_is_selected_at_every_stage() {
         let mut state = State::new(
             PhaseId::new(5100),
             AgentKind::Claude,
             Mode::Supervise,
             PathBuf::from("/repo"),
         );
-        state.fallback_agent = Some(AgentKind::Codex);
+        state.fallback_agents = vec![AgentKind::Codex, AgentKind::Pi];
         for stage in [Stage::Plan, Stage::Code, Stage::Validate] {
-            let expected = match stage {
-                Stage::Code => Some(AgentKind::Codex),
-                Stage::Plan | Stage::Validate => None,
-            };
+            state.stage = stage;
             assert_eq!(
-                failover_target(&state, stage),
-                expected,
-                "an unused fallback at {stage}"
+                next_rotation_member(&state),
+                Some(AgentKind::Codex),
+                "the first unused member at {stage}"
             );
         }
 
-        let mut consumed = state.clone();
-        consumed.fallback_consumed = true;
+        let mut after_a_hop = state.clone();
+        after_a_hop.fallback_agents = vec![AgentKind::Pi];
         assert_eq!(
-            failover_target(&consumed, Stage::Code),
-            None,
-            "a consumed fallback is never selected again"
+            next_rotation_member(&after_a_hop),
+            Some(AgentKind::Pi),
+            "a popped member is never selected again"
         );
-        let mut same = state.clone();
-        same.fallback_agent = Some(AgentKind::Claude);
+        let mut self_first = state.clone();
+        self_first.fallback_agents = vec![AgentKind::Claude, AgentKind::Pi];
         assert_eq!(
-            failover_target(&same, Stage::Code),
-            None,
-            "a fallback equal to the run's agent is no handoff"
+            next_rotation_member(&self_first),
+            Some(AgentKind::Pi),
+            "a member equal to the run's agent is no handoff"
         );
-        let mut absent = state;
-        absent.fallback_agent = None;
-        assert_eq!(failover_target(&absent, Stage::Code), None, "no fallback");
+        let mut empty = state;
+        empty.fallback_agents.clear();
+        assert_eq!(
+            next_rotation_member(&empty),
+            None,
+            "an empty rotation behaves as no fallback"
+        );
     }
 
     /// Write the rate-limit envelope as the phase's capture, for an advance
