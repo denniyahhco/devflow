@@ -198,17 +198,17 @@ fn rate_limit_gate_context(
     )
 }
 
-/// The agent a far rate-limit gate names for `devflow resume --agent`: the
-/// run's fallback only once it is spent and differs from the run's agent,
-/// because `resume --agent` onto a saved unused fallback is refused; otherwise
-/// the placeholder `<other>`.
+/// The agent a far rate-limit gate names for `devflow resume --agent` (FAIL-01): the
+/// most recent agent the rotation left ([`State::fallback_spent`]) that differs from
+/// the run's agent, since a spent agent may be named again by `resume --agent` (D-02);
+/// otherwise the placeholder `<other>`.
 fn other_agent_for_resume(state: &State) -> String {
-    match state.fallback_agent {
-        Some(fallback) if state.fallback_consumed && fallback != state.agent => {
-            fallback.to_string()
-        }
-        _ => "<other>".to_string(),
-    }
+    state
+        .fallback_spent
+        .iter()
+        .rev()
+        .find(|spent| **spent != state.agent)
+        .map_or_else(|| "<other>".to_string(), ToString::to_string)
 }
 
 /// The three-way outcome of a Validate stage evaluation (18e, D-18e).
@@ -7010,8 +7010,8 @@ mod tests {
     /// reset as a UTC time inside the display cut (its distance is rendered
     /// when printed, #505); approve
     /// says it relaunches into the same limit. Controls: a reset an hour out
-    /// keeps the near layout; a spent fallback is named in place of
-    /// `<other>`; an unused fallback, which `resume --agent` refuses, is not.
+    /// keeps the near layout; a spent agent is named in place of `<other>`; an
+    /// unused rotation member is not.
     #[test]
     fn a_rate_limit_gate_two_days_out_leads_with_another_agent() {
         let phase = PhaseId::with_minor(999, 250);
@@ -7058,8 +7058,7 @@ mod tests {
         );
 
         let mut spent = claude();
-        spent.fallback_agent = Some(AgentKind::Codex);
-        spent.fallback_consumed = true;
+        spent.fallback_spent = vec![AgentKind::Codex];
         let context = rate_limit_gate_context(&spent, phase, Stage::Code, far.clone(), Some(now));
         assert!(
             context.contains(&to_codex) && !context.contains("<other>"),
@@ -7067,8 +7066,7 @@ mod tests {
         );
 
         let mut unused = claude();
-        unused.fallback_agent = Some(AgentKind::Codex);
-        unused.fallback_consumed = false;
+        unused.fallback_agents = vec![AgentKind::Codex];
         let context = rate_limit_gate_context(&unused, phase, Stage::Code, far, Some(now));
         assert!(
             context.contains(&other)
@@ -7155,8 +7153,7 @@ mod tests {
             Mode::Supervise,
             PathBuf::from("/nonexistent"),
         );
-        state.fallback_agent = Some(AgentKind::Antigravity);
-        state.fallback_consumed = true;
+        state.fallback_spent = vec![AgentKind::Antigravity];
         let context = rate_limit_gate_context(
             &state,
             phase,

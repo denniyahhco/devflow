@@ -3841,22 +3841,28 @@ fn active_phases_line(states: &[State]) -> String {
     line
 }
 
-/// The fallback agent's state (OPS-04): exactly one of `armed` (configured and
-/// not used), `spent` (`fallback_consumed`) or `none` (no fallback configured).
-fn fallback_line(state: &State) -> String {
-    match state.fallback_agent {
-        Some(agent) if state.fallback_consumed => {
-            format!("  fallback: spent ({agent} already took over this run)")
+/// The fallback rotation's state on one line (OPS-04, FAIL-01 D-04): the unused
+/// members in order and the agents the run already left, each list joined with
+/// `, ` and `none` when empty, or `  rotation: none` when the run has neither.
+fn rotation_line(state: &State) -> String {
+    fn joined(agents: &[AgentKind]) -> String {
+        if agents.is_empty() {
+            return "none".to_string();
         }
-        Some(agent) => format!("  fallback: armed ({agent} takes over if Code is rate-limited)"),
-        None => "  fallback: none".to_string(),
+        agents
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ")
     }
-}
-
-/// RED scaffold (55-01 Task 3): the rotation's status line, not yet implemented.
-#[cfg_attr(not(test), allow(dead_code))]
-fn rotation_line(_state: &State) -> String {
-    String::new()
+    if state.fallback_agents.is_empty() && state.fallback_spent.is_empty() {
+        return "  rotation: none".to_string();
+    }
+    format!(
+        "  rotation: unused {}; spent {}",
+        joined(&state.fallback_agents),
+        joined(&state.fallback_spent)
+    )
 }
 
 /// `status`'s lines about what a phase's run did and what is left (OPS-02,
@@ -3885,7 +3891,7 @@ fn status_run_lines(state: &State) -> Vec<String> {
             state.stop_reason.as_deref().unwrap_or("none recorded")
         ));
     }
-    lines.push(fallback_line(state));
+    lines.push(rotation_line(state));
     lines
 }
 
@@ -4849,8 +4855,8 @@ fn brief_phase_lines(
                 lines.push(format!("  worktree: {}", path.display()));
             }
         }
-        if state.fallback_agent.is_some() {
-            lines.push(fallback_line(state));
+        if !state.fallback_agents.is_empty() || !state.fallback_spent.is_empty() {
+            lines.push(rotation_line(state));
         }
         if state.consecutive_failures > 0 {
             lines.push(format!(
@@ -22426,8 +22432,8 @@ mod tests {
         );
     }
 
-    /// OPS-04: `status` names the fallback agent's state as exactly one of `armed`,
-    /// `spent` or `none`, prints a stopped run's recorded stop reason verbatim, and
+    /// OPS-04, FAIL-01 (D-04): `status` names the fallback rotation's state on exactly
+    /// one line, prints a stopped run's recorded stop reason verbatim, and
     /// says a finished run (D-35) finished.
     #[test]
     fn status_prints_the_stop_reason_and_fallback_state() {
@@ -22441,26 +22447,30 @@ mod tests {
                 root.to_path_buf(),
             )
         };
-        let fallback_word = |lines: &[String]| -> Vec<String> {
+        let rotation_lines = |lines: &[String]| -> Vec<String> {
             lines
                 .iter()
-                .filter_map(|line| line.trim().strip_prefix("fallback: "))
-                .map(|rest| rest.split_whitespace().next().unwrap_or("").to_string())
+                .filter(|line| line.trim().starts_with("rotation: "))
+                .cloned()
                 .collect()
         };
 
         let mut armed = state_for(5251);
-        armed.fallback_agent = Some(AgentKind::Codex);
+        armed.fallback_agents = vec![AgentKind::Codex];
         let mut spent = state_for(5252);
-        spent.fallback_agent = Some(AgentKind::Codex);
-        spent.fallback_consumed = true;
+        spent.agent = AgentKind::Codex;
+        spent.fallback_spent = vec![AgentKind::Claude];
         let none = state_for(5253);
-        for (state, word) in [(&armed, "armed"), (&spent, "spent"), (&none, "none")] {
+        for (state, line) in [
+            (&armed, "  rotation: unused codex; spent none"),
+            (&spent, "  rotation: unused none; spent claude"),
+            (&none, "  rotation: none"),
+        ] {
             let lines = status_run_lines(state);
             assert_eq!(
-                fallback_word(&lines),
-                vec![word.to_string()],
-                "exactly one fallback word: {lines:?}"
+                rotation_lines(&lines),
+                vec![line.to_string()],
+                "exactly one rotation line: {lines:?}"
             );
         }
 
@@ -26438,7 +26448,7 @@ mod tests {
         "  started: ",
         "  worktree: ",
         "  run: active",
-        "  fallback: none",
+        "  rotation: none",
         "  in stage code",
         "PENDING GATE",
         "open branches:",
@@ -26446,7 +26456,7 @@ mod tests {
     ];
 
     /// #513 (D-16), in a process of its own with git on `PATH`: by default `status`
-    /// prints no project root, runner pid, `fallback: none`, standard worktree path, or
+    /// prints no project root, runner pid, `rotation: none`, standard worktree path, or
     /// open-branch and worktree sections holding only the run's own; `verbose` prints
     /// every line `status` printed before.
     #[test]
@@ -26490,7 +26500,7 @@ mod tests {
         for plumbing in [
             "project_root",
             "runner pid",
-            "fallback: none",
+            "rotation: none",
             path.as_str(),
             "open branches:",
             "active worktrees:",

@@ -837,7 +837,11 @@ fn a_handoff_to_claude_that_fails_its_canary_ends_at_a_gate() {
 
     let state = rig.state();
     assert_eq!(state.agent, AgentKind::Claude);
-    assert!(state.fallback_consumed, "the one hop is spent");
+    assert_eq!(
+        (state.fallback_agents, state.fallback_spent),
+        (vec![], vec![AgentKind::Codex]),
+        "the one hop is spent"
+    );
     assert_eq!(state.canary, Some(CanaryOutcome::Absent));
     assert!(state.gate_pending, "the never-silent gate is open");
 }
@@ -1172,7 +1176,8 @@ fn a_rate_limited_claude_run_without_a_fallback_waits_at_a_gate() {
 
     let state = rig.state();
     assert_eq!(state.agent, AgentKind::Claude);
-    assert_eq!(state.fallback_agent, None);
+    assert!(state.fallback_agents.is_empty(), "no rotation was armed");
+    assert!(state.fallback_spent.is_empty(), "no hop was made");
 }
 
 /// D-04, RESEARCH A1: the route a far-reset rate-limit gate names works from
