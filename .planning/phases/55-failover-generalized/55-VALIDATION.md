@@ -3,9 +3,9 @@ phase: "55"
 slug: "failover-generalized"
 # status lifecycle: draft (seeded by plan-phase) → validated (set by validate-phase §6)
 # audit-milestone §5.5 distinguishes NOT-VALIDATED (draft) from PARTIAL (validated + nyquist_compliant: false) (#2117)
-status: draft
-nyquist_compliant: false
-wave_0_complete: false
+status: validated
+nyquist_compliant: true
+wave_0_complete: true
 created: "2026-12-14"
 ---
 
@@ -51,22 +51,34 @@ Recorded by the planner in revision round 1 (2026-12-14) after the plan checker'
 
 ## Per-Task Verification Map
 
-Filled in from the PLAN.md task `<automated>` commands. Requirement-level map (from research):
+Requirement-level map, filled in by validate-phase on 2026-12-16 from the tests the plans added:
 
-| Requirement | Behavior | Test Type | Automated Command (proposed) | File Exists | Status |
-|-------------|----------|-----------|------------------------------|-------------|--------|
-| FAIL-01 | Rotation of length one = Phase 51 single hop (control) | e2e | `cargo nextest run -p devflow --test failover_e2e --no-tests=fail -E 'test(=a_rate_limited_claude_run_hands_off_to_codex_and_completes_code)'` | ✅ (adjust) | ⬜ pending |
-| FAIL-01 | No rotation → first denial ends at the gate (control) | e2e | `… --test failover_e2e … -E 'test(=a_rate_limited_claude_run_without_a_fallback_waits_at_a_gate)'` | ✅ | ⬜ pending |
-| FAIL-01 | Denial at Plan / Validate hands off; two hops; exhausted rotation gate; refused member falls through | unit + e2e | `pipeline_launch::tests::*`, `pipeline_outcomes::tests::*`, `failover_e2e` two-hop test | ❌ W0 | ⬜ pending |
-| FAIL-01 / D-07b | Codex `turn.failed` usage limit → `RateLimited`; ordinary `turn.failed` stays `Failed` | unit | `cargo nextest run -p devflow-core --lib --no-tests=fail -E 'test(=agent_result::tests::a_codex_usage_limit_turn_failed_is_rate_limited)'` | ❌ W0 | ⬜ pending |
-| FAIL-02 | Utilization over threshold hands next stage on; below keeps agent; stale windows (`resetsAt <= now`) ignored | unit | `pipeline_gate::tests::*`, `agent_result::tests::stage_utilization_*` | ❌ W0 | ⬜ pending |
-| FAIL-03 | Handoff prompt block verbatim; none on first launch; survives restart after handoff commit | unit + e2e | `prompt::tests::the_handoff_block_*`, `pipeline_launch::tests::a_resume_after_the_handoff_commit_*` | ❌ W0 | ⬜ pending |
-| FAIL-04 | Both torn orders → torn; paired complete-line controls → `RateLimited` | integration | `monitor::tests::a_partial_line_*`, `monitor::tests::a_complete_denial_*` | ❌ W0 | ⬜ pending |
-| FAIL-05 | First non-allowed event archived once; `allowed` not; survives prune; fixtures match live field set (both shapes) | unit | `agent_result::tests::the_first_denial_event_*`, `…denial_fixtures_carry_the_live_rate_limit_event_field_set` | ❌ W0 | ⬜ pending |
-| FAIL-06 | `resume --agent <same>` reruns a refused canary once and says so; second refusal ends at a gate | unit + e2e | `pipeline_launch::tests::resume_with_the_same_agent_*`, `failover_e2e` second-refusal test | ❌ W0 | ⬜ pending |
-| #272 / #274 / #287 / #323 / #548 | Classifier top-level only; wrapper deprecated; hung health probe fails closed; test gaps; #548 confirm | unit | see 55-RESEARCH.md map | ❌ W0 | ⬜ pending |
-| D-01 | `devflow-core` change additive | tool | `cargo semver-checks check-release -p devflow-core --baseline-rev origin/develop --release-type minor` | n/a | ⬜ pending |
-| D-19 (#434) | The unused launch guard removed from the agent-hooks source on a pushed branch with a PR (operator answer `push-and-pr`, 2026-12-15), since this file has no heading the guard reads | process | the two `<automated>` gates of 55-13 Task 1 (the agent-hooks PR's shape and head files and the #434 comment; the PR's CI checks) | ❌ (55-13) | ⬜ pending |
+| Requirement | Behavior | Test Type | Test(s) | File Exists | Status |
+|-------------|----------|-----------|---------|-------------|--------|
+| FAIL-01 | Rotation of length one = Phase 51 single hop (control) | e2e | `devflow --test failover_e2e`: `a_rate_limited_claude_run_hands_off_to_codex_and_completes_code` | ✅ | ✅ green |
+| FAIL-01 | No rotation: first denial ends at the gate (control) | e2e | `devflow --test failover_e2e`: `a_rate_limited_claude_run_without_a_fallback_waits_at_a_gate` | ✅ | ✅ green |
+| FAIL-01 | Denial at Plan hands off | unit | `devflow --bin devflow`: `pipeline_launch::tests::a_denial_at_plan_hands_off_to_the_next_rotation_member` | ✅ | ✅ green |
+| FAIL-01 | Denial at Validate hands off and reruns validation | unit | `pipeline_launch::tests::a_denial_at_validate_hands_off_and_reruns_validation` | ✅ | ✅ green |
+| FAIL-01 | Gaps pass vs plain Code handoff (55-08 replaced `a_code_failover_during_a_gaps_only_pass_replays_gaps_only`, commit dc08ed0) | unit | `pipeline_launch::tests::a_handoff_in_a_gaps_pass_reruns_the_gaps_pass`, `pipeline_launch::tests::a_plain_code_handoff_runs_execute_phase` | ✅ | ✅ green |
+| FAIL-01 | Two hops | e2e | `failover_e2e`: `a_two_hop_rotation_leaves_codex_on_its_jsonl_quota_denial` | ✅ | ✅ green |
+| FAIL-01 | Exhausted rotation gate | unit + e2e | `pipeline_launch::tests::an_exhausted_rotation_with_a_known_reset_arms_the_timer`, `pipeline_outcomes::tests::an_exhausted_rotation_gate_names_the_spent_agents_and_the_reset`, `failover_e2e`: `a_rotation_exhausted_on_codex_waits_at_a_plain_gate` | ✅ | ✅ green |
+| FAIL-01 | Refused member falls through | unit | `pipeline_launch::tests::a_refused_rotation_member_falls_through_to_the_next` | ✅ | ✅ green |
+| FAIL-01 / D-07b | Codex usage-limit `turn.failed` → `RateLimited`; ordinary stays `Failed` | unit | `devflow-core --lib`: `agent_result::tests::a_codex_usage_limit_turn_failed_is_rate_limited`, `agent_result::tests::an_ordinary_codex_turn_failed_stays_failed`, `agent_result::tests::agent_authored_codex_item_text_never_classifies_a_quota` | ✅ | ✅ green |
+| FAIL-02 | Over threshold hands on; below keeps agent; reset windows ignored | unit | `pipeline_gate::tests::utilization_over_the_threshold_hands_the_next_stage_to_the_next_member`, `pipeline_gate::tests::utilization_below_the_threshold_keeps_the_agent`, `pipeline_gate::tests::a_utilization_handoff_at_the_loop_back_renders_the_new_drivers_prompt`, `agent_result::tests::stage_utilization_takes_the_highest_window`, `agent_result::tests::stage_utilization_ignores_windows_that_have_reset`, `agent_result::tests::a_capture_without_telemetry_has_no_utilization`, `config::tests::rotate_at_utilization_key_resolves_and_out_of_range_is_refused` | ✅ | ✅ green |
+| FAIL-03 | Handoff block verbatim; none on first launch; survives restart | unit + e2e | `prompt::tests::the_handoff_block_names_the_agent_the_reason_and_the_uncommitted_work`, `pipeline_launch::tests::a_handoff_relaunch_prompt_carries_the_handoff_block`, `pipeline_launch::tests::a_first_launch_carries_no_handoff_block`, `pipeline_launch::tests::a_resume_after_the_handoff_commit_keeps_the_handoff_block`; two-hop e2e checks the prompt files | ✅ | ✅ green |
+| FAIL-04 | Both torn orders → torn; complete-line controls → `RateLimited` | integration | `monitor::tests::a_partial_line_read_at_eof_after_the_idle_check_is_torn`, `monitor::tests::a_complete_denial_at_the_idle_check_is_rate_limited`, `monitor::tests::a_partial_line_held_by_an_escaped_process_is_torn`, `monitor::tests::a_complete_denial_held_by_an_escaped_process_is_rate_limited`, `monitor::tests::an_escaped_holder_with_no_partial_bytes_changes_nothing` | ✅ | ✅ green |
+| FAIL-05 | First denial archived once; `allowed` not; survives prune; fixtures match live fields | unit | `agent_result::tests::the_first_denial_event_of_a_capture_is_archived_once`, `agent_result::tests::allowed_and_allowed_warning_events_are_not_archived`, `agent_result::tests::capture_pruning_keeps_archived_denial_events`, `agent_result::tests::denial_fixtures_carry_the_live_rate_limit_event_field_set`, `agent_result::tests::the_committed_live_lines_carry_only_rate_limit_fields` | ✅ | ✅ green |
+| FAIL-06 | `resume --agent <same>` reruns a refused canary once; second refusal gates | unit + e2e | `pipeline_launch::tests::resume_with_the_same_agent_reruns_a_refused_canary_once`, `pipeline_launch::tests::resume_without_an_agent_still_refuses_a_refused_canary`, `failover_e2e`: `a_second_canary_refusal_for_the_same_agent_ends_at_a_gate` | ✅ | ✅ green |
+| #272 | Classifier reads top-level fields only | unit | `agent_result::tests::the_single_document_classifier_reads_top_level_fields_only`, `agent_result::tests::only_top_level_rate_limit_events_and_results_decide_a_denial`, `agent_result::tests::the_single_document_retry_text_is_read_from_top_level_fields_only` | ✅ | ✅ green |
+| #274 | Wrapper deprecated and still agrees with the classifier | unit + lint | `agent_result::tests::a_quota_denial_in_the_capture_is_visible_to_the_monitor`, `agent_result::tests::an_ordinary_capture_is_not_mistaken_for_a_quota_denial`; the `#[deprecated]` itself rests on the clippy gate (55-07 T3, 55-12) | ✅ | ✅ green |
+| #287 | Hung health probe fails closed | unit | `agents::pi::tests::health_fails_closed_on_a_hung_probe`, `agents::hermes::tests::health_fails_closed_on_a_hung_probe`, `agents::tests::every_driver_health_returns_within_the_probe_bound`, `pipeline_launch::tests::a_hung_member_health_check_is_a_refused_handoff`, `preflight::tests::a_hung_health_check_in_preflight_emits_its_own_event` | ✅ | ✅ green |
+| #323 | Codex primary hop; production gate render; infra ceiling | unit | `pipeline_launch::tests::a_codex_primary_hands_off_on_a_rate_limit`, `pipeline_outcomes::tests::the_rate_limit_gate_context_is_the_production_render`, `pipeline_launch::tests::a_failed_relaunch_one_short_of_the_infra_ceiling_gates` | ✅ | ✅ green |
+| #548 | Same-group leftover killed before the bounded wait | integration | `monitor::tests::a_same_group_leftover_holding_stdout_is_killed_before_the_bounded_wait` | ✅ | ✅ green |
+| D-01 (config) | Rotation list key and repeated flag; old key refused | unit + integration | `config::tests::fallback_agents_key_resolves_and_the_old_key_is_refused`, `commands::tests::status_shows_the_unused_and_spent_rotation`, `tests::start_accepts_a_repeated_fallback_agent_flag`, `devflow --test fallback_agent_config`: `fallback_flag_wins_over_the_config_key`, `the_old_fallback_agent_key_refuses_start_with_the_rename_message` | ✅ | ✅ green |
+| D-01 | `devflow-core` change additive | tool | `cargo semver-checks check-release -p devflow-core --baseline-rev origin/develop --release-type minor`: exit 0, 208 checks pass, quoted in 55-01/05/06/07/09/12 SUMMARYs | n/a | ✅ green |
+| D-19 (#434) | Unused launch guard removed on a pushed agent-hooks branch with a PR | process | 55-13 Task 1 gates: denniyahh/agent-hooks PR #24 open at `58f3528`, `test` check passed; #434 comment posted. Merge, `chezmoi apply` and closing #434 are operator steps | n/a | ✅ green |
+
+Targets: `pipeline_launch`, `pipeline_outcomes`, `pipeline_gate`, `commands`, `preflight` and `tests::` (main.rs) run under `-p devflow --bin devflow`; `agent_result`, `monitor`, `prompt`, `config` and `agents::*` under `-p devflow-core --lib`; `failover_e2e` and `fallback_agent_config` are `-p devflow --test <file>`. Each is run as `cargo nextest run -p <pkg> <target> --no-tests=fail -E 'test(=<path>)'`. Run 2026-12-16 by validate-phase: devflow-core lib 28/28, devflow bin 22/22, failover_e2e 5/5, fallback_agent_config 2/2.
 
 **#433 is measured at the diff review, not in Code** (55-REVIEWS.md item 13, operator 2026-12-15). The one timed
 cargo-mutants run on the phase diff (D-19) belongs to the diff review after Code, run in a Linux container (the
@@ -79,10 +91,10 @@ The hand-off and its reasons are in 55-RUN-NOTES.md (entry "#433 moved to the di
 
 ## Wave 0 Requirements
 
-- [ ] Committed live-shape fixtures under `crates/` (phase 44 line and one newer `unifiedWindows.*.status` line, with provenance; operator approved 2026-12-14)
-- [ ] Codex JSONL stub turn in `failover_e2e.rs` printing `error` + `turn.failed` with the U+2019 usage-limit message
-- [ ] A third rotation-member stub in `failover_e2e.rs`
-- [ ] Hanging-stub helper for health probes (reuse opencode's hung-probe pattern) and a shared bounded-probe helper
+- [x] Committed live-shape fixtures under `crates/` (phase 44 line and one newer `unifiedWindows.*.status` line, with provenance; operator approved 2026-12-14)
+- [x] Codex JSONL stub turn in `failover_e2e.rs` printing `error` + `turn.failed` with the U+2019 usage-limit message
+- [x] A third rotation-member stub in `failover_e2e.rs`
+- [x] Hanging-stub helper for health probes (reuse opencode's hung-probe pattern) and a shared bounded-probe helper
 
 ---
 
@@ -96,11 +108,19 @@ The hand-off and its reasons are in 55-RUN-NOTES.md (entry "#433 moved to the di
 
 ## Validation Sign-Off
 
-- [ ] All tasks have `<automated>` verify or Wave 0 dependencies
-- [ ] Sampling continuity: no 3 consecutive tasks without automated verify
-- [ ] Wave 0 covers all MISSING references
-- [ ] No watch-mode flags
-- [ ] Feedback latency < 60s
-- [ ] `nyquist_compliant: true` set in frontmatter
+- [x] All tasks have `<automated>` verify or Wave 0 dependencies
+- [x] Sampling continuity: no 3 consecutive tasks without automated verify
+- [x] Wave 0 covers all MISSING references
+- [x] No watch-mode flags
+- [x] Feedback latency < 60s
+- [x] `nyquist_compliant: true` set in frontmatter
 
-**Approval:** pending
+**Approval:** approved 2026-12-16 (validate-phase, no gaps found)
+
+## Validation Audit 2026-12-16
+
+| Metric | Count |
+|---|---|
+| Gaps found | 0 |
+| Resolved | 0 |
+| Escalated | 0 |
