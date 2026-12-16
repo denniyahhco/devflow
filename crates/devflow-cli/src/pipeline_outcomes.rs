@@ -7411,6 +7411,100 @@ mod tests {
         }
     }
 
+    /// #323 (D-17): the context `handle_rate_limited_outcome` writes to the gate file,
+    /// and the one its `gate_fired` event carries, is `rate_limit_gate_context` for the
+    /// same state, phase, stage and reason, byte for byte, not a string the test builds.
+    /// Three inputs cover the leads: a near reset on a run that has spent codex, a far
+    /// reset with nothing spent, and a denial with no reset. Each reset is taken from
+    /// the real clock, so the handler's own `now` sorts it near or far as the expected
+    /// render's does.
+    #[test]
+    fn the_rate_limit_gate_context_is_the_production_render() {
+        let stage = Stage::Code;
+        let now = epoch_now_for_test();
+        let cases = [
+            (
+                PhaseId::with_minor(999, 831),
+                vec![AgentKind::Codex],
+                Some(format!("rate limited until {}", now + 3600)),
+            ),
+            (
+                PhaseId::with_minor(999, 832),
+                vec![],
+                Some(format!("rate limited until {}", now + 2 * 24 * 3600)),
+            ),
+            (
+                PhaseId::with_minor(999, 833),
+                vec![],
+                Some("rate limited until whenever".to_string()),
+            ),
+        ];
+        let mut renders = Vec::new();
+        for (phase, spent, reason) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let mut state = State::new(phase, AgentKind::Claude, Mode::Supervise, root.into());
+            state.stage = stage;
+            state.fallback_spent = spent;
+            state.gate_notify_cmd = Some("true".to_string());
+            workflow::save_state(&state).unwrap();
+            let expected = rate_limit_gate_context(&state, phase, stage, reason.clone(), Some(now));
+
+            let gate_path = Gates::gate_path(root, phase, stage);
+            let written = std::thread::scope(|scope| {
+                let waiter = scope.spawn(|| {
+                    handle_rate_limited_outcome(root, &mut state, phase, stage, reason.clone())
+                        .unwrap();
+                });
+                let started = std::time::Instant::now();
+                while !gate_path.exists() {
+                    assert!(
+                        !waiter.is_finished(),
+                        "phase {phase}: the handler returned without opening the gate"
+                    );
+                    assert!(
+                        started.elapsed() < std::time::Duration::from_secs(30),
+                        "phase {phase}: no gate within 30 s"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                let gate: GateFile =
+                    serde_json::from_str(&std::fs::read_to_string(&gate_path).unwrap()).unwrap();
+                devflow_core::test_support::answer_open_gate(
+                    root,
+                    phase,
+                    stage,
+                    &GateResponse {
+                        approved: false,
+                        abort: true,
+                        note: Some("abort: test cleanup".into()),
+                        responded_by: Some("test".into()),
+                    },
+                )
+                .unwrap();
+                waiter.join().unwrap();
+                gate.context
+            });
+
+            assert_eq!(
+                written, expected,
+                "phase {phase}: the gate file holds the production render"
+            );
+            assert_eq!(
+                gate_fired_contexts(root),
+                vec![expected.clone()],
+                "phase {phase}: gate_fired carries the same render"
+            );
+            renders.push(expected);
+        }
+        assert!(
+            renders[0].contains("the fallback rotation is exhausted (spent: codex; refused: none)")
+                && renders[1].contains("for another agent now:")
+                && renders[2].contains("the denial carried no reset time"),
+            "the three inputs reach the three leads: {renders:?}"
+        );
+    }
+
     /// The current time in epoch seconds, the base a test's reset is
     /// computed from, so no fixed epoch ages from future to past.
     fn epoch_now_for_test() -> i64 {
