@@ -7673,6 +7673,20 @@ mod tests {
         echo call >> \"$calls\"\n    printf '%s\\n' '{\"status\":\"ready\"}'\n    exit 0 ;;\n\
         esac\nexit 0\n";
 
+    /// A `pi` stub whose `pi auth check` answers ready on its first call and hangs (60 s)
+    /// on every later one, appending one line per call to `pi-auth-calls` beside itself.
+    const PI_READY_ONCE_THEN_HUNG_STUB: &str = "#!/bin/sh\ncase \"$1\" in\n  auth)\n    \
+        calls=\"${0%/*}/pi-auth-calls\"\n    \
+        if [ -e \"$calls\" ]; then\n      echo call >> \"$calls\"\n      \
+        exec sleep 60\n    fi\n    \
+        echo call >> \"$calls\"\n    printf '%s\\n' '{\"status\":\"ready\"}'\n    exit 0 ;;\n\
+        esac\nexit 0\n";
+
+    /// A `pi` stub whose `pi auth check` answers not ready at once: an unhealthy agent,
+    /// not a hung check.
+    const PI_NOT_READY_STUB: &str = "#!/bin/sh\ncase \"$1\" in\n  \
+        auth) printf '%s\\n' '{\"status\":\"not_ready\"}'; exit 1 ;;\nesac\nexit 0\n";
+
     /// Review round 1 item 7 (T-55-30): the advance and the utilization handoff are one
     /// write, with each member checked once, immediately before it. pi answers ready
     /// only on its first health check, so a resume that checked it twice would refuse
@@ -11258,6 +11272,107 @@ mod tests {
         assert!(
             events_named(root, "agent_handoff").is_empty(),
             "a refused --agent resume hands nothing off"
+        );
+        assert_eq!(
+            std::fs::read(&state_file).unwrap(),
+            before,
+            "a refused resume leaves the state file as it was"
+        );
+    }
+
+    /// D-17 (#287, review WR-03), the second `--agent` check: pi answers its pre-check
+    /// ready and hangs at the check inside `hand_off_agent`. The resume is refused,
+    /// names the timeout and emits exactly one `agent_health_check_timed_out`
+    /// (`during: resume`); a stopped Code run's resume does not advance, so nothing is
+    /// handed off, no `transition` is recorded and the state file is as it was. The
+    /// parent half counts the two checks.
+    #[test]
+    fn a_resume_agent_target_hung_at_its_handoff_check_emits_the_timeout_event() {
+        const NAME: &str = "pipeline_launch::tests::\
+                            a_resume_agent_target_hung_at_its_handoff_check_emits_the_timeout_event";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            let path_dir = agent_free_dir_with_agent_stub("claude");
+            devflow_core::test_support::write_executable(
+                &path_dir.path().join("pi"),
+                PI_READY_ONCE_THEN_HUNG_STUB,
+            );
+            link_sleep(path_dir.path());
+            let output =
+                crate::test_support::run_hermetic_test_in_child(NAME, path_dir.path(), &[]);
+            devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
+            let calls =
+                std::fs::read_to_string(path_dir.path().join("pi-auth-calls")).unwrap_or_default();
+            assert_eq!(
+                calls.lines().count(),
+                2,
+                "the pre-check passed and the handoff's own check hung: {calls:?}"
+            );
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(6142);
+        save_stopped_code_run(root, phase, &[], &[]);
+        let state_file = workflow::state_path(root, phase);
+        let before = std::fs::read(&state_file).unwrap();
+
+        let err = resume_with_fallback(root, phase, Some(AgentKind::Pi), vec![], false, false)
+            .expect_err("a target hung at the handoff's check is refused")
+            .to_string();
+
+        assert!(err.contains("handoff to pi refused"), "{err}");
+        assert!(err.contains(agents::HEALTH_CHECK_TIMED_OUT), "{err}");
+        let timed_out = events_named(root, "agent_health_check_timed_out");
+        assert_eq!(timed_out.len(), 1, "one timeout event: {timed_out:?}");
+        assert_eq!(timed_out[0]["agent"], "pi", "{}", timed_out[0]);
+        assert_eq!(timed_out[0]["stage"], "code", "{}", timed_out[0]);
+        assert_eq!(timed_out[0]["during"], "resume", "{}", timed_out[0]);
+        assert!(
+            events_named(root, "agent_handoff").is_empty(),
+            "a refused --agent resume hands nothing off"
+        );
+        assert!(
+            events_named(root, "transition").is_empty(),
+            "a stopped Code run's resume does not advance"
+        );
+        assert_eq!(
+            std::fs::read(&state_file).unwrap(),
+            before,
+            "a refused resume leaves the state file as it was"
+        );
+    }
+
+    /// Control (D-17, #287): `resume --agent pi` with a pi whose health check answers
+    /// not ready is refused without a timeout in its text and records no
+    /// `agent_health_check_timed_out`, leaving the state file as it was.
+    #[test]
+    fn an_unhealthy_resume_agent_target_emits_no_timeout_event() {
+        const NAME: &str =
+            "pipeline_launch::tests::an_unhealthy_resume_agent_target_emits_no_timeout_event";
+        let path_dir = agent_free_dir_with_agent_stub("claude");
+        devflow_core::test_support::write_executable(
+            &path_dir.path().join("pi"),
+            PI_NOT_READY_STUB,
+        );
+        if parent_of_a_child_with(NAME, path_dir) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(6143);
+        save_stopped_code_run(root, phase, &[], &[]);
+        let state_file = workflow::state_path(root, phase);
+        let before = std::fs::read(&state_file).unwrap();
+
+        let err = resume_with_fallback(root, phase, Some(AgentKind::Pi), vec![], false, false)
+            .expect_err("an unhealthy --agent target is refused")
+            .to_string();
+
+        assert!(err.contains("handoff to pi refused"), "{err}");
+        assert!(!err.contains(agents::HEALTH_CHECK_TIMED_OUT), "{err}");
+        assert!(
+            events_named(root, "agent_health_check_timed_out").is_empty(),
+            "an unhealthy target is not recorded as hung"
         );
         assert_eq!(
             std::fs::read(&state_file).unwrap(),
