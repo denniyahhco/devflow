@@ -38,9 +38,9 @@ Plan → Code → Validate
 
 | Command | Purpose |
 |---|---|
-| `devflow start --phase N --agent claude\|codex\|opencode --mode auto\|supervise [--no-worktree] [--dry-run] [--until plan\|code\|validate] [--reviews] [--fallback-agent <agent>] [--no-auto-answer]` | Begin a phase: launches the run as the phase's systemd user unit, then waits up to 8 s for the run's next stop and exits 0, 1 or 75 like `devflow wait`, printing that one line ([Run shape](#run-shape)); the unit's runner owns the agent and auto-advances. It runs only a new phase and removes or replaces nothing (52.1 D-09.1, D-20), refusing in this order: a live run (its runner lock is held), naming `devflow stop --phase N`; a finished run, naming the close-out and `devflow discard --phase N`; an incomplete run, naming `devflow resume --phase N`; a state file that does not load, gate files left with no run, or a leftover phase worktree or branch, each naming `devflow discard --phase N`. A state that only a killed `start` left (it never prepared the run) counts as no run, and `start` proceeds over it. `--dry-run` makes the same checks in the same order, read-only: the user-manager probe, these refusals (with no phase holder, write lock or reservation), the agent-binary check and the base branch's resolution, so it prints the refusal a real `start` would print; it never fetches, fast-forwards, creates a worktree or writes under `.devflow/`. A dry run that passes prints one line naming the start checks it skipped (base currency, phase reachability, and the CONTEXT.md/PLAN.md checks on the base), then the pipeline (52.1 D-26, D-27). `--until <stage>` runs through `<stage>` then halts cleanly (no orphaned monitor, no `doctor` false positive) instead of continuing; `--until validate` halts nothing, prints a note saying so and records an `until_noop` event: the run ends as one without `--until` does ([How a run ends](#how-a-run-ends)). `--until define` and `--until ship` are rejected by clap as invalid values: there is no Define or Ship stage. Refuses before scaffolding anything if phase N is not reachable from `develop` (see Preflight refusals below). `--reviews` runs Plan as `/gsd-plan-phase N --reviews`, replanning from the phase's review: it is refused, before anything is scaffolded, unless exactly `.planning/phases/NN-<slug>/NN-REVIEWS.md` is on the base the run forks from (a copy only in the primary checkout, or a REVIEWS.md elsewhere under the phase directory, does not count; a base git cannot list, or two `NN-*` phase directories on it, refuse too, naming git's error or both directories; the dry run names this check as one it skips), kept across `resume`, and ended when Plan completes or the run leaves Plan. `--fallback-agent <agent>` names one agent that takes over if the Code stage is rate-limited: one hop per run, at Code only (a rate limit at any other stage waits at the stage's gate), relaunching Code in the same worktree on the same branch. It is saved in `state-NN.json`, and refused when it equals `--agent`, when its binary is missing, when it has no `devflow_ask` registration (only `claude`, `codex` and `pi` have one), or when its driver is unhealthy. That launch check is best effort: the full preflight runs again at the handoff, a refusal there leaves the run waiting at the Code gate, and a relaunch that fails after the handoff stops at a Code gate (see [Rate-limit failover](#rate-limit-failover)). Without the flag, `start` uses `devflow.toml`'s `fallback_agent` key and prints a note naming it; the flag wins the value, and no environment variable selects a fallback. After every refusal, `start` (a dry run too) warns on stderr, and does not refuse, when git does not ignore GSD's derived files `.planning/state.json`, `.planning/milestone.lock` or `.gsd/`, naming the `.gitignore` lines to add, and names `git rm --cached` for every tracked file under them (every file under `.gsd/`, not only one); a check git could not answer is listed under its own header. A real start reads the ignore rules of the tree the run forks (its worktree, or the primary checkout on the new feature branch with `--no-worktree`), a dry run those of the primary checkout; outside a git work tree it says nothing. `--no-auto-answer` turns auto-answer (Jev) off for this run (`auto_answer_off` in `state-NN.json`): every question goes to the operator; it is refused, a dry run included, when `devflow.toml`'s `[auto_answer] enabled` is not true |
-| `devflow resume --phase N [--agent <agent>] [--fallback-agent <agent>] [--reviews] [--no-auto-answer]` | Resume a rate-limited or infra-paused phase from its saved stage (loads `state-NN.json`, does not recreate the branch/worktree or reset to Plan) and launches it as a new unit, then, as `start` does, waits up to 8 s for the run's next stop and exits 0, 1 or 75 like `devflow wait`, printing that one line ([Run shape](#run-shape)) — the command a rate-limit gate names for after the reset. A run halted by `--until` resumes at the stage the halted move was going to, with the counters a normal advance resets: a plain `--until plan` halt resumes at Code, and a halt reached through a Plan→Validate move (a Plan gate's answer that runs Validate again) resumes at Validate. A run halted by `devflow pause` resumes the same way, at the stage the halted move was going to (after an auto fix-pass loop-back it relaunches Code with its fix), and keeps an `--until` cap the pause did not fire. Every resume clears a pause request still pending, recording `pause_cleared` with reason `resume` and printing a line. A paused run whose runner and holder have exited (after a reboot) is not live and resumes the same way. A run the operator stopped resumes at its saved stage. A run that finished (its Validate passed) is refused, naming `devflow start`, and nothing is launched. It reruns the stage, so a pending gate is asked again: it sets any unused answer aside and reports it, and reports an answer that was claimed with no record that it was applied (see [Answering gates](#answering-gates)). `--agent <agent>` hands the run to another agent (an `agent_handoff` event with reason `resume --agent`); naming the run's saved, unused fallback is refused unless `--fallback-agent` names another. `--fallback-agent <agent>` sets the fallback or re-arms a spent one, checked as on `start`; like any resume it is accepted only on a run that is not live. Without it the saved fallback is kept as it is, spent or not: `resume` does not re-read `devflow.toml`. `--reviews` reruns Plan as a reviews pass (`/gsd-plan-phase N --reviews`) on a run its `--until plan` cap halted after Plan, instead of advancing; the cap still holds, so the run halts again after Plan and a plain `resume` then advances. It is refused, before anything is written, in any other state, naming why, and when the phase's `NN-REVIEWS.md` is missing from the run's checkout, naming the path, or the run's checkout has two `NN-*` phase directories, naming both. `--no-auto-answer` turns auto-answer (Jev) off for the resumed run; it is refused, before anything is written, when `devflow.toml`'s `[auto_answer] enabled` is not true or the run already has auto-answer off. A resume without it keeps the run's setting. |
-| `devflow status` | Every phase with a state: the header lists the active runs and names each other phase's kind (finished, stopped, worktree missing). Per phase: `run: active`, `run: stopped`, `run: finished`, or `run: not active` when its recorded worktree no longer exists (the worktree line is marked `(missing)`); a stopped or finished run's `stop reason:` verbatim; `fallback: armed` (configured, not used), `spent` (already handed off) or `none`; stage, gate state, elapsed, last action; and, when `devflow.toml` has an `[auto_answer]` table, the `auto-answer:` lines (see [Auto-answer (Jev)](#auto-answer-jev)). Each phase's first line is its run's liveness answer from the runner lock (`live`, `live (stopping)`, `finished`, `stopped`, `crashed`, …) with the verb that applies; see [Run liveness](#run-liveness). Also shows a held state write lock with its holder, and lists set-aside gate answers |
+| `devflow start --phase N --agent claude\|codex\|opencode --mode auto\|supervise [--no-worktree] [--dry-run] [--until plan\|code\|validate] [--reviews] [--fallback-agent <agent>]... [--no-auto-answer]` | Begin a phase: launches the run as the phase's systemd user unit, then waits up to 8 s for the run's next stop and exits 0, 1 or 75 like `devflow wait`, printing that one line ([Run shape](#run-shape)); the unit's runner owns the agent and auto-advances. It runs only a new phase and removes or replaces nothing (52.1 D-09.1, D-20), refusing in this order: a live run (its runner lock is held), naming `devflow stop --phase N`; a finished run, naming the close-out and `devflow discard --phase N`; an incomplete run, naming `devflow resume --phase N`; a state file that does not load, gate files left with no run, or a leftover phase worktree or branch, each naming `devflow discard --phase N`. A state that only a killed `start` left (it never prepared the run) counts as no run, and `start` proceeds over it. `--dry-run` makes the same checks in the same order, read-only: the user-manager probe, these refusals (with no phase holder, write lock or reservation), the agent-binary check and the base branch's resolution, so it prints the refusal a real `start` would print; it never fetches, fast-forwards, creates a worktree or writes under `.devflow/`. A dry run that passes prints one line naming the start checks it skipped (base currency, phase reachability, and the CONTEXT.md/PLAN.md checks on the base), then the pipeline (52.1 D-26, D-27). `--until <stage>` runs through `<stage>` then halts cleanly (no orphaned monitor, no `doctor` false positive) instead of continuing; `--until validate` halts nothing, prints a note saying so and records an `until_noop` event: the run ends as one without `--until` does ([How a run ends](#how-a-run-ends)). `--until define` and `--until ship` are rejected by clap as invalid values: there is no Define or Ship stage. Refuses before scaffolding anything if phase N is not reachable from `develop` (see Preflight refusals below). `--reviews` runs Plan as `/gsd-plan-phase N --reviews`, replanning from the phase's review: it is refused, before anything is scaffolded, unless exactly `.planning/phases/NN-<slug>/NN-REVIEWS.md` is on the base the run forks from (a copy only in the primary checkout, or a REVIEWS.md elsewhere under the phase directory, does not count; a base git cannot list, or two `NN-*` phase directories on it, refuse too, naming git's error or both directories; the dry run names this check as one it skips), kept across `resume`, and ended when Plan completes or the run leaves Plan. `--fallback-agent <agent>` is repeatable: the agents it names, in the order given, are the run's fallback rotation. A quota denial at Plan, Code or Validate hands the run to the first unused member, which relaunches that stage in the same worktree on the same branch; a later denial hands it to the next. The rotation is walked once, with no wrap-around ([Rate-limit failover](#rate-limit-failover)). It is saved in `state-NN.json`. A member is refused when it equals `--agent`, when it is listed twice, when its binary is missing, when it has no `devflow_ask` registration (only `claude`, `codex` and `pi` have one), or when its driver is unhealthy or its health check does not finish within 5 s. That launch check is best effort: the full preflight runs again at each handoff, a member refused there is passed over for the next one, and when none is left the run waits at the stage's rate-limit gate; a relaunch that fails after a handoff stops at that stage's never-silent gate. Without the flag, `start` uses `devflow.toml`'s `fallback_agents` list (for example `fallback_agents = ["codex", "pi"]`) and prints a note naming it; the flag wins, and no environment variable selects a rotation member. A `devflow.toml` that still has the old single-value `fallback_agent` key is refused, with a one-line message naming the rename to `fallback_agents`. `devflow.toml`'s `rotate_at_utilization` (a number strictly between 0 and 1; off when unset) hands the next stage to the next member before any denial ([Rate-limit failover](#rate-limit-failover)); `start` refuses a value outside that range, or one that is not a number, naming the key. After every refusal, `start` (a dry run too) warns on stderr, and does not refuse, when git does not ignore GSD's derived files `.planning/state.json`, `.planning/milestone.lock` or `.gsd/`, naming the `.gitignore` lines to add, and names `git rm --cached` for every tracked file under them (every file under `.gsd/`, not only one); a check git could not answer is listed under its own header. A real start reads the ignore rules of the tree the run forks (its worktree, or the primary checkout on the new feature branch with `--no-worktree`), a dry run those of the primary checkout; outside a git work tree it says nothing. `--no-auto-answer` turns auto-answer (Jev) off for this run (`auto_answer_off` in `state-NN.json`): every question goes to the operator; it is refused, a dry run included, when `devflow.toml`'s `[auto_answer] enabled` is not true |
+| `devflow resume --phase N [--agent <agent>] [--fallback-agent <agent>]... [--reviews] [--no-auto-answer]` | Resume a rate-limited or infra-paused phase from its saved stage (loads `state-NN.json`, does not recreate the branch/worktree or reset to Plan) and launches it as a new unit, then, as `start` does, waits up to 8 s for the run's next stop and exits 0, 1 or 75 like `devflow wait`, printing that one line ([Run shape](#run-shape)) — the command a rate-limit gate names for after the reset. A run halted by `--until` resumes at the stage the halted move was going to, with the counters a normal advance resets: a plain `--until plan` halt resumes at Code, and a halt reached through a Plan→Validate move (a Plan gate's answer that runs Validate again) resumes at Validate. A run halted by `devflow pause` resumes the same way, at the stage the halted move was going to (after an auto fix-pass loop-back it relaunches Code with its fix), and keeps an `--until` cap the pause did not fire. Every resume clears a pause request still pending, recording `pause_cleared` with reason `resume` and printing a line. A paused run whose runner and holder have exited (after a reboot) is not live and resumes the same way. A run the operator stopped resumes at its saved stage. A run that finished (its Validate passed) is refused, naming `devflow start`, and nothing is launched. It reruns the stage, so a pending gate is asked again: it sets any unused answer aside and reports it, and reports an answer that was claimed with no record that it was applied (see [Answering gates](#answering-gates)). `--agent <agent>` hands the run to another agent (an `agent_handoff` event with reason `resume --agent`); naming an unused member of the run's rotation hands the run to it and drops it from the rotation. When the run's recorded delivery canary refuses its agent, a plain `resume` is refused before it changes anything, naming both ways out: `--agent <same>` (the run's own agent) clears the recorded refusal so the relaunch runs the canary once more, recording `canary_cleared_by_resume` and saying so on stderr, and `--agent <other>` hands off, which clears it too. A second refusal for the same agent ends at a gate again. `--fallback-agent <agent>`, repeatable, replaces the run's unused rotation with the agents given, in order, checked as on `start` (it may name an agent the run used earlier); like any resume it is accepted only on a run that is not live. Without it the saved rotation is kept as it is: `resume` does not re-read `devflow.toml`'s `fallback_agents`. A resume that advances to the next stage without `--agent` routes on utilization as a stage boundary does ([Rate-limit failover](#rate-limit-failover)), in the same commit as the advance; when every unused member is refused there, the resume is refused before it writes anything, naming the exhausted rotation, the reading, the threshold and `devflow resume --phase N --agent <agent>` for the agent the run is on. `resume` refuses a `rotate_at_utilization` it cannot read, as `start` does. `--reviews` reruns Plan as a reviews pass (`/gsd-plan-phase N --reviews`) on a run its `--until plan` cap halted after Plan, instead of advancing; the cap still holds, so the run halts again after Plan and a plain `resume` then advances. It is refused, before anything is written, in any other state, naming why, and when the phase's `NN-REVIEWS.md` is missing from the run's checkout, naming the path, or the run's checkout has two `NN-*` phase directories, naming both. `--no-auto-answer` turns auto-answer (Jev) off for the resumed run; it is refused, before anything is written, when `devflow.toml`'s `[auto_answer] enabled` is not true or the run already has auto-answer off. A resume without it keeps the run's setting. |
+| `devflow status` | Every phase with a state: the header lists the active runs and names each other phase's kind (finished, stopped, worktree missing). Per phase: `run: active`, `run: stopped`, `run: finished`, or `run: not active` when its recorded worktree no longer exists (the worktree line is marked `(missing)`); a stopped or finished run's `stop reason:` verbatim; `rotation: unused <agents>; spent <agents>` (the rotation members not used yet, in order, and the agents a hop left, each `none` when empty), or `rotation: none` when the run has neither; stage, gate state, elapsed, last action; and, when `devflow.toml` has an `[auto_answer]` table, the `auto-answer:` lines (see [Auto-answer (Jev)](#auto-answer-jev)). Each phase's first line is its run's liveness answer from the runner lock (`live`, `live (stopping)`, `finished`, `stopped`, `crashed`, …) with the verb that applies; see [Run liveness](#run-liveness). Also shows a held state write lock with its holder, and lists set-aside gate answers |
 | `devflow logs [-f] [--phase N] [--stderr]` | Print/follow a phase's captured agent output |
 | `devflow wait --phase N [--for <seconds>] [PROJECT]` | Wait for a phase's run to reach its next stop point and report it in one line on stdout with one exit code, returning within 8 s by default, so an agent whose harness hands commands back after about 10 s learns of every stop by calling it in a loop. `--for <seconds>` sets this call's bound to a whole number of seconds from 1 to 600, for a harness that allows a longer command (Claude Code allows 600 s); `--for 0` is refused with "--for must be at least 1 second (1-600)", a value over 600 with "--for is capped at 600 seconds (1-600); call devflow wait again to wait longer", and a value that is not a whole number with "--for takes whole seconds (1-600)", each before anything is waited on. When `start`, `resume` or a gate answer follows the run the same way, the bound is always 8 s and takes neither `--for` nor an environment variable, it covers that follow only, and the launch has its own bound. A stop already reached is reported at once. It exits 0 at an expected stop, naming the commands that answer or continue it: an open approval gate (naming only the answers its kind accepts, each with `--stage` and `--gate-id`), an open question gate (naming `devflow gate answer N --stage S --gate-id ID`), a finished run, a run halted at its `--until` cap or by `devflow pause`, and a run the operator stopped (`devflow stop`). It exits 1 at a failure: a `stage_failure` gate, a rate-limit gate, a gate whose kind cannot be read, a run stopped for any other reason (such as a refused relaunch or a failed resume launch, with its reason), an aborted run (read from the event log once its state is gone), a runner that is gone while the run neither finished nor stopped, a state file that does not load on two polls in a row, a liveness read that failed, and a phase with no run and no record of one. It exits 75 while the run is still running, with a line naming its stage and `devflow wait --phase N` to call again; a gate that is still opening, or whose answer is already on disk, is still running. A finished or stopped run whose runner is still exiting is reported with its own code and the note `(its runner is still exiting)`. `wait` only reads: it answers, pauses or stops nothing and writes nothing, so killing it leaves the run untouched |
 | `devflow history [N] [--verbose]` | Show a phase's run grouped by stage at the local clock, with gate causes, one line per question and `devflow logs --phase N --attempt K` for each kept launch output; `--verbose` shows every event with retained capture and review evidence |
@@ -760,29 +760,43 @@ again either way.
 
 A rate-limited stage gets one of two answers.
 
-- **Failover.** The run has an unused fallback agent (`--fallback-agent` on
-  `devflow start` or `devflow resume`, or `devflow.toml`'s `fallback_agent` key
-  at `devflow start`) and the rate limit hit the Code stage. The supervisor
-  hands the run to the fallback and relaunches Code in the same worktree, on the
-  same branch, with the tree as it is: nothing is reset, stashed or cleaned. The
-  hop marks the fallback used in `state-NN.json`. After that, a stopped run can
-  take another hop once you re-arm its fallback with
-  `devflow resume --phase N --fallback-agent <agent>`. A hop does not count
-  toward the infra ceiling.
+- **Failover.** The run has an unused member in its fallback rotation
+  (`--fallback-agent`, repeatable, on `devflow start` or `devflow resume`, or
+  `devflow.toml`'s `fallback_agents` list at `devflow start`), and the quota
+  denial hit Plan, Code or Validate. The supervisor walks the rotation in order
+  and hands the run to the first member that passes the handoff's preflight. It
+  relaunches the stage in the same worktree, on the same branch, with the tree
+  as it is: nothing is reset, stashed or cleaned. The relaunch continues the
+  interrupted operation (an unfinished Plan, a gaps-only Code pass, a Validate)
+  rather than the stage's default prompt. The hop records the agent the run
+  left as spent and drops the new agent from the unused list, in
+  `state-NN.json`, so a later denial hands the run to the next member. The
+  rotation is walked once: there is no wrap-around, and a member is never the
+  agent the run is on. A hop does not count toward the infra ceiling. A
+  stopped run can take a new rotation with
+  `devflow resume --phase N --fallback-agent <agent>...`, which may name an
+  agent the run used before.
 - **Rate-limit gate.** Otherwise the run waits at the stage's never-silent
-  gate: no fallback configured, the fallback already used, a rate limit at any
-  stage but Code, or a handoff refused before it happened. The full preflight
-  runs again at the handoff, because the check at launch is best effort, so a
-  fallback can still be refused there (its binary gone, say). The gate shows in
+  gate: no rotation configured, every member used, or every remaining member
+  refused at the handoff. The full preflight runs again at each handoff,
+  because the check at launch is best effort, so a member can still be refused
+  there (its binary gone, say, or its health check not finishing within 5 s).
+  A refused member records an `agent_handoff_refused` event, stays unused, and
+  the walk goes on to the next. Once a run has spent an agent or refused a
+  member, the gate says `the fallback rotation is exhausted` and names the
+  spent and refused agents. It is the same gate as with no rotation: its reset
+  time, its resume command and its one automatic relaunch are those of the
+  agent the run is on, the last one denied. The gate shows in
   `devflow gate list` and `devflow gate show`, and fires the notify command.
   It is its own kind of gate (`gate_kind: rate_limit`). Its context leads with
   the routers' way-on sentence. When the denial named a reset more than 6 hours
   away, the first clause after it is the way to another agent: `devflow stop
-  --phase N`, then `devflow resume --phase N --agent <other>` (the run's
-  fallback in place of `<other>` only once it is spent, since `resume --agent`
-  onto a saved unused fallback is refused), then the reset as `the limit resets
-  at <YYYY-MM-DD HH:MM> UTC, in <distance>`, then `devflow resume --phase N`
-  for the same agent. Within 6 hours, or with a reset already past, it is
+  --phase N`, then `devflow resume --phase N --agent <other>` (the agent the
+  run most recently left, in place of `<other>`, once it has spent one), then,
+  on an exhausted rotation, the spent and refused agents, then the reset as
+  `the limit resets at <YYYY-MM-DD HH:MM> UTC, in <distance>`, then
+  `devflow resume --phase N` for the same agent. The commands come before the
+  lists on purpose, so a display cut keeps them (operator decision, plan 55-08). Within 6 hours, or with a reset already past, it is
   `devflow resume --phase N` (with `--agent <agent>` when the run is not on
   `claude`) first, then the reset in the same form (`the denial carried no
   reset time` when the denial named none), then the cause. `devflow gate abort`
@@ -834,6 +848,62 @@ A rate-limited stage gets one of two answers.
 
   The timer's write is recorded as a `rate_limit_timer_fired` event (below).
 
+**Routing on utilization.** With `rotate_at_utilization = <x>` in
+`devflow.toml` (a number strictly between 0 and 1; there is no default, no flag
+and no environment variable), the run moves to the next unused rotation member
+before a denial. The check runs when the next stage launches: at a stage
+boundary, and on a `devflow resume` that advances to the next stage without
+`--agent` (after an `--until` or `devflow pause` stop), never in the middle of
+a stage. It reads the finished stage's capture: the highest of
+`rate_limit_info.utilization` and every `rate_limit_info.unifiedWindows.*.utilization`
+on the last top-level `rate_limit_event`, skipping a figure whose `resetsAt`
+has passed. Only a Claude run carries that telemetry, so a run on another agent
+never routes early, and neither does a capture with no such event. At or above
+the threshold, the rotation is walked as on a denial, and the handoff is
+recorded as `agent_handoff` with reason `utilization` and the reading and
+threshold as `utilization` and `threshold`; the agent left is spent, as after
+a denial. Below it, or with no unused member, the next stage runs on the same
+agent. When the rotation has members and every one is refused, the run waits at
+a plain blocking gate in the stage it entered (`gate_kind: rate_limit`, no
+reset time, so no timer). Its context opens with `Utilization reached
+rotate_at_utilization (<reading> >= <threshold>) and every fallback member was
+refused.`, then names the exhausted rotation, the reading, the threshold, and
+`devflow resume --phase N --agent <agent>` for the agent the run is on and
+`devflow resume --phase N --agent <other>`. Approving it continues the stage on
+the same agent. At a resume, which cannot open that gate in the foreground, the
+same case refuses the resume before it writes anything, with the same facts. A
+`rotate_at_utilization` a stage boundary cannot read skips the check with a
+warning and a `utilization_check_skipped` event, and the run goes on; `start`
+and `resume` refuse such a value up front.
+
+**What the agent taking over is told.** After any handoff, the relaunched
+stage's prompt ends with a block naming the agent it takes over from and why
+(a quota denial, utilization over the threshold, a refused delivery canary, or
+the operator's `devflow resume --agent`), and says the working tree may hold
+that agent's uncommitted work, which it must not reset, stash, clean or check
+out over. The block is rebuilt from `state-NN.json` at each launch, so a
+restart between the handoff and the relaunch keeps it. A first launch carries
+none of it.
+
+**Codex quota denials.** A Codex stage whose final `turn.failed` carries one of
+Codex's quota messages at the start of `error.message` (`You've hit your usage
+limit`, `Your workspace is out of credits`, `Quota exceeded. Check your plan
+and billing details.`, or `exceeded retry limit, last status: 429`) is
+rate-limited, not failed, so it takes the rotation or the rate-limit gate like
+a Claude denial. A Codex reset is a local time with no zone, so the gate
+records no `not_before` and arms no timer. Any other `turn.failed` is still an
+ordinary failure. These strings come from the Codex CLI binary; no live Codex
+denial has been captured yet.
+
+**The denial archive.** For each stage capture, the first top-level
+`rate_limit_event` whose `rate_limit_info.status` is neither `allowed` nor
+`allowed_warning` is copied verbatim to
+`.devflow/history/rate-limit-events/phase-NN-<stage>-<capture start ms>-<key>.json`
+(`<key>` is the event's `uuid`, or a hash of the line). Capture pruning does
+not reach that directory, so the first real denial of each capture survives as
+evidence. `allowed_warning` is excluded because Claude emits it on every turn
+past 75% utilization. Reading the same capture again writes no second file.
+
 Only top-level events decide a rate limit: a subagent's rate-limit event or
 `result` in the capture does not. A stage that went silent with no quota
 denial in its capture ends as an idle timeout, which takes neither answer. Its
@@ -867,18 +937,22 @@ The failover events in `events.jsonl`:
 
 | Event | When | Keys |
 |---|---|---|
-| `agent_handoff` | The run changed agent | `stage`, `from_agent`, `to_agent`, `reason` (`rate_limited` for a failover, `resume --agent` for `devflow resume --agent`), `tree_dirty` (the tree handed over had uncommitted changes), `commit_count` (commits on the phase branch). Each of the last two is `null` when it could not be measured |
-| `agent_handoff_refused` | The fallback was refused before the handoff; the rate-limit gate follows | `stage`, `from_agent`, `to_agent`, `reason` |
+| `agent_handoff` | The run changed agent | `stage`, `from_agent`, `to_agent`, `reason` (`rate_limited` for a failover after a quota denial, `utilization` for a move at a stage boundary or advancing resume whose reading reached `rotate_at_utilization`, `resume --agent` for `devflow resume --agent`), `tree_dirty` (the tree handed over had uncommitted changes), `commit_count` (commits on the phase branch); each of those two is `null` when it could not be measured. A `utilization` handoff also carries `utilization` (the reading) and `threshold` |
+| `agent_handoff_refused` | A rotation member was refused at the handoff; the walk goes on to the next member, and the rate-limit gate (or the plain utilization gate) follows when none is left | `stage`, `from_agent`, `to_agent`, `reason` |
+| `agent_health_check_timed_out` | An agent's health check did not finish within its 5 s bound and was killed; the check counts as a refusal | `stage`, `agent`, `during` (`handoff` for a rotation member at a handoff, followed by its `agent_handoff_refused`; `preflight` for the run's agent before a stage launch, which then takes the preflight refusal path; `resume` for a `--fallback-agent` member checked by `devflow resume`, which is refused) |
+| `canary_cleared_by_resume` | `devflow resume --agent <same>` cleared the delivery canary refusal recorded for the run's agent, so the relaunch runs the canary once more | `stage`, `agent` |
+| `utilization_check_skipped` | A stage boundary could not read `rotate_at_utilization`, so it did not route on utilization; the run goes on | `stage`, `reason` |
 | `rate_limit_timer_fired` | The rate-limit gate's reset plus margin passed with the gate unanswered, and the supervisor's timer tried its one answer | `stage`, `gate_id`, `outcome` (`answered`; `operator_answered_first`, when an operator's answer was taken instead and the automatic relaunch stays unused; `failed`, when the write failed, the automatic relaunch is spent and the gate waits for an operator) |
-| `agent_handoff_relaunch_failed` | The handoff happened, but Code could not be relaunched under the fallback | `stage`, `from_agent`, `to_agent`, `reason` (the launch error) |
+| `agent_handoff_relaunch_failed` | The handoff happened, but the stage could not be relaunched under the new agent | `stage`, `from_agent`, `to_agent`, `reason` (the launch error) |
 | `gate_relaunch_refused` | A retry or loop-back answer to a stage's failure gate was not relaunched, because the delivery canary recorded for the run refuses its agent; the run is marked stopped | `stage`, `agent`, `reason` (the recorded refusal) |
 
-`agent_handoff_relaunch_failed` is followed by the never-silent Code gate
-(`gate_fired`), or by an abort when the run is at the infra ceiling. When the
-fallback's delivery canary refused, a resume would only fail again: the
-refusal stays recorded for the run and refuses every later launch. And after a shutdown that could not be confirmed, a
+`agent_handoff_relaunch_failed` is followed by the stage's never-silent
+failure gate (`gate_fired`), or by an abort when the run is at the infra
+ceiling. When the new agent's delivery canary refused, a plain resume would
+only fail again: the refusal stays recorded for the run and refuses every later
+launch under that agent. And after a shutdown that could not be confirmed, a
 successor may still be running. The gate names the cause as
-`the handoff to <agent> could not relaunch the code stage: <error>`. When the
+`the handoff to <agent> could not relaunch the <stage> stage: <error>`. When the
 recorded canary refuses the agent, the gate context (and so the notify hook)
 leads with the routers' sentence: approve and reject both stop the run, and the
 way on is `devflow resume --phase N --agent <other>`. The cause follows it.
@@ -886,21 +960,24 @@ way on is `devflow resume --phase N --agent <other>`. The cause follows it.
 The way on when the fallback's canary refused:
 
 - Answering the gate with a retry (`devflow gate approve` or `devflow gate
-  reject`) does not relaunch Code, because the recorded refusal would
+  reject`) does not relaunch the stage, because the recorded refusal would
   refuse it again. The supervisor marks the run stopped, with a stop reason
   naming the refusal and `devflow resume --phase N --agent <other>`, writes a
   `gate_relaunch_refused` event, and exits. The same applies to any stage's
   failure gate whose run has a refusing canary recorded for its agent.
 - `devflow stop --phase N` answers the gate with an abort, which ends the run
   and removes its state.
-- To continue on another agent, answer the gate with a retry, wait until
-  `devflow status` shows the run not live (its hint then reads
-  `devflow resume --phase N --agent <other>`), then run
-  `devflow resume --phase N --agent <agent>` naming an agent other than the
-  run's current one. The handoff clears the recorded canary, so that agent
-  runs its own. A plain `devflow resume --phase N` is refused by the same
-  recorded canary before it changes anything, so the stop reason that names
-  the way on is kept.
+- To continue, answer the gate with a retry and wait until `devflow status`
+  shows the run not live. Its hint then names both ways out:
+  `devflow resume --phase N --agent <same>` (the run's own agent; it runs the
+  delivery canary again) and `devflow resume --phase N --agent <other>` (it
+  hands off). Either clears the recorded canary. `--agent <same>` records
+  `canary_cleared_by_resume` and prints that it cleared the refusal; if the
+  canary refuses again, the run ends at a gate again rather than looping.
+  `--agent <other>` hands the run to that agent, which runs its own canary. A
+  plain `devflow resume --phase N` is refused by the recorded canary before it
+  changes anything, naming both commands, so the stop reason that names the
+  way on is kept.
 
 ## How Validate decides
 
