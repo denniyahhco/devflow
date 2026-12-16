@@ -5,16 +5,16 @@ milestone_name: milestone (ACTIVE — Session Continuity)
 current_phase: 55
 current_phase_name: Failover Generalized
 status: executing
-stopped_at: Completed 55-09-PLAN.md
-last_updated: "2026-12-16T12:13:33.417Z"
+stopped_at: Completed 55-10-PLAN.md
+last_updated: "2026-12-16T12:27:38.770Z"
 last_activity: 2026-12-15
 last_activity_desc: Phase 55 execution started
-state_head: 307fe52b2d3ce6ac42a61b191a6158b64d1ab5c1
+state_head: c769a170e9a92dff9fa1ff90db66b4df8bbbfc1f
 progress:
   total_phases: 17
   completed_phases: 1
   total_plans: 286
-  completed_plans: 282
+  completed_plans: 283
   percent: 6
 last_gate_trip: 54.8-43/1
 ---
@@ -180,7 +180,7 @@ change earns 2.0.
 ## Current Position
 
 Phase: 55 (Failover Generalized) — EXECUTING
-Plan: 10 of 13
+Plan: 11 of 13
 Status: Ready to execute
 Last activity: 2026-12-15 — Phase 55 execution started
 ## Recently Shipped
@@ -1377,6 +1377,8 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 55]: 55-08: a failed relaunch at MAX_INFRA_FAILURES - 1 aborts (gate_or_abort_infra); one lower it gates (#323)
 - [Phase 55]: 55-09: a null resetsAt drops its utilization candidate like any non-number; only a missing key means no reset
 - [Phase 55]: 55-09: rotate_at_utilization refuses nan and inf (valid TOML floats) through the is_finite check
+- [Phase 55]: 55-10: any resume --agent passes the recorded-canary check; --agent <same> clears a recorded refusal in the resume's final commit and emits canary_cleared_by_resume; a plain resume still refuses (D-16)
+- [Phase 55]: 55-10: resume --agent <other> after a canary refusal uses HandoffReason::ResumeAfterCanaryRefusal (wire string resume --agent, cause CanaryRefused, no fallback_spent push) (D-11)
 
 ## Roadmap Evolution
 
@@ -1768,11 +1770,12 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 55 P07 | 12 min | 3 tasks | 5 files |
 | Phase 55 P08 | 40min | 3 tasks | 4 files |
 | Phase 55 P09 | 9 min | 2 tasks | 2 files |
+| Phase 55 P10 | 11 min | 2 tasks | 2 files |
 
 ## Session
 
-**Last session:** 2026-12-16T12:13:25.511Z
-**Stopped at:** Completed 55-09-PLAN.md
+**Last session:** 2026-12-16T12:27:33.004Z
+**Stopped at:** Completed 55-10-PLAN.md
 **Resume file:** None
 
 ## Operator Next Steps
