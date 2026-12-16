@@ -3495,8 +3495,16 @@ fn resume_loaded(
                     }
                 }
             }
+            // On an advancing resume the advance and its `transition` were committed
+            // above and stay; `state.stage` is already the stage this resume launches.
             HandoffOutcome::Refused(refusal) => {
-                return Err(resume_handoff_refused(requested, state.stage, refusal));
+                return Err(refuse_resume_handoff(
+                    project_root,
+                    phase,
+                    requested,
+                    state.stage,
+                    refusal,
+                ));
             }
         }
     }
