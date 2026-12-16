@@ -5,16 +5,16 @@ milestone_name: milestone (ACTIVE — Session Continuity)
 current_phase: 55
 current_phase_name: Failover Generalized
 status: executing
-stopped_at: Completed 55-06-PLAN.md
-last_updated: "2026-12-16T01:53:07.788Z"
+stopped_at: Completed 55-07-PLAN.md
+last_updated: "2026-12-16T02:08:38.645Z"
 last_activity: 2026-12-15
 last_activity_desc: Phase 55 execution started
-state_head: 6eb8024ac65c5c1c8183478a7df6dbb493c8b0ce
+state_head: d47648eafe6cfac296f04b899a1e6b3f4b515eeb
 progress:
   total_phases: 17
   completed_phases: 1
   total_plans: 286
-  completed_plans: 279
+  completed_plans: 280
   percent: 6
 last_gate_trip: 54.8-43/1
 ---
@@ -180,7 +180,7 @@ change earns 2.0.
 ## Current Position
 
 Phase: 55 (Failover Generalized) — EXECUTING
-Plan: 7 of 13
+Plan: 8 of 13
 Status: Ready to execute
 Last activity: 2026-12-15 — Phase 55 execution started
 ## Recently Shipped
@@ -1369,6 +1369,9 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 55]: 55-05: the config refusal hint reads remove <member> from fallback_agents in devflow.toml, since the old key is now refused
 - [Phase 55]: 55-06: The restart control simulates the after_failover_commit hold (hand_off_agent, record_runner_stop, resume) because test_hold fires only inside a runner
 - [Phase 55]: 55-06: The handoff note is cleared at the four relaunch_note sites and kept across same-stage relaunches
+- [Phase 55]: 55-07: the newer live fixture is .devflow/phase-53.2-stdout line 21 (keys type, rate_limit_info, uuid, session_id; no written_at), copied verbatim
+- [Phase 55]: 55-07: archive_first_denial_event returns Ok(None) for a missing capture and runs for the stream shape only, after finish_stream_threads; a failure is a warning
+- [Phase 55]: 55-07: capture_started_ms is taken just before the agent is spawned and names the capture for exact-name per-capture dedup
 
 ## Roadmap Evolution
 
@@ -1757,11 +1760,12 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 55 P04 | 16 min | 2 tasks | 4 files |
 | Phase 55 P05 | 14 min | 2 tasks | 5 files |
 | Phase 55 P06 | 19 min | 2 tasks | 4 files |
+| Phase 55 P07 | 12 min | 3 tasks | 5 files |
 
 ## Session
 
-**Last session:** 2026-12-16T01:53:00.616Z
-**Stopped at:** Completed 55-06-PLAN.md
+**Last session:** 2026-12-16T02:08:30.837Z
+**Stopped at:** Completed 55-07-PLAN.md
 **Resume file:** None
 
 ## Operator Next Steps
