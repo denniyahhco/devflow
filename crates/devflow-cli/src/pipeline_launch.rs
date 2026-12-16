@@ -36,7 +36,7 @@ use devflow_core::outcome_policy::{self, Action};
 use devflow_core::phase_id::PhaseId;
 use devflow_core::prompt;
 use devflow_core::stage::Stage;
-use devflow_core::state::{AgentKind, State};
+use devflow_core::state::{AgentKind, HandoffNote, State};
 use devflow_core::stop::{AgentOutcome, OwnerPhase, SafePoint, StopSource, StopToken};
 use devflow_core::{agent_result, agents, canary, events, gsd_config, mode, monitor, workflow};
 use std::path::{Path, PathBuf};
@@ -196,6 +196,14 @@ fn prepare_stage_launch(
     if let Some(block) = prompt::override_block(&pending) {
         prompt.push_str("\n\n");
         prompt.push_str(&block);
+    }
+    // FAIL-03 (D-10, D-11): the agent that took this stage over is told whose work
+    // it inherits and why, last, after the override block, for the same reason. Read
+    // from the persisted note, so a restart between the handoff commit and this
+    // launch still carries it.
+    if let Some(note) = state.handoff_note {
+        prompt.push_str("\n\n");
+        prompt.push_str(&prompt::handoff_block(note.from, note.cause));
     }
     let (program, args, launch) = resolve_launch_shape(
         state.agent,
@@ -2134,6 +2142,15 @@ impl HandoffReason {
             HandoffReason::RateLimited => "rate_limited",
         }
     }
+
+    /// The cause the handoff note records, which the new agent's prompt renders
+    /// (FAIL-03, D-11).
+    fn cause(self) -> prompt::HandoffCause {
+        match self {
+            HandoffReason::ResumeAgent => prompt::HandoffCause::OperatorResume,
+            HandoffReason::RateLimited => prompt::HandoffCause::RateLimited,
+        }
+    }
 }
 
 /// A handoff [`hand_off_agent`] refused before writing anything. Distinct from a
@@ -2231,6 +2248,9 @@ fn hand_off_agent(
         // on the previous agent's `Confirmed`.
         s.canary = None;
         s.session_id = None;
+        // FAIL-03 (D-11): the note the new agent's launches render, in the switch's
+        // own commit, so a restart before the relaunch keeps it.
+        s.handoff_note = Some(HandoffNote::new(from, reason.cause()));
         // D-13 (#299), D-03: a resume's re-arm rides the switch's commit.
         if let Some(rotation) = rearm {
             s.fallback_agents = rotation;
@@ -6729,6 +6749,13 @@ mod tests {
             launch_id.as_ref().is_some_and(serde_json::Value::is_string),
             "resume wrote a launch id: {launch_id:?}"
         );
+        // FAIL-03 (D-11): the handoff commit records whose work codex inherits and why.
+        let handoff_note = after.as_object_mut().unwrap().remove("handoff_note");
+        assert_eq!(
+            handoff_note,
+            Some(serde_json::json!({"from": "claude", "cause": "operator_resume"})),
+            "the handoff wrote its note"
+        );
         for value in [&mut before, &mut after] {
             value.as_object_mut().unwrap().remove("agent");
         }
@@ -10100,6 +10127,9 @@ mod tests {
     /// D-09 (Code, review B-1): a Code failover in the middle of a gaps-only pass
     /// hands the fallback the gaps-only workflow, rendered by the FALLBACK's
     /// driver, and the assertion is on the argv the handed-back `codex` launch carries.
+    /// The handoff block (FAIL-03) follows that rendering, so each expected prompt is
+    /// the rendering with the block appended, and each negative compares against the
+    /// same block-appended form so it still tells the two renderings apart.
     /// Control in the same test: the same failover from a plain Code pass
     /// delivers the plain execute-phase rendering.
     #[test]
@@ -10123,6 +10153,12 @@ mod tests {
                 reverify_report: None,
             })
         };
+        let with_block = |p: String| {
+            format!(
+                "{p}\n\n{}",
+                prompt::handoff_block(AgentKind::Claude, prompt::HandoffCause::RateLimited)
+            )
+        };
 
         let fix_dir = tempfile::tempdir().unwrap();
         let fix_phase = PhaseId::new(5171);
@@ -10130,11 +10166,12 @@ mod tests {
         let gaps_only = code_prompt(fix_phase, Some(prompt::FixType::GapsOnly));
         assert_ne!(gaps_only, code_prompt(fix_phase, None));
         assert!(
-            argv.contains(&gaps_only),
-            "the fallback receives the gaps-only pass in Codex's own rendering: {argv:?}"
+            argv.contains(&with_block(gaps_only)),
+            "the fallback receives the gaps-only pass in Codex's own rendering, then the \
+             handoff block: {argv:?}"
         );
         assert!(
-            !argv.contains(&code_prompt(fix_phase, None)),
+            !argv.contains(&with_block(code_prompt(fix_phase, None))),
             "the fallback does not receive the plain execute-phase prompt: {argv:?}"
         );
 
@@ -10142,11 +10179,14 @@ mod tests {
         let plain_phase = PhaseId::new(5175);
         let argv = fail_over_from_code(plain_dir.path(), plain_phase, None);
         assert!(
-            argv.contains(&code_prompt(plain_phase, None)),
+            argv.contains(&with_block(code_prompt(plain_phase, None))),
             "control: a plain Code failover delivers execute-phase: {argv:?}"
         );
         assert!(
-            !argv.contains(&code_prompt(plain_phase, Some(prompt::FixType::GapsOnly))),
+            !argv.contains(&with_block(code_prompt(
+                plain_phase,
+                Some(prompt::FixType::GapsOnly)
+            ))),
             "control: a plain Code failover delivers no fix prompt: {argv:?}"
         );
     }

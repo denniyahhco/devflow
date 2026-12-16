@@ -102,6 +102,8 @@ fn apply_boundary_halt(s: &mut State, reason: String, target: Stage) {
     s.code_fix_report = None;
     // U7: the run leaves the stage, so the stage's relaunch note goes.
     s.relaunch_note = None;
+    // FAIL-03 (D-11): the handoff note is for the stage being left.
+    s.handoff_note = None;
     // D-04: a finished reviews pass is spent here, as `enter_stage` would.
     s.reviews_pass = false;
     // #342: a halt at the boundary spends a pending pause, whichever halt it is.
@@ -332,6 +334,9 @@ pub(crate) fn enter_stage(state: &mut State, from: Stage, to: Stage) {
     state.code_fix_report = None;
     // U7: a relaunch note is for the stage being left, never the next one.
     state.relaunch_note = None;
+    // FAIL-03 (D-11): so is the handoff note; the next stage's agent inherits no
+    // handoff unless another one happens there.
+    state.handoff_note = None;
     // D-04: a reviews pass lives exactly as long as its Plan stage.
     state.reviews_pass = false;
     // #389: the mark a human_needed Validate-gate reject's quick pass carries
@@ -398,6 +403,8 @@ pub(crate) fn finish_run(
         s.code_fix_note = None;
         s.code_fix_report = None;
         s.relaunch_note = None;
+        // FAIL-03 (D-11): the handoff note is for the stage being left.
+        s.handoff_note = None;
         s.gap_closure_pass = false;
     })?;
     registry::deregister(project_root, state.phase);
@@ -620,6 +627,8 @@ pub(crate) fn prepare_loop_back_to_code(
         // relaunch note itself; the prompt below is built with none, so the
         // prompt and the persisted state agree.
         s.relaunch_note = None;
+        // FAIL-03 (D-11): the handoff note is for the stage being left, Validate.
+        s.handoff_note = None;
         // #342 (operator OQ1): a pending pause halts here, at Code with the fix
         // kept; with no halt target the resume relaunches Code, not an advance.
         if s.pause_requested {
