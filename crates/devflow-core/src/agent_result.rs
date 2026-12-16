@@ -2456,16 +2456,65 @@ pub(crate) fn capture_rate_limit_denial(project_root: &Path, phase: PhaseId) -> 
 /// The highest live quota utilization a finished stage capture reports, or
 /// `None` when it reports none (D-08, Phase 55; operator answer Q3).
 ///
-/// Stub: returns `None` until the reader lands.
-pub fn capture_utilization(_capture: &str, _now_epoch: i64) -> Option<f64> {
-    None
+/// Reads the LAST top-level `rate_limit_event` only, through [`is_top_level`]:
+/// a subagent's event (one carrying `parent_tool_use_id`) never supplies the
+/// figure, and an earlier event is history (T-55-20). Its candidates are
+/// `rate_limit_info.utilization` with `rate_limit_info.resetsAt`, and each
+/// `rate_limit_info.unifiedWindows.<name>.utilization` with that window's
+/// `resetsAt`. Windows that disagree route on the highest (D-08): the phase 44
+/// live line (0.77 top-level, `five_hour` 0.11, `seven_day` 0.77) reads 0.77.
+///
+/// A candidate counts only when its utilization is a JSON number, finite and
+/// within `0.0..=1.0`; anything else is skipped, never clamped. A candidate
+/// whose `resetsAt` is at or before `now_epoch` has reset and is skipped
+/// (operator answer Q3). `resetsAt` is read as a JSON number, integer or float
+/// ([`serde_json::Value::as_f64`]), so a float reset still expires; a
+/// `resetsAt` that is present but not a number drops its candidate rather
+/// than reading as absent, which would never expire.
+///
+/// `None` when no candidate survives: no `rate_limit_event`, an older event
+/// without `utilization` or `unifiedWindows`, or a Codex JSONL capture. Such a
+/// capture never routes early. Every field is a direct
+/// [`serde_json::Value::get`] on the one event, never a nested search like
+/// `json_find_key`, so agent-authored JSON elsewhere in the capture cannot
+/// supply a figure. `now_epoch` is a parameter so the answer is deterministic.
+pub fn capture_utilization(capture: &str, now_epoch: i64) -> Option<f64> {
+    let parsed = ParsedCapture::parse(capture);
+    let event = parsed.events.iter().rev().find(|v| {
+        v.get("type").and_then(serde_json::Value::as_str) == Some("rate_limit_event")
+            && is_top_level(v)
+    })?;
+    let info = event.get("rate_limit_info")?;
+    let windows = info
+        .get("unifiedWindows")
+        .and_then(serde_json::Value::as_object)
+        .into_iter()
+        .flat_map(|windows| windows.values());
+    std::iter::once(info)
+        .chain(windows)
+        .filter_map(|candidate| live_utilization(candidate, now_epoch as f64))
+        .reduce(f64::max)
 }
 
-/// [`capture_utilization`] of the phase's stage capture (D-08, Q3).
-///
-/// Stub: returns `None` until the reader lands.
-pub fn stage_utilization(_project_root: &Path, _phase: PhaseId, _now_epoch: i64) -> Option<f64> {
-    None
+/// One [`capture_utilization`] candidate's figure, when it is a finite JSON
+/// number in `0.0..=1.0` and its `resetsAt` is absent or a JSON number after
+/// `now`.
+fn live_utilization(candidate: &serde_json::Value, now: f64) -> Option<f64> {
+    let utilization = candidate.get("utilization")?.as_f64()?;
+    if !utilization.is_finite() || !(0.0..=1.0).contains(&utilization) {
+        return None;
+    }
+    match candidate.get("resetsAt") {
+        None => Some(utilization),
+        Some(resets_at) => (resets_at.as_f64()? > now).then_some(utilization),
+    }
+}
+
+/// [`capture_utilization`] of the phase's stage capture,
+/// `stdout_path(project_root, phase)` (D-08, operator answer Q3). A missing or
+/// unreadable capture has no utilization.
+pub fn stage_utilization(project_root: &Path, phase: PhaseId, now_epoch: i64) -> Option<f64> {
+    capture_utilization(&read_capture(&stdout_path(project_root, phase))?, now_epoch)
 }
 
 /// The one precedence rule for a capture's denial answer, shared by the
