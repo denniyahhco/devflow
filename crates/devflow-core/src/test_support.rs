@@ -978,8 +978,17 @@ pub const LIVE_RATE_LIMIT_EVENT_WINDOW_STATUS: &str =
 /// # Panics
 /// When `live` is not a JSON object with a `rate_limit_info` object.
 pub fn live_shape_denial_event(live: &str, resets_at: Option<i64>) -> String {
-    let _ = resets_at;
-    live.trim_end_matches('\n').to_owned()
+    let mut event: serde_json::Value =
+        serde_json::from_str(live).expect("a live rate_limit_event line is JSON");
+    let info = event
+        .get_mut("rate_limit_info")
+        .and_then(serde_json::Value::as_object_mut)
+        .expect("a live rate_limit_event carries a rate_limit_info object");
+    info.insert("status".to_owned(), serde_json::json!("rejected"));
+    if let Some(resets_at) = resets_at {
+        info.insert("resetsAt".to_owned(), serde_json::json!(resets_at));
+    }
+    serde_json::to_string(&event).expect("a JSON value serializes")
 }
 
 // ## Why there is no in-process absent-`git` harness in THIS crate
