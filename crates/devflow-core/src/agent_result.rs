@@ -2387,9 +2387,9 @@ pub(crate) enum CaptureDenial {
 /// idle-timeout record (`Denied`), writing it flagged (`Torn`)
 /// and writing it as before (`NotDenied`); [`parse_idle_timeout_side_channel`]
 /// calls it again at read time, because the partial line of a killed child
-/// reaches the capture only at EOF, after the monitor's check. That re-check
-/// runs only when the monitor wrote a record, so it does not cover a monitor
-/// that answered `Denied` (backlog 999.207).
+/// reaches the capture only at EOF, after the monitor's check. A monitor that
+/// answered `Denied` asks again once the capture is final and writes the
+/// torn-flagged record when the answer became `Torn` (FAIL-04 order 1, #255).
 pub(crate) fn capture_rate_limit_denial(project_root: &Path, phase: PhaseId) -> CaptureDenial {
     let Some(raw) = read_capture(&stdout_path(project_root, phase)) else {
         return CaptureDenial::NotDenied;
@@ -2400,12 +2400,11 @@ pub(crate) fn capture_rate_limit_denial(project_root: &Path, phase: PhaseId) -> 
 /// The one precedence rule for a capture's denial answer, shared by the
 /// monitor ([`capture_rate_limit_denial`]) and the verdict
 /// ([`parse_claude_event_result`]) so the two answer alike for the same
-/// capture bytes (D-16). They can still disagree when the bytes differ: a
-/// killed child's partial line reaches the capture only at EOF, after the
-/// monitor already answered `Denied`, logged rate-limited and wrote no
-/// idle-timeout record, so the verdict sees the torn line and returns an
-/// indeterminate `Failed` (a gate, no failover, no cron; known residual,
-/// backlog 999.207). The rule itself: a torn
+/// capture bytes (D-16). The bytes can differ between the monitor's idle
+/// check and the verdict: a killed child's partial line reaches the capture
+/// only at EOF, after the monitor answered `Denied`; the monitor then asks
+/// again on the final capture and records the torn idle timeout (#255), so
+/// the two still agree. The rule itself: a torn
 /// JSON line after the last parsed event, or anywhere after the last top-level
 /// `result` when a denial was parsed (the verdict's own torn check, #384),
 /// wins over a parsed denial, because

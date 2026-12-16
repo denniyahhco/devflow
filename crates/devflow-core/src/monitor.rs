@@ -1589,6 +1589,9 @@ pub fn run_stage(
         crate::stop::end_group_while_running(token, pid);
     }
 
+    // A stream stage's idle timeout that was suppressed on a quota denial at
+    // the idle check, re-judged once the capture is final (FAIL-04 order 1).
+    let mut suppressed: Option<SuppressedIdleTimeout> = None;
     let threads = match (&spec.io, stream_capture) {
         (
             StageIo::Stream {
@@ -1607,7 +1610,8 @@ pub fn run_stage(
                 idle,
                 hold,
                 |kill| {
-                    fire_idle_timeout(&spec.project_root, spec.phase, &spec.workdir, pid, kill);
+                    suppressed =
+                        fire_idle_timeout(&spec.project_root, spec.phase, &spec.workdir, pid, kill);
                 },
             );
             match driven {
@@ -1642,7 +1646,10 @@ pub fn run_stage(
                 &exit_rx,
                 || {},
                 |kill| {
-                    fire_idle_timeout(&spec.project_root, spec.phase, &spec.workdir, pid, kill);
+                    // The withdrawal below is the stream shape's only: this
+                    // shape has no reader holding back a partial line.
+                    let _suppressed =
+                        fire_idle_timeout(&spec.project_root, spec.phase, &spec.workdir, pid, kill);
                 },
             );
             Some(exit_watch)
@@ -1677,6 +1684,11 @@ pub fn run_stage(
         #[cfg(any(test, feature = "test-support"))]
         stream_wait_test_hold(token);
         finish_stream_threads(threads, &spec.project_root, spec.phase, spec.stage);
+        // The capture is final here, including bytes the bounded close
+        // appended (FAIL-04 order 2), so a suppression is judged again on it.
+        if let Some(suppressed) = suppressed {
+            withdraw_denial_suppression_if_torn(&spec.project_root, spec.phase, &suppressed);
+        }
     }
     info!("{} agent {pid} ended: {outcome:?}", spec.io.label());
     Ok(outcome)
@@ -1837,13 +1849,18 @@ fn abandon_agent(child: &mut std::process::Child) {
 /// enumerate, write, or log must still leave the child terminated and the
 /// stage machine advancing to a never-silent gate; the operator loses detail,
 /// never the verdict.
+///
+/// Returns what it suppressed when it wrote no record because the capture
+/// held a quota denial at this check, so [`run_stage`] can judge the final
+/// capture again ([`withdraw_denial_suppression_if_torn`], FAIL-04 order 1);
+/// `None` when it wrote the record.
 fn fire_idle_timeout(
     project_root: &Path,
     phase: PhaseId,
     workdir: &Path,
     child_pid: u32,
     kill: &IdleKill,
-) {
+) -> Option<SuppressedIdleTimeout> {
     let idle_secs = kill.silence.as_secs();
     let kill_text = kill.text();
     warn!("idle timeout: no output for {idle_secs}s ({kill_text})");
@@ -1877,6 +1894,12 @@ fn fire_idle_timeout(
     //    replaced it), by the same rule the verdict uses
     //    (`agent_result::classify_capture_denial`), so such a capture is never
     //    suppressed here as a rate limit.
+    //
+    //    FAIL-04 order 1 (D-12, #255): a partial line the killed agent was
+    //    writing reaches the capture only at EOF, after this check, so a
+    //    `Denied` here is provisional. The suppression is returned, and
+    //    `run_stage` re-reads the final capture and writes the torn-flagged
+    //    record when it is torn after all.
     let denial = crate::agent_result::capture_rate_limit_denial(project_root, phase);
     if denial == CaptureDenial::Denied {
         warn!(
@@ -1885,7 +1908,11 @@ fn fire_idle_timeout(
              classifier decides and the run stays resumable"
         );
         terminate_child_group(child_pid);
-        return;
+        return Some(SuppressedIdleTimeout {
+            kill: kill.clone(),
+            child_pid,
+            workdir: workdir.to_path_buf(),
+        });
     }
 
     // 1. Enumerate. A failure degrades to an empty list plus a note; it never
@@ -1949,6 +1976,61 @@ fn fire_idle_timeout(
         entry.push_str(&format!(" [verdict file could not be written: {err}]"));
     }
     warn!("{entry}");
+    None
+}
+
+/// An idle timeout [`fire_idle_timeout`] did not record because the capture
+/// held a quota denial at its check (FAIL-04 order 1). It holds only what was
+/// known there: the commits and the cause are computed at withdrawal, from
+/// the final capture.
+#[derive(Debug, Clone)]
+struct SuppressedIdleTimeout {
+    /// The idle kill that was suppressed.
+    kill: IdleKill,
+    /// The agent that was terminated at the suppression.
+    child_pid: u32,
+    /// Where the agent's commits are enumerated from.
+    workdir: PathBuf,
+}
+
+/// Judge a suppressed idle timeout again on the final capture (D-12, #255).
+/// When the capture is now torn (a partial line reached it at EOF, or at the
+/// bounded close, after the idle check answered `Denied`), write the
+/// torn-flagged idle-timeout record the check would have written, so the
+/// monitor and the verdict agree on a torn idle timeout. The agent was
+/// already terminated at the suppression, so this kills nothing. A capture
+/// still `Denied` keeps the suppression: no record.
+fn withdraw_denial_suppression_if_torn(
+    project_root: &Path,
+    phase: PhaseId,
+    suppressed: &SuppressedIdleTimeout,
+) {
+    if crate::agent_result::capture_rate_limit_denial(project_root, phase) != CaptureDenial::Torn {
+        return;
+    }
+    let idle_secs = suppressed.kill.silence.as_secs();
+    warn!(
+        "idle timeout after {idle_secs}s: the quota denial suppression is withdrawn, because a \
+         torn JSON line followed the denial in the final capture; recording the timeout with \
+         capture_torn_final_line"
+    );
+    let (commits, enumeration_note) =
+        enumerate_phase_commits(project_root, &suppressed.workdir, phase);
+    if let Some(note) = enumeration_note {
+        warn!("idle timeout: commit enumeration degraded: {note}");
+    }
+    let cause = crate::agent_result::idle_timeout_cause(project_root, phase);
+    if let Err(err) = write_idle_timeout_record(
+        project_root,
+        phase,
+        &suppressed.kill,
+        suppressed.child_pid,
+        &commits,
+        cause,
+        true,
+    ) {
+        warn!("idle timeout: could not persist the withdrawn suppression's verdict: {err}");
+    }
 }
 
 /// Enumerate the commits on this phase's feature branch, as
@@ -3072,10 +3154,9 @@ exit 0
     /// The stub prints a complete but malformed line, which is the only way a
     /// torn line can reach the capture before the kill: the reader tees whole
     /// lines, and a killed child's partial line arrives at EOF, after this
-    /// check. The read side re-checks for it only when this check wrote a
-    /// record: after a complete denial this check suppresses the record, so
-    /// that order ends as an indeterminate `Failed` gate while the runner's log
-    /// says rate-limited (known residual, backlog 999.207; not tested here).
+    /// check. That order is covered by
+    /// `a_partial_line_read_at_eof_after_the_idle_check_is_torn` (FAIL-04
+    /// order 1, #255).
     #[test]
     fn a_torn_final_line_at_the_idle_timeout_is_flagged_on_the_record() {
         let run_silent_stub = |root: &Path, phase: PhaseId, last_line: Option<&str>| {
