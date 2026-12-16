@@ -1,7 +1,9 @@
-//! R-3 (Phase 51): CLI-boundary coverage of `devflow start`'s combined
-//! resolution of the `--fallback-agent` flag and a `fallback_agent` key in
-//! `devflow.toml`. The flag wins when given; the key applies when the flag is
-//! absent, and a key-only fallback names `devflow.toml` as its source.
+//! R-3 (Phase 51), D-01 (Phase 55): CLI-boundary coverage of `devflow start`'s
+//! combined resolution of the repeatable `--fallback-agent` flag and the
+//! `fallback_agents` list key in `devflow.toml`. A non-empty flag list wins; the
+//! key applies when no flag is given, and a key-only rotation names
+//! `devflow.toml` as its source. The old single-value `fallback_agent` key is
+//! refused with a rename message.
 //!
 //! Most cases run through `--dry-run`, which makes start's checks read-only and
 //! persists nothing, so `config_key_alone_is_persisted_in_the_run_state` is the one
@@ -146,6 +148,17 @@ fn assert_success(output: &Output, what: &str) {
     );
 }
 
+/// The key note `start` prints when `devflow.toml` alone supplied `members`.
+fn config_note(members: &str) -> String {
+    format!(
+        "note: fallback rotation {members} set by devflow.toml (fallback_agents) — pass \
+         --fallback-agent to choose another"
+    )
+}
+
+/// A `pi` stub whose driver health check reports ready.
+const READY_PI: &str = "printf '{\"status\":\"ready\"}\\n'";
+
 /// The key alone arms the fallback, and stdout names `devflow.toml` as its
 /// source: a standing default is never a silent one.
 #[test]
@@ -154,7 +167,7 @@ fn config_key_alone_arms_the_fallback_and_names_its_source() {
     let root = repo.path();
     let phase = PhaseId::new(5151);
     init_repo(root, phase);
-    fs::write(root.join("devflow.toml"), "fallback_agent = \"codex\"\n").unwrap();
+    fs::write(root.join("devflow.toml"), "fallback_agents = [\"codex\"]\n").unwrap();
     let fake = stub_dir(&[("codex", AGENT_STUB)]);
 
     let output = dry_run(root, phase, &fake, &[]);
@@ -166,24 +179,76 @@ fn config_key_alone_arms_the_fallback_and_names_its_source() {
         "the key arms codex as the fallback\nstdout: {printed}"
     );
     assert!(
-        printed.contains("note: fallback agent codex set by devflow.toml (fallback_agent)"),
+        printed.contains(&config_note("codex")),
         "a key-only fallback names devflow.toml as its source\nstdout: {printed}"
     );
 }
 
-/// A typed `--fallback-agent` wins over the key, and stdout does not claim
-/// `devflow.toml` as the source.
+/// D-01: a key listing two agents arms them as the rotation, in the order
+/// written, and the note names the key and every member. A real launch, so the
+/// persisted rotation is read back, not only the printout.
+#[test]
+fn config_key_alone_arms_the_rotation_in_order_and_names_its_source() {
+    let home = common::HermeticHome::new();
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path().canonicalize().unwrap();
+    let phase = PhaseId::new(5171);
+    init_repo(&root, phase);
+    fs::write(
+        root.join("devflow.toml"),
+        "fallback_agents = [\"codex\", \"pi\"]\n",
+    )
+    .unwrap();
+    let fake = stub_dir(&[
+        ("claude", WAITING_CLAUDE),
+        ("codex", AGENT_STUB),
+        ("pi", READY_PI),
+    ]);
+    let _reaper = common::LaunchedRunReaper::for_home(&home, &root, phase);
+    let state_path = devflow_core::workflow::state_path(&root, phase);
+    assert!(!state_path.exists(), "no state may exist before start");
+
+    let host_path = std::env::var_os("PATH").unwrap_or_default();
+    let path = format!("{}:{}", fake.path.display(), host_path.to_string_lossy());
+    let output = run_start(&home, &root, phase, &path, &["--until", "plan"]);
+
+    assert_eq!(
+        output.status.code(),
+        Some(common::STILL_RUNNING),
+        "a key-only start must launch and follow its run\nstdout: {}\nstderr: {}",
+        stdout(&output),
+        stderr(&output)
+    );
+    let printed = stderr(&output);
+    assert!(
+        printed.contains(
+            "fallback rotation after claude: codex, pi (in order, on a rate limit at any stage)"
+        ),
+        "the notice names the rotation in the key's order\nstderr: {printed}"
+    );
+    assert!(
+        printed.contains(&config_note("codex, pi")),
+        "the note names the key and every member\nstderr: {printed}"
+    );
+    let saved: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_str(&fs::read_to_string(&state_path).expect("start saved the state"))
+            .expect("the state is a JSON object");
+    assert_eq!(
+        saved["fallback_agents"],
+        serde_json::json!(["codex", "pi"]),
+        "the saved run carries the key's rotation in order: {saved:?}"
+    );
+}
+
+/// A typed `--fallback-agent` wins over the key: the key's member is not
+/// armed, no line names it, and no note claims the key as the source.
 #[test]
 fn fallback_flag_wins_over_the_config_key() {
     let repo = tempfile::tempdir().unwrap();
     let root = repo.path();
     let phase = PhaseId::new(5152);
     init_repo(root, phase);
-    fs::write(
-        root.join("devflow.toml"),
-        "fallback_agent = \"antigravity\"\n",
-    )
-    .unwrap();
+    fs::write(root.join("devflow.toml"), "fallback_agents = [\"pi\"]\n").unwrap();
     let fake = stub_dir(&[("codex", AGENT_STUB)]);
 
     let output = dry_run(root, phase, &fake, &["--fallback-agent", "codex"]);
@@ -191,12 +256,20 @@ fn fallback_flag_wins_over_the_config_key() {
     assert_success(&output, "a flag-and-key dry run");
     let printed = stdout(&output);
     assert!(
-        printed.contains(&fallback_line("codex")),
-        "the flag's agent is the fallback\nstdout: {printed}"
+        printed.contains(
+            "fallback rotation after claude: codex (in order, on a rate limit at any stage)"
+        ),
+        "the flag's agent is the rotation\nstdout: {printed}"
     );
     assert!(
-        !printed.contains(&fallback_line("antigravity")),
-        "the key's agent is not armed when the flag is given\nstdout: {printed}"
+        !printed.lines().any(|line| line
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|word| word == "pi")),
+        "no line names the key's member when the flag is given\nstdout: {printed}"
+    );
+    assert!(
+        !printed.contains("fallback_agents"),
+        "a flag-supplied rotation prints no key note\nstdout: {printed}"
     );
     assert!(
         !printed.contains("devflow.toml"),
@@ -218,8 +291,65 @@ fn no_flag_and_no_key_arms_no_fallback() {
     assert_success(&output, "a dry run with no fallback");
     let printed = stdout(&output);
     assert!(
-        !printed.contains("fallback agent"),
+        !printed.contains("fallback agent") && !printed.contains("fallback rotation"),
         "nothing arms a fallback\nstdout: {printed}"
+    );
+}
+
+/// D-01: a `devflow.toml` that still carries the single-value `fallback_agent`
+/// key refuses `start` with the one-line rename message instead of dropping
+/// the configured fallback silently, and writes no state.
+#[test]
+fn the_old_fallback_agent_key_refuses_start_with_the_rename_message() {
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    let phase = PhaseId::new(5172);
+    init_repo(root, phase);
+    fs::write(root.join("devflow.toml"), "fallback_agent = \"codex\"\n").unwrap();
+    let fake = stub_dir(&[("codex", AGENT_STUB)]);
+
+    let output = dry_run(root, phase, &fake, &[]);
+
+    assert!(
+        !output.status.success(),
+        "the old key refuses start\nstdout: {}\nstderr: {}",
+        stdout(&output),
+        stderr(&output)
+    );
+    let refused = stderr(&output);
+    assert!(
+        refused.contains("rename `fallback_agent` to `fallback_agents`"),
+        "the refusal tells the operator to rename the key\nstderr: {refused}"
+    );
+    assert!(
+        !devflow_core::workflow::state_path(root, phase).exists(),
+        "a refused start writes no state"
+    );
+}
+
+/// D-02 applied to the key: a key listing an agent twice refuses `start`
+/// before any state is written, naming the key and the member.
+#[test]
+fn a_config_key_listing_an_agent_twice_is_refused_naming_the_key() {
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    let phase = PhaseId::new(5173);
+    init_repo(root, phase);
+    fs::write(
+        root.join("devflow.toml"),
+        "fallback_agents = [\"codex\", \"codex\"]\n",
+    )
+    .unwrap();
+
+    let refused = stderr(&refused_start(root, phase));
+
+    assert!(
+        refused.contains("fallback_agents") && refused.contains("codex"),
+        "the refusal names the key and the member\nstderr: {refused}"
+    );
+    assert!(
+        refused.contains("twice"),
+        "the refusal says the member is listed twice\nstderr: {refused}"
     );
 }
 
@@ -232,7 +362,7 @@ fn config_key_alone_is_persisted_in_the_run_state() {
     let root = repo.path().canonicalize().unwrap();
     let phase = PhaseId::new(5157);
     init_repo(&root, phase);
-    fs::write(root.join("devflow.toml"), "fallback_agent = \"codex\"\n").unwrap();
+    fs::write(root.join("devflow.toml"), "fallback_agents = [\"codex\"]\n").unwrap();
     let fake = stub_dir(&[("claude", WAITING_CLAUDE), ("codex", AGENT_STUB)]);
     let _reaper = common::LaunchedRunReaper::for_home(&home, &root, phase);
     let state_path = devflow_core::workflow::state_path(&root, phase);
@@ -256,7 +386,7 @@ fn config_key_alone_is_persisted_in_the_run_state() {
     common::the_still_running_line(&output, &phase.to_string());
     // Plan 13: a real start writes the fallback note on stderr.
     assert!(
-        stderr(&output).contains("note: fallback agent codex set by devflow.toml (fallback_agent)"),
+        stderr(&output).contains(&config_note("codex")),
         "the real start names the key as the source\nstderr: {}",
         stderr(&output)
     );
@@ -305,12 +435,16 @@ fn config_key_equal_to_the_agent_refuses_start_and_names_the_key() {
     let root = repo.path();
     let phase = PhaseId::new(5154);
     init_repo(root, phase);
-    fs::write(root.join("devflow.toml"), "fallback_agent = \"claude\"\n").unwrap();
+    fs::write(
+        root.join("devflow.toml"),
+        "fallback_agents = [\"claude\"]\n",
+    )
+    .unwrap();
 
     let refused = stderr(&refused_start(root, phase));
 
     assert!(
-        refused.contains("devflow.toml's fallback_agent (claude)"),
+        refused.contains("devflow.toml's fallback_agents (claude)"),
         "the refusal names the key, its file and its value\nstderr: {refused}"
     );
     assert!(
@@ -318,7 +452,8 @@ fn config_key_equal_to_the_agent_refuses_start_and_names_the_key() {
         "the refusal names claude as the run's agent\nstderr: {refused}"
     );
     assert!(
-        refused.contains("--fallback-agent <other>") && refused.contains("remove fallback_agent"),
+        refused.contains("--fallback-agent <other>")
+            && refused.contains("remove claude from fallback_agents in devflow.toml"),
         "the refusal says how to override the key\nstderr: {refused}"
     );
     assert!(
@@ -335,12 +470,16 @@ fn config_key_with_an_invalid_value_refuses_start() {
     let root = repo.path();
     let phase = PhaseId::new(5155);
     init_repo(root, phase);
-    fs::write(root.join("devflow.toml"), "fallback_agent = \"nosuch\"\n").unwrap();
+    fs::write(
+        root.join("devflow.toml"),
+        "fallback_agents = [\"nosuch\"]\n",
+    )
+    .unwrap();
 
     let refused = stderr(&refused_start(root, phase));
 
     assert!(
-        refused.contains("fallback_agent") && refused.contains("devflow.toml"),
+        refused.contains("fallback_agents") && refused.contains("devflow.toml"),
         "the refusal names the key and the file\nstderr: {refused}"
     );
 }
@@ -368,12 +507,12 @@ fn a_valid_flag_does_not_mask_an_invalid_config_key() {
 
     for (contents, what, names) in [
         (
-            "fallback_agent = \"nosuch\"\n",
+            "fallback_agents = [\"nosuch\"]\n",
             "a key naming no agent",
-            &["fallback_agent", "devflow.toml"][..],
+            &["fallback_agents", "devflow.toml"][..],
         ),
         (
-            "fallback_agent = \n",
+            "fallback_agents = \n",
             "a file that does not parse",
             &["devflow.toml"][..],
         ),
@@ -408,7 +547,11 @@ fn a_nested_fresh_repo_does_not_read_an_outer_devflow_toml() {
     fs::create_dir_all(outer.join(".devflow")).unwrap();
     let phase = PhaseId::new(5157);
     init_repo(&outer, phase);
-    fs::write(outer.join("devflow.toml"), "fallback_agent = \"nosuch\"\n").unwrap();
+    fs::write(
+        outer.join("devflow.toml"),
+        "fallback_agents = [\"nosuch\"]\n",
+    )
+    .unwrap();
 
     let inner = outer.join("scratch/nested-fresh");
     fs::create_dir_all(&inner).unwrap();
@@ -429,7 +572,7 @@ fn a_nested_fresh_repo_does_not_read_an_outer_devflow_toml() {
     );
     let control_err = stderr(&control);
     assert!(
-        control_err.contains("fallback_agent") && control_err.contains("devflow.toml"),
+        control_err.contains("fallback_agents") && control_err.contains("devflow.toml"),
         "control: expected outer devflow.toml refusal\nstderr: {control_err}"
     );
 }
@@ -467,7 +610,7 @@ fn a_missing_fallback_binary_from_config_names_the_config_key_not_the_flag() {
     let root = repo.path();
     let phase = PhaseId::new(5159);
     init_repo(root, phase);
-    fs::write(root.join("devflow.toml"), "fallback_agent = \"codex\"\n").unwrap();
+    fs::write(root.join("devflow.toml"), "fallback_agents = [\"codex\"]\n").unwrap();
     let fake = stub_dir(&[("claude", AGENT_STUB)]);
 
     let output = dry_run(root, phase, &fake, &[]);
@@ -480,7 +623,7 @@ fn a_missing_fallback_binary_from_config_names_the_config_key_not_the_flag() {
     let refused = stderr(&output);
     assert!(
         refused.contains(
-            "devflow.toml's fallback_agent (codex) is refused: codex is not ready: agent binary `codex` not found"
+            "devflow.toml's fallback_agents (codex) is refused: codex is not ready: agent binary `codex` not found"
         ),
         "refusal must name the config key and prefix the missing-binary error\nstderr: {refused}"
     );
@@ -499,7 +642,7 @@ fn a_not_ready_fallback_from_config_names_the_config_key_not_the_flag() {
     let root = repo.path();
     let phase = PhaseId::new(5160);
     init_repo(root, phase);
-    fs::write(root.join("devflow.toml"), "fallback_agent = \"pi\"\n").unwrap();
+    fs::write(root.join("devflow.toml"), "fallback_agents = [\"pi\"]\n").unwrap();
 
     let not_ready = stub_dir(&[
         ("claude", AGENT_STUB),
@@ -514,7 +657,7 @@ fn a_not_ready_fallback_from_config_names_the_config_key_not_the_flag() {
     );
     let refused = stderr(&output);
     assert!(
-        refused.contains("devflow.toml's fallback_agent (pi) is refused: pi is not ready:"),
+        refused.contains("devflow.toml's fallback_agents (pi) is refused: pi is not ready:"),
         "refusal must name the config key and readiness reason\nstderr: {refused}"
     );
     assert!(
