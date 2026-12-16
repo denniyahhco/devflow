@@ -359,3 +359,8 @@ None. `rotate_at_utilization` in `devflow.toml` is optional. When it is not set,
 ---
 *Phase: 55-failover-generalized*
 *Completed: 2026-12-16*
+
+## Self-Check: PASSED
+
+- All six task commits (7412e0f, 6d27ae9, 167fec9, 809295a, 0836f6d, bc08019) are ancestors of HEAD, and all five modified source files exist.
+- The requirements ready-ids gate held FAIL-02 back, which is correct: 55-12 also lists FAIL-02 and has no SUMMARY yet, so FAIL-02 is marked complete when 55-12 finishes.
