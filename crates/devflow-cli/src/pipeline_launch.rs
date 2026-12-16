@@ -3385,12 +3385,16 @@ fn resume_loaded(
     // commit just removed.
     let rearm = (!fallback_agents.is_empty()).then(|| fallback_agents.clone());
     let mut rearm_written = false;
-    // FAIL-02 (D-08, review round 1 item 6): a resume routes on utilization only when it
-    // launches the NEXT stage, with no `--agent`; a same-stage resume never does. The
-    // members are the rotation this resume leaves armed: the `--fallback-agent` list,
-    // else the saved one. No member other than the run's agent continues on it below.
-    let utilization_route = match (agent, advance, threshold) {
-        (None, Some(stages), Some(threshold)) => {
+    // FAIL-02 (D-08, review round 1 item 6, WR-01): a resume with no `--agent` routes on
+    // utilization when it launches the NEXT stage or relaunches Code after a pause at a
+    // loop-back to Code (a new fix pass), reading the finished stage's capture, which is
+    // still in place because `resume_with_fallback` archives it after this returns. A
+    // same-stage resume never routes. The members are the rotation this resume leaves
+    // armed: the `--fallback-agent` list, else the saved one. No member other than the
+    // run's agent continues on it below.
+    let crosses_boundary = advance.is_some() || paused_at_a_loop_back_to_code(&state);
+    let utilization_route = match (agent, crosses_boundary, threshold) {
+        (None, true, Some(threshold)) => {
             utilization_trigger(project_root, &judged, phase, threshold).and_then(|utilization| {
                 let armed = rearm.as_ref().unwrap_or(&state.fallback_agents);
                 let members: Vec<AgentKind> = armed
@@ -3398,15 +3402,17 @@ fn resume_loaded(
                     .copied()
                     .filter(|member| *member != state.agent)
                     .collect();
-                (!members.is_empty()).then_some((stages, utilization, threshold, members))
+                (!members.is_empty()).then_some((advance, utilization, threshold, members))
             })
         }
         _ => None,
     };
-    if let Some(((from, to), utilization, threshold, members)) = utilization_route {
+    if let Some((advance, utilization, threshold, members)) = utilization_route {
         // Review round 1 item 7: no separate advance commit and no pre-check. Each member
         // is checked once, inside `hand_off_agent`, right before the one commit that
-        // writes the advance, the re-arm, the switch and the spend together.
+        // writes any advance, the re-arm, the switch and the spend together. With no
+        // advance (the loop-back resume) it judges and commits at Code, keeps the fix
+        // pass and records no `transition`.
         let mut report = Vec::new();
         let walked = walk_rotation(
             project_root,
@@ -3419,7 +3425,7 @@ fn resume_loaded(
                     utilization,
                     threshold,
                 }),
-                advance: Some((from, to)),
+                advance,
             },
             &mut report,
         );
@@ -3459,7 +3465,11 @@ fn resume_loaded(
                 )));
             }
             // `members` names an agent other than the run's, so the walk tried one.
-            RotationWalk::Empty => commit_resume_advance(project_root, &mut state, from, to)?,
+            RotationWalk::Empty => {
+                if let Some((from, to)) = advance {
+                    commit_resume_advance(project_root, &mut state, from, to)?;
+                }
+            }
         }
     } else if let Some((from, to)) = advance {
         commit_resume_advance(project_root, &mut state, from, to)?;
@@ -3627,9 +3637,11 @@ fn resume_loaded(
 /// so a fired cap always has a next.
 ///
 /// A pause halt (#342, [`crate::pipeline_gate::pause_fired`]) advances to the target
-/// its halt recorded, which a pause after Validate (the gap-closure move) sets to Plan,
-/// with no [`Stage::next`] fallback: the pause at auto mode's loop-back to Code records
-/// none, so its resume relaunches Code with the fix pass the state kept.
+/// its halt recorded when that target differs from the halted stage (a pause after
+/// Validate on the gap-closure move records Plan), with no [`Stage::next`] fallback.
+/// The pause at a loop-back to Code records Code, the stage it already entered, so its
+/// resume advances nowhere and relaunches Code with the fix pass the state kept; a
+/// pause before a same-stage relaunch records none.
 ///
 /// A reviews resume (`resume --reviews`, D-04) never advances: it reruns the halted
 /// Plan as a reviews pass, so it is `None` too.
@@ -3644,9 +3656,28 @@ pub(crate) fn resume_advance(state: &State, reviews: bool) -> Option<(Stage, Sta
             .map(|to| (state.stage, to));
     }
     if crate::pipeline_gate::pause_fired(state) {
-        return state.until_halt_target.map(|to| (state.stage, to));
+        return state
+            .until_halt_target
+            .filter(|to| *to != state.stage)
+            .map(|to| (state.stage, to));
     }
     None
+}
+
+/// Whether `state` is stopped by a pause at a loop-back to Code: a pause halt
+/// ([`crate::pipeline_gate::pause_fired`]) at Code whose halt target is Code. Only
+/// [`crate::pipeline_gate::prepare_loop_back_to_code`]'s pause halt writes that shape,
+/// for every loop-back to Code it pauses at: after Validate, and after a gate answer's
+/// fix pass at a Code gate or a gaps Plan gate, the re-verify route included. A pause
+/// halt through `transition` records the transition's target, which never equals the
+/// halted stage, and [`crate::pipeline_gate::pause_before_relaunch`] records none. So
+/// this resume launches a new Code fix pass, a boundary, and routes on utilization as
+/// `loop_back_to_code` does without a pause (FAIL-02, D-08). Never keyed on
+/// `pause_fired` alone or with stage Code alone: both also match the same-stage halt.
+fn paused_at_a_loop_back_to_code(state: &State) -> bool {
+    crate::pipeline_gate::pause_fired(state)
+        && state.stage == Stage::Code
+        && state.until_halt_target == Some(Stage::Code)
 }
 
 /// The refusal of a `resume --reviews` (D-04) on a run that is not halted after Plan by

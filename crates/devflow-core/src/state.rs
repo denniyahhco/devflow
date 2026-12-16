@@ -203,6 +203,13 @@ pub struct State {
     /// resume reuses it. `None` means no halt recorded a target, OR the state
     /// was written by a binary predating this field: a resume then advances to
     /// [`Stage::next`] of the halted stage.
+    ///
+    /// A pause halt writes it too (#342): the target of the transition it
+    /// stopped, `None` before a same-stage relaunch, and Code at a loop-back to
+    /// Code, which has already entered Code, so that resume advances nowhere,
+    /// relaunches Code with its fix pass and routes on utilization (FAIL-02,
+    /// D-08). The value then stays until a stage entry clears it or the next
+    /// halt rewrites it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub until_halt_target: Option<Stage>,
     /// Set by `transition()` when `stop_until` names the stage just

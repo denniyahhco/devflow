@@ -148,7 +148,9 @@ fn end_paused_run(project_root: &Path, state: &State, completed: Stage) {
 /// writes nothing and leaves `state` untouched. On a halt the run stays at `stage`
 /// with no halt target, so `devflow resume` relaunches it (`resume_advance`); the
 /// answer stays with it: a reject's relaunch note, a fix and the gap-closure and
-/// reviews markers are kept.
+/// reviews markers are kept. The `None` target is also what keeps its resume from
+/// routing on utilization: it relaunches the stage the run stopped in, never a new
+/// pass (D-08 never mid-stage), unlike the loop-back halt, which records Code.
 pub(crate) fn pause_before_relaunch(
     project_root: &Path,
     state: &mut State,
@@ -624,7 +626,9 @@ pub(crate) fn loop_back_to_code(
 /// set it records the run stopped with [`pause_halt_reason`] of the stage that
 /// completed and clears the request, keeping the move to Code and the fix, so
 /// [`loop_back_to_code`] launches nothing and a resume relaunches the fix pass (see
-/// there for who meets this halt).
+/// there for who meets this halt). The halt records Code as its target, which
+/// `resume_advance` does not treat as an advance and `paused_at_a_loop_back_to_code`
+/// reads as the loop-back boundary a resume routes across on utilization (D-08).
 ///
 /// The same commit writes `validate_reject_quick_pass` (#389): `true` only for the
 /// quick pass of a reject at a `human_needed` Validate gate, `false` for every other
@@ -674,11 +678,15 @@ pub(crate) fn prepare_loop_back_to_code(
         // FAIL-03 (D-11): the handoff note is for the stage being left, Validate.
         s.handoff_note = None;
         // #342 (operator OQ1): a pending pause halts here, at Code with the fix
-        // kept; with no halt target the resume relaunches Code, not an advance.
+        // kept. The halt records Code, the stage it already entered, as its target:
+        // the resume advances nowhere and relaunches Code with the fix pass, and the
+        // target tells this halt from `pause_before_relaunch`'s same-stage halt (which
+        // records none), so the resume routes the new fix pass on utilization as this
+        // loop-back does without a pause (D-08; operator decision 2026-12-16).
         if s.pause_requested {
             s.stopped = true;
             s.stop_reason = Some(pause_halt_reason(gate_stage));
-            s.until_halt_target = None;
+            s.until_halt_target = Some(Stage::Code);
             s.pause_requested = false;
         }
     })?;
