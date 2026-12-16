@@ -3194,6 +3194,98 @@ exit 0
         );
     }
 
+    /// A Claude stream stub for FAIL-04 order 1, supervised with a 1 s idle
+    /// timeout in `root` for `phase`: it prints the init line and a complete
+    /// quota denial, then `tail` (shell lines), and stays silent past the
+    /// timeout. No process holds its stdout, so whatever it printed reaches
+    /// the capture at the latest at EOF, after the idle check.
+    fn supervise_denial_then_silence(root: &Path, phase: PhaseId, tail: &str) {
+        std::fs::create_dir_all(root.join(".devflow")).unwrap();
+        let script = format!(
+            "set -u\n\
+             IFS= read -r _turn || exit 91\n\
+             printf '%s\\n' '{INIT_LINE}'\n\
+             printf '%s\\n' '{REJECTED_DENIAL_LINE}'\n\
+             {tail}\
+             sleep 3\n\
+             exit 0\n"
+        );
+        let _ = supervise_stream_child(
+            root,
+            phase,
+            root,
+            "prompt",
+            Duration::from_secs(1),
+            "sh",
+            &["-c".to_string(), script],
+            &[],
+            AgentKind::Claude,
+        );
+    }
+
+    /// FAIL-04 order 1 (D-12, closes 999.207 / #255): a partial line read
+    /// only at EOF, after the idle check answered `Denied`, makes the final
+    /// capture torn, and the monitor withdraws its denial suppression by
+    /// writing the torn-flagged idle-timeout record, so monitor and verdict
+    /// agree. Before the fix the monitor wrote no record.
+    #[test]
+    fn a_partial_line_read_at_eof_after_the_idle_check_is_torn() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(55);
+        supervise_denial_then_silence(
+            root,
+            phase,
+            &format!("printf '%s' '{TORN_DENIAL_PREFIX}'\n"),
+        );
+
+        assert_eq!(
+            crate::agent_result::capture_rate_limit_denial(root, phase),
+            CaptureDenial::Torn
+        );
+        let verdict = crate::agent_result::evaluate_layer1(root, phase);
+        assert!(
+            verdict
+                .as_ref()
+                .is_none_or(|v| v.status != crate::agent_result::AgentStatus::RateLimited),
+            "a torn tail after a denial must not read as RateLimited: {verdict:?}"
+        );
+        let raw = std::fs::read_to_string(crate::agent_result::idle_timeout_path(root, phase))
+            .expect(
+                "the denial suppression was not withdrawn: the final capture is torn but the \
+                 monitor wrote no idle-timeout record",
+            );
+        let record: serde_json::Value = serde_json::from_str(&raw).expect("the record parses");
+        assert_eq!(
+            record.get("capture_torn_final_line"),
+            Some(&serde_json::Value::Bool(true)),
+            "the withdrawn suppression writes the torn flag: {record}"
+        );
+    }
+
+    /// FAIL-04 order 1 control (D-12): a complete denial at the idle check
+    /// with no later partial line stays suppressed: no idle-timeout record,
+    /// verdict `RateLimited`.
+    #[test]
+    fn a_complete_denial_at_the_idle_check_is_rate_limited() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(56);
+        supervise_denial_then_silence(root, phase, "");
+
+        assert!(
+            !crate::agent_result::idle_timeout_path(root, phase).exists(),
+            "a clean denial at the idle check writes no idle-timeout record"
+        );
+        let verdict =
+            crate::agent_result::evaluate_layer1(root, phase).expect("a denial is a verdict");
+        assert_eq!(
+            verdict.status,
+            crate::agent_result::AgentStatus::RateLimited,
+            "{verdict:?}"
+        );
+    }
+
     /// Negative control for the test above. Same stub, same silence, one line
     /// removed — the guard must still fire when nothing is outstanding, or it
     /// has simply been disabled rather than made accurate.
