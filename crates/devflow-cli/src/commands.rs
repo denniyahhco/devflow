@@ -377,19 +377,19 @@ pub(crate) fn start(
     state.stop_until = until;
     state.reviews_pass = reviews;
 
-    // R-3, FAIL-01 (D-01): `devflow.toml`'s fallback key, combined with the
-    // flags: a non-empty flag list wins, the key applies when no flag is given.
-    // Resolved unconditionally, also when a flag is given, so a broken key
-    // refuses `start` whatever the flags say: the flags win the value, they do
-    // not excuse a broken config file (stricter than `base_branch`, whose env
-    // override skips the file).
+    // R-3, FAIL-01 (D-01): `devflow.toml`'s `fallback_agents` list, combined
+    // with the flags: a non-empty flag list wins, the key applies when no flag
+    // is given. Resolved unconditionally, also when a flag is given, so a broken
+    // key (or the old `fallback_agent` key) refuses `start` whatever the flags
+    // say: the flags win the value, they do not excuse a broken config file
+    // (stricter than `base_branch`, whose env override skips the file).
     let (rotation, from_config) = match fallback {
         FallbackSource::FlagOrConfig(flags) => {
-            let config_fallback =
-                config::fallback_agent(project_root).map_err(CliError::Message)?;
+            let config_rotation =
+                config::fallback_agents(project_root).map_err(CliError::Message)?;
             if flags.is_empty() {
-                let from_config = config_fallback.is_some();
-                (config_fallback.into_iter().collect::<Vec<_>>(), from_config)
+                let from_config = !config_rotation.is_empty();
+                (config_rotation, from_config)
             } else {
                 (flags, false)
             }
@@ -410,12 +410,17 @@ pub(crate) fn start(
     if !rotation.is_empty() {
         print_rotation_notice_to(&mut *out, &rotation, state.agent);
     }
-    // A standing default is never a silent one: name the key when it alone
-    // supplied the fallback.
-    if let (true, Some(fallback)) = (from_config, rotation.first()) {
+    // A standing default is never a silent one: name the key and every member
+    // when the key alone supplied the rotation.
+    if from_config {
+        let members = rotation
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
         let _ = writeln!(
             out,
-            "note: fallback agent {fallback} set by devflow.toml (fallback_agent) — pass \
+            "note: fallback rotation {members} set by devflow.toml (fallback_agents) — pass \
              --fallback-agent to choose another"
         );
     }

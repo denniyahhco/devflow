@@ -133,7 +133,7 @@ enum Command {
         /// must have a `devflow_ask` registration (claude, codex or pi) and its
         /// driver must be healthy. The full preflight runs again at each handoff.
         ///
-        /// Replaces the `fallback_agent` key in `devflow.toml` when given. No
+        /// Replaces the `fallback_agents` key in `devflow.toml` when given. No
         /// environment variable selects a member.
         #[arg(long = "fallback-agent", value_name = "AGENT")]
         fallback_agents: Vec<AgentKind>,
