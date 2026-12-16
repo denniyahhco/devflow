@@ -369,12 +369,33 @@ pub enum HandoffCause {
 
 /// The sentence of [`handoff_block`] that tells the agent taking over not to
 /// discard the previous agent's uncommitted work (D-10), verbatim.
-pub const HANDOFF_KEEP_UNCOMMITTED_WORK: &str = "";
+pub const HANDOFF_KEEP_UNCOMMITTED_WORK: &str = "The working tree may hold that agent's \
+uncommitted work. Do not discard it: do not reset, stash, clean or check out over it. Inspect it \
+with `git status` and continue from it.";
 
 /// The section a launch prompt ends with after a handoff (FAIL-03, D-10,
-/// D-11).
-pub fn handoff_block(_from: crate::state::AgentKind, _cause: HandoffCause) -> String {
-    String::new()
+/// D-11): the agent the stage was taken over from, why, and
+/// [`HANDOFF_KEEP_UNCOMMITTED_WORK`].
+///
+/// Built from the two enums only: no capture, note or event text reaches it
+/// (T-55-12), and it names no slash command, so every driver renders it the
+/// same. The launch appends it last, after the override block, because a
+/// prompt can begin with a workflow command (T-55-13).
+pub fn handoff_block(from: crate::state::AgentKind, cause: HandoffCause) -> String {
+    let reason = match cause {
+        HandoffCause::RateLimited => format!("{from} hit its usage limit (a quota denial)"),
+        HandoffCause::Utilization => {
+            format!("{from}'s rate-limit utilization crossed the configured threshold")
+        }
+        HandoffCause::CanaryRefused => format!("{from}'s delivery canary was refused"),
+        HandoffCause::OperatorResume => {
+            "the operator moved the run with devflow resume --agent".to_string()
+        }
+    };
+    format!(
+        "You are taking over this stage from {from} because {reason}. \
+{HANDOFF_KEEP_UNCOMMITTED_WORK}"
+    )
 }
 
 /// `- question `q1` ("text"): the answer is now option `b`, replacing option `a`.`
