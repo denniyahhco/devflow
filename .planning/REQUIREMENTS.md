@@ -88,19 +88,19 @@ requirement closes a backlog entry, the entry is named; `.planning/user/V4-CUT-I
 
 ### Failover generalized (FAIL)
 
-- [ ] **FAIL-01**: A quota denial at any stage hands the run to the next agent in a configured rotation (an ordered
+- [x] **FAIL-01**: A quota denial at any stage hands the run to the next agent in a configured rotation (an ordered
       list), as many times as the rotation allows, not only at Code and not only once. Supersedes Phase 51's R-2.
-- [ ] **FAIL-02**: Utilization-aware routing: when the current agent's rate-limit telemetry crosses a configured
+- [x] **FAIL-02**: Utilization-aware routing: when the current agent's rate-limit telemetry crosses a configured
       threshold, the next stage launches on the next agent in the rotation before a denial happens.
 - [x] **FAIL-03**: The relaunched agent's prompt says which agent it is taking over from and why, and that the tree may
       hold that agent's uncommitted work which must not be discarded. Closes 999.215.
 - [x] **FAIL-04**: Both torn-line orders — a partial line read only at EOF after the idle check, and a partial line that
       never reaches the capture because an escaped process holds stdout — classify as torn, never `RateLimited`, with
       a test for each order and its control. Closes 999.207, 999.209.
-- [ ] **FAIL-05**: The first non-`allowed` `rate_limit_event` seen in a stream capture is archived under
+- [x] **FAIL-05**: The first non-`allowed` `rate_limit_event` seen in a stream capture is archived under
       `.devflow/history/`, and the denial fixtures match the live event shape (`utilization`, `unifiedWindows`).
       Closes 999.212.
-- [ ] **FAIL-06**: A delivery canary refusal can be re-run for the same agent, and `resume --agent <same>` says what it
+- [x] **FAIL-06**: A delivery canary refusal can be re-run for the same agent, and `resume --agent <same>` says what it
       did. Closes 999.194.
 
 ## Future Requirements
@@ -152,12 +152,12 @@ Populated during roadmap creation (2026-11-08). Phase order and dependencies: RO
 | TRIAGE-02 | Phase 54 — Decision Triage | Complete |
 | TRIAGE-03 | Phase 54 — Decision Triage | Complete |
 | TRIAGE-04 | Phase 54 — Decision Triage | Complete |
-| FAIL-01 | Phase 55 — Failover Generalized | Pending |
-| FAIL-02 | Phase 55 — Failover Generalized | Pending |
+| FAIL-01 | Phase 55 — Failover Generalized | Complete |
+| FAIL-02 | Phase 55 — Failover Generalized | Complete |
 | FAIL-03 | Phase 55 — Failover Generalized | Complete |
 | FAIL-04 | Phase 55 — Failover Generalized | Complete |
-| FAIL-05 | Phase 55 — Failover Generalized | Pending |
-| FAIL-06 | Phase 55 — Failover Generalized | Pending |
+| FAIL-05 | Phase 55 — Failover Generalized | Complete |
+| FAIL-06 | Phase 55 — Failover Generalized | Complete |
 
 **Coverage:**
 - v4.0 requirements: 27 total

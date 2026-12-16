@@ -5,16 +5,16 @@ milestone_name: milestone (ACTIVE — Session Continuity)
 current_phase: 55
 current_phase_name: Failover Generalized
 status: executing
-stopped_at: Completed 55-11-PLAN.md
-last_updated: "2026-12-16T13:08:41.881Z"
+stopped_at: Completed 55-12-PLAN.md
+last_updated: "2026-12-16T14:16:09.563Z"
 last_activity: 2026-12-15
 last_activity_desc: Phase 55 execution started
-state_head: d9cd6f58bfd9ca967eb9dd99d4026c853445bfe7
+state_head: 1cfd13d306098dc6726c80352f435bea4cb1e61e
 progress:
   total_phases: 17
   completed_phases: 1
   total_plans: 286
-  completed_plans: 284
+  completed_plans: 285
   percent: 6
 last_gate_trip: 54.8-43/1
 ---
@@ -180,7 +180,7 @@ change earns 2.0.
 ## Current Position
 
 Phase: 55 (Failover Generalized) — EXECUTING
-Plan: 12 of 13
+Plan: 13 of 13
 Status: Ready to execute
 Last activity: 2026-12-15 — Phase 55 execution started
 ## Recently Shipped
@@ -1383,6 +1383,10 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 55]: 55-11: a resume's utilization handoff carries the advance (HandoffExtras.advance) so the advance, re-arm, spend and switch are one commit, each member checked once
 - [Phase 55]: 55-11: every member refused at a resume refuses it with nothing written (operator-confirmed 2026-12-15); at a boundary the run waits at a plain gate with no timer
 - [Phase 55]: 55-11: start and resume refuse an unreadable rotate_at_utilization; a boundary only warns and emits utilization_check_skipped
+- [Phase 55]: 55-12 (D-01): scalar fallback items deprecated, not removed; semver-checks --release-type minor against origin/develop passes (208 checks)
+- [Phase 55]: 55-12 operator decision (55-10, mention both): status and the plain-resume refusal name resume --agent <same> (runs the delivery canary again) and --agent <other> (hands off)
+- [Phase 55]: 55-12 operator decision (55-11, own opening line now): the plain utilization gate leads with its own line; the RateLimit gate text is unchanged
+- [Phase 55]: 55-12 (D-14): no real denial was archived during the phase, so no real-denial fixture was added
 
 ## Roadmap Evolution
 
@@ -1776,11 +1780,12 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 55 P09 | 9 min | 2 tasks | 2 files |
 | Phase 55 P10 | 11 min | 2 tasks | 2 files |
 | Phase 55 P11 | 27min | 3 tasks | 5 files |
+| Phase 55 P12 | 38 min | 2 tasks | 12 files |
 
 ## Session
 
-**Last session:** 2026-12-16T13:08:35.187Z
-**Stopped at:** Completed 55-11-PLAN.md
+**Last session:** 2026-12-16T14:16:03.674Z
+**Stopped at:** Completed 55-12-PLAN.md
 **Resume file:** None
 
 ## Operator Next Steps
