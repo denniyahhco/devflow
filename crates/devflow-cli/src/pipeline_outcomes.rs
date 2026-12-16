@@ -130,6 +130,36 @@ pub(crate) fn handle_rate_limited_outcome(
     dispatch_answer(project_root, state, stage, answer, false)
 }
 
+/// RED scaffold (55-08 Task 1): replaced by the GREEN commit.
+pub(crate) fn rotation_exhausted_clause(_spent: &[AgentKind], _refused: &[AgentKind]) -> String {
+    String::new()
+}
+
+/// RED scaffold (55-08 Task 1): replaced by the GREEN commit.
+pub(crate) fn handle_exhausted_rotation_outcome(
+    project_root: &Path,
+    state: &mut State,
+    phase: PhaseId,
+    stage: Stage,
+    reason: Option<String>,
+    _refused: &[AgentKind],
+) -> Result<Option<StageLaunch>, CliError> {
+    handle_rate_limited_outcome(project_root, state, phase, stage, reason)
+}
+
+/// RED scaffold (55-08 Task 1): replaced by the GREEN commit.
+#[cfg(test)]
+fn rate_limit_gate_context_with(
+    state: &State,
+    phase: PhaseId,
+    stage: Stage,
+    reason: Option<String>,
+    now: Option<i64>,
+    _refused: &[AgentKind],
+) -> String {
+    rate_limit_gate_context(state, phase, stage, reason, now)
+}
+
 /// How far past `now` a rate-limit reset must lie before the gate leads with
 /// the way to another agent (D-04): beyond it, waiting is the slow way on.
 /// Deliberately a constant: there is no environment variable or config key.
@@ -7104,6 +7134,141 @@ mod tests {
             context.contains(&format!("`devflow resume --phase {phase} --agent <other>`")),
             "nothing spent names the placeholder: {context}"
         );
+    }
+
+    /// The `gate_fired` contexts recorded at `root`, in order.
+    fn gate_fired_contexts(root: &Path) -> Vec<String> {
+        std::fs::read_to_string(devflow_core::events::events_path(root))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .filter(|event| event["event"] == "gate_fired")
+            .map(|event| event["context"].as_str().unwrap_or_default().to_string())
+            .collect()
+    }
+
+    /// FAIL-01 (D-06, review round 1 should-fix): an exhausted rotation ends at 52's
+    /// rate-limit gate, whose lead says the rotation is exhausted and lists the spent
+    /// and the refused agents (`none` for an empty list) in a grammatical sentence,
+    /// keeping the reset clause and the resume command of the agent the run is on.
+    /// The state is one the pipeline reaches (claude -> codex -> pi, run on pi). A walk
+    /// that refused every member with no hop names them as refused. With nothing spent
+    /// and nothing refused the context is today's, byte for byte.
+    #[test]
+    fn an_exhausted_rotation_gate_names_the_spent_agents_and_the_reset() {
+        let phase = PhaseId::with_minor(999, 808);
+        let stage = Stage::Code;
+        let now = 1_795_102_140;
+        let near = Some(format!("rate limited until {}", now + 3600));
+        let far = Some("rate limited until 1795294800".to_string());
+        let none = Some("rate limited until whenever".to_string());
+        let mut on_pi = State::new(
+            phase,
+            AgentKind::Pi,
+            Mode::Supervise,
+            PathBuf::from("/nonexistent"),
+        );
+        on_pi.fallback_spent = vec![AgentKind::Claude, AgentKind::Codex];
+        assert!(
+            !on_pi.fallback_spent.contains(&on_pi.agent),
+            "fixture: a reachable state never lists its agent as spent"
+        );
+        let clause = "the fallback rotation is exhausted (spent: claude, codex; refused: none)";
+        let mut contexts = Vec::new();
+
+        let context = rate_limit_gate_context(&on_pi, phase, stage, near.clone(), Some(now));
+        for wanted in [
+            format!("rate limited and {clause}; once this waiting runner has ended, "),
+            "the limit resets at ".to_string(),
+            format!("devflow resume --phase {phase} --agent pi"),
+        ] {
+            assert!(context.contains(&wanted), "near: `{wanted}` in {context}");
+        }
+        contexts.push(context);
+
+        let context = rate_limit_gate_context(&on_pi, phase, stage, far.clone(), Some(now));
+        assert!(
+            context.contains(&format!("{clause}; for another agent now: ")),
+            "far: {context}"
+        );
+        assert!(context.contains("the limit resets at "), "far: {context}");
+        contexts.push(context);
+
+        let context = rate_limit_gate_context(&on_pi, phase, stage, none.clone(), Some(now));
+        assert!(
+            context.contains("the denial carried no reset time") && context.contains(clause),
+            "no reset: {context}"
+        );
+        contexts.push(context);
+
+        // A walk that refused every member before any hop: nothing spent, both refused.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut on_claude = State::new(phase, AgentKind::Claude, Mode::Supervise, root.into());
+        on_claude.stage = stage;
+        on_claude.gate_notify_cmd = Some("true".to_string());
+        workflow::save_state(&on_claude).unwrap();
+        state_on_disk_at_gate(root, phase, stage, || {
+            handle_exhausted_rotation_outcome(
+                root,
+                &mut on_claude,
+                phase,
+                stage,
+                near.clone(),
+                &[AgentKind::Codex, AgentKind::Pi],
+            )
+            .unwrap();
+        });
+        let fired = gate_fired_contexts(root);
+        assert_eq!(fired.len(), 1, "{fired:?}");
+        assert!(
+            fired[0]
+                .contains("the fallback rotation is exhausted (spent: none; refused: codex, pi)"),
+            "all refused, no hop: {}",
+            fired[0]
+        );
+        contexts.extend(fired);
+
+        // Nothing spent and nothing refused: today's text, byte for byte.
+        let plain = State::new(
+            phase,
+            AgentKind::Claude,
+            Mode::Supervise,
+            PathBuf::from("/nonexistent"),
+        );
+        let today = |lead: &str, reason: &Option<String>| {
+            lead_with_way_on(
+                GateKind::RateLimit,
+                (phase, stage),
+                None,
+                &stage_failure_context(phase, stage, lead, reason.clone()),
+            )
+        };
+        let near_reset = format!("the limit resets at {}", reset_time::format_utc(now + 3600));
+        let near_lead = format!(
+            "rate limited with no usable fallback; once this waiting runner has ended, \
+             `devflow resume --phase {phase}` relaunches the stage; {near_reset}. Cause: "
+        );
+        let context = rate_limit_gate_context(&plain, phase, stage, near.clone(), Some(now));
+        assert_eq!(context, today(&near_lead, &near), "near, nothing spent");
+        contexts.push(context);
+        let far_lead = format!(
+            "no usable fallback; for another agent now: `devflow stop --phase {phase}`, then \
+             `devflow resume --phase {phase} --agent <other>`; the limit resets at {}; once \
+             this waiting runner has ended, `devflow resume --phase {phase}` relaunches the \
+             stage on the same agent. Cause: ",
+            reset_time::format_utc(1_795_294_800)
+        );
+        let context = rate_limit_gate_context(&plain, phase, stage, far.clone(), Some(now));
+        assert_eq!(context, today(&far_lead, &far), "far, nothing spent");
+        contexts.push(context);
+
+        for context in &contexts {
+            assert!(
+                !context.contains("with the fallback rotation"),
+                "a substituted phrase broke the lead: {context}"
+            );
+        }
     }
 
     /// A clock that cannot be read leaves the reset's distance unknown, so a
