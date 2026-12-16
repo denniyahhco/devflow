@@ -632,20 +632,70 @@ fn fallback_agents_to(
         .collect()
 }
 
-/// The utilization threshold at which a stage boundary rotates early, from
-/// `devflow.toml`'s `rotate_at_utilization` key (D-08, Phase 55).
+/// The one key [`rotate_at_utilization`] reads from `devflow.toml`.
 ///
-/// Stub: returns `Ok(None)` until the reader lands.
+/// Crate-private and separate from [`DevflowConfig`] for the reason
+/// [`FallbackAgentKey`] records: a new public field there is a breaking
+/// change. The value is read as a raw [`toml::Value`] so the refusal can name
+/// what was written.
+#[derive(serde::Deserialize)]
+struct RotateAtUtilizationKey {
+    #[serde(default)]
+    rotate_at_utilization: Option<toml::Value>,
+}
+
+/// The utilization threshold at which a stage boundary rotates to the next
+/// agent early, from `devflow.toml`'s `rotate_at_utilization` key (D-08,
+/// Phase 55).
+///
+/// **Off unless set.** No flag and no environment variable: a tracked project
+/// file is the only source (D-08). A missing file, or a file without the key,
+/// is `Ok(None)`. An unreadable file follows [`load_config`]'s
+/// warn-and-default path and is treated as no key. A file that does not parse
+/// is refused with the generic `devflow.toml: <error>`.
+///
+/// Only a TOML float `x` with `x.is_finite() && 0.0 < x && x < 1.0` is
+/// accepted (T-55-21). `0` and `1` are refused, in either spelling: a
+/// threshold of 0 would rotate every stage and a threshold of 1 never fires
+/// before the quota is spent. Integers, strings, booleans and non-finite
+/// floats are refused naming the key, never coerced.
 pub fn rotate_at_utilization(project_root: &Path) -> Result<Option<f64>, String> {
     rotate_at_utilization_to(project_root, &mut std::io::stderr())
 }
 
 /// [`rotate_at_utilization`], writing the unreadable-file warning line to `err`.
 fn rotate_at_utilization_to(
-    _project_root: &Path,
-    _err: &mut dyn std::io::Write,
+    project_root: &Path,
+    err: &mut dyn std::io::Write,
 ) -> Result<Option<f64>, String> {
-    Ok(None)
+    let path = project_root.join("devflow.toml");
+    let contents = match std::fs::read_to_string(&path) {
+        Ok(contents) => contents,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            tracing::warn!(path = %path.display(), %error, "failed to read devflow config; no rotate_at_utilization key read");
+            let _ = writeln!(
+                err,
+                "warning: could not read {} ({error}); no `rotate_at_utilization` was read from it",
+                path.display()
+            );
+            return Ok(None);
+        }
+    };
+    let table = toml::from_str::<toml::Table>(&contents)
+        .map_err(|error| format!("devflow.toml: {error}"))?;
+    let key = toml::Value::Table(table)
+        .try_into::<RotateAtUtilizationKey>()
+        .map_err(|error| format!("devflow.toml: cannot read `rotate_at_utilization`: {error}"))?;
+    key.rotate_at_utilization
+        .map(|value| match value {
+            toml::Value::Float(x) if x.is_finite() && 0.0 < x && x < 1.0 => Ok(x),
+            other => Err(format!(
+                "devflow.toml: rotate_at_utilization must be a number strictly between 0 and 1 \
+                 (got {other})"
+            )),
+        })
+        .transpose()
 }
 
 /// The table a binary before the auto-answer rename read. Only its presence
