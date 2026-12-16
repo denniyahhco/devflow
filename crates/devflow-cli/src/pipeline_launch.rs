@@ -2129,7 +2129,7 @@ fn next_rotation_member(state: &State) -> Option<AgentKind> {
 /// Why [`hand_off_agent`] substitutes the agent. Its wire text is the
 /// `agent_handoff` event's `reason`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum HandoffReason {
+pub(crate) enum HandoffReason {
     /// The operator's `devflow resume --agent`.
     ResumeAgent,
     /// The operator's `devflow resume --agent <other>` on a run whose recorded delivery
@@ -2138,6 +2138,10 @@ enum HandoffReason {
     ResumeAfterCanaryRefusal,
     /// A rate limit at any stage with an unused rotation member (FAIL-01).
     RateLimited,
+    /// The finished stage's rate-limit utilization reached `rotate_at_utilization`,
+    /// so the next stage goes to an unused rotation member before any denial (FAIL-02,
+    /// D-08, D-09).
+    Utilization,
 }
 
 impl HandoffReason {
@@ -2149,6 +2153,7 @@ impl HandoffReason {
                 "resume --agent"
             }
             HandoffReason::RateLimited => "rate_limited",
+            HandoffReason::Utilization => "utilization",
         }
     }
 
@@ -2159,6 +2164,7 @@ impl HandoffReason {
             HandoffReason::ResumeAgent => prompt::HandoffCause::OperatorResume,
             HandoffReason::ResumeAfterCanaryRefusal => prompt::HandoffCause::CanaryRefused,
             HandoffReason::RateLimited => prompt::HandoffCause::RateLimited,
+            HandoffReason::Utilization => prompt::HandoffCause::Utilization,
         }
     }
 }
@@ -2217,19 +2223,21 @@ enum HandoffOutcome {
 /// (D-10): nothing here resets, stashes, cleans or checks out the worktree, and no
 /// commit count is required (D-08).
 ///
-/// `rearm` is a resume's `--fallback-agent` list: with `Some(list)` the same commit
-/// replaces the unused rotation with it (D-03: replace, not append; the spent list is
-/// the run's hop history and is kept) before it removes `to`, so a resume's re-arm is
-/// written with the switch (#299) and no state between two writes names the new agent
-/// in its own rotation.
+/// `extras.rearm` is a resume's `--fallback-agent` list: with `Some(list)` the same
+/// commit replaces the unused rotation with it (D-03: replace, not append; the spent
+/// list is the run's hop history and is kept) before it removes `to`, so a resume's
+/// re-arm is written with the switch (#299) and no state between two writes names the
+/// new agent in its own rotation. `extras.telemetry` is the reading and the threshold a
+/// [`HandoffReason::Utilization`] handoff records in its `agent_handoff` event (D-09).
 fn hand_off_agent(
     project_root: &Path,
     state: &mut State,
     to: AgentKind,
     reason: HandoffReason,
-    rearm: Option<Vec<AgentKind>>,
+    extras: HandoffExtras,
     report: &mut dyn std::io::Write,
 ) -> Result<HandoffOutcome, CliError> {
+    let HandoffExtras { rearm, telemetry } = extras;
     let from = state.agent;
     if let Some(refusal) = handoff_refusal(project_root, state, to, report) {
         return Ok(HandoffOutcome::Refused(refusal));
@@ -2248,8 +2256,12 @@ fn hand_off_agent(
 
     commit(state, |s| {
         s.agent = to;
-        // FAIL-01 (D-02): a rate-limit hop records the agent it leaves as spent.
-        if reason == HandoffReason::RateLimited {
+        // FAIL-01 (D-02): a rate-limit hop records the agent it leaves as spent, and
+        // so does a utilization hop, which leaves it before its denial (FAIL-02, D-08).
+        if matches!(
+            reason,
+            HandoffReason::RateLimited | HandoffReason::Utilization
+        ) {
             s.fallback_spent.push(from);
         }
         // D-04: the canary outcome and the session id are evidence about the
@@ -2270,20 +2282,44 @@ fn hand_off_agent(
         // names `to`, and a reason added later gets the removal without code of its own.
         s.fallback_agents.retain(|member| *member != to);
     })?;
-    events::emit(
-        project_root,
-        state.phase,
-        "agent_handoff",
-        serde_json::json!({
-            "stage": state.stage.to_string(),
-            "from_agent": from.to_string(),
-            "to_agent": to.to_string(),
-            "reason": reason.as_wire_str(),
-            "tree_dirty": tree_dirty,
-            "commit_count": commit_count,
-        }),
-    );
+    let mut payload = serde_json::json!({
+        "stage": state.stage.to_string(),
+        "from_agent": from.to_string(),
+        "to_agent": to.to_string(),
+        "reason": reason.as_wire_str(),
+        "tree_dirty": tree_dirty,
+        "commit_count": commit_count,
+    });
+    // D-09: an early hop names the reading that moved the run and the threshold it met.
+    if let Some(HandoffTelemetry {
+        utilization,
+        threshold,
+    }) = telemetry
+    {
+        payload["utilization"] = serde_json::json!(utilization);
+        payload["threshold"] = serde_json::json!(threshold);
+    }
+    events::emit(project_root, state.phase, "agent_handoff", payload);
     Ok(HandoffOutcome::HandedOff { from })
+}
+
+/// The reading a utilization handoff acted on and the `rotate_at_utilization` it met
+/// (FAIL-02, D-09), carried into its `agent_handoff` event.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct HandoffTelemetry {
+    /// The finished stage's highest live utilization.
+    pub(crate) utilization: f64,
+    /// The configured `rotate_at_utilization`.
+    pub(crate) threshold: f64,
+}
+
+/// What a [`hand_off_agent`] call writes or records besides the switch itself.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct HandoffExtras {
+    /// A resume's `--fallback-agent` re-arm, written in the switch's commit (#299).
+    rearm: Option<Vec<AgentKind>>,
+    /// A utilization handoff's reading and threshold (D-09).
+    telemetry: Option<HandoffTelemetry>,
 }
 
 /// The checks [`hand_off_agent`] makes before it writes anything, on a copy of `state`
@@ -2390,47 +2426,110 @@ fn fail_over_on_rate_limit(
     stage: Stage,
     reason: Option<String>,
 ) -> Result<Option<StageLaunch>, CliError> {
-    let members: Vec<AgentKind> = state
-        .fallback_agents
+    let members = state.fallback_agents.clone();
+    let walked = walk_rotation(
+        project_root,
+        state,
+        HandoffReason::RateLimited,
+        &members,
+        HandoffExtras::default(),
+        &mut std::io::stdout(),
+    )?;
+    let (from, to) = match walked {
+        RotationWalk::HandedOff { from, to } => (from, to),
+        RotationWalk::AllRefused(refused) => {
+            return handle_exhausted_rotation_outcome(
+                project_root,
+                state,
+                phase,
+                stage,
+                reason,
+                &refused,
+            );
+        }
+        RotationWalk::Empty => {
+            return handle_exhausted_rotation_outcome(
+                project_root,
+                state,
+                phase,
+                stage,
+                reason,
+                &[],
+            );
+        }
+    };
+    #[cfg(test)]
+    test_hold("after_failover_commit");
+    let relaunch = HandoffRelaunch {
+        from,
+        to,
+        rate_limit: reason,
+    };
+    let relaunched = launch_stage(state, None, Some(stage));
+    match relaunched {
+        // Inside the runner the launch comes back here: it carries the
+        // handoff, so a start the runner cannot make names it (`failed_start`).
+        Ok(Some(mut launch)) => {
+            launch.relaunch = Some(relaunch);
+            Ok(Some(launch))
+        }
+        Ok(None) => Ok(None),
+        Err(err) => {
+            let (event, payload, infra_reason) =
+                failed_start(stage, state.agent, Some(&relaunch), &err.to_string());
+            events::emit(project_root, phase, event, payload);
+            handle_infra_outcome(project_root, state, stage, Some(infra_reason))
+        }
+    }
+}
+
+/// What [`walk_rotation`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RotationWalk {
+    /// The run now names `to`; `from` is the agent it left.
+    HandedOff { from: AgentKind, to: AgentKind },
+    /// Members existed and every one was refused, in order; nothing was written.
+    AllRefused(Vec<AgentKind>),
+    /// No member other than the run's agent: nothing was tried.
+    Empty,
+}
+
+/// Walk `members` (the caller's snapshot of the rotation) once, in order, skipping the
+/// run's agent, and hand the run to the first member [`hand_off_agent`] admits, for
+/// `reason` with `extras` (FAIL-01, FAIL-02). Shared by the denial walk
+/// ([`fail_over_on_rate_limit`]) and the utilization walk ([`route_on_utilization`],
+/// a resume that launches the next stage).
+///
+/// Each member is checked once, by [`hand_off_agent`] itself, immediately before its own
+/// commit; the walk makes no separate pre-check whose answer a second check could
+/// contradict (review round 1 item 7). A refused member is never a silent skip (D-07):
+/// `agent_handoff_refused` names it and the refusal, at the stage it would have run
+/// (the advanced stage when `extras` carries a resume's advance), and a refusal whose
+/// health check timed out also emits `agent_health_check_timed_out` (`during:
+/// handoff`, #287). Only a committed hop removes a member from the rotation (D-02), so
+/// a refused one stays unused. The snapshot is finite and walked once: never a loop.
+pub(crate) fn walk_rotation(
+    project_root: &Path,
+    state: &mut State,
+    reason: HandoffReason,
+    members: &[AgentKind],
+    extras: HandoffExtras,
+    report: &mut dyn std::io::Write,
+) -> Result<RotationWalk, CliError> {
+    let phase = state.phase;
+    let candidates: Vec<AgentKind> = members
         .iter()
         .copied()
         .filter(|member| *member != state.agent)
         .collect();
+    if candidates.is_empty() {
+        return Ok(RotationWalk::Empty);
+    }
     let mut refused = Vec::new();
-    for to in members {
-        match hand_off_agent(
-            project_root,
-            state,
-            to,
-            HandoffReason::RateLimited,
-            None,
-            &mut std::io::stdout(),
-        )? {
-            HandoffOutcome::HandedOff { from } => {
-                #[cfg(test)]
-                test_hold("after_failover_commit");
-                let relaunch = HandoffRelaunch {
-                    from,
-                    to,
-                    rate_limit: reason,
-                };
-                let relaunched = launch_stage(state, None, Some(stage));
-                return match relaunched {
-                    // Inside the runner the launch comes back here: it carries the
-                    // handoff, so a start the runner cannot make names it (`failed_start`).
-                    Ok(Some(mut launch)) => {
-                        launch.relaunch = Some(relaunch);
-                        Ok(Some(launch))
-                    }
-                    Ok(None) => Ok(None),
-                    Err(err) => {
-                        let (event, payload, infra_reason) =
-                            failed_start(stage, state.agent, Some(&relaunch), &err.to_string());
-                        events::emit(project_root, phase, event, payload);
-                        handle_infra_outcome(project_root, state, stage, Some(infra_reason))
-                    }
-                };
-            }
+    for to in candidates {
+        let stage = state.stage;
+        match hand_off_agent(project_root, state, to, reason, extras.clone(), report)? {
+            HandoffOutcome::HandedOff { from } => return Ok(RotationWalk::HandedOff { from, to }),
             HandoffOutcome::Refused(refusal) => {
                 events::emit(
                     project_root,
@@ -2459,7 +2558,107 @@ fn fail_over_on_rate_limit(
             }
         }
     }
-    handle_exhausted_rotation_outcome(project_root, state, phase, stage, reason, &refused)
+    Ok(RotationWalk::AllRefused(refused))
+}
+
+/// The finished stage's utilization when it reached `threshold` (FAIL-02, D-08), else
+/// `None`: the one predicate stage boundaries and a resume that launches the next stage
+/// share.
+///
+/// `Some(u)` only when the run is on Claude, the only agent whose stream carries the
+/// telemetry, so a capture another agent left behind (a handoff committed before a
+/// crash) never moves the run (T-55-24); the phase's stage capture reads a live
+/// utilization ([`agent_result::stage_utilization`]); and that reading is at or above
+/// `threshold`.
+pub(crate) fn utilization_trigger(
+    project_root: &Path,
+    state: &State,
+    phase: PhaseId,
+    threshold: f64,
+) -> Option<f64> {
+    if state.agent != AgentKind::Claude {
+        return None;
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|elapsed| i64::try_from(elapsed.as_secs()).ok())?;
+    agent_result::stage_utilization(project_root, phase, now)
+        .filter(|utilization| *utilization >= threshold)
+}
+
+/// What [`route_on_utilization`] decided at a boundary.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum UtilizationRoute {
+    /// Launch the next stage on the agent the run is on.
+    Stay,
+    /// The run was handed to an unused member; launch the next stage on it.
+    HandedOff,
+    /// Members existed and every one was refused: the plain utilization gate
+    /// ([`crate::pipeline_outcomes::handle_utilization_exhausted`]).
+    AllRefused {
+        refused: Vec<AgentKind>,
+        utilization: f64,
+        threshold: f64,
+    },
+}
+
+/// Route the stage the run has just entered on the finished stage's utilization
+/// (FAIL-02, D-08, D-09, operator Q2), after the boundary's commit (`enter_stage`, or a
+/// loop-back's) and before the launch: at or above `rotate_at_utilization`, walk
+/// `state.fallback_agents` for [`HandoffReason::Utilization`], recording the reading and
+/// the threshold. No threshold configured, no trigger ([`utilization_trigger`]) or no
+/// member other than the run's agent stays on the agent. A `rotate_at_utilization` the
+/// boundary cannot read is a warning and a `utilization_check_skipped` event, never a
+/// stop: `start` and `resume` refuse a bad value up front.
+pub(crate) fn route_on_utilization(
+    project_root: &Path,
+    state: &mut State,
+    phase: PhaseId,
+    stage: Stage,
+) -> Result<UtilizationRoute, CliError> {
+    let threshold = match devflow_core::config::rotate_at_utilization(project_root) {
+        Ok(Some(threshold)) => threshold,
+        Ok(None) => return Ok(UtilizationRoute::Stay),
+        Err(why) => {
+            warn!("phase {phase}: the utilization check at {stage} was skipped: {why}");
+            events::emit(
+                project_root,
+                phase,
+                "utilization_check_skipped",
+                serde_json::json!({ "stage": stage.to_string(), "reason": why }),
+            );
+            return Ok(UtilizationRoute::Stay);
+        }
+    };
+    let Some(utilization) = utilization_trigger(project_root, state, phase, threshold) else {
+        return Ok(UtilizationRoute::Stay);
+    };
+    let members = state.fallback_agents.clone();
+    let extras = HandoffExtras {
+        telemetry: Some(HandoffTelemetry {
+            utilization,
+            threshold,
+        }),
+        ..HandoffExtras::default()
+    };
+    let walked = walk_rotation(
+        project_root,
+        state,
+        HandoffReason::Utilization,
+        &members,
+        extras,
+        &mut std::io::stdout(),
+    )?;
+    Ok(match walked {
+        RotationWalk::HandedOff { .. } => UtilizationRoute::HandedOff,
+        RotationWalk::AllRefused(refused) => UtilizationRoute::AllRefused {
+            refused,
+            utilization,
+            threshold,
+        },
+        RotationWalk::Empty => UtilizationRoute::Stay,
+    })
 }
 
 /// [`resume_with_fallback`] with no `--fallback-agent`: the shorthand the tests use.
@@ -3106,7 +3305,10 @@ fn resume_loaded(
             &mut state,
             requested,
             handoff_reason,
-            rearm.clone(),
+            HandoffExtras {
+                rearm: rearm.clone(),
+                ..HandoffExtras::default()
+            },
             &mut report,
         );
         write_handoff_report(
@@ -9713,7 +9915,7 @@ mod tests {
             &mut state,
             AgentKind::Claude,
             HandoffReason::RateLimited,
-            None,
+            HandoffExtras::default(),
             &mut std::io::stdout(),
         )
         .unwrap();
@@ -9782,7 +9984,7 @@ mod tests {
             &mut state,
             AgentKind::Codex,
             HandoffReason::RateLimited,
-            None,
+            HandoffExtras::default(),
             &mut std::io::stdout(),
         )
         .unwrap();
@@ -9830,7 +10032,7 @@ mod tests {
             &mut state,
             AgentKind::Codex,
             HandoffReason::RateLimited,
-            None,
+            HandoffExtras::default(),
             &mut std::io::stdout(),
         )
         .unwrap();
@@ -11121,7 +11323,7 @@ mod tests {
             &mut state,
             AgentKind::Codex,
             HandoffReason::RateLimited,
-            None,
+            HandoffExtras::default(),
             &mut Vec::new(),
         )
         .unwrap();
