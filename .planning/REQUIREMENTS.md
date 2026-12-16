@@ -94,7 +94,7 @@ requirement closes a backlog entry, the entry is named; `.planning/user/V4-CUT-I
       threshold, the next stage launches on the next agent in the rotation before a denial happens.
 - [ ] **FAIL-03**: The relaunched agent's prompt says which agent it is taking over from and why, and that the tree may
       hold that agent's uncommitted work which must not be discarded. Closes 999.215.
-- [ ] **FAIL-04**: Both torn-line orders — a partial line read only at EOF after the idle check, and a partial line that
+- [x] **FAIL-04**: Both torn-line orders — a partial line read only at EOF after the idle check, and a partial line that
       never reaches the capture because an escaped process holds stdout — classify as torn, never `RateLimited`, with
       a test for each order and its control. Closes 999.207, 999.209.
 - [ ] **FAIL-05**: The first non-`allowed` `rate_limit_event` seen in a stream capture is archived under
@@ -155,7 +155,7 @@ Populated during roadmap creation (2026-11-08). Phase order and dependencies: RO
 | FAIL-01 | Phase 55 — Failover Generalized | Pending |
 | FAIL-02 | Phase 55 — Failover Generalized | Pending |
 | FAIL-03 | Phase 55 — Failover Generalized | Pending |
-| FAIL-04 | Phase 55 — Failover Generalized | Pending |
+| FAIL-04 | Phase 55 — Failover Generalized | Complete |
 | FAIL-05 | Phase 55 — Failover Generalized | Pending |
 | FAIL-06 | Phase 55 — Failover Generalized | Pending |
 
