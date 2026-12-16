@@ -3800,6 +3800,252 @@ mod tests {
         assert!(!after.stopped, "no pause, no halt");
     }
 
+    // ---- FAIL-02: routing the next stage on utilization (D-08, D-09) ----
+
+    /// A Supervise-mode run of `phase` on `agent` that has just finished Plan, at `root`
+    /// (a fresh repo), with `rotation` unused and its delivery canary recorded
+    /// `Confirmed`, so a Claude launch runs none. Saved; the copy is returned.
+    fn a_finished_plan(
+        root: &Path,
+        phase: PhaseId,
+        agent: AgentKind,
+        rotation: &[AgentKind],
+    ) -> State {
+        init_repo(root);
+        let mut state = State::new(phase, agent, Mode::Supervise, root.to_path_buf());
+        state.verification_baseline_captured = true;
+        state.stage = Stage::Plan;
+        state.fallback_agents = rotation.to_vec();
+        state.canary = Some(devflow_core::canary::CanaryOutcome::Confirmed);
+        workflow::save_state(&state).unwrap();
+        state
+    }
+
+    /// `transition` from Plan to Code for `state`, with the launches it made.
+    fn transition_to_code_recording_launches(
+        root: &Path,
+        state: &mut State,
+    ) -> (
+        Result<Option<StageLaunch>, CliError>,
+        Vec<(Stage, AgentKind)>,
+    ) {
+        crate::pipeline_launch::LAUNCH_PROBE.set(Some(Vec::new()));
+        let launch = transition(root, state, Stage::Code);
+        let probe = crate::pipeline_launch::LAUNCH_PROBE
+            .take()
+            .expect("the probe was set");
+        (launch, probe)
+    }
+
+    /// FAIL-02 (D-08, D-09, ROADMAP criterion 2): a finished Plan whose capture reads
+    /// 0.95 against `rotate_at_utilization = 0.9` hands Code to codex, the next unused
+    /// member, before any denial. One `agent_handoff` names the reason `utilization`,
+    /// the reading and the threshold, after the boundary's `transition`; the hop spends
+    /// claude like a denial, and the Code prompt ends with the handoff block (D-10).
+    #[test]
+    fn utilization_over_the_threshold_hands_the_next_stage_to_the_next_member() {
+        const NAME: &str = "pipeline_gate::tests::\
+                            utilization_over_the_threshold_hands_the_next_stage_to_the_next_member";
+        enter_path_isolated_child!(NAME, waiting_codex_dir());
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(6120);
+        let mut state = a_finished_plan(root, phase, AgentKind::Claude, &[AgentKind::Codex]);
+        write_rotate_at_utilization(root, "0.9");
+        write_utilization_capture(root, phase, 0.95);
+
+        let (launch, probe) = transition_to_code_recording_launches(root, &mut state);
+
+        assert_eq!(
+            probe,
+            vec![(Stage::Code, AgentKind::Codex)],
+            "Code launches under the next member"
+        );
+        let handoffs = events_named(root, "agent_handoff");
+        assert_eq!(handoffs.len(), 1, "one handoff: {handoffs:?}");
+        let handoff = &handoffs[0];
+        assert_eq!(handoff["reason"], "utilization", "{handoff}");
+        assert_eq!(handoff["utilization"], 0.95, "{handoff}");
+        assert_eq!(handoff["threshold"], 0.9, "{handoff}");
+        assert_eq!(handoff["from_agent"], "claude", "{handoff}");
+        assert_eq!(handoff["to_agent"], "codex", "{handoff}");
+        assert_eq!(handoff["stage"], "code", "{handoff}");
+        let names = event_names(root);
+        let moved_at = names.iter().position(|name| name == "transition");
+        let handed_at = names.iter().position(|name| name == "agent_handoff");
+        assert!(
+            moved_at.is_some() && moved_at < handed_at,
+            "the transition precedes the handoff: {names:?}"
+        );
+        let after = workflow::load_state(root, phase).unwrap();
+        assert_eq!(after.agent, AgentKind::Codex);
+        assert_eq!(after.stage, Stage::Code);
+        assert_eq!(
+            after.fallback_spent,
+            vec![AgentKind::Claude],
+            "claude is spent"
+        );
+        assert!(after.fallback_agents.is_empty(), "codex left the rotation");
+        assert_eq!(
+            after.handoff_note,
+            Some(devflow_core::state::HandoffNote::new(
+                AgentKind::Claude,
+                devflow_core::prompt::HandoffCause::Utilization
+            ))
+        );
+        let launch = launch
+            .expect("the transition launched")
+            .expect("Code was launched");
+        let block = devflow_core::prompt::handoff_block(
+            AgentKind::Claude,
+            devflow_core::prompt::HandoffCause::Utilization,
+        );
+        assert!(
+            launch.args.iter().any(|arg| arg.ends_with(&block)),
+            "the Code prompt ends with the handoff block: {:?}",
+            launch.args
+        );
+    }
+
+    /// FAIL-02 control (D-09): 0.89 is under 0.9, so Code stays on claude and no
+    /// `agent_handoff` is recorded. Claude's launch then fails on the codex-only PATH,
+    /// after the probe recorded it.
+    #[test]
+    fn utilization_below_the_threshold_keeps_the_agent() {
+        const NAME: &str = "pipeline_gate::tests::utilization_below_the_threshold_keeps_the_agent";
+        enter_path_isolated_child!(NAME, waiting_codex_dir());
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(6121);
+        let mut state = a_finished_plan(root, phase, AgentKind::Claude, &[AgentKind::Codex]);
+        write_rotate_at_utilization(root, "0.9");
+        write_utilization_capture(root, phase, 0.89);
+
+        let (_launch, probe) = transition_to_code_recording_launches(root, &mut state);
+
+        assert_eq!(
+            probe,
+            vec![(Stage::Code, AgentKind::Claude)],
+            "Code stays on claude"
+        );
+        assert!(events_named(root, "agent_handoff").is_empty(), "no handoff");
+        let after = workflow::load_state(root, phase).unwrap();
+        assert_eq!(after.agent, AgentKind::Claude);
+        assert_eq!(
+            after.fallback_agents,
+            vec![AgentKind::Codex],
+            "codex stays unused"
+        );
+    }
+
+    /// FAIL-02 boundary: a reading exactly at the threshold routes (`>=`).
+    #[test]
+    fn utilization_exactly_at_the_threshold_routes() {
+        const NAME: &str = "pipeline_gate::tests::utilization_exactly_at_the_threshold_routes";
+        enter_path_isolated_child!(NAME, waiting_codex_dir());
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(6122);
+        let mut state = a_finished_plan(root, phase, AgentKind::Claude, &[AgentKind::Codex]);
+        write_rotate_at_utilization(root, "0.9");
+        write_utilization_capture(root, phase, 0.9);
+
+        let (_launch, probe) = transition_to_code_recording_launches(root, &mut state);
+
+        assert_eq!(
+            probe,
+            vec![(Stage::Code, AgentKind::Codex)],
+            "0.9 at 0.9 routes"
+        );
+        let handoffs = events_named(root, "agent_handoff");
+        assert_eq!(handoffs.len(), 1, "{handoffs:?}");
+        assert_eq!(handoffs[0]["reason"], "utilization", "{}", handoffs[0]);
+    }
+
+    /// D-08: with no `rotate_at_utilization` configured, even 0.99 routes nothing.
+    #[test]
+    fn no_threshold_configured_never_routes_on_utilization() {
+        const NAME: &str =
+            "pipeline_gate::tests::no_threshold_configured_never_routes_on_utilization";
+        enter_path_isolated_child!(NAME, waiting_codex_dir());
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(6123);
+        let mut state = a_finished_plan(root, phase, AgentKind::Claude, &[AgentKind::Codex]);
+        write_utilization_capture(root, phase, 0.99);
+
+        let (_launch, probe) = transition_to_code_recording_launches(root, &mut state);
+
+        assert_eq!(
+            probe,
+            vec![(Stage::Code, AgentKind::Claude)],
+            "no key, no routing"
+        );
+        assert!(events_named(root, "agent_handoff").is_empty(), "no handoff");
+    }
+
+    /// D-08, operator Q2: over the threshold with no unused rotation member, the run
+    /// continues on the agent it is on, with no gate and no refusal.
+    #[test]
+    fn utilization_with_an_empty_rotation_continues_on_the_agent() {
+        const NAME: &str =
+            "pipeline_gate::tests::utilization_with_an_empty_rotation_continues_on_the_agent";
+        enter_path_isolated_child!(NAME, waiting_codex_dir());
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(6124);
+        let mut state = a_finished_plan(root, phase, AgentKind::Claude, &[]);
+        write_rotate_at_utilization(root, "0.9");
+        write_utilization_capture(root, phase, 0.99);
+
+        let (_launch, probe) = transition_to_code_recording_launches(root, &mut state);
+
+        assert_eq!(
+            probe,
+            vec![(Stage::Code, AgentKind::Claude)],
+            "Code stays on claude"
+        );
+        assert!(events_named(root, "agent_handoff").is_empty(), "no handoff");
+        assert!(
+            events_named(root, "agent_handoff_refused").is_empty(),
+            "no member, no refusal"
+        );
+        assert!(
+            !Gates::gate_path(root, phase, Stage::Code).exists(),
+            "no gate opened"
+        );
+    }
+
+    /// T-55-24 (D-08): the telemetry is read only on the agent whose stream carries it.
+    /// A run on codex (a handoff committed before a crash) with a Claude-shaped capture
+    /// at 0.99 left behind routes nothing; claude is on the PATH, so a hop would launch.
+    #[test]
+    fn a_capture_left_by_another_agent_never_routes() {
+        const NAME: &str = "pipeline_gate::tests::a_capture_left_by_another_agent_never_routes";
+        enter_path_isolated_child!(NAME, {
+            let path_dir = waiting_codex_dir();
+            add_agent_stub(path_dir.path(), "claude");
+            path_dir
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(6125);
+        let mut state = a_finished_plan(root, phase, AgentKind::Codex, &[AgentKind::Claude]);
+        write_rotate_at_utilization(root, "0.9");
+        write_utilization_capture(root, phase, 0.99);
+
+        let (_launch, probe) = transition_to_code_recording_launches(root, &mut state);
+
+        assert_eq!(
+            probe,
+            vec![(Stage::Code, AgentKind::Codex)],
+            "Code stays on codex"
+        );
+        assert!(events_named(root, "agent_handoff").is_empty(), "no handoff");
+        let after = workflow::load_state(root, phase).unwrap();
+        assert_eq!(after.fallback_agents, vec![AgentKind::Claude]);
+    }
+
     /// A PATH dir whose `codex` waits (bounded, about 60 s) for a file that never
     /// appears, with `sleep` for that wait, so a stage launched onto it stays
     /// running and its supervisor writes no state while the test reads it.
