@@ -3311,6 +3311,12 @@ fn refuse_recorded_canary_for_resume(
     }
 }
 
+/// RED scaffold (55-10 Task 1): replaced by the implementation in the GREEN commit.
+fn same_agent_resume_note(agent: AgentKind, cleared: bool) -> String {
+    let _ = (agent, cleared);
+    String::new()
+}
+
 /// The fallback checks `resume` makes before it writes anything (D-01, D-02, D-03).
 ///
 /// The run is judged as it would launch: its agent after `--agent`. A non-empty
@@ -11144,6 +11150,258 @@ mod tests {
         assert!(
             argv.iter().any(|arg| arg.ends_with(&block)),
             "the codex prompt ends with the operator-resume block: {argv:?}"
+        );
+    }
+
+    // ---- FAIL-06 (D-16): resume's three `--agent` cases on a refused canary ----
+
+    /// [`save_stopped_code_run`] whose recorded delivery canary refused Claude
+    /// (`Absent`), so every launch under Claude at Code is refused until it is cleared.
+    fn save_stopped_code_run_with_a_refused_canary(
+        root: &Path,
+        phase: PhaseId,
+        rotation: &[AgentKind],
+    ) -> State {
+        let mut state = save_stopped_code_run(root, phase, rotation, &[]);
+        state.canary = Some(canary::CanaryOutcome::Absent);
+        workflow::save_state(&state).unwrap();
+        assert!(
+            recorded_canary_refusal(&state).is_some(),
+            "premise: the recorded canary refuses Claude at Code"
+        );
+        state
+    }
+
+    /// FAIL-06 (D-16, closes 999.194): `resume --agent claude` on a Claude run whose
+    /// recorded canary refused Claude clears that refusal in the resume's commit, records
+    /// one `canary_cleared_by_resume` naming the agent and the stage, hands nothing off,
+    /// and relaunches the run once, under Claude, so its launch runs the canary again.
+    /// The relaunch is counted as the runner unit the resume starts: a resume launches the
+    /// stage through that runner, never through an in-process [`launch_stage`].
+    #[test]
+    fn resume_with_the_same_agent_reruns_a_refused_canary_once() {
+        const NAME: &str =
+            "pipeline_launch::tests::resume_with_the_same_agent_reruns_a_refused_canary_once";
+        if parent_of_a_claude_and_codex_child(NAME, &[]) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(6110);
+        save_stopped_code_run_with_a_refused_canary(root, phase, &[]);
+
+        let result =
+            resume_with_fallback(root, phase, Some(AgentKind::Claude), vec![], false, false);
+        let _runners = crate::service::double::LaunchedRunners;
+        let error = result.as_ref().err().map(ToString::to_string);
+        assert!(
+            result.is_ok(),
+            "resume --agent claude reruns the refused canary instead of refusing: {error:?}"
+        );
+
+        let reloaded = workflow::load_state(root, phase).unwrap();
+        assert_eq!(
+            reloaded.canary, None,
+            "the resume's commit cleared the recorded refusal"
+        );
+        assert_eq!(reloaded.agent, AgentKind::Claude, "the run stays on claude");
+        assert!(!reloaded.stopped, "the resume cleared the stop");
+        assert_eq!(
+            reloaded.handoff_note, None,
+            "a same-agent resume is no handoff"
+        );
+        assert!(
+            events_named(root, "agent_handoff").is_empty(),
+            "a same-agent resume emits no agent_handoff"
+        );
+        let cleared = events_named(root, "canary_cleared_by_resume");
+        assert_eq!(cleared.len(), 1, "one clear event: {cleared:?}");
+        assert_eq!(cleared[0]["agent"], "claude", "{}", cleared[0]);
+        assert_eq!(cleared[0]["stage"], "code", "{}", cleared[0]);
+        assert_eq!(
+            crate::service::double::launched_units().len(),
+            1,
+            "the resume relaunched the run exactly once"
+        );
+    }
+
+    /// FAIL-06 control (D-16): a plain `resume` on a run whose recorded canary refused its
+    /// agent is still refused with the existing text, which names the way on, and writes
+    /// nothing: the state file is byte-identical, no clear is recorded, nothing launches.
+    #[test]
+    fn resume_without_an_agent_still_refuses_a_refused_canary() {
+        const NAME: &str =
+            "pipeline_launch::tests::resume_without_an_agent_still_refuses_a_refused_canary";
+        if parent_of_a_claude_and_codex_child(NAME, &[]) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(6111);
+        save_stopped_code_run_with_a_refused_canary(root, phase, &[]);
+        let state_file = workflow::state_path(root, phase);
+        let before = std::fs::read(&state_file).unwrap();
+
+        let error = resume_with_fallback(root, phase, None, vec![], false, false)
+            .expect_err("a plain resume is refused")
+            .to_string();
+
+        assert!(
+            error.starts_with(
+                "resume refused: the delivery canary recorded for this run refuses claude at \
+                 the code stage (background-task notification delivery is ABSENT)"
+            ),
+            "{error}"
+        );
+        assert!(
+            error.contains(&format!("devflow resume --phase {phase} --agent <other>")),
+            "the refusal names the way on: {error}"
+        );
+        assert!(error.ends_with("Nothing was changed."), "{error}");
+        assert_eq!(
+            std::fs::read(&state_file).unwrap(),
+            before,
+            "a refused resume leaves the state file as it was"
+        );
+        assert!(
+            events_named(root, "canary_cleared_by_resume").is_empty(),
+            "nothing was cleared"
+        );
+        assert!(
+            crate::service::double::launched_units().is_empty(),
+            "nothing launched"
+        );
+    }
+
+    /// FAIL-06 (D-16): `resume --agent claude` on a Claude run with no recorded refusal
+    /// says the run is already on claude and nothing changed, and is otherwise a plain
+    /// resume: the confirmed canary is kept, nothing is cleared or handed off, and the
+    /// run relaunches once under claude.
+    #[test]
+    fn resume_with_the_same_agent_and_no_refusal_says_nothing_changed() {
+        assert_eq!(
+            same_agent_resume_note(AgentKind::Claude, false),
+            "resume: the run is already on claude; --agent claude changed nothing"
+        );
+        assert_eq!(
+            same_agent_resume_note(AgentKind::Claude, true),
+            "resume: cleared the delivery canary refusal recorded for claude; the relaunch \
+             runs the canary again"
+        );
+        const NAME: &str = "pipeline_launch::tests::resume_with_the_same_agent_and_no_refusal_says_nothing_changed";
+        if parent_of_a_claude_and_codex_child(NAME, &[]) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(6112);
+        save_stopped_code_run(root, phase, &[AgentKind::Codex], &[]);
+
+        let result =
+            resume_with_fallback(root, phase, Some(AgentKind::Claude), vec![], false, false);
+        let _runners = crate::service::double::LaunchedRunners;
+        let error = result.as_ref().err().map(ToString::to_string);
+        assert!(result.is_ok(), "the same-agent resume runs: {error:?}");
+
+        let reloaded = workflow::load_state(root, phase).unwrap();
+        assert_eq!(reloaded.agent, AgentKind::Claude);
+        assert_eq!(
+            reloaded.canary,
+            Some(canary::CanaryOutcome::Confirmed),
+            "a confirmed canary is kept"
+        );
+        assert_eq!(reloaded.handoff_note, None);
+        assert_eq!(
+            reloaded.fallback_agents,
+            vec![AgentKind::Codex],
+            "the rotation is kept"
+        );
+        assert!(!reloaded.stopped);
+        assert!(events_named(root, "canary_cleared_by_resume").is_empty());
+        assert!(events_named(root, "agent_handoff").is_empty());
+        assert_eq!(crate::service::double::launched_units().len(), 1);
+    }
+
+    /// FAIL-06 with D-11 and operator Q4: `resume --agent codex` on a Claude run whose
+    /// recorded canary refused Claude hands off with the canary cause, not the operator's:
+    /// the handoff commit writes `HandoffNote(claude, CanaryRefused)`, drops codex from the
+    /// unused rotation as every resume handoff does, leaves the spent list as it was (an
+    /// operator's move, not a rotation hop), and the codex prompt ends with that block.
+    #[test]
+    fn resume_agent_after_a_canary_refusal_carries_the_canary_cause() {
+        const NAME: &str =
+            "pipeline_launch::tests::resume_agent_after_a_canary_refusal_carries_the_canary_cause";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            let path_dir = argv_recording_agents_dir();
+            devflow_core::test_support::write_executable(
+                &path_dir.path().join("pi"),
+                PI_READY_STUB,
+            );
+            let output =
+                crate::test_support::run_hermetic_test_in_child(NAME, path_dir.path(), &[]);
+            devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(6113);
+        save_stopped_code_run_with_a_refused_canary(
+            root,
+            phase,
+            &[AgentKind::Codex, AgentKind::Pi],
+        );
+
+        let snapshot: std::rc::Rc<std::cell::RefCell<Option<State>>> = std::rc::Rc::default();
+        let seen = std::rc::Rc::clone(&snapshot);
+        let hook_root = root.to_path_buf();
+        set_after_handoff(move || {
+            *seen.borrow_mut() = Some(workflow::load_state(&hook_root, phase).unwrap());
+        });
+
+        crate::service::double::set_full_runner(true);
+        let result =
+            resume_with_fallback(root, phase, Some(AgentKind::Codex), vec![], false, false);
+        let _runners = crate::service::double::LaunchedRunners;
+        result.expect("resume --agent codex hands off after the canary refusal");
+
+        let between = snapshot
+            .borrow_mut()
+            .take()
+            .expect("the hook ran after the handoff");
+        assert_eq!(
+            between.handoff_note,
+            Some(devflow_core::state::HandoffNote::new(
+                AgentKind::Claude,
+                prompt::HandoffCause::CanaryRefused
+            )),
+            "the handoff commit writes the canary cause"
+        );
+        assert_eq!(
+            between.fallback_agents,
+            vec![AgentKind::Pi],
+            "the handoff commit drops codex from the unused rotation (Q4)"
+        );
+        assert!(
+            between.fallback_spent.is_empty(),
+            "an operator's move spends no agent: {:?}",
+            between.fallback_spent
+        );
+        assert_eq!(
+            between.canary, None,
+            "the handoff cleared the recorded canary"
+        );
+        let handoffs = events_named(root, "agent_handoff");
+        assert_eq!(handoffs.len(), 1, "{handoffs:?}");
+        assert_eq!(handoffs[0]["reason"], "resume --agent", "{}", handoffs[0]);
+        assert!(
+            events_named(root, "canary_cleared_by_resume").is_empty(),
+            "a handoff is not a same-agent clear"
+        );
+        let block = prompt::handoff_block(AgentKind::Claude, prompt::HandoffCause::CanaryRefused);
+        let argv = recorded_argv(root, "codex");
+        assert!(
+            argv.iter().any(|arg| arg.ends_with(&block)),
+            "the codex prompt ends with the canary-refusal block: {argv:?}"
         );
     }
 
