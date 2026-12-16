@@ -427,6 +427,81 @@ mod tests {
         ));
     }
 
+    /// D-17 (#287): with a hanging stub of every agent's launch program on
+    /// `PATH`, every driver's `health` returns within the probe bound plus
+    /// 5 s, and no probe's `sleep` descendant outlives the check. Fails if a
+    /// driver later adds an unbounded probe.
+    #[test]
+    fn every_driver_health_returns_within_the_probe_bound() {
+        const NAME: &str = "agents::tests::every_driver_health_returns_within_the_probe_bound";
+        const KINDS: [AgentKind; 6] = [
+            AgentKind::Claude,
+            AgentKind::Codex,
+            AgentKind::OpenCode,
+            AgentKind::Pi,
+            AgentKind::Antigravity,
+            AgentKind::Hermes,
+        ];
+        // No wildcard arm: a new `AgentKind` variant fails to compile here
+        // until it is listed, and then belongs in `KINDS` too.
+        for kind in KINDS {
+            match kind {
+                AgentKind::Claude
+                | AgentKind::Codex
+                | AgentKind::OpenCode
+                | AgentKind::Pi
+                | AgentKind::Antigravity
+                | AgentKind::Hermes => {}
+            }
+        }
+        // The program each driver launches: the expression the CLI's
+        // `preflight::agent_program` wraps.
+        let program = |kind: AgentKind| driver_for(kind).build_command(PhaseId::new(0), "", &[]).0;
+
+        if crate::test_support::in_child_test(NAME) {
+            let bound = opencode::PROBE_TIMEOUT + std::time::Duration::from_secs(5);
+            for kind in KINDS {
+                let state = crate::state::State::new(
+                    PhaseId::new(0),
+                    kind,
+                    crate::mode::Mode::Auto,
+                    PathBuf::from("/tmp"),
+                );
+                let started = std::time::Instant::now();
+                let _ = driver_for(kind).health(&state);
+                assert!(
+                    started.elapsed() < bound,
+                    "{kind:?} health (`{}`) must return within {bound:?}, took {:?}",
+                    program(kind),
+                    started.elapsed()
+                );
+            }
+            return;
+        }
+
+        let stub_dir = tempfile::tempdir().expect("create stub dir");
+        for kind in KINDS {
+            write_hanging_stub(stub_dir.path(), program(kind), 60);
+        }
+        let output = crate::test_support::run_test_in_child(
+            NAME,
+            stub_dir.path(),
+            &[("PI_CODING_AGENT_DIR", stub_dir.path().as_os_str())],
+        );
+        crate::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
+        for kind in KINDS {
+            let Some(pid) = hanging_stub_pid(stub_dir.path(), program(kind)) else {
+                continue;
+            };
+            // SIGKILL returning does not mean the target is gone yet (999.232).
+            crate::test_support::wait_until(
+                std::time::Duration::from_secs(2),
+                &format!("{kind:?}'s timed-out probe descendant {pid} to be gone"),
+                || !crate::agent::agent_running(pid),
+            );
+        }
+    }
+
     #[test]
     fn driver_for_returns_correct_names() {
         assert_eq!(driver_for(AgentKind::Claude).name(), "Claude Code");
