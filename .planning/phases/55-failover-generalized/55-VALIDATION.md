@@ -4,7 +4,7 @@ slug: "failover-generalized"
 # status lifecycle: draft (seeded by plan-phase) → validated (set by validate-phase §6)
 # audit-milestone §5.5 distinguishes NOT-VALIDATED (draft) from PARTIAL (validated + nyquist_compliant: false) (#2117)
 status: validated
-nyquist_compliant: true
+nyquist_compliant: false
 wave_0_complete: true
 created: "2026-12-14"
 ---
@@ -106,6 +106,17 @@ The hand-off and its reasons are in 55-RUN-NOTES.md (entry "#433 moved to the di
 
 ---
 
+## Blocked on Missing Implementation
+
+Verification (`55-VERIFICATION.md`, b2970dc, 13/15) found two implementation gaps after the first audit. Both are confirmed in code at 32f05b6..HEAD (no `crates/` change since). They are not Manual-Only: no human verified them, and the behaviour is not built. A test for either would be red until a gap-closure plan changes the implementation, so no nyquist auditor was spawned (operator decision 2026-12-16 via devflow_ask, option `blocked`, answered by denniyahh). Each row is the acceptance test for the `--gaps` replan.
+
+| # | Requirement | Behaviour missing | Blocked by | Acceptance test (to add with the fix) | Status |
+|---|-------------|-------------------|------------|----------------------------------------|--------|
+| B1 | FAIL-02 / D-08 | A resume without `--agent` after a pause halt at the Validate→Code loop-back routes the Code fix pass on the finished Validate capture's utilization | `resume_loaded` routes only on `(None, Some(advance), Some(threshold))` (`pipeline_launch.rs:3356`); the loop-back pause halt sets no `until_halt_target`, so `resume_advance` returns `None` | Validate capture at 0.95 vs `rotate_at_utilization` 0.9, pause pending at the loop-back, resume without `--agent`: Code launches on the next member with one `agent_handoff` reason `utilization`; control: below the threshold stays | ❌ blocked |
+| B2 | D-17 / #287 (55-08) | `resume --agent <other>` refused on a health-check timeout writes one `agent_health_check_timed_out` (`during: resume`) event; OPERATIONS.md names that case | Both refusal branches return `resume_handoff_refused(...)` with no timeout check (`pipeline_launch.rs:3344`, `:3463`) | Hanging stub as the `--agent` target: refused, event written once, state unchanged; control: a non-timeout refusal writes no such event | ❌ blocked |
+
+---
+
 ## Validation Sign-Off
 
 - [x] All tasks have `<automated>` verify or Wave 0 dependencies
@@ -113,9 +124,9 @@ The hand-off and its reasons are in 55-RUN-NOTES.md (entry "#433 moved to the di
 - [x] Wave 0 covers all MISSING references
 - [x] No watch-mode flags
 - [x] Feedback latency < 60s
-- [x] `nyquist_compliant: true` set in frontmatter
+- [ ] `nyquist_compliant: true` set in frontmatter (false: rows B1, B2 blocked on implementation)
 
-**Approval:** approved 2026-12-16 (validate-phase, no gaps found)
+**Approval:** approved 2026-12-16 (validate-phase, no gaps found). Re-audit 2026-12-16 after verification: PARTIAL, 2 rows blocked on implementation (B1, B2)
 
 ## Validation Audit 2026-12-16
 
@@ -124,3 +135,12 @@ The hand-off and its reasons are in 55-RUN-NOTES.md (entry "#433 moved to the di
 | Gaps found | 0 |
 | Resolved | 0 |
 | Escalated | 0 |
+
+## Validation Audit 2026-12-16
+
+| Metric | Count |
+|---|---|
+| Gaps found | 2 |
+| Resolved | 0 |
+| Escalated | 0 |
+| Blocked on implementation | 2 |
