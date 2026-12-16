@@ -553,22 +553,83 @@ fn fallback_agent_to(
         .transpose()
 }
 
+/// The one key [`fallback_agents`] reads from `devflow.toml`.
+///
+/// Crate-private and separate from [`DevflowConfig`] for the reason
+/// [`FallbackAgentKey`] records: a new public field there is a breaking
+/// change. Each member is read as a string and parsed with `AgentKind`'s
+/// `FromStr`, the parser `--fallback-agent` uses.
+#[derive(serde::Deserialize)]
+struct FallbackAgentsKey {
+    #[serde(default)]
+    fallback_agents: Option<Vec<String>>,
+}
+
 /// The one-line refusal for a `devflow.toml` that still carries the
-/// single-value `fallback_agent` key (D-01, Phase 55).
+/// single-value `fallback_agent` key (D-01, Phase 55). Unknown keys are
+/// otherwise ignored, so without this a configured fallback would be dropped
+/// silently.
 pub const OLD_FALLBACK_KEY_REFUSAL: &str = "devflow.toml: rename `fallback_agent` to `fallback_agents` (a list, for example fallback_agents = [\"codex\"])";
 
 /// Resolve the standing fallback rotation from `devflow.toml`'s
-/// `fallback_agents` list key (D-01, Phase 55).
+/// `fallback_agents` list key (D-01, Phase 55), in the order written.
+///
+/// **No environment variable, by operator decision** (Phase 51 R-3, kept by
+/// D-01): a tracked project file is the only standing source of a rotation.
+/// `commands::start` uses this list when no `--fallback-agent` flag is given,
+/// and always reads it, so a broken key refuses `start` even when the flag
+/// wins the value.
+///
+/// A missing file, or a file without the key, is `Ok(vec![])`. An unreadable
+/// file follows [`load_config`]'s warn-and-default path and is treated as no
+/// key. A file that does not parse is refused with the generic
+/// `devflow.toml: <error>`; a file that still carries the old `fallback_agent`
+/// key is refused with [`OLD_FALLBACK_KEY_REFUSAL`]; a value that is not a
+/// list of agent names is refused naming `fallback_agents`. Duplicates and a
+/// member equal to the run's agent are not checked here: they need the run's
+/// agent, and the CLI's rotation validation refuses them.
 pub fn fallback_agents(project_root: &Path) -> Result<Vec<AgentKind>, String> {
     fallback_agents_to(project_root, &mut std::io::stderr())
 }
 
 /// [`fallback_agents`], writing the unreadable-file warning line to `err`.
 fn fallback_agents_to(
-    _project_root: &Path,
-    _err: &mut dyn std::io::Write,
+    project_root: &Path,
+    err: &mut dyn std::io::Write,
 ) -> Result<Vec<AgentKind>, String> {
-    Ok(vec![])
+    let path = project_root.join("devflow.toml");
+    let contents = match std::fs::read_to_string(&path) {
+        Ok(contents) => contents,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => {
+            tracing::warn!(path = %path.display(), %error, "failed to read devflow config; no fallback_agents key read");
+            let _ = writeln!(
+                err,
+                "warning: could not read {} ({error}); no `fallback_agents` was read from it",
+                path.display()
+            );
+            return Ok(Vec::new());
+        }
+    };
+    let refusal = |error: &dyn std::fmt::Display| {
+        format!(
+            "devflow.toml: cannot read `fallback_agents`: {error}\nfix the file, or remove \
+             the `fallback_agents` key"
+        )
+    };
+    let table = toml::from_str::<toml::Table>(&contents)
+        .map_err(|error| format!("devflow.toml: {error}"))?;
+    if table.contains_key("fallback_agent") {
+        return Err(OLD_FALLBACK_KEY_REFUSAL.to_string());
+    }
+    let key = toml::Value::Table(table)
+        .try_into::<FallbackAgentsKey>()
+        .map_err(|error| refusal(&error))?;
+    key.fallback_agents
+        .unwrap_or_default()
+        .iter()
+        .map(|value| value.parse::<AgentKind>().map_err(|error| refusal(&error)))
+        .collect()
 }
 
 /// The table a binary before the auto-answer rename read. Only its presence
