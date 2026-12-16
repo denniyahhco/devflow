@@ -1,265 +1,200 @@
 ---
 phase: 55-failover-generalized
-reviewed: 2026-12-16T15:12:26Z
+reviewed: 2026-12-16T22:20:06Z
 depth: deep
-files_reviewed: 29
+files_reviewed: 5
 files_reviewed_list:
-  - ARCHITECTURE.md
-  - crates/devflow-cli/src/commands.rs
-  - crates/devflow-cli/src/main.rs
+  - OPERATIONS.md
   - crates/devflow-cli/src/pipeline_gate.rs
   - crates/devflow-cli/src/pipeline_launch.rs
-  - crates/devflow-cli/src/pipeline_outcomes.rs
-  - crates/devflow-cli/src/preflight.rs
-  - crates/devflow-cli/src/test_support.rs
-  - crates/devflow-cli/tests/architecture_wording.rs
-  - crates/devflow-cli/tests/failover_e2e.rs
-  - crates/devflow-cli/tests/fallback_agent_config.rs
-  - crates/devflow-cli/tests/wait_e2e.rs
-  - crates/devflow-core/src/agent_result.rs
-  - crates/devflow-core/src/agents/hermes.rs
-  - crates/devflow-core/src/agents/mod.rs
-  - crates/devflow-core/src/agents/opencode.rs
-  - crates/devflow-core/src/agents/pi.rs
-  - crates/devflow-core/src/config.rs
   - crates/devflow-core/src/doc_check.rs
-  - crates/devflow-core/src/monitor.rs
-  - crates/devflow-core/src/prompt.rs
   - crates/devflow-core/src/state.rs
-  - crates/devflow-core/src/test_support.rs
-  - crates/devflow-core/tests/fixtures/rate-limit-events/phase44-allowed-warning.jsonl
-  - crates/devflow-core/tests/fixtures/rate-limit-events/windows-with-status.jsonl
-  - docs/guides/configuration.md
-  - docs/guides/unattended-mode.md
-  - OPERATIONS.md
-  - README.md
 findings:
   critical: 0
-  warning: 4
-  info: 6
-  total: 10
+  warning: 1
+  info: 2
+  total: 3
   necessity: 0
 status: issues_found
 ---
 
 # Phase 55: Code Review Report
 
-**Reviewed:** 2026-12-16T15:12:26Z
+**Reviewed:** 2026-12-16T22:20:06Z
 **Depth:** deep
-**Files Reviewed:** 29
+**Files Reviewed:** 5
 **Status:** issues_found
 
 ## Summary
 
-Reviewed the diff `a331674..HEAD` for the 29 scoped files. The review covered the rotation walk
-(`walk_rotation`, `hand_off_agent`, `fail_over_on_rate_limit`), utilization routing at
-`transition`, `loop_back_to_code` and `resume_loaded`, the exhausted-rotation and utilization gates,
-the handoff note, the Codex quota classifier, the top-level-only Claude detector (#272), the
-stream reader's pending-line buffer and suppression withdrawal (FAIL-04), the denial archive
-(D-13), the bounded health probes (#287), the `fallback_agents`/`rotate_at_utilization` config
-readers, and the operator docs. I traced call chains across `pipeline_gate` → `pipeline_launch` →
-`pipeline_outcomes` → `devflow-core::{agent_result, config, monitor}`.
+This is an incremental re-review of `130084e..HEAD` (gap-closure plan 55-14, commits
+`0067992..eea7e27`) for the five scoped files. It covers two changes:
 
-No blockers. The commit ordering is sound: the advance and the switch go in one commit, every
-refusal comes before any state write, and the handoff note is cleared at every stage exit
-(`enter_stage`, `apply_boundary_halt`, `prepare_loop_back_to_code` and `finish_run` are the only
-places that set `stage`). The reader's lock order (capture, then pending) is consistent, so it
-cannot deadlock.
+- **The loop-back pause resume (WR-01 last round).** `prepare_loop_back_to_code` now records
+  `until_halt_target = Some(Code)` on its pause halt. `resume_advance` drops a pause target equal
+  to the halted stage. The new `paused_at_a_loop_back_to_code` widens the routing condition in
+  `resume_loaded`, and the utilization walk now takes an optional advance.
+- **The `resume --agent` timeout event (WR-03 last round).** The new `refuse_resume_handoff` is
+  now the only place either `resume --agent <other>` refusal branch turns into an error.
 
-Four warnings:
-- A pause during the Validate→Code loop-back skips utilization routing on resume, against D-08.
-- The far rate-limit gate now recommends an agent that was itself denied.
-- A hung health check during `resume --agent <other>` records no timeout event, against D-17.
-- A relaunch that fails after a utilization handoff is not reported as a handoff relaunch failure.
+The review also covers the OPERATIONS.md, `doc_check` and `State` doc changes that go with them.
 
-The remaining items are Info. Some external-crate claims were not checked: the real Codex quota
-envelope and the shape of a live Claude denial (the code documents both as unverified, RESEARCH A1
-and D-14).
+Cross-file tracing:
 
-Necessity: the rubric (`necessity-review.md`) was read. The `RotationWalk::Empty` arms in
-`fail_over_on_rate_limit` (pipeline_launch.rs:2500) and the resume path (pipeline_launch.rs:3426)
-can't be reached, but they are exhaustive-match arms with a safe default, not guards against
-something that can't happen. The self-agent filters read deserialized state, which is a trust
-boundary. No necessity findings.
+- **Every `until_halt_target` writer:** `apply_boundary_halt` (pipeline_gate.rs:97),
+  `pause_before_relaunch` (:170), `enter_stage` (:355) and `prepare_loop_back_to_code` (:689).
+- **Every production reader:** `resume_advance` and `paused_at_a_loop_back_to_code` only. No
+  status, wait or doctor code reads the field.
+- **Every production `transition()` call site:** pipeline_outcomes.rs:2313/2328/2601/2645,
+  code_gaps.rs:77, orphan_check.rs:53/72. None calls `transition(Code, Code)`, so only the
+  loop-back halt can leave a pause-fired state at Code with target Code. The predicate's
+  `stage == Code` term is needed because a Plan→Code pause halt records target Code at stage Plan.
+- **Every `pause_before_relaunch` call site:** pipeline_outcomes.rs:2256/2267/3047.
+- **`resume_with_fallback`'s archive ordering:** the capture is archived only after
+  `resume_loaded` returns `Ok`.
+- **`hand_off_agent` and `walk_rotation` with `advance: None`:** the refused-member stage is
+  `state.stage` (Code), and the commit keeps `code_fix` because no `enter_stage` runs.
 
-## Narrative Findings (AI reviewer)
+The two 55-14 fixes are correct for the paths they target:
+
+- The loop-back resume routes Code on utilization, keeps the fix pass and records no
+  `transition`.
+- A same-stage pause still never routes. Its control test writes the Code target first and then
+  runs the real `pause_before_relaunch`, so a predicate keyed on `pause_fired` and stage Code
+  alone would fail that test.
+- The timeout event is recorded once on either `--agent` refusal branch and never for an
+  unhealthy (not hung) target.
+- The `doc_check` pin matches the first and only OPERATIONS.md row that starts
+  `` | `agent_health_check_timed_out` `` (line 944).
+
+The one Warning is in the leftover state that 55-14's new OPERATIONS.md text now documents as
+intended: the advance stays after a refused `--agent` handoff. That state hides the crossed
+boundary from the next resume. The two Info items are a field value the loop-back resume never
+uses up, and imprecise wording in the `agent_handoff` row.
+
+**Finding IDs.** This round numbers its findings from WR-05 and IN-07. The paired
+55-REVIEW-DISPOSITION.md replaces an `open` row without notice when a new finding reuses its id.
+Last round's WR-02, WR-04 and IN-01..IN-06 are outside the 55-14 delta, so this round did not
+reassess them. They stay open in the disposition record. WR-01 and WR-03 are closed by 55-14, as
+verified above.
+
+No cargo build or test was run (per instructions), so test pass status is taken from
+55-14-SUMMARY.md and was not re-checked here.
 
 ## Warnings
 
-### WR-01: A resume after a loop-back pause skips utilization routing (D-08 gap)
+### WR-05: After an advancing `resume --agent` is refused at the handoff's own check, the next plain resume launches the advanced stage without routing on utilization and reports the old stop
 
-**File:** `crates/devflow-cli/src/pipeline_gate.rs:678-683`, `crates/devflow-cli/src/pipeline_launch.rs:3592-3606`
-**Issue:** D-08 says the utilization check runs "when the next stage actually launches, including
-after a `resume` or a `--until`/pause stop". `loop_back_to_code` routes Code on the finished
-Validate's utilization (pipeline_gate.rs:595). When a pause is pending at the loop-back,
-`prepare_loop_back_to_code` does something different. It halts with `stage = Code` and
-`until_halt_target = None` (pipeline_gate.rs:678-683). So `resume_advance` returns `None` for that
-halt (pipeline_launch.rs:3602-3603), and `resume_loaded` only routes when `advance` is `Some`
-(`(None, Some(stages), Some(threshold))`, pipeline_launch.rs:3357). The resumed Code fix pass
-therefore launches on Claude even when the Validate capture read above `rotate_at_utilization`.
-The same loop-back without a pause would have moved to the next member. The capture is still in
-place at that point: `resume_with_fallback` archives it only after `resume_loaded` returns.
-**Fix:** Route a resume that relaunches Code after a loop-back pause as well. Either record the
-loop-back as a boundary the resume crosses, or make the routing condition "the run halted at a
-boundary" rather than "`advance` is `Some`":
-```rust
-let at_boundary = advance.is_some() || crate::pipeline_gate::pause_fired(&state);
-let utilization_route = match (agent, at_boundary, threshold) {
-    (None, true, Some(threshold)) => { /* walk; apply `advance` only when Some */ }
-    _ => None,
-};
-```
-Then add a named test: Validate capture at 0.95, a pause pending at the loop-back, resume, and
-assert that Code launches on the next member.
+**File:** `crates/devflow-cli/src/pipeline_launch.rs:3474-3519` (with `apply_resume_advance` at :2367-2373, `crosses_boundary` at :3395 and `resume_advance` at :3648-3665); `OPERATIONS.md:944`
 
-### WR-02: The far rate-limit gate tells the operator to move to an agent the run left because of a quota denial
+**Issue:** The setup is a run halted by its own `--until` cap or by a pause at a transition,
+followed by `devflow resume --agent <other>`. That resume does the following:
 
-**File:** `crates/devflow-cli/src/pipeline_outcomes.rs:340-347` (used at 293-312)
-**Issue:** `other_agent_for_resume` now names the most recent `fallback_spent` agent as the
-"for another agent now" route. But `fallback_spent` holds agents the run left because of a
-**denial** or a **utilization** hop (pipeline_launch.rs `hand_off_agent`, the
-`RateLimited | Utilization` push). Example: claude is denied, the run hops to codex, and codex is
-denied with a reset more than 6 h away. The gate then says
-`devflow stop …, then devflow resume --phase N --agent claude`. Claude's reset is not tracked
-(D-06 rejected exactly that: "needs every member's reset time tracked"), so it is likely still
-limited. Following the advice stops a waiting run and relaunches it into a known-denied quota. Under
-51 the agent named here was the fallback that had taken over, not the one that hit the limit, so
-this is a change in meaning. The test `the_far_gate_names_the_last_spent_agent` pins the new
-behaviour, so passing tests do not show it is correct.
-**Fix:** Only name an agent with no known denial. Either name a spent agent only when it was left
-for `Utilization`, which means recording the cause per spent entry (e.g.
-`fallback_spent: Vec<(AgentKind, HandoffCause)>`, or a parallel list), or go back to `<other>`
-once the rotation is exhausted:
-```rust
-fn other_agent_for_resume(state: &State) -> String {
-    "<other>".to_string() // a spent agent's reset is unknown (D-06)
-}
-```
+1. It passes the pre-check (:3369-3382).
+2. It commits the advance and its `transition` through `commit_resume_advance` (:3474-3476),
+   because `agent` is `Some`, so the utilization branch is skipped.
+3. It is refused by the second check inside `hand_off_agent` (:3510-3518). 55-14 now records the
+   timeout for that refusal and documents the result in the OPERATIONS.md `during` cell: "the
+   advance and its `transition` then stay".
 
-### WR-03: A hung health check during `resume --agent <other>` records no `agent_health_check_timed_out` event
+The state left behind has these fields:
 
-**File:** `crates/devflow-cli/src/pipeline_launch.rs:3338-3346` (and 3434-3465)
-**Issue:** D-17 says a hung check, "at a handoff and in the `start`/`resume` preflight alike", is
-"a refusal with its own event". The event is emitted for a rotation walk (`during: handoff`,
-pipeline_launch.rs:2600), for the launch preflight (preflight.rs:1488) and for a resume
-`--fallback-agent` member (`during: resume`, pipeline_launch.rs:3315). The operator's own
-`resume --agent <other>` path goes through `handoff_refusal` twice, as a pre-check and again inside
-`hand_off_agent`. It returns `resume_handoff_refused(...)` without checking
-`agents::health_check_timed_out(refusal.reason())`. The run exists, so its log can take the event,
-but none is written. The refusal text names the timeout, but nothing in `events.jsonl` does, and
-an operator reading events cannot tell a hung probe from an unhealthy one. The OPERATIONS events
-table (line 942) also leaves this case out.
-**Fix:** Emit the event in both `--agent` refusal branches before returning:
-```rust
-if let Some(refusal) = refusal {
-    if agents::health_check_timed_out(refusal.reason()) {
-        events::emit(project_root, phase, "agent_health_check_timed_out",
-            serde_json::json!({ "stage": judged.stage.to_string(),
-                                "agent": requested.to_string(), "during": "resume" }));
-    }
-    return Err(resume_handoff_refused(requested, judged.stage, refusal));
-}
-```
-Add `resume --agent` to the `during: resume` description in OPERATIONS.md.
+- `stage` is the new stage.
+- `stop_until` is `None`, because `apply_resume_advance` spends a fired cap.
+- `until_halt_target` is `None`, because `enter_stage` clears it.
+- `stopped` is still `true`.
+- `stop_reason` still names the halt of the previous stage. For example, a run halted by
+  `--until plan` keeps "stopped after plan completed (--until plan)" while it now sits at Code.
 
-### WR-04: A relaunch that fails after a utilization handoff is not reported as `agent_handoff_relaunch_failed`
+The capture is still in place, because `archive_prior_capture` runs only after `resume_loaded`
+returns `Ok` (:2840-2868).
 
-**File:** `crates/devflow-cli/src/pipeline_gate.rs:310-312`, `crates/devflow-cli/src/pipeline_gate.rs:599`
-**Issue:** D-07 carries 51 D-04 to every handoff: "a relaunch that fails after the handoff is never
-silent". OPERATIONS.md:946 defines `agent_handoff_relaunch_failed` as "The handoff happened, but
-the stage could not be relaunched under the new agent". After the rate-limit hop,
-`fail_over_on_rate_limit` sets `launch.relaunch = Some(HandoffRelaunch {..})`. On a launch error it
-emits `failed_start(.., Some(&relaunch), ..)` and calls `handle_infra_outcome`
-(pipeline_launch.rs:2512-2532). After a **utilization** handoff, `transition` and
-`loop_back_to_code` instead call `launch_stage(state, None, Some(from))` directly:
-- the returned `StageLaunch` has `relaunch: None`, so a runner that cannot start it records
-  `stage_launch_failed`, which does not name the handoff;
-- an `Err` from `launch_stage` propagates with `?` as a plain advance failure.
+A later plain `devflow resume` then gets two things wrong:
 
-The `agent_handoff` was already committed and emitted, so the event log shows a completed handoff
-followed by an unattributed launch failure. That contradicts the documented contract.
-**Fix:** Have `route_on_utilization` return the `(from, to)` of a hop, and give the boundary launch
-the same tail as the rate-limit relaunch. Factor that tail out of `fail_over_on_rate_limit`:
-```rust
-UtilizationRoute::HandedOff { from: left, to } => relaunch_after_handoff(
-    project_root, state, phase, to_stage, left, to, None /* no rate-limit reason */, prompt_or_none),
-```
-`relaunch_after_handoff` sets `launch.relaunch` and maps an `Err` to `failed_start(.., Some(..))`
-plus `handle_infra_outcome`. Change the `failed_start` text "(after the rate limit: …)" to name
-the utilization reading when there was no denial.
+- **It skips the utilization routing (D-08).** `resume_advance` returns `None`: `until_cap_fired`
+  needs `stop_until == Some(stage)`, and a pause halt's target is now `None`.
+  `paused_at_a_loop_back_to_code` is false, because the target is not Code. So
+  `crosses_boundary` is false and the advanced stage launches on the run's agent, even when the
+  previous stage's capture read at or above `rotate_at_utilization`. That is the same D-08 gap
+  WR-01 closed for the loop-back pause, now reached through a state the docs present as
+  intended.
+- **It misreports the stop.** For the cap case, `until_cap_fired` is false, so `devflow wait`
+  (wait.rs:664-690) classifies the run as "stopped by a failure (stopped after plan completed
+  (--until plan))" and exits 1, at stage Code. The run did not fail. It waits on a resume.
+
+The two-step sequence existed before 55-14. 55-14 touched this exact refusal arm and wrote the
+leftover state into the OPERATIONS.md contract without covering it with a test. Every new test
+uses `save_stopped_code_run`, a run that does not advance, and no test drives an advancing
+resume that is refused at the second check.
+
+**Fix:** Pick one of these and pin it with a test that halts on `--until plan` with a 0.95
+capture and a hung-on-second-check `--agent pi`, then runs a plain resume:
+
+- **Recommended: do not leave an advance behind on a refused handoff.** Pass the advance into
+  `hand_off_agent` the way the utilization walk already does, so the advance and the switch are
+  one commit and a refusal writes nothing:
+
+  ```rust
+  // resume_loaded: when handoff_to is Some, do not commit the advance separately
+  } else if let Some((from, to)) = advance.filter(|_| handoff_to.is_none()) {
+      commit_resume_advance(project_root, &mut state, from, to)?;
+  }
+  if let Some(requested) = handoff_to {
+      let handed = hand_off_agent(
+          project_root, &mut state, requested, handoff_reason,
+          HandoffExtras { rearm: rearm.clone(), advance, ..HandoffExtras::default() },
+          &mut report,
+      );
+      // ...
+  }
+  ```
+
+  This makes the `during` cell's exception unnecessary. Drop it from OPERATIONS.md:944.
+- **Or keep the advance but make the leftover state honest.** In the same commit, rewrite
+  `stop_reason` to name a refused handoff at the new stage, and record that the boundary is still
+  unrouted, so the next plain resume routes as an advancing one would.
 
 ## Info
 
-### IN-01: `--agent <same>` prints "changed nothing" when it was used to skip utilization routing
+### IN-07: The loop-back resume never clears `until_halt_target = Some(Code)`, so the predicate depends on every future halt writer overwriting it
 
-**File:** `crates/devflow-cli/src/pipeline_launch.rs:3697-3706` (message), `:3412-3424` (the refusal that recommends it)
-**Issue:** When every member is refused at an advancing resume, the refusal tells the operator to
-run `devflow resume --phase N --agent <agent>` to continue on the same agent. That works only
-because `agent.is_some()` turns routing off (`(None, Some(..), Some(..))`). The same resume then
-prints `resume: the run is already on claude; --agent claude changed nothing`, which is false: it
-skipped the utilization route.
-**Fix:** Pass whether routing was skipped into `same_agent_resume_note`, and say so when it was
-(e.g. "…; --agent claude kept the run on claude past the utilization check").
+**File:** `crates/devflow-cli/src/pipeline_launch.rs:3551-3593`; `crates/devflow-core/src/state.rs:200-212`
 
-### IN-02: A suppressed idle timeout whose final capture reads `NotDenied` writes no idle-timeout record
+**Issue:** An advancing resume uses up the target through `enter_stage`, which matches the field
+doc's first paragraph: "clears it as it enters the stage, so no later resume reuses it". The
+loop-back resume runs no `enter_stage`, and its final commit does not clear the target. So a
+running Code pass carries `until_halt_target = Some(Code)` until the next stage entry or halt.
 
-**File:** `crates/devflow-core/src/monitor.rs:2026-2033`
-**Issue:** `withdraw_denial_suppression_if_torn` writes the record only when the final answer is
-`Torn`. The capture can move from `Denied` to `NotDenied` after the idle check, for example when a
-later complete top-level `rate_limit_event` with `status: allowed` is flushed when the agent is
-killed. In that case the kill is never recorded as an idle timeout. The verdict then sees a
-SIGKILLed agent with no denial and no idle record, and the gate loses the idle-timeout cause.
-Before this phase the behaviour was the same, but the re-judge step added here only covers one of
-the two transitions.
-**Fix:** Write the record whenever the final answer is no longer `Denied`, passing
-`torn = (answer == CaptureDenial::Torn)`.
+It is harmless today, because all three pause and cap halt writers rewrite the field:
+pipeline_gate.rs:97, :170 and :689. The new paragraph in state.rs admits the value "then stays".
+But the correctness of `paused_at_a_loop_back_to_code` now depends on any future halt writer that
+sets a pause reason also rewriting this field. Otherwise a same-stage halt at Code would inherit
+the stale Code target, and its resume would route mid-stage, against D-08.
 
-### IN-03: The denial archive does not use the crate's `.devflow` directory helper and can leave temp files behind
+**Fix:** In `resume_loaded`'s final commit, clear the target when this resume was the loop-back
+resume, for example
+`if paused_at_a_loop_back_to_code(s) { s.until_halt_target = None; }` before `s.stopped = false`.
+Then update the state.rs paragraph so the value is used up by the resume that reads it.
 
-**File:** `crates/devflow-core/src/agent_result.rs:3645-3650`
-**Issue:** `archive_first_denial_event` creates `.devflow/history/rate-limit-events` with
-`std::fs::create_dir_all` instead of `crate::workflow::ensure_devflow_dir`, which is the
-convention for `.devflow` paths and is what `archive_phase_files` uses (agent_result.rs:3760). It
-writes `.{name}.tmp` and renames it with no cleanup when the write or the rename fails, so a dot
-temp can stay in a directory that is never pruned. It is evidence-only and the existing history
-archive is not durable either, so this is Info.
-**Fix:** Use `crate::workflow::ensure_devflow_dir(&dir)?`, and remove `temp` on any error after it
-is created (or use `crate::durable::publish_exclusive_durably`, which also gives the
-"write once if absent" semantics the `try_exists` check approximates).
+### IN-08: The `agent_handoff` row's `utilization` wording misdescribes the loop-back resume and makes "whose reading" ambiguous
 
-### IN-04: The old-key refusal says "rename" even when `fallback_agents` is already present
+**File:** `OPERATIONS.md:942`
 
-**File:** `crates/devflow-core/src/config.rs:580`, `:630-632`
-**Issue:** A `devflow.toml` with both `fallback_agent = "codex"` and `fallback_agents = ["pi"]` is
-refused with "rename `fallback_agent` to `fallback_agents`". Following that literally produces a
-duplicate key, which TOML refuses to parse.
-**Fix:** When both keys are present, say "remove the old `fallback_agent` key; `fallback_agents`
-is already set". This is a separate message, so the one-line constant can stay as it is.
+**Issue:** The new cell text reads: "`utilization` for a move at a stage boundary or a loop-back to
+Code, or at a resume that launches the stage a stop held back whose reading reached
+`rotate_at_utilization`". It has two problems:
 
-### IN-05: The utilization gate's context starts a sentence in lower case and repeats the reading
+- **It misdescribes the loop-back resume.** For that resume the stop did not hold Code back. The
+  halt had already entered Code (pipeline_gate.rs:659, :689), and the resume relaunches Code.
+- **"Whose reading" has no clear antecedent.** It now attaches to "a stop" or "the stage" rather
+  than to the move, so it is unclear which reading must reach the threshold.
 
-**File:** `crates/devflow-cli/src/pipeline_outcomes.rs:206-215`
-**Issue:** The format joins "…every fallback member was refused. " with
-`rotation_exhausted_clause(..)`, which starts with lower-case "the fallback rotation is exhausted",
-and then repeats "after rate-limit utilization {u} reached rotate_at_utilization {t}". The notify
-hook shows only the start of the context, so the repeated text takes space that the commands later
-in the sentence need.
-**Fix:** Drop the second "after rate-limit utilization … reached …" phrase and start the clause
-with a capital letter. Then check that the two `devflow resume` commands still fit in the display
-cut.
-
-### IN-06: `write_hanging_stub` hard-codes `/usr/bin/sleep`
-
-**File:** `crates/devflow-core/src/agents/mod.rs:370-380` (test-only)
-**Issue:** The core helper symlinks `/usr/bin/sleep` unconditionally. The CLI's
-`path_dir_with_a_hung_pi` (preflight.rs) already falls back to `/bin/sleep`. On a host or
-container without `/usr/bin/sleep`, the `#287` health tests (`every_driver_health_returns_within_the_probe_bound`,
-`hermes`/`pi` `health_fails_closed_on_a_hung_probe`) fail during setup rather than on the
-behaviour they test.
-**Fix:** Pick the first existing path of `["/usr/bin/sleep", "/bin/sleep"]`, as preflight.rs does.
+**Fix:** Reword it, for example: "`utilization` when the finished stage's reading reached
+`rotate_at_utilization` at a stage boundary, a loop-back to Code, or a resume without `--agent`
+that advances or relaunches Code after a pause at a loop-back to Code".
 
 ---
 
-_Reviewed: 2026-12-16T15:12:26Z_
+_Reviewed: 2026-12-16T22:20:06Z_
 _Reviewer: Claude (gsd-code-reviewer)_
 _Depth: deep_
