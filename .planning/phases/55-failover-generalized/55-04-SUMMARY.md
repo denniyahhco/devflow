@@ -208,3 +208,9 @@ None. No external service configuration is required.
 ---
 *Phase: 55-failover-generalized*
 *Completed: 2026-12-16*
+
+## Self-Check: PASSED
+
+- Commits found on HEAD: d4675a9, 2614645, 6c2cbba.
+- Files found: the four agents/*.rs files and this SUMMARY.
+- evaluation-scope (commits-only) reports 4 commits for 55-04 on this branch.
