@@ -17369,9 +17369,11 @@ mod tests {
         assert!(row.contains("`devflow resume --phase 7`"), "{row}");
     }
 
-    /// A stopped run whose recorded delivery canary refuses its agent names `resume
-    /// --agent <other>`, not the plain `resume` that canary would refuse. Control: the same
-    /// run with a recorded `Confirmed` names the plain `resume`.
+    /// A stopped run whose recorded delivery canary refuses its agent names both ways
+    /// out (operator decision 2026-12-16, 55-10 "mention both"): `resume --agent <same>`,
+    /// which runs the canary once more, and `resume --agent <other>`, which hands off;
+    /// never the plain `resume` that canary would refuse. Control: the same run with a
+    /// recorded `Confirmed` names the plain `resume`.
     #[test]
     fn recovery_hints_name_another_agent_when_the_recorded_canary_refuses_the_run() {
         let dir = tempfile::tempdir().unwrap();
@@ -17400,9 +17402,19 @@ mod tests {
             for stopped in [true, false] {
                 state.stopped = stopped;
                 let row = not_live_row(&state);
+                for wanted in [
+                    "`devflow resume --phase 7 --agent antigravity` (runs the delivery canary \
+                     again)",
+                    "`devflow resume --phase 7 --agent <other>` (hands off)",
+                ] {
+                    assert!(
+                        row.contains(wanted),
+                        "{refusal:?} stopped={stopped}: `{wanted}` is not in: {row}"
+                    );
+                }
                 assert!(
-                    row.contains("`devflow resume --phase 7 --agent <other>`"),
-                    "{refusal:?} stopped={stopped}: {row}"
+                    !row.contains("`devflow resume --phase 7`"),
+                    "{refusal:?} stopped={stopped}: no plain resume: {row}"
                 );
             }
         }
