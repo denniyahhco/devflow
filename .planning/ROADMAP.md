@@ -1109,13 +1109,13 @@ synthetic denial (claude → codex, 2026-11-08) and no surviving raw capture of 
      old shape fails; a second canary refusal for the same agent ends at a gate again, not in a loop. (FAIL-05,
      FAIL-06; closes 999.212, 999.194)
 
-**Plans**: 5/13 plans executed
+**Plans**: 6/13 plans executed
 - [x] 55-01-PLAN.md
 - [x] 55-02-PLAN.md
 - [x] 55-03-PLAN.md
 - [x] 55-04-PLAN.md
 - [x] 55-05-PLAN.md
-- [ ] 55-06-PLAN.md
+- [x] 55-06-PLAN.md
 - [ ] 55-07-PLAN.md
 - [ ] 55-08-PLAN.md
 - [ ] 55-09-PLAN.md
@@ -1296,7 +1296,7 @@ exists to fix, only the (unused-by-HYGIENE-03) plans-total figure.
 | 52.2 | 26/26 | Complete | 2026-11-17 |
 | 53 | 14/14 | Complete | 2026-11-20 |
 | 54 | 16/16 | Complete | 2026-11-27 |
-| 55 | 5/13 | In Progress | — |
+| 55 | 6/13 | In Progress | — |
 | 53.1. Phase 53 remediation | 8/8 | Complete | 2026-11-21 |
 | 53.2. wsx/UDE first-use and dogfood remediation | 19/19 | Complete | 2026-11-23 |
 | 54.1. Pause at the stage boundary | 5/5 | Complete    | 2026-11-30 |

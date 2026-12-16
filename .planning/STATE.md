@@ -5,16 +5,16 @@ milestone_name: milestone (ACTIVE — Session Continuity)
 current_phase: 55
 current_phase_name: Failover Generalized
 status: executing
-stopped_at: Completed 55-05-PLAN.md
-last_updated: "2026-12-16T01:30:27.159Z"
+stopped_at: Completed 55-06-PLAN.md
+last_updated: "2026-12-16T01:53:07.788Z"
 last_activity: 2026-12-15
 last_activity_desc: Phase 55 execution started
-state_head: 914090fdf74a74538cbd608916945b84621f7356
+state_head: 6eb8024ac65c5c1c8183478a7df6dbb493c8b0ce
 progress:
   total_phases: 17
   completed_phases: 1
   total_plans: 286
-  completed_plans: 278
+  completed_plans: 279
   percent: 6
 last_gate_trip: 54.8-43/1
 ---
@@ -180,7 +180,7 @@ change earns 2.0.
 ## Current Position
 
 Phase: 55 (Failover Generalized) — EXECUTING
-Plan: 6 of 13
+Plan: 7 of 13
 Status: Ready to execute
 Last activity: 2026-12-15 — Phase 55 execution started
 ## Recently Shipped
@@ -1367,6 +1367,8 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 55]: 55-04: pi and hermes health probes pass stdin null explicitly, keeping .output() semantics under spawn_with_timeout
 - [Phase 55]: 55-05: a key-supplied duplicate is refused as devflow.toml's fallback_agents lists <member> twice, naming the key
 - [Phase 55]: 55-05: the config refusal hint reads remove <member> from fallback_agents in devflow.toml, since the old key is now refused
+- [Phase 55]: 55-06: The restart control simulates the after_failover_commit hold (hand_off_agent, record_runner_stop, resume) because test_hold fires only inside a runner
+- [Phase 55]: 55-06: The handoff note is cleared at the four relaunch_note sites and kept across same-stage relaunches
 
 ## Roadmap Evolution
 
@@ -1754,11 +1756,12 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 55 P03 | 19 min | 2 tasks | 1 files |
 | Phase 55 P04 | 16 min | 2 tasks | 4 files |
 | Phase 55 P05 | 14 min | 2 tasks | 5 files |
+| Phase 55 P06 | 19 min | 2 tasks | 4 files |
 
 ## Session
 
-**Last session:** 2026-12-16T01:30:07.327Z
-**Stopped at:** Completed 55-05-PLAN.md
+**Last session:** 2026-12-16T01:53:00.616Z
+**Stopped at:** Completed 55-06-PLAN.md
 **Resume file:** None
 
 ## Operator Next Steps
