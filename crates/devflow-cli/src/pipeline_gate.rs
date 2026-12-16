@@ -310,16 +310,18 @@ pub(crate) fn transition(
                 UtilizationRoute::Stay | UtilizationRoute::HandedOff => {
                     launch_stage(state, None, Some(from))
                 }
-                UtilizationRoute::AllRefused { refused, .. } => {
-                    crate::pipeline_outcomes::handle_exhausted_rotation_outcome(
-                        project_root,
-                        state,
-                        phase,
-                        to,
-                        None,
-                        &refused,
-                    )
-                }
+                UtilizationRoute::AllRefused {
+                    refused,
+                    utilization,
+                    threshold,
+                } => crate::pipeline_outcomes::handle_utilization_exhausted(
+                    project_root,
+                    state,
+                    from,
+                    &refused,
+                    utilization,
+                    threshold,
+                ),
             }
         }
     }
@@ -587,7 +589,27 @@ pub(crate) fn loop_back_to_code(
         end_paused_run(project_root, state, from);
         return Ok(None);
     }
-    launch_stage(state, Some(prompt), Some(from))
+    // FAIL-02 (D-08): Code is the next stage launched here, so it is routed on the
+    // finished Validate's utilization. A handoff drops `prompt`, which the old driver
+    // rendered: the new driver renders the persisted Code intent (RESEARCH Pitfall 2,
+    // T-55-25).
+    let phase = state.phase;
+    match route_on_utilization(project_root, state, phase, Stage::Code)? {
+        UtilizationRoute::Stay => launch_stage(state, Some(prompt), Some(from)),
+        UtilizationRoute::HandedOff => launch_stage(state, None, Some(from)),
+        UtilizationRoute::AllRefused {
+            refused,
+            utilization,
+            threshold,
+        } => crate::pipeline_outcomes::handle_utilization_exhausted(
+            project_root,
+            state,
+            from,
+            &refused,
+            utilization,
+            threshold,
+        ),
+    }
 }
 
 /// The state-mutating half of `loop_back_to_code`, split out so it's
