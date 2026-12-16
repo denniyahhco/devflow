@@ -4931,6 +4931,190 @@ mod tests {
         assert!(parse_codex_event_result(stdout).is_none());
     }
 
+    /// A Codex `--json` capture that ends in a quota denial: the CLI's
+    /// `error` event and the final top-level `turn.failed`, both carrying
+    /// `message` (RESEARCH "Codex quota payload", A1).
+    fn codex_quota_capture(message: &str) -> String {
+        [
+            serde_json::json!({"type": "thread.started", "thread_id": "t1"}),
+            serde_json::json!({"type": "turn.started"}),
+            serde_json::json!({"type": "error", "message": message}),
+            serde_json::json!({"type": "turn.failed", "error": {"message": message}}),
+        ]
+        .iter()
+        .map(|event| format!("{event}\n"))
+        .collect()
+    }
+
+    /// D-07b: a Codex quota denial is `RateLimited`, so a hop can leave Codex.
+    /// The U+2019 apostrophe is spelled `\u{2019}` so a matcher that only
+    /// knows the straight apostrophe fails the first case.
+    #[test]
+    fn a_codex_usage_limit_turn_failed_is_rate_limited() {
+        let cases = [
+            (
+                "You\u{2019}ve hit your usage limit. Try again at 3:36 PM.",
+                "rate limited until 3:36 PM",
+            ),
+            (
+                "You've hit your usage limit. Try again at 3:36 PM.",
+                "rate limited until 3:36 PM",
+            ),
+            (
+                "You\u{2019}ve hit your usage limit. Try again later.",
+                "rate limited until usage limit",
+            ),
+            (
+                "You\u{2019}ve hit your usage limit for gpt-6. Switch to another model now, \
+                 or try again at Mar 20th, 2027 3:36 PM.",
+                "rate limited until Mar 20th, 2027 3:36 PM",
+            ),
+            (
+                "Quota exceeded. Check your plan and billing details.",
+                "rate limited until usage limit",
+            ),
+            (
+                "Your workspace is out of credits. Add credits to continue using Codex.",
+                "rate limited until usage limit",
+            ),
+            (
+                "exceeded retry limit, last status: 429 Too Many Requests",
+                "rate limited until usage limit",
+            ),
+            // An empty `try again at` clause falls back to `usage limit`,
+            // never `rate limited until ` with nothing after it.
+            (
+                "You\u{2019}ve hit your usage limit. Try again at .",
+                "rate limited until usage limit",
+            ),
+        ];
+        for (message, reason) in cases {
+            let result = parse_codex_event_result(&codex_quota_capture(message));
+            assert_eq!(
+                result.as_ref().map(|r| r.status),
+                Some(AgentStatus::RateLimited),
+                "{message:?}: want RateLimited, got {result:?}"
+            );
+            assert_eq!(
+                result.as_ref().and_then(|r| r.reason.as_deref()),
+                Some(reason),
+                "{message:?}: wrong reason, got {result:?}"
+            );
+            assert_eq!(
+                result.as_ref().and_then(|r| r.decided_by_layer),
+                Some(1),
+                "{message:?}: Layer 1 decides a quota denial"
+            );
+        }
+    }
+
+    /// Control for D-07b: an ordinary turn failure, a retry-limit failure on a
+    /// status other than 429, and a message that only mentions a quota phrase
+    /// mid-sentence all stay `Failed` with the message as the reason.
+    #[test]
+    fn an_ordinary_codex_turn_failed_stays_failed() {
+        for message in [
+            "sandbox denied write",
+            "exceeded retry limit, last status: 500 Internal Server Error",
+            "the build said: Your workspace is out of credits",
+        ] {
+            let result = parse_codex_event_result(&codex_quota_capture(message));
+            assert_eq!(
+                result.as_ref().map(|r| r.status),
+                Some(AgentStatus::Failed),
+                "{message:?}: want Failed, got {result:?}"
+            );
+            assert_eq!(
+                result.as_ref().and_then(|r| r.reason.as_deref()),
+                Some(message),
+                "{message:?}: the reason is the message"
+            );
+        }
+    }
+
+    /// T-30-12 / T-55-06: only the final top-level `turn.failed.error.message`
+    /// classifies a quota. The agent's own `item.*` text and an earlier
+    /// `error` event never do.
+    #[test]
+    fn agent_authored_codex_item_text_never_classifies_a_quota() {
+        let quota = "You\u{2019}ve hit your usage limit. Try again at 3:36 PM.";
+        let item_then_completed: String = [
+            serde_json::json!({"type": "thread.started", "thread_id": "t1"}),
+            serde_json::json!({"type": "turn.started"}),
+            serde_json::json!({"type": "item.completed",
+                "item": {"type": "agent_message", "text": quota}}),
+            serde_json::json!({"type": "turn.completed",
+                "usage": {"input_tokens": 10, "output_tokens": 5}}),
+        ]
+        .iter()
+        .map(|event| format!("{event}\n"))
+        .collect();
+        let result = parse_codex_event_result(&item_then_completed);
+        assert!(
+            result.as_ref().map(|r| r.status) != Some(AgentStatus::RateLimited),
+            "agent-authored item text classified a quota: {result:?}"
+        );
+
+        let phase = PhaseId::new(7);
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".devflow")).unwrap();
+        std::fs::write(stdout_path(dir.path(), phase), &item_then_completed).unwrap();
+        let layer1 = evaluate_layer1(dir.path(), phase);
+        assert!(
+            layer1.as_ref().map(|r| r.status) != Some(AgentStatus::RateLimited),
+            "agent-authored item text classified a quota through Layer 1: {layer1:?}"
+        );
+
+        let quota_item_and_error_then_ordinary_failure: String = [
+            serde_json::json!({"type": "thread.started", "thread_id": "t1"}),
+            serde_json::json!({"type": "turn.started"}),
+            serde_json::json!({"type": "item.completed",
+                "item": {"type": "agent_message", "text": quota}}),
+            serde_json::json!({"type": "error", "message": quota}),
+            serde_json::json!({"type": "turn.failed",
+                "error": {"message": "sandbox denied write"}}),
+        ]
+        .iter()
+        .map(|event| format!("{event}\n"))
+        .collect();
+        let result = parse_codex_event_result(&quota_item_and_error_then_ordinary_failure);
+        assert_eq!(
+            result.as_ref().map(|r| r.status),
+            Some(AgentStatus::Failed),
+            "only the final turn.failed message decides: {result:?}"
+        );
+        assert_eq!(
+            result.as_ref().and_then(|r| r.reason.as_deref()),
+            Some("sandbox denied write")
+        );
+    }
+
+    /// D-07b through the real entry point: a Codex quota capture at the
+    /// phase capture path is `RateLimited` from `evaluate_layer1`.
+    #[test]
+    fn evaluate_layer1_reports_a_codex_jsonl_quota_denial_as_rate_limited() {
+        let phase = PhaseId::new(7);
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".devflow")).unwrap();
+        std::fs::write(
+            stdout_path(dir.path(), phase),
+            codex_quota_capture("You\u{2019}ve hit your usage limit. Try again at 3:36 PM."),
+        )
+        .unwrap();
+
+        let result = evaluate_layer1(dir.path(), phase);
+
+        assert_eq!(
+            result.as_ref().map(|r| r.status),
+            Some(AgentStatus::RateLimited),
+            "want RateLimited, got {result:?}"
+        );
+        assert_eq!(
+            result.as_ref().and_then(|r| r.reason.as_deref()),
+            Some("rate limited until 3:36 PM")
+        );
+    }
+
     /// 13-06 dogfood regression: Codex delivers the DEVFLOW_RESULT marker
     /// inside an `agent_message` item's text, never as a raw stdout line. A
     /// self-reported failure followed by a bare `turn.completed` must parse
