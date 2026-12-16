@@ -3498,6 +3498,30 @@ pub fn history_dir(project_root: &Path, phase: PhaseId) -> PathBuf {
         .join(format!("phase-{}", phase.padded()))
 }
 
+/// The directory each stage capture's first denial `rate_limit_event` is
+/// archived in (D-13): `.devflow/history/rate-limit-events/`.
+///
+/// It sits beside the per-phase `history/phase-NN/` directories, never inside
+/// one: [`prune_history`] trims those, and parses every file name there as a
+/// generation stamp.
+pub(crate) fn rate_limit_events_dir(project_root: &Path) -> PathBuf {
+    devflow_dir(project_root)
+        .join("history")
+        .join("rate-limit-events")
+}
+
+/// Archive the first denial `rate_limit_event` of one stage capture (D-13).
+pub(crate) fn archive_first_denial_event(
+    project_root: &Path,
+    phase: PhaseId,
+    stage: Option<Stage>,
+    capture: &Path,
+    capture_started_ms: u64,
+) -> std::io::Result<Option<PathBuf>> {
+    let _ = (project_root, phase, stage, capture, capture_started_ms);
+    Ok(None)
+}
+
 /// Monotonically increasing tie-breaker appended to the nanosecond timestamp
 /// used to stamp archived generations, so two archives issued within the
 /// same nanosecond (possible in a tight test loop) never collide.
@@ -8541,6 +8565,328 @@ mod tests {
             !capture_shows_rate_limit_denial(root, absent),
             "a missing capture must read as no denial, never as one"
         );
+    }
+
+    // ---- first-denial archive (D-13, plan 55-07) ---------------------------
+
+    /// A live-shape event with `status` and `uuid` set (`None` drops `uuid`).
+    fn rate_limit_line(status: &str, uuid: Option<&str>) -> String {
+        let mut event: serde_json::Value =
+            serde_json::from_str(crate::test_support::LIVE_RATE_LIMIT_EVENT_PHASE44).unwrap();
+        event["rate_limit_info"]["status"] = serde_json::json!(status);
+        let object = event.as_object_mut().unwrap();
+        match uuid {
+            Some(uuid) => {
+                object.insert("uuid".to_owned(), serde_json::json!(uuid));
+            }
+            None => {
+                object.shift_remove("uuid");
+            }
+        }
+        serde_json::to_string(&event).unwrap()
+    }
+
+    /// Every file under the archive directory, sorted; none when it is absent.
+    fn archived_denials(root: &Path) -> Vec<PathBuf> {
+        let Ok(entries) = std::fs::read_dir(rate_limit_events_dir(root)) else {
+            return Vec::new();
+        };
+        let mut files: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
+        files.sort();
+        files
+    }
+
+    /// The first non-allowed top-level event of one capture is archived,
+    /// verbatim, once; re-reading that capture adds nothing, and a second
+    /// capture's first denial is its own file.
+    #[test]
+    fn the_first_denial_event_of_a_capture_is_archived_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(81);
+        let line_a = rate_limit_line("rejected", Some("aaaaaaaa-0000-4000-8000-00000000000a"));
+        let lines = [
+            V3_INIT_EVENT.to_string(),
+            rate_limit_line("allowed", Some("00000000-0000-4000-8000-000000000001")),
+            rate_limit_line("allowed_warning", Some("00000000-0000-4000-8000-000000000002")),
+            line_a.clone(),
+            rate_limit_line("rejected", Some("bbbbbbbb-0000-4000-8000-00000000000b")),
+        ];
+        write_capture_lines(root, phase, &lines);
+        let capture = stdout_path(root, phase);
+
+        let first = archive_first_denial_event(root, phase, Some(Stage::Code), &capture, 1000)
+            .unwrap()
+            .expect("the capture's first denial is archived");
+        assert_eq!(archived_denials(root), vec![first.clone()]);
+        assert_eq!(
+            first.file_name().unwrap().to_str().unwrap(),
+            "phase-81-code-1000-aaaaaaaa-0000-4000-8000-00000000000a.json"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&first).unwrap(),
+            format!("{line_a}\n")
+        );
+
+        let again =
+            archive_first_denial_event(root, phase, Some(Stage::Code), &capture, 1000).unwrap();
+        assert_eq!(again, None, "re-reading the same capture wrote a second file");
+        assert_eq!(archived_denials(root).len(), 1);
+
+        let line_c = rate_limit_line("rejected", Some("cccccccc-0000-4000-8000-00000000000c"));
+        write_capture_lines(root, phase, &[V3_INIT_EVENT.to_string(), line_c.clone()]);
+        let second = archive_first_denial_event(root, phase, Some(Stage::Code), &capture, 2000)
+            .unwrap()
+            .expect("a second capture's first denial is archived");
+        assert_eq!(archived_denials(root).len(), 2);
+        assert_eq!(
+            std::fs::read_to_string(second).unwrap(),
+            format!("{line_c}\n")
+        );
+    }
+
+    /// Dedup is per capture (D-13): the same denial bytes, with no uuid, in
+    /// two captures make two files; re-reading either capture adds nothing.
+    #[test]
+    fn two_captures_with_identical_denial_bytes_each_archive_their_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(82);
+        let denial = rate_limit_line("rejected", None);
+        write_capture_lines(root, phase, &[V3_INIT_EVENT.to_string(), denial.clone()]);
+        let capture = stdout_path(root, phase);
+
+        for started in [1000, 2000] {
+            archive_first_denial_event(root, phase, Some(Stage::Plan), &capture, started)
+                .unwrap()
+                .unwrap_or_else(|| panic!("capture {started} archives its own denial"));
+        }
+        let files = archived_denials(root);
+        assert_eq!(files.len(), 2, "{files:?}");
+        for file in &files {
+            assert_eq!(std::fs::read_to_string(file).unwrap(), format!("{denial}\n"));
+        }
+        for started in [1000, 2000] {
+            assert_eq!(
+                archive_first_denial_event(root, phase, Some(Stage::Plan), &capture, started)
+                    .unwrap(),
+                None
+            );
+        }
+        assert_eq!(archived_denials(root).len(), 2);
+    }
+
+    /// A spec with no stage still archives, under the label `unstaged`.
+    #[test]
+    fn a_denial_with_no_stage_is_archived_as_unstaged() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(83);
+        write_capture_lines(
+            root,
+            phase,
+            &[V3_INIT_EVENT.to_string(), v3_rate_limit_event("rejected")],
+        );
+
+        let archived =
+            archive_first_denial_event(root, phase, None, &stdout_path(root, phase), 1000)
+                .unwrap()
+                .expect("a stageless capture's denial is archived");
+        let name = archived.file_name().unwrap().to_str().unwrap().to_owned();
+        assert!(name.contains("-unstaged-"), "{name}");
+        assert_eq!(archived_denials(root), vec![archived]);
+    }
+
+    /// Control: `allowed` and `allowed_warning` are not denials to archive.
+    #[test]
+    fn allowed_and_allowed_warning_events_are_not_archived() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(84);
+        write_capture_lines(
+            root,
+            phase,
+            &[
+                V3_INIT_EVENT.to_string(),
+                rate_limit_line("allowed", Some("00000000-0000-4000-8000-000000000001")),
+                rate_limit_line("allowed_warning", Some("00000000-0000-4000-8000-000000000002")),
+                crate::test_support::LIVE_RATE_LIMIT_EVENT_WINDOW_STATUS
+                    .trim_end()
+                    .to_owned(),
+            ],
+        );
+        let archived = archive_first_denial_event(
+            root,
+            phase,
+            Some(Stage::Code),
+            &stdout_path(root, phase),
+            1000,
+        )
+        .unwrap();
+        assert_eq!(archived, None);
+        assert!(archived_denials(root).is_empty());
+    }
+
+    /// D-13 is wider than the classifier's denial list: an unknown
+    /// non-allowed status is archived although it is not `Denied`.
+    #[test]
+    fn an_unknown_non_allowed_status_is_archived_but_not_classified() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(85);
+        let throttled = v3_rate_limit_event("throttled");
+        write_capture_lines(root, phase, &[V3_INIT_EVENT.to_string(), throttled.clone()]);
+
+        let archived = archive_first_denial_event(
+            root,
+            phase,
+            Some(Stage::Code),
+            &stdout_path(root, phase),
+            1000,
+        )
+        .unwrap()
+        .expect("an unknown non-allowed status is archived");
+        assert_eq!(
+            std::fs::read_to_string(archived).unwrap(),
+            format!("{throttled}\n")
+        );
+        assert_ne!(
+            capture_rate_limit_denial(root, phase),
+            CaptureDenial::Denied,
+            "the classifier must not read an unknown status as a denial"
+        );
+    }
+
+    /// A subagent's denial event (`parent_tool_use_id` set) is not the run's.
+    #[test]
+    fn a_subagent_denial_event_is_not_archived() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(86);
+        let mut subagent: serde_json::Value =
+            serde_json::from_str(&v3_rate_limit_event("rejected")).unwrap();
+        subagent["parent_tool_use_id"] = serde_json::json!("toolu_1");
+        write_capture_lines(
+            root,
+            phase,
+            &[
+                V3_INIT_EVENT.to_string(),
+                serde_json::to_string(&subagent).unwrap(),
+            ],
+        );
+        let archived = archive_first_denial_event(
+            root,
+            phase,
+            Some(Stage::Code),
+            &stdout_path(root, phase),
+            1000,
+        )
+        .unwrap();
+        assert_eq!(archived, None);
+        assert!(archived_denials(root).is_empty());
+    }
+
+    /// T-55-14: a uuid that is not 1-64 hex digits and dashes never reaches
+    /// the file name; the line's hash does.
+    #[test]
+    fn an_unsafe_uuid_falls_back_to_the_line_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(87);
+        write_capture_lines(
+            root,
+            phase,
+            &[
+                V3_INIT_EVENT.to_string(),
+                rate_limit_line("rejected", Some("../../x")),
+            ],
+        );
+
+        let archived = archive_first_denial_event(
+            root,
+            phase,
+            Some(Stage::Code),
+            &stdout_path(root, phase),
+            1000,
+        )
+        .unwrap()
+        .expect("a denial with an unsafe uuid is still archived");
+        assert_eq!(archived.parent(), Some(rate_limit_events_dir(root).as_path()));
+        let name = archived.file_name().unwrap().to_str().unwrap();
+        let key = name
+            .strip_prefix("phase-87-code-1000-")
+            .and_then(|rest| rest.strip_suffix(".json"))
+            .unwrap_or_else(|| panic!("unexpected archive name {name}"));
+        assert!(
+            !key.is_empty() && key.chars().all(|c| c.is_ascii_hexdigit() || c == '-'),
+            "the key must be hex and dashes only: {key}"
+        );
+        assert_eq!(archived_denials(root), vec![archived.clone()]);
+    }
+
+    /// D-13: the archive survives capture-retention pruning. Three captures
+    /// roll into history with `retain = 1`, so pruning removes capture A's
+    /// generation; both archives remain, outside `history/phase-NN/`.
+    #[test]
+    fn capture_pruning_keeps_archived_denial_events() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(88);
+        let capture = stdout_path(root, phase);
+
+        write_capture_lines(
+            root,
+            phase,
+            &[
+                V3_INIT_EVENT.to_string(),
+                rate_limit_line("rejected", Some("aaaaaaaa-0000-4000-8000-00000000000a")),
+            ],
+        );
+        let archive_a =
+            archive_first_denial_event(root, phase, Some(Stage::Code), &capture, 1000)
+                .unwrap()
+                .expect("capture A's denial is archived");
+        let stamp_a = archive_phase_files(root, root, phase, 1)
+            .unwrap()
+            .expect("capture A rolls into history");
+
+        write_capture_lines(
+            root,
+            phase,
+            &[
+                V3_INIT_EVENT.to_string(),
+                rate_limit_line("rejected", Some("bbbbbbbb-0000-4000-8000-00000000000b")),
+            ],
+        );
+        let archive_b =
+            archive_first_denial_event(root, phase, Some(Stage::Code), &capture, 2000)
+                .unwrap()
+                .expect("capture B's denial is archived");
+        archive_phase_files(root, root, phase, 1)
+            .unwrap()
+            .expect("capture B rolls into history");
+
+        write_capture_lines(root, phase, &[V3_INIT_EVENT.to_string()]);
+        archive_phase_files(root, root, phase, 1)
+            .unwrap()
+            .expect("capture C rolls into history");
+
+        let history = history_dir(root, phase);
+        for archive in [&archive_a, &archive_b] {
+            assert!(archive.exists(), "pruning removed {}", archive.display());
+            assert_eq!(archive.parent(), Some(rate_limit_events_dir(root).as_path()));
+            assert_ne!(archive.parent(), Some(history.as_path()));
+        }
+        assert!(
+            !history.join(format!("{stamp_a}-stdout")).exists(),
+            "pruning did not run: capture A's generation is still in history"
+        );
+        let stdouts = std::fs::read_dir(&history)
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with("-stdout"))
+            .count();
+        assert_eq!(stdouts, 1, "retain = 1 keeps exactly one generation");
     }
 
     /// T-30-12 provenance (review R2-3): only TOP-LEVEL events decide a quota
