@@ -21,7 +21,10 @@
 
 use crate::CliError;
 use crate::config_parse::gate_timeout_secs;
-use crate::pipeline_launch::{GateWaitEnd, StageLaunch, close_gate, commit, launch_stage};
+use crate::pipeline_launch::{
+    GateWaitEnd, StageLaunch, UtilizationRoute, close_gate, commit, launch_stage,
+    route_on_utilization,
+};
 use crate::pipeline_outcomes::{Answer, FinishPermit, truncate_reason};
 use crate::wait::StopKind;
 use devflow_core::gates::{self, Claim, GateAction, GateFile, GateId, GateKind, GateLabel, Gates};
@@ -298,7 +301,26 @@ pub(crate) fn transition(
                     "to": to.to_string(),
                 }),
             );
-            launch_stage(state, None, Some(from))
+            // FAIL-02 (D-08): the stage just entered goes to an unused rotation member
+            // when the finished stage's utilization reached the threshold. After the
+            // `enter_stage` commit, so the handoff's note is the entered stage's and the
+            // launch below renders it (D-10).
+            let phase = state.phase;
+            match route_on_utilization(project_root, state, phase, to)? {
+                UtilizationRoute::Stay | UtilizationRoute::HandedOff => {
+                    launch_stage(state, None, Some(from))
+                }
+                UtilizationRoute::AllRefused { refused, .. } => {
+                    crate::pipeline_outcomes::handle_exhausted_rotation_outcome(
+                        project_root,
+                        state,
+                        phase,
+                        to,
+                        None,
+                        &refused,
+                    )
+                }
+            }
         }
     }
 }
@@ -3821,14 +3843,14 @@ mod tests {
         state
     }
 
+    /// The stage launches [`crate::pipeline_launch::LAUNCH_PROBE`] recorded, in order.
+    type Launches = Vec<(Stage, AgentKind)>;
+
     /// `transition` from Plan to Code for `state`, with the launches it made.
     fn transition_to_code_recording_launches(
         root: &Path,
         state: &mut State,
-    ) -> (
-        Result<Option<StageLaunch>, CliError>,
-        Vec<(Stage, AgentKind)>,
-    ) {
+    ) -> (Result<Option<StageLaunch>, CliError>, Launches) {
         crate::pipeline_launch::LAUNCH_PROBE.set(Some(Vec::new()));
         let launch = transition(root, state, Stage::Code);
         let probe = crate::pipeline_launch::LAUNCH_PROBE
