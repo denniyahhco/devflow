@@ -553,6 +553,24 @@ fn fallback_agent_to(
         .transpose()
 }
 
+/// The one-line refusal for a `devflow.toml` that still carries the
+/// single-value `fallback_agent` key (D-01, Phase 55).
+pub const OLD_FALLBACK_KEY_REFUSAL: &str = "devflow.toml: rename `fallback_agent` to `fallback_agents` (a list, for example fallback_agents = [\"codex\"])";
+
+/// Resolve the standing fallback rotation from `devflow.toml`'s
+/// `fallback_agents` list key (D-01, Phase 55).
+pub fn fallback_agents(project_root: &Path) -> Result<Vec<AgentKind>, String> {
+    fallback_agents_to(project_root, &mut std::io::stderr())
+}
+
+/// [`fallback_agents`], writing the unreadable-file warning line to `err`.
+fn fallback_agents_to(
+    _project_root: &Path,
+    _err: &mut dyn std::io::Write,
+) -> Result<Vec<AgentKind>, String> {
+    Ok(vec![])
+}
+
 /// The table a binary before the auto-answer rename read. Only its presence
 /// is checked, to report it; none of its keys is read (D-05).
 pub const LEGACY_AUTO_ANSWER_TABLE: &str = "triage";
@@ -1365,6 +1383,18 @@ mod tests {
     }
 
     #[test]
+    fn an_unreadable_devflow_toml_reads_no_fallback_agents() {
+        let dir = project_with_unreadable_config();
+        let mut sink = Vec::new();
+        assert_eq!(fallback_agents_to(dir.path(), &mut sink), Ok(vec![]));
+        let text = written(sink);
+        assert!(
+            text.starts_with("warning: could not read ") && text.contains("fallback_agents"),
+            "the operator must be told no rotation was read: {text:?}"
+        );
+    }
+
+    #[test]
     fn default_uses_hardcoded_constants() {
         let config = GitFlowConfig::default();
         assert_eq!(config.main, "main");
@@ -1875,6 +1905,75 @@ mod tests {
         assert!(
             not_a_string.contains("cannot read `fallback_agent`"),
             "the refusal names the key: {not_a_string}"
+        );
+    }
+
+    /// D-01 (Phase 55): the `fallback_agents` list key. No file and no key arm
+    /// nothing; a list resolves in order through the flag's parser; a bad
+    /// member or a non-list value is refused naming the key; the old
+    /// single-value key is refused with the one-line rename message, so a
+    /// configured fallback is never dropped silently; a file that does not
+    /// parse is a file problem, not a key problem.
+    #[test]
+    fn fallback_agents_key_resolves_and_the_old_key_is_refused() {
+        let resolve = |contents: Option<&str>| {
+            let dir = tempfile::tempdir().unwrap();
+            if let Some(contents) = contents {
+                std::fs::write(dir.path().join("devflow.toml"), contents).unwrap();
+            }
+            fallback_agents(dir.path())
+        };
+
+        assert_eq!(resolve(None), Ok(vec![]), "no devflow.toml arms nothing");
+        assert_eq!(
+            resolve(Some("capture_retention = 9\n")),
+            Ok(vec![]),
+            "a file without the key arms nothing"
+        );
+        assert_eq!(
+            resolve(Some("fallback_agents = [\"codex\", \"pi\"]\n")),
+            Ok(vec![AgentKind::Codex, AgentKind::Pi]),
+            "the list resolves in the order written"
+        );
+        assert_eq!(
+            resolve(Some("fallback_agents = [\"Codex\"]\n")),
+            Ok(vec![AgentKind::Codex]),
+            "members are case-insensitive, like the flag"
+        );
+
+        let unknown = resolve(Some("fallback_agents = [\"nope\"]\n"))
+            .expect_err("a member naming no agent is refused");
+        assert!(
+            unknown.contains("fallback_agents") && unknown.contains("devflow.toml"),
+            "the refusal names the key and the file: {unknown}"
+        );
+
+        let scalar = resolve(Some("fallback_agents = \"codex\"\n"))
+            .expect_err("a value that is not a list is refused");
+        assert!(
+            scalar.contains("fallback_agents"),
+            "the refusal names the key: {scalar}"
+        );
+
+        assert_eq!(
+            resolve(Some("fallback_agent = \"codex\"\n")),
+            Err(OLD_FALLBACK_KEY_REFUSAL.to_string()),
+            "the old single-value key is refused with the rename message"
+        );
+        assert!(
+            !OLD_FALLBACK_KEY_REFUSAL.contains('\n'),
+            "the rename message is one line"
+        );
+
+        let broken = resolve(Some("capture_retention = [9\n"))
+            .expect_err("a file that does not parse is refused");
+        assert!(
+            broken.starts_with("devflow.toml: "),
+            "the refusal names the file: {broken}"
+        );
+        assert!(
+            !broken.contains("fallback_agents"),
+            "a parse error does not blame the fallback_agents key: {broken}"
         );
     }
 
