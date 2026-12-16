@@ -54,11 +54,12 @@ impl AgentDriver for HermesDriver {
     }
 
     fn health(&self, _state: &crate::state::State) -> Result<(), String> {
-        // Presence-only probe of the `hermes` binary.
-        let output = std::process::Command::new("hermes")
-            .arg("--version")
-            .output()
-            .map_err(|e| format!("could not run `hermes --version`: {e}"))?;
+        // Presence-only probe of the `hermes` binary, bounded (#287): a hung
+        // probe fails closed with a `HEALTH_CHECK_TIMED_OUT` error.
+        let mut cmd = std::process::Command::new("hermes");
+        cmd.arg("--version").stdin(std::process::Stdio::null());
+        let output = super::opencode::spawn_with_timeout(&mut cmd, super::opencode::PROBE_TIMEOUT)
+            .map_err(|e| super::health_probe_error("hermes --version", &e))?;
         if output.status.success() {
             Ok(())
         } else {

@@ -89,7 +89,7 @@ impl super::AgentDriver for OpenCodeDriver {
         let mut cmd = std::process::Command::new("opencode");
         cmd.args(["providers", "list"]);
         let output = spawn_with_timeout(&mut cmd, PROBE_TIMEOUT)
-            .map_err(|e| format!("could not run `opencode providers list`: {e}"))?;
+            .map_err(|e| super::health_probe_error("opencode providers list", &e))?;
         if output.status.success()
             && opencode_configured_provider_count(&String::from_utf8_lossy(&output.stdout)) > 0
         {
@@ -374,7 +374,10 @@ fn collect_probe_pipe(
 /// pipe holder fails the probe closed rather than hanging `health()` or
 /// `capabilities()`. Such an unsupported escape can leave a reader thread
 /// waiting for the inherited descriptor; it cannot leave the caller waiting.
-fn spawn_with_timeout(
+///
+/// Every driver's `health` probe runs through here (#287), so a hung probe
+/// returns `ErrorKind::TimedOut` instead of parking the caller.
+pub(super) fn spawn_with_timeout(
     cmd: &mut std::process::Command,
     timeout: std::time::Duration,
 ) -> std::io::Result<std::process::Output> {
