@@ -10519,18 +10519,37 @@ mod tests {
         launch.args
     }
 
-    /// D-09 (Code, review B-1): a Code failover in the middle of a gaps-only pass
-    /// hands the fallback the gaps-only workflow, rendered by the FALLBACK's
-    /// driver, and the assertion is on the argv the handed-back `codex` launch carries.
-    /// The handoff block (FAIL-03) follows that rendering, so each expected prompt is
-    /// the rendering with the block appended, and each negative compares against the
-    /// same block-appended form so it still tells the two renderings apart.
-    /// Control in the same test: the same failover from a plain Code pass
-    /// delivers the plain execute-phase rendering.
+    /// Codex's rendering of the Code intent for `phase` with `fix` and no notes.
+    fn codex_code_prompt(phase: PhaseId, fix: Option<prompt::FixType>) -> String {
+        agents::driver_for(AgentKind::Codex).render_prompt(&prompt::StageIntent::Code {
+            phase,
+            fix,
+            fix_note: None,
+            relaunch_note: None,
+            reverify_report: None,
+        })
+    }
+
+    /// `rendered` followed by the handoff block (FAIL-03) a rate-limit hop from
+    /// claude appends: the prompt a relaunched fallback receives.
+    fn with_claude_handoff_block(rendered: String) -> String {
+        format!(
+            "{rendered}\n\n{}",
+            prompt::handoff_block(AgentKind::Claude, prompt::HandoffCause::RateLimited)
+        )
+    }
+
+    /// D-07 (Code, D-09, review B-1): a Code handoff in the middle of a gaps-only pass
+    /// hands the fallback the gaps-only workflow, replayed from the persisted
+    /// `code_fix` and rendered by the FALLBACK's driver; the assertion is on the argv
+    /// the handed-back `codex` launch carries. The handoff block (FAIL-03) follows that
+    /// rendering, so the expected prompt is the rendering with the block appended, and
+    /// the negative compares against the same block-appended form so it still tells
+    /// the two renderings apart. The plain Code pass is its own control,
+    /// [`a_plain_code_handoff_runs_execute_phase`].
     #[test]
-    fn a_code_failover_during_a_gaps_only_pass_replays_gaps_only() {
-        const NAME: &str =
-            "pipeline_launch::tests::a_code_failover_during_a_gaps_only_pass_replays_gaps_only";
+    fn a_handoff_in_a_gaps_pass_reruns_the_gaps_pass() {
+        const NAME: &str = "pipeline_launch::tests::a_handoff_in_a_gaps_pass_reruns_the_gaps_pass";
         if !devflow_core::test_support::in_child_test(NAME) {
             let path_dir = argv_recording_agents_dir();
             let output =
@@ -10538,22 +10557,8 @@ mod tests {
             devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
             return;
         }
-        let codex = agents::driver_for(AgentKind::Codex);
-        let code_prompt = |phase: PhaseId, fix: Option<prompt::FixType>| {
-            codex.render_prompt(&prompt::StageIntent::Code {
-                phase,
-                fix,
-                fix_note: None,
-                relaunch_note: None,
-                reverify_report: None,
-            })
-        };
-        let with_block = |p: String| {
-            format!(
-                "{p}\n\n{}",
-                prompt::handoff_block(AgentKind::Claude, prompt::HandoffCause::RateLimited)
-            )
-        };
+        let code_prompt = codex_code_prompt;
+        let with_block = with_claude_handoff_block;
 
         let fix_dir = tempfile::tempdir().unwrap();
         let fix_phase = PhaseId::new(5171);
@@ -10569,21 +10574,375 @@ mod tests {
             !argv.contains(&with_block(code_prompt(fix_phase, None))),
             "the fallback does not receive the plain execute-phase prompt: {argv:?}"
         );
+    }
 
+    /// The control of [`a_handoff_in_a_gaps_pass_reruns_the_gaps_pass`] (D-07): the
+    /// same handoff from a plain Code pass delivers the plain execute-phase rendering,
+    /// block appended, and no fix pass.
+    #[test]
+    fn a_plain_code_handoff_runs_execute_phase() {
+        const NAME: &str = "pipeline_launch::tests::a_plain_code_handoff_runs_execute_phase";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            let path_dir = argv_recording_agents_dir();
+            let output =
+                crate::test_support::run_hermetic_test_in_child(NAME, path_dir.path(), &[]);
+            devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
+            return;
+        }
         let plain_dir = tempfile::tempdir().unwrap();
         let plain_phase = PhaseId::new(5175);
         let argv = fail_over_from_code(plain_dir.path(), plain_phase, None);
         assert!(
-            argv.contains(&with_block(code_prompt(plain_phase, None))),
-            "control: a plain Code failover delivers execute-phase: {argv:?}"
+            argv.contains(&with_claude_handoff_block(codex_code_prompt(
+                plain_phase,
+                None
+            ))),
+            "a plain Code handoff delivers execute-phase: {argv:?}"
         );
         assert!(
-            !argv.contains(&with_block(code_prompt(
+            !argv.contains(&with_claude_handoff_block(codex_code_prompt(
                 plain_phase,
                 Some(prompt::FixType::GapsOnly)
             ))),
-            "control: a plain Code failover delivers no fix prompt: {argv:?}"
+            "a plain Code handoff delivers no fix prompt: {argv:?}"
         );
+    }
+
+    /// Run a rate limit at `stage` through a real `advance` for a Supervise-mode
+    /// Claude run of `phase` at `root` whose rotation is `[codex]`, recording the
+    /// launches. Returns the launches and the argv the handed-back `codex` launch
+    /// carries.
+    fn fail_over_at(
+        root: &Path,
+        phase: PhaseId,
+        stage: Stage,
+    ) -> (Vec<(Stage, AgentKind)>, Vec<String>) {
+        init_repo(root);
+        let mut state = State::new(
+            phase,
+            AgentKind::Claude,
+            Mode::Supervise,
+            root.to_path_buf(),
+        );
+        state.stage = stage;
+        state.fallback_agents = vec![AgentKind::Codex];
+        workflow::save_state(&state).unwrap();
+        write_rate_limit_capture(root, phase);
+
+        LAUNCH_PROBE.set(Some(Vec::new()));
+        let launch = advance(root, Some(phase));
+        let probe = LAUNCH_PROBE.take().expect("the probe was set");
+        let launch = launch.unwrap().expect("the handoff relaunches the stage");
+        let reloaded = workflow::load_state(root, phase).unwrap();
+        assert_eq!(reloaded.agent, AgentKind::Codex, "the run handed off");
+        assert_eq!(reloaded.stage, stage, "the same stage, not the next");
+        assert_eq!(
+            launch.state.agent,
+            AgentKind::Codex,
+            "the fallback is launched"
+        );
+        (probe, launch.args)
+    }
+
+    /// D-07, Plan: a denial at Plan hands to codex, whose relaunched prompt is codex's
+    /// own rendering of the Plan intent, the #460 completion check included, with the
+    /// handoff block appended. The relaunch reuses that check, so a hop over
+    /// half-written plans cannot read as a finished Plan.
+    #[test]
+    fn a_plan_handoff_relaunches_the_plan_prompt_with_its_completion_check() {
+        const NAME: &str = "pipeline_launch::tests::a_plan_handoff_relaunches_the_plan_prompt_with_its_completion_check";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            let path_dir = argv_recording_agents_dir();
+            let output =
+                crate::test_support::run_hermetic_test_in_child(NAME, path_dir.path(), &[]);
+            devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let phase = PhaseId::new(5885);
+        let plan_prompt = agents::driver_for(AgentKind::Codex)
+            .render_prompt(&prompt::StageIntent::for_stage(Stage::Plan, phase));
+        const COMPLETION_CHECK: &str = "A PLAN.md on disk alone is not a finished Plan.";
+        assert!(
+            plan_prompt.contains(COMPLETION_CHECK),
+            "fixture: codex's Plan rendering carries the #460 check: {plan_prompt}"
+        );
+
+        let (probe, argv) = fail_over_at(dir.path(), phase, Stage::Plan);
+
+        assert_eq!(probe, vec![(Stage::Plan, AgentKind::Codex)]);
+        assert!(
+            argv.contains(&with_claude_handoff_block(plan_prompt)),
+            "codex relaunches the Plan prompt, then the handoff block: {argv:?}"
+        );
+        assert!(
+            argv.iter().any(|arg| arg.contains(COMPLETION_CHECK)),
+            "the relaunch keeps the completion check: {argv:?}"
+        );
+    }
+
+    /// D-07, Validate: a denial at Validate hands to codex and reruns Validate under
+    /// it (LAUNCH_PROBE `(Validate, Codex)`), with codex's rendering of the Validate
+    /// intent and the handoff block appended.
+    #[test]
+    fn a_denial_at_validate_hands_off_and_reruns_validation() {
+        const NAME: &str =
+            "pipeline_launch::tests::a_denial_at_validate_hands_off_and_reruns_validation";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            let path_dir = argv_recording_agents_dir();
+            let output =
+                crate::test_support::run_hermetic_test_in_child(NAME, path_dir.path(), &[]);
+            devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let phase = PhaseId::new(5886);
+        let validate_prompt = agents::driver_for(AgentKind::Codex)
+            .render_prompt(&prompt::StageIntent::for_stage(Stage::Validate, phase));
+
+        let (probe, argv) = fail_over_at(dir.path(), phase, Stage::Validate);
+
+        assert_eq!(
+            probe,
+            vec![(Stage::Validate, AgentKind::Codex)],
+            "Validate reruns once, under codex"
+        );
+        assert!(
+            argv.contains(&with_claude_handoff_block(validate_prompt)),
+            "codex reruns the Validate prompt, then the handoff block: {argv:?}"
+        );
+    }
+
+    /// D-06/D-07: a rotation hop is not an infra fault, nor is a member the walk
+    /// refused first. With `infra_failures` at 2 and the rotation `[pi, codex]`, pi
+    /// (absent from PATH) is refused, the walk hops to codex, and the counter is 2.
+    #[test]
+    fn a_rotation_hop_leaves_infra_failures_unchanged() {
+        const NAME: &str = "pipeline_launch::tests::a_rotation_hop_leaves_infra_failures_unchanged";
+        if parent_of_a_child_with(NAME, waiting_agents_dir()) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5887);
+        save_rate_limited_code_run(root, phase, &[AgentKind::Pi, AgentKind::Codex], &[], 2);
+
+        let launch = advance(root, Some(phase)).unwrap();
+        let reloaded = workflow::load_state(root, phase).unwrap();
+
+        assert_eq!(
+            events_named(root, "agent_handoff_refused").len(),
+            1,
+            "pi is refused first"
+        );
+        assert_eq!(events_named(root, "agent_handoff").len(), 1, "one hop");
+        assert_eq!(reloaded.agent, AgentKind::Codex);
+        assert_eq!(
+            reloaded.infra_failures, 2,
+            "neither the refusal nor the hop is charged to the infra counter"
+        );
+        assert_eq!(
+            launch.map(|launch| (launch.state.stage, launch.state.agent)),
+            Some((Stage::Code, AgentKind::Codex))
+        );
+    }
+
+    /// D-04/D-07: delivery-canary evidence and the session id do not cross a rotation
+    /// hop. A Code run on claude with a `Confirmed` canary and a session id hops to
+    /// codex through the walk; the state on disk then records neither.
+    #[test]
+    fn a_rotation_hop_clears_the_recorded_canary() {
+        const NAME: &str = "pipeline_launch::tests::a_rotation_hop_clears_the_recorded_canary";
+        if parent_of_a_child_with(NAME, waiting_agents_dir()) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5888);
+        save_rate_limited_code_run(root, phase, &[AgentKind::Codex, AgentKind::Pi], &[], 0);
+        let mut saved = workflow::load_state(root, phase).unwrap();
+        saved.session_id = Some("s-primary".to_string());
+        workflow::save_state(&saved).unwrap();
+        assert_eq!(
+            (saved.canary.clone(), saved.session_id.clone()),
+            (
+                Some(canary::CanaryOutcome::Confirmed),
+                Some("s-primary".to_string())
+            ),
+            "fixture: the primary's evidence is recorded"
+        );
+
+        advance(root, Some(phase)).unwrap();
+        let reloaded = workflow::load_state(root, phase).unwrap();
+
+        assert_eq!(reloaded.agent, AgentKind::Codex, "the walk hopped");
+        assert_eq!(reloaded.fallback_agents, vec![AgentKind::Pi]);
+        assert_eq!(
+            (reloaded.canary, reloaded.session_id),
+            (None, None),
+            "the primary's canary and session id stay behind"
+        );
+    }
+
+    /// The Codex `exec --json` quota denial (D-14): the four JSONL lines a Codex turn
+    /// that hit its usage limit prints, its message carrying the U+2019 apostrophe.
+    fn codex_quota_capture() -> String {
+        let message = "You\u{2019}ve hit your usage limit. Try again later.";
+        [
+            serde_json::json!({"type": "thread.started", "thread_id": "t-1"}),
+            serde_json::json!({"type": "turn.started"}),
+            serde_json::json!({"type": "error", "message": message}),
+            serde_json::json!({"type": "turn.failed", "error": {"message": message}}),
+        ]
+        .iter()
+        .map(|line| format!("{line}\n"))
+        .collect()
+    }
+
+    /// A Code run of `phase` at `root` on codex (Supervise), whose rotation is
+    /// `[claude]` and `infra_failures` is `infra`, with a Codex quota capture.
+    fn save_rate_limited_codex_code_run(root: &Path, phase: PhaseId, infra: u32) {
+        init_repo(root);
+        ignore_devflow_dir(root);
+        let mut state = State::new(phase, AgentKind::Codex, Mode::Supervise, root.to_path_buf());
+        state.stage = Stage::Code;
+        state.fallback_agents = vec![AgentKind::Claude];
+        state.infra_failures = infra;
+        workflow::save_state(&state).unwrap();
+        let stdout = devflow_core::agent_result::stdout_path(root, phase);
+        std::fs::create_dir_all(stdout.parent().unwrap()).unwrap();
+        std::fs::write(&stdout, codex_quota_capture()).unwrap();
+    }
+
+    /// A `claude` that answers the delivery canary with its token (parameter expansion
+    /// only: the agent-free PATH has no grep) and otherwise waits like the stubs of
+    /// [`waiting_agents_dir`].
+    const CLAUDE_CANARY_ANSWERING_STUB: &str = "#!/bin/sh\ncase \"$1\" in --version) exit 0 ;; esac\n\
+         IFS= read -r turn\n\
+         case \"$turn\" in\n  *DEVFLOW_DELIVERY_CANARY_*)\n    \
+         t=${turn#*DEVFLOW_DELIVERY_CANARY_}; t=${t%%[!0-9a-f]*}\n    \
+         printf '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"session_id\":\"s-fake\",\"result\":\"DEVFLOW_DELIVERY_CANARY_%s\"}\\n' \"$t\"\n    \
+         exit 0 ;;\nesac\n\
+         i=0\nwhile [ ! -e never-released ] && [ \"$i\" -lt 1200 ]; do sleep 0.05; i=$((i+1)); done\n\
+         exit 0\n";
+
+    /// #323 (D-17), a non-Claude primary: a Code run on codex whose capture is the
+    /// Codex JSONL quota denial hands to claude, its rotation's one member. Claude
+    /// passes its own delivery canary and is relaunched at Code; the hop spends codex.
+    #[test]
+    fn a_codex_primary_hands_off_on_a_rate_limit() {
+        const NAME: &str = "pipeline_launch::tests::a_codex_primary_hands_off_on_a_rate_limit";
+        let path_dir = waiting_agents_dir();
+        devflow_core::test_support::write_executable(
+            &path_dir.path().join("claude"),
+            CLAUDE_CANARY_ANSWERING_STUB,
+        );
+        if parent_of_a_child_with(NAME, path_dir) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5889);
+        save_rate_limited_codex_code_run(root, phase, 0);
+
+        let (probe, gate_opened, error) = advance_recording_launches(root, phase, Stage::Code);
+        assert!(
+            !gate_opened,
+            "a codex denial with a rotation hands off, no gate"
+        );
+        assert_eq!(error, None, "advance failed");
+        let reloaded = workflow::load_state(root, phase).unwrap();
+
+        let handoffs = events_named(root, "agent_handoff");
+        assert_eq!(handoffs.len(), 1, "one handoff: {handoffs:?}");
+        assert_eq!(handoffs[0]["from_agent"], "codex", "{}", handoffs[0]);
+        assert_eq!(handoffs[0]["to_agent"], "claude", "{}", handoffs[0]);
+        assert_eq!(handoffs[0]["reason"], "rate_limited", "{}", handoffs[0]);
+        assert_eq!(reloaded.agent, AgentKind::Claude);
+        assert_eq!(
+            (reloaded.fallback_agents, reloaded.fallback_spent),
+            (vec![], vec![AgentKind::Codex]),
+            "the hop popped claude and spent codex"
+        );
+        assert_eq!(
+            reloaded.canary,
+            Some(canary::CanaryOutcome::Confirmed),
+            "claude ran its own canary"
+        );
+        assert_eq!(
+            probe,
+            vec![(Stage::Code, AgentKind::Claude)],
+            "Code is relaunched once, under claude"
+        );
+    }
+
+    /// #323 (D-17): a hop whose relaunch fails, with `infra_failures` at
+    /// `MAX_INFRA_FAILURES - 1`. The claude fallback's canary comes back `Absent` (its
+    /// stub prints nothing), so the relaunch is refused: `agent_handoff_relaunch_failed`
+    /// names the hop, and `handle_infra_outcome` charges that one failure, which
+    /// reaches the ceiling, so the run aborts rather than gates (`gate_or_abort_infra`).
+    /// The hop itself charged nothing (D-06). Control in the same test: one lower, the
+    /// same failure gates at Code with the counter one short of the ceiling.
+    #[test]
+    fn a_failed_relaunch_one_short_of_the_infra_ceiling_gates() {
+        const NAME: &str =
+            "pipeline_launch::tests::a_failed_relaunch_one_short_of_the_infra_ceiling_gates";
+        if parent_of_a_child_with(NAME, waiting_agents_dir_with_a_silent_claude()) {
+            return;
+        }
+        let ceiling = mode::MAX_INFRA_FAILURES;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5890);
+        save_rate_limited_codex_code_run(root, phase, ceiling - 1);
+        let (_, gate_opened, error) = advance_recording_launches(root, phase, Stage::Code);
+        assert!(!gate_opened, "no gate at the ceiling");
+        assert_eq!(error, None, "advance failed");
+        let failed = events_named(root, "agent_handoff_relaunch_failed");
+        assert_eq!(failed.len(), 1, "{failed:?}");
+        assert_eq!(failed[0]["from_agent"], "codex", "{}", failed[0]);
+        assert_eq!(failed[0]["to_agent"], "claude", "{}", failed[0]);
+        assert_eq!(events_named(root, "agent_handoff").len(), 1, "the hop ran");
+        let aborted = events_named(root, "workflow_aborted");
+        assert_eq!(aborted.len(), 1, "the ceiling aborts: {aborted:?}");
+        assert!(
+            aborted[0].to_string().contains(&format!(
+                "infrastructure failures reached the ceiling ({ceiling} of {ceiling})"
+            )),
+            "{}",
+            aborted[0]
+        );
+
+        let control_dir = tempfile::tempdir().unwrap();
+        let control_root = control_dir.path();
+        let control_phase = PhaseId::new(5891);
+        save_rate_limited_codex_code_run(control_root, control_phase, ceiling - 2);
+        let at_gate = state_on_disk_at_gate(control_root, control_phase, Stage::Code, || {
+            advance(control_root, Some(control_phase)).unwrap();
+        });
+        assert_eq!(
+            events_named(control_root, "agent_handoff_relaunch_failed").len(),
+            1,
+            "control: the same failed relaunch"
+        );
+        assert_eq!(
+            at_gate.infra_failures,
+            ceiling - 1,
+            "control: one failure charged, one short of the ceiling, and the run gates"
+        );
+        assert_eq!(at_gate.agent, AgentKind::Claude, "control: the hop stands");
+    }
+
+    /// [`waiting_agents_dir`] whose `claude` exits at once with no output, so its
+    /// delivery canary reads `Absent`.
+    fn waiting_agents_dir_with_a_silent_claude() -> tempfile::TempDir {
+        let path_dir = waiting_agents_dir();
+        devflow_core::test_support::write_executable(
+            &path_dir.path().join("claude"),
+            "#!/bin/sh\nexit 0\n",
+        );
+        path_dir
     }
 
     /// FAIL-03 (D-10, D-11): after a rate-limit hop claude → codex at Code, the
