@@ -394,8 +394,22 @@ pub struct State {
     /// fix pass rather than the stage.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relaunch_note: Option<String>,
-    /// The handoff the current stage's agent inherits (FAIL-03, D-10, D-11).
-    #[serde(default)]
+    /// The handoff the current stage's agent inherits (FAIL-03, D-10, D-11):
+    /// written in the handoff commit (a rate-limit hop, `devflow resume
+    /// --agent`), so a restart between that commit and the relaunch keeps it,
+    /// and rendered at every launch of the stage by
+    /// [`crate::prompt::handoff_block`]. Cleared once the run leaves the stage:
+    /// by `transition`, by the loop-back from Validate to Code, by an `--until`
+    /// halt and when the run finishes. A same-stage relaunch keeps it, because
+    /// that agent is still the one that inherited the work.
+    ///
+    /// It holds the two types, never rendered text, so nothing but the enums
+    /// reaches the prompt.
+    ///
+    /// `None` means EITHER "no handoff into this stage" OR "the state was
+    /// written by a binary predating this field" — both launch without the
+    /// block.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handoff_note: Option<HandoffNote>,
     /// The operator's abort of the run from a question gate (D-10): the abort's
     /// note, committed by the `devflow __ask` server before it closes the gate
@@ -516,7 +530,10 @@ pub enum AgentKind {
     Hermes,
 }
 
-/// The handoff a stage's agent inherits (FAIL-03, D-11).
+/// The handoff a stage's agent inherits (FAIL-03, D-11): the agent it took
+/// the stage over from and why, persisted in [`State::handoff_note`].
+///
+/// `#[non_exhaustive]` so a later field is additive, as for [`State`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct HandoffNote {
