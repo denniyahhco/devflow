@@ -178,6 +178,52 @@ pub(crate) fn handle_exhausted_rotation_outcome(
     dispatch_answer(project_root, state, stage, answer, false)
 }
 
+/// The gate a utilization route ends at when its rotation had members and every one
+/// was refused (FAIL-02, D-06, operator Q2): a plain blocking gate with no timer, a
+/// rate-limit gate with no reset ([`GateLabel::rate_limit`] of `None`), in the stage the
+/// run has entered (`state.stage`), on the agent it is on. Refused members stay unused.
+///
+/// `from` is the stage that finished. Its capture is archived under `from` before the
+/// gate opens, so approving the gate (which launches with the gate's stage as the
+/// archived stage) finds nothing to archive under the new stage's label (review round 1
+/// item 8). The context, behind the routers' way-on lead, names the exhausted rotation,
+/// the reading, the threshold and every resume command with an explicit `--agent`,
+/// also for claude, since a resume without one would route on the same reading. The
+/// answer dispatches as any rate-limit gate's does.
+pub(crate) fn handle_utilization_exhausted(
+    project_root: &Path,
+    state: &mut State,
+    from: Stage,
+    refused: &[AgentKind],
+    utilization: f64,
+    threshold: f64,
+) -> Result<Option<StageLaunch>, CliError> {
+    crate::pipeline_launch::archive_prior_capture(state, Some(from))?;
+    let (phase, stage, agent) = (state.phase, state.stage, state.agent);
+    let clause = rotation_exhausted_clause(&state.fallback_spent, refused);
+    let context = lead_with_way_on(
+        GateKind::RateLimit,
+        (phase, stage),
+        None,
+        &format!(
+            "[never-silent] {clause} after rate-limit utilization {utilization:.2} reached \
+             rotate_at_utilization {threshold:.2}; no reset time is known, so nothing \
+             relaunches by itself; approving this gate continues {stage} on {agent}; once \
+             this waiting runner has ended, `devflow resume --phase {phase} --agent {agent}` \
+             does the same, or `devflow resume --phase {phase} --agent <other>` hands the \
+             stage to another agent."
+        ),
+    );
+    let answer = run_gate(
+        project_root,
+        state,
+        stage,
+        GateLabel::rate_limit(None),
+        &context,
+    )?;
+    dispatch_answer(project_root, state, stage, answer, false)
+}
+
 /// How far past `now` a rate-limit reset must lie before the gate leads with
 /// the way to another agent (D-04): beyond it, waiting is the slow way on.
 /// Deliberately a constant: there is no environment variable or config key.
