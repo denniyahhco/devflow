@@ -4114,6 +4114,20 @@ mod tests {
             gate.context
         );
         assert_eq!(gate.not_before, None, "no reset, so no timer");
+        // Operator decision 2026-12-16 (55-11, "own opening line now"): no limit was
+        // hit, so the gate leads with its own line, not the rate-limit way-on sentence.
+        let lead = "[never-silent] Utilization reached rotate_at_utilization (0.95 >= 0.90) \
+                    and every fallback member was refused.";
+        assert!(
+            gate.context.starts_with(lead),
+            "the gate leads with its own line: {}",
+            gate.context
+        );
+        assert!(
+            !gate.context.contains("into the same limit until it resets"),
+            "no rate-limit way-on wording: {}",
+            gate.context
+        );
         for part in [
             "the fallback rotation is exhausted (spent: none; refused: codex, pi)".to_string(),
             "0.95".to_string(),

@@ -12089,10 +12089,22 @@ mod tests {
             ),
             "{error}"
         );
-        assert!(
-            error.contains(&format!("devflow resume --phase {phase} --agent <other>")),
-            "the refusal names the way on: {error}"
-        );
+        // Operator decision 2026-12-16 (55-10, "mention both"): the refusal names both
+        // ways out, the same agent (the canary runs once more) and another (a handoff).
+        for wanted in [
+            format!(
+                "`devflow resume --phase {phase} --agent claude` to run the delivery canary \
+                 once more"
+            ),
+            format!(
+                "`devflow resume --phase {phase} --agent <other>` to continue on another agent"
+            ),
+        ] {
+            assert!(
+                error.contains(&wanted),
+                "the refusal names `{wanted}`: {error}"
+            );
+        }
         assert!(error.ends_with("Nothing was changed."), "{error}");
         assert_eq!(
             std::fs::read(&state_file).unwrap(),
