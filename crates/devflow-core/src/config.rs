@@ -632,6 +632,22 @@ fn fallback_agents_to(
         .collect()
 }
 
+/// The utilization threshold at which a stage boundary rotates early, from
+/// `devflow.toml`'s `rotate_at_utilization` key (D-08, Phase 55).
+///
+/// Stub: returns `Ok(None)` until the reader lands.
+pub fn rotate_at_utilization(project_root: &Path) -> Result<Option<f64>, String> {
+    rotate_at_utilization_to(project_root, &mut std::io::stderr())
+}
+
+/// [`rotate_at_utilization`], writing the unreadable-file warning line to `err`.
+fn rotate_at_utilization_to(
+    _project_root: &Path,
+    _err: &mut dyn std::io::Write,
+) -> Result<Option<f64>, String> {
+    Ok(None)
+}
+
 /// The table a binary before the auto-answer rename read. Only its presence
 /// is checked, to report it; none of its keys is read (D-05).
 pub const LEGACY_AUTO_ANSWER_TABLE: &str = "triage";
@@ -1456,6 +1472,18 @@ mod tests {
     }
 
     #[test]
+    fn an_unreadable_devflow_toml_reads_no_rotation_threshold() {
+        let dir = project_with_unreadable_config();
+        let mut sink = Vec::new();
+        assert_eq!(rotate_at_utilization_to(dir.path(), &mut sink), Ok(None));
+        let text = written(sink);
+        assert!(
+            text.starts_with("warning: could not read ") && text.contains("rotate_at_utilization"),
+            "the operator must be told no threshold was read: {text:?}"
+        );
+    }
+
+    #[test]
     fn default_uses_hardcoded_constants() {
         let config = GitFlowConfig::default();
         assert_eq!(config.main, "main");
@@ -2035,6 +2063,64 @@ mod tests {
         assert!(
             !broken.contains("fallback_agents"),
             "a parse error does not blame the fallback_agents key: {broken}"
+        );
+    }
+
+    /// D-08: `rotate_at_utilization` is off unless set, and only a float
+    /// strictly between 0 and 1 turns it on. Every other value is refused
+    /// naming the key and the file; a file that does not parse is a file
+    /// problem, not a key problem.
+    #[test]
+    fn rotate_at_utilization_key_resolves_and_out_of_range_is_refused() {
+        let resolve = |contents: Option<&str>| {
+            let dir = tempfile::tempdir().unwrap();
+            if let Some(contents) = contents {
+                std::fs::write(dir.path().join("devflow.toml"), contents).unwrap();
+            }
+            rotate_at_utilization(dir.path())
+        };
+
+        assert_eq!(resolve(None), Ok(None), "no devflow.toml is off");
+        assert_eq!(
+            resolve(Some("capture_retention = 9\n")),
+            Ok(None),
+            "a file without the key is off"
+        );
+        assert_eq!(
+            resolve(Some("rotate_at_utilization = 0.9\n")),
+            Ok(Some(0.9))
+        );
+        assert_eq!(
+            resolve(Some("rotate_at_utilization = 0.01\n")),
+            Ok(Some(0.01)),
+            "one step inside the lower bound is accepted"
+        );
+        assert_eq!(
+            resolve(Some("rotate_at_utilization = 0.99\n")),
+            Ok(Some(0.99)),
+            "one step inside the upper bound is accepted"
+        );
+
+        for value in [
+            "0", "1", "0.0", "1.0", "1.2", "-0.1", "\"0.9\"", "true", "nan", "inf",
+        ] {
+            let refused = resolve(Some(&format!("rotate_at_utilization = {value}\n")))
+                .expect_err("a value outside 0 < x < 1, or not a float, is refused");
+            assert!(
+                refused.contains("rotate_at_utilization") && refused.contains("devflow.toml"),
+                "the refusal for {value} names the key and the file: {refused}"
+            );
+        }
+
+        let broken = resolve(Some("capture_retention = [9\n"))
+            .expect_err("a file that does not parse is refused");
+        assert!(
+            broken.starts_with("devflow.toml: "),
+            "the refusal names the file: {broken}"
+        );
+        assert!(
+            !broken.contains("rotate_at_utilization"),
+            "a parse error does not blame the rotate_at_utilization key: {broken}"
         );
     }
 
