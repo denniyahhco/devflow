@@ -297,10 +297,10 @@ pub struct State {
     /// Deprecated in Phase 55 (D-01): replaced by [`Self::fallback_agents`] and
     /// [`Self::fallback_spent`]. Nothing reads it; it stays because removing a
     /// `pub` field is a semver break.
+    #[serde(default)]
     #[deprecated(
         note = "replaced by fallback_agents and fallback_spent (Phase 55, D-01); never read"
     )]
-    #[serde(default)]
     pub fallback_agent: Option<AgentKind>,
     /// Whether this run has already handed off to [`Self::fallback_agent`]
     /// (D-05). Set in the same state write that makes the fallback the run's
@@ -311,10 +311,10 @@ pub struct State {
     /// written by a binary predating this field" — both behave identically.
     ///
     /// Deprecated in Phase 55 (D-01) with [`Self::fallback_agent`].
+    #[serde(default)]
     #[deprecated(
         note = "replaced by fallback_agents and fallback_spent (Phase 55, D-01); never read"
     )]
-    #[serde(default)]
     pub fallback_consumed: bool,
     /// The run's unused fallback rotation (FAIL-01, D-01): the agents a denial
     /// hands the run to, in the order the operator gave them, walked once at any
