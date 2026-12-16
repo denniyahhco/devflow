@@ -394,6 +394,9 @@ pub struct State {
     /// fix pass rather than the stage.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relaunch_note: Option<String>,
+    /// The handoff the current stage's agent inherits (FAIL-03, D-10, D-11).
+    #[serde(default)]
+    pub handoff_note: Option<HandoffNote>,
     /// The operator's abort of the run from a question gate (D-10): the abort's
     /// note, committed by the `devflow __ask` server before it closes the gate
     /// or replies, or by the runner when it finds an abort bound to a question
@@ -513,6 +516,23 @@ pub enum AgentKind {
     Hermes,
 }
 
+/// The handoff a stage's agent inherits (FAIL-03, D-11).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct HandoffNote {
+    /// The agent the stage was taken over from.
+    pub from: AgentKind,
+    /// Why the stage moved.
+    pub cause: crate::prompt::HandoffCause,
+}
+
+impl HandoffNote {
+    /// A note that `from` handed the stage over for `cause`.
+    pub fn new(from: AgentKind, cause: crate::prompt::HandoffCause) -> Self {
+        HandoffNote { from, cause }
+    }
+}
+
 impl fmt::Display for AgentKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let name = match self {
@@ -586,6 +606,7 @@ impl State {
             code_fix_note: None,
             code_fix_report: None,
             relaunch_note: None,
+            handoff_note: None,
             abort_requested: None,
             pause_requested: false,
             validate_pass_head: None,
@@ -796,6 +817,40 @@ mod tests {
         let loaded: State = serde_json::from_str(predating).unwrap();
         assert_eq!(loaded.fallback_agent, None);
         assert!(!loaded.fallback_consumed);
+    }
+
+    /// FAIL-03 (D-11): a new run has no handoff note and writes no key for it;
+    /// a note is persisted as its two types (`from`, snake_case `cause`) and
+    /// survives a round trip.
+    #[test]
+    fn the_handoff_note_round_trips_and_is_absent_by_default() {
+        let mut state = State::new(
+            PhaseId::new(1),
+            AgentKind::Claude,
+            Mode::Auto,
+            PathBuf::from("/repo"),
+        );
+        assert_eq!(state.handoff_note, None, "a new run inherits no handoff");
+        let json = serde_json::to_string(&state).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert!(
+            value.get("handoff_note").is_none(),
+            "no handoff means no key: {json}"
+        );
+
+        state.handoff_note = Some(HandoffNote::new(
+            AgentKind::Codex,
+            crate::prompt::HandoffCause::Utilization,
+        ));
+        let json = serde_json::to_string(&state).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            value.get("handoff_note"),
+            Some(&serde_json::json!({"from": "codex", "cause": "utilization"})),
+            "the note is persisted as its two types: {json}"
+        );
+        let loaded: State = serde_json::from_str(&json).unwrap();
+        assert_eq!(loaded.handoff_note, state.handoff_note);
     }
 
     /// FAIL-01 (D-01, D-02): the unused rotation and the spent agents are
