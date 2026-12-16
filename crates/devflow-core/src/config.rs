@@ -514,6 +514,14 @@ struct FallbackAgentKey {
 /// generic `devflow.toml: <error>` [`base_branch`] uses, since the file may
 /// have no `fallback_agent` key at all; only a parseable file whose
 /// `fallback_agent` value names no agent gets the key-specific refusal.
+///
+/// Deprecated in Phase 55 (D-01): replaced by [`fallback_agents`], and
+/// `devflow start` refuses a file that still carries the old key
+/// ([`OLD_FALLBACK_KEY_REFUSAL`]). Kept because removing a `pub` item is a
+/// semver break.
+#[deprecated(
+    note = "replaced by fallback_agents (Phase 55, D-01); devflow start refuses the old key"
+)]
 pub fn fallback_agent(project_root: &Path) -> Result<Option<AgentKind>, String> {
     fallback_agent_to(project_root, &mut std::io::stderr())
 }
@@ -1978,6 +1986,7 @@ mod tests {
     /// file that does not parse, is an error naming the key and the file
     /// rather than a silently unarmed fallback.
     #[test]
+    #[allow(deprecated)] // D-01: pins the deprecated scalar reader's own behavior until it is removed
     fn fallback_agent_key_resolves_from_devflow_toml() {
         let resolve = |contents: Option<&str>| {
             let dir = tempfile::tempdir().unwrap();
