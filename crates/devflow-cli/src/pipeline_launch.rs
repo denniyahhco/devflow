@@ -3681,8 +3681,9 @@ fn refuse_recorded_canary_for_resume(
         Some(refusal) => Err(CliError::Message(format!(
             "resume refused: the delivery canary recorded for this run refuses {agent} at \
              the {stage} stage ({refusal}), so the relaunch would be refused too; run \
-             `devflow resume --phase {phase} --agent <other>` to continue on another agent \
-             (the handoff clears the recorded canary). Nothing was changed.",
+             `devflow resume --phase {phase} --agent {agent}` to run the delivery canary \
+             once more, or `devflow resume --phase {phase} --agent <other>` to continue on \
+             another agent (either clears the recorded canary). Nothing was changed.",
             agent = state.agent,
             stage = state.stage,
             phase = state.phase,
