@@ -954,14 +954,31 @@ fn validate_fallback_reason(state: &State, fallback: AgentKind) -> Result<(), St
     ensure_ask_registration(fallback).map_err(|err| format!("is not ready: {err}"))?;
     let mut candidate = state.clone();
     candidate.agent = fallback;
+    // D-17 (#287): a health check that timed out keeps its own text, which starts
+    // with `HEALTH_CHECK_TIMED_OUT` and names the command and the bound, so the
+    // refusal reads as a timeout and stays recognisable; any other error is `not ready`.
     agents::driver_for(fallback)
         .health(&candidate)
-        .map_err(|err| format!("is not ready: {err}"))
+        .map_err(|err| {
+            if agents::health_check_timed_out(&err) {
+                err
+            } else {
+                format!("is not ready: {err}")
+            }
+        })
 }
 
-pub(crate) fn validate_fallback_agent(state: &State, fallback: AgentKind) -> Result<(), CliError> {
-    validate_fallback_reason(state, fallback)
-        .map_err(|reason| CliError::Message(format!("--fallback-agent {fallback} {reason}")))
+pub(crate) fn validate_fallback_agent(
+    state: &State,
+    fallback: AgentKind,
+) -> Result<(), RotationRefusal> {
+    validate_fallback_reason(state, fallback).map_err(|reason| {
+        RotationRefusal::of_member(
+            fallback,
+            &reason,
+            format!("--fallback-agent {fallback} {reason}"),
+        )
+    })
 }
 
 /// Validate a member supplied by `devflow.toml`'s `fallback_agents` key:
@@ -970,21 +987,42 @@ pub(crate) fn validate_fallback_agent(state: &State, fallback: AgentKind) -> Res
 pub(crate) fn validate_fallback_agent_from_config(
     state: &State,
     fallback: AgentKind,
-) -> Result<(), CliError> {
+) -> Result<(), RotationRefusal> {
     validate_fallback_reason(state, fallback).map_err(|reason| {
-        CliError::Message(format!(
-            "devflow.toml's fallback_agents ({fallback}) is refused: {fallback} {reason}\npass \
-             --fallback-agent <other> to choose another fallback, or remove \
-             {fallback} from fallback_agents in devflow.toml"
-        ))
+        RotationRefusal::of_member(
+            fallback,
+            &reason,
+            format!(
+                "devflow.toml's fallback_agents ({fallback}) is refused: {fallback} {reason}\npass \
+                 --fallback-agent <other> to choose another fallback, or remove \
+                 {fallback} from fallback_agents in devflow.toml"
+            ),
+        )
     })
 }
 
-/// RED scaffold (55-08 Task 1): a refused rotation member check.
+/// A fallback rotation refused by [`validate_fallback_rotation`] (FAIL-01, D-17):
+/// the refusal `start` and `resume` report, and the member whose health check timed
+/// out when that was the refusal (#287). `resume`, which has the run's event log,
+/// records a timeout as `agent_health_check_timed_out`; `start` refuses before the
+/// run exists, so its refusal text alone names the timeout.
 #[derive(Debug)]
 pub(crate) struct RotationRefusal {
+    /// The refusal as the command reports it.
     pub(crate) error: CliError,
+    /// The member whose health check timed out, when that refused the rotation.
     pub(crate) timed_out: Option<AgentKind>,
+}
+
+impl RotationRefusal {
+    /// The refusal of `member` for `reason` ([`validate_fallback_reason`]'s text),
+    /// reported as `message`: a timed-out health check names `member` in `timed_out`.
+    fn of_member(member: AgentKind, reason: &str, message: String) -> Self {
+        RotationRefusal {
+            error: CliError::Message(message),
+            timed_out: agents::health_check_timed_out(reason).then_some(member),
+        }
+    }
 }
 
 impl From<CliError> for RotationRefusal {
@@ -1032,15 +1070,9 @@ pub(crate) fn validate_fallback_rotation(
     members: &[AgentKind],
     source: RotationSource,
 ) -> Result<(), RotationRefusal> {
-    let check = |member: AgentKind| {
-        match source {
-            RotationSource::Flag => validate_fallback_agent(state, member),
-            RotationSource::Config => validate_fallback_agent_from_config(state, member),
-        }
-        .map_err(|error| RotationRefusal {
-            error,
-            timed_out: None,
-        })
+    let check = |member: AgentKind| match source {
+        RotationSource::Flag => validate_fallback_agent(state, member),
+        RotationSource::Config => validate_fallback_agent_from_config(state, member),
     };
     for (index, &member) in members.iter().enumerate() {
         if members[..index].contains(&member) {
@@ -1447,6 +1479,20 @@ pub(crate) fn run_preflight(
     if let Err(reason) =
         generic_preflight_checks(project_root, state).and_then(|()| driver.health(state))
     {
+        // D-17 (#287): a health check that timed out is named by its own event before
+        // the refusal path below, which it then takes like any failed check.
+        if agents::health_check_timed_out(&reason) {
+            events::emit(
+                project_root,
+                state.phase,
+                "agent_health_check_timed_out",
+                serde_json::json!({
+                    "stage": stage.to_string(),
+                    "agent": state.agent.to_string(),
+                    "during": "preflight",
+                }),
+            );
+        }
         // Check the ceiling BEFORE writing another gate — writing the gate
         // first would let the ceiling case open yet another gate nobody
         // will answer (T-18-27).
@@ -3979,7 +4025,7 @@ mod tests {
             Mode::Auto,
             dir.path().to_path_buf(),
         );
-        validate_fallback_agent(&state, fallback)
+        validate_fallback_agent(&state, fallback).map_err(CliError::from)
     }
 
     /// FAIL-01 (D-02): a rotation that lists an agent twice is refused naming it, and
