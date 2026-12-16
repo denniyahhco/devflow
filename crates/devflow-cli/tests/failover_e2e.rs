@@ -1171,6 +1171,100 @@ fn after_the_refused_relaunch_status_and_resume_lead_to_another_agent() {
     );
 }
 
+/// FAIL-06 (D-16, ROADMAP criterion 5 control): `devflow resume --agent claude` on a run
+/// stopped after Claude's canary refused re-runs that canary once and says so; when it
+/// refuses again, the run waits at a gate instead of looping. Claude's canary runs twice
+/// in all (the handoff's and the resume's), no Claude stage turn runs, exactly one
+/// `canary_cleared_by_resume` is recorded, and no further stage launches within
+/// [`NO_MORE_LAUNCHES_WITHIN`].
+#[test]
+fn a_second_canary_refusal_for_the_same_agent_ends_at_a_gate() {
+    let phase = PhaseId::new(5177);
+    let rig = Rig::new(phase, CODEX_TO_A_FAILED_CLAUDE_CANARY);
+    let _reaper = common::LaunchedRunReaper::for_home(&rig.home, &rig.root, phase);
+    // The operator stops the run: the retry answer to the failed-canary gate ends it,
+    // stopped, naming the way on.
+    let (events, log) = answer_the_failed_canary_gate(&rig, &["approve"]);
+    assert_the_relaunch_was_refused_loudly(&rig, &events, &log);
+    // `status` names the way on only once the supervisor has ended, so this waits for
+    // that end before `resume`, which refuses a live run.
+    let hint = format!("devflow resume --phase {phase} --agent <other>");
+    common::wait_for(
+        || {
+            let output = common::hermetic_devflow(&rig.home)
+                .arg("status")
+                .arg(&rig.root)
+                .output()
+                .expect("run devflow status");
+            String::from_utf8_lossy(&output.stdout).contains(&hint)
+        },
+        RUN_WAIT,
+        &format!("`{hint}` in devflow status"),
+    );
+    let gates_before = rig.events_named("gate_fired").len();
+
+    let path = format!(
+        "{}:{}",
+        rig.fake_bin.path.display(),
+        std::env::var_os("PATH")
+            .unwrap_or_default()
+            .to_string_lossy()
+    );
+    let resumed = common::hermetic_devflow(&rig.home)
+        .args(["resume", "--phase", &phase.to_string(), "--agent", "claude"])
+        .arg(&rig.root)
+        .current_dir(&rig.root)
+        .hermetic_path(&path)
+        .output()
+        .expect("run devflow resume");
+    let stderr = String::from_utf8_lossy(&resumed.stderr).into_owned();
+    assert!(
+        stderr.contains("cleared the delivery canary refusal recorded for claude"),
+        "the resume says it cleared the refusal: {stderr}"
+    );
+    // Rule case 3 (#376): the resume follows the relaunch to its next stop.
+    let (code, line) = rig.follow(resumed, None);
+    assert_eq!(code, 1, "the re-run canary's refusal stops the run: {line}");
+    common::wait_for(
+        || rig.events_named("gate_fired").len() > gates_before,
+        RUN_WAIT,
+        &format!(
+            "a gate after the re-run canary refused in phase {phase}; events so far:\n{}",
+            rig.events_text()
+        ),
+    );
+    let gated = rig.events_named("gate_fired");
+    let last_gate = gated.last().expect("a gate fired");
+    assert_eq!(last_gate["stage"], "code", "{last_gate}");
+    let state = rig.state();
+    assert!(state.gate_pending, "the run waits at a gate: {line}");
+    assert_eq!(
+        state.canary,
+        Some(CanaryOutcome::Absent),
+        "the re-run canary recorded its refusal again"
+    );
+    assert_eq!(state.agent, AgentKind::Claude, "the run stayed on claude");
+
+    let launches = rig.events_named("stage_launched").len();
+    std::thread::sleep(NO_MORE_LAUNCHES_WITHIN);
+    let log = rig.events_text();
+    assert_eq!(
+        rig.events_named("stage_launched").len(),
+        launches,
+        "no further launch after the gate; events:\n{log}"
+    );
+    assert_eq!(
+        rig.events_named("canary_cleared_by_resume").len(),
+        1,
+        "one clear, by the operator's resume; events:\n{log}"
+    );
+    assert_eq!(
+        rig.invocations("claude"),
+        ["canary", "canary"],
+        "Claude ran the handoff's canary and the resume's, and no stage turn"
+    );
+}
+
 /// CUT-03 (interim) under the same auto-mode rig: with no fallback, the same
 /// Claude rate limit at Code waits at the never-silent Code gate, which names
 /// the resume command and the reset time from the denial. Both directions in
