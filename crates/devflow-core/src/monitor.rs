@@ -6426,6 +6426,165 @@ exit 0
         );
     }
 
+    /// A parsed top-level Claude quota denial (`rejected`), as the torn-line
+    /// tests below print it (FAIL-04, D-12).
+    const REJECTED_DENIAL_LINE: &str = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":1786222800,"rateLimitType":"seven_day","overageStatus":"rejected","overageDisabledReason":"out_of_credits","isUsingOverage":false},"uuid":"u-rl","session_id":"s-rl"}"#;
+
+    /// The first bytes of [`REJECTED_DENIAL_LINE`]: a line torn before its
+    /// newline, which does not parse.
+    const TORN_DENIAL_PREFIX: &str =
+        r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rej"#;
+
+    /// A Claude stream agent script for the escaped-holder tests (order 2 of
+    /// FAIL-04): it reads its first turn, prints `body` (shell lines), starts
+    /// `sleep 300` in its own session holding its stdout (`setsid`, out of
+    /// reach of the exit's group SIGKILL, #317), records it at `record` and
+    /// exits 0.
+    fn escaped_holder_script(body: &str, record: &Path) -> String {
+        format!(
+            "PATH=/usr/bin:/bin\n\
+             IFS= read -r _turn || exit 91\n\
+             {body}\
+             setsid sleep 300 &\n\
+             {record_lines}exit 0\n",
+            record_lines = record_holder(record)
+        )
+    }
+
+    /// Run [`escaped_holder_script`] with `body` through the stream
+    /// supervisor in `root`, and return the holder once the supervisor has
+    /// returned 0 within 15 s (the bounded wait, not the holder, ended it).
+    fn supervise_with_an_escaped_holder(root: &Path, body: &str) -> HeldStdout {
+        std::fs::create_dir_all(root.join(".devflow")).unwrap();
+        let record = root.join("holder");
+        let result = supervise_stream_on_thread(root, escaped_holder_script(body, &record));
+        let held = HeldStdout::take(&record);
+        let returned = result.recv_timeout(Duration::from_secs(30));
+        assert!(
+            matches!(returned, Ok(Ok(0))),
+            "the stream supervisor did not return 0 while an escaped process held its \
+             agent's stdout: {returned:?}"
+        );
+        assert!(
+            held.is_alive(),
+            "FIXTURE: the escaped holder still runs when the supervisor returns"
+        );
+        held
+    }
+
+    /// The final capture of [`STAGE_PHASE`] in `root`, as raw bytes.
+    fn final_capture(root: &Path) -> Vec<u8> {
+        std::fs::read(crate::agent_result::stdout_path(root, STAGE_PHASE))
+            .expect("the stream stage wrote its capture")
+    }
+
+    /// FAIL-04 order 2 (D-12, closes 999.209): a partial line that an escaped
+    /// process keeps from reaching EOF ends up in the capture as a torn tail
+    /// at the bounded close, so the verdict is not `RateLimited`. Before the
+    /// fix the reader kept the bytes in a buffer local to its thread and the
+    /// capture ended at the denial.
+    #[test]
+    fn a_partial_line_held_by_an_escaped_process_is_torn() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let held = supervise_with_an_escaped_holder(
+            root,
+            &format!(
+                "printf '%s\\n' '{INIT_LINE}'\n\
+                 printf '%s\\n' '{REJECTED_DENIAL_LINE}'\n\
+                 printf '%s' '{TORN_DENIAL_PREFIX}'\n"
+            ),
+        );
+        let capture = final_capture(root);
+        assert!(
+            capture.ends_with(TORN_DENIAL_PREFIX.as_bytes()),
+            "the partial line held by the escaped process must end the capture: {:?}",
+            String::from_utf8_lossy(&capture)
+        );
+        assert_eq!(
+            crate::agent_result::capture_rate_limit_denial(root, STAGE_PHASE),
+            CaptureDenial::Torn
+        );
+        let verdict = crate::agent_result::evaluate_layer1(root, STAGE_PHASE);
+        assert!(
+            verdict
+                .as_ref()
+                .is_none_or(|v| v.status != crate::agent_result::AgentStatus::RateLimited),
+            "a torn tail after a denial must not read as RateLimited: {verdict:?}"
+        );
+        let events = stream_wait_events(root, STAGE_PHASE);
+        assert!(
+            events.len() == 1 && events[0]["pending_bytes_appended"] == serde_json::json!(true),
+            "the bounded close records that it appended the pending bytes: {events:?}"
+        );
+        drop(held);
+    }
+
+    /// FAIL-04 order 2 control (D-12): the same denial arriving complete,
+    /// with the escaped holder, classifies as `RateLimited`.
+    #[test]
+    fn a_complete_denial_held_by_an_escaped_process_is_rate_limited() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let held = supervise_with_an_escaped_holder(
+            root,
+            &format!(
+                "printf '%s\\n' '{INIT_LINE}'\n\
+                 printf '%s\\n' '{REJECTED_DENIAL_LINE}'\n\
+                 printf '%s\\n' '{REJECTED_DENIAL_LINE}'\n"
+            ),
+        );
+        assert_eq!(
+            crate::agent_result::capture_rate_limit_denial(root, STAGE_PHASE),
+            CaptureDenial::Denied
+        );
+        let verdict = crate::agent_result::evaluate_layer1(root, STAGE_PHASE)
+            .expect("a denial capture is a verdict");
+        assert_eq!(
+            verdict.status,
+            crate::agent_result::AgentStatus::RateLimited,
+            "{verdict:?}"
+        );
+        drop(held);
+    }
+
+    /// FAIL-04 empty case (D-15 case a): an escaped holder with no partial
+    /// bytes changes nothing. The capture is exactly what the agent printed
+    /// minus the one partial message `CaptureFilter` drops (review round 1
+    /// item 9: a filtered line leaves nothing pending to append at the close),
+    /// the verdict is `RateLimited`, and the bound records no appended bytes.
+    #[test]
+    fn an_escaped_holder_with_no_partial_bytes_changes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let held = supervise_with_an_escaped_holder(
+            root,
+            &format!(
+                "printf '%s\\n' '{INIT_LINE}'\n\
+                 printf '%s\\n' '{REJECTED_DENIAL_LINE}'\n\
+                 printf '%s\\n' '{STREAM_EVENT_LINE}'\n"
+            ),
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&final_capture(root)),
+            format!("{INIT_LINE}\n{REJECTED_DENIAL_LINE}\n"),
+            "the filtered stream_event line must not reach the capture at the close"
+        );
+        let verdict = crate::agent_result::evaluate_layer1(root, STAGE_PHASE)
+            .expect("a denial capture is a verdict");
+        assert_eq!(
+            verdict.status,
+            crate::agent_result::AgentStatus::RateLimited,
+            "{verdict:?}"
+        );
+        let events = stream_wait_events(root, STAGE_PHASE);
+        assert!(
+            events.len() == 1 && events[0]["pending_bytes_appended"] == serde_json::json!(false),
+            "the bounded close records that it appended nothing: {events:?}"
+        );
+        drop(held);
+    }
+
     /// The line F's leftover writes every 0.2 s.
     const NOISE_LINE: &str = "NOISE-LINE";
 
