@@ -12,7 +12,7 @@ created: "2026-12-16"
 
 > Per-phase security contract: threat register, accepted risks, and audit trail.
 
-Register source: the `<threat_model>` blocks of 55-01..55-13-PLAN.md (authored at plan time). SUMMARY threat flags (55-07, 55-08, 55-11) report no new surface beyond the register. Verification depth: ASVS L1 (grep-level evidence in code at HEAD `32f05b6`, plus SUMMARY evidence for the process threats of 55-12 and 55-13). `block_on: high`. T-55-31, T-55-35 and T-55-37 were retired with the removed #433 tasks (55-REVIEWS.md item 13) and are not in the register.
+Register source: the `<threat_model>` blocks of 55-01..55-14-PLAN.md (authored at plan time). SUMMARY threat flags (55-07, 55-08, 55-11) report no new surface beyond the register. 55-14 (gap closure) added T-55-38..T-55-43, verified at L1 at HEAD `7951421`. Verification depth: ASVS L1 (grep-level evidence in code at HEAD `32f05b6`, plus SUMMARY evidence for the process threats of 55-12 and 55-13). `block_on: high`. T-55-31, T-55-35 and T-55-37 were retired with the removed #433 tasks (55-REVIEWS.md item 13) and are not in the register.
 
 ---
 
@@ -74,6 +74,12 @@ Register source: the `<threat_model>` blocks of 55-01..55-13-PLAN.md (authored a
 | T-55-33 | Information disclosure | #434 comment, PR body, commit message | low | mitigate | 55-13-SUMMARY: bodies via `--body-file` / `commit -F`, built from check, pytest, CI, branch, SHA, URL; gitleaks clean | closed |
 | T-55-34 | Tampering | scratch-directory deletion | low | mitigate | 55-13-SUMMARY: literal mktemp path removed (`/tmp/gsd-exec-55/55-13/p55-434.ECna41`), agent-hooks worktree kept | closed |
 | T-55-36 | Tampering | agent-hooks remote refs | medium | mitigate | 55-13-SUMMARY: `git push -u origin refactor/remove-before-code-guard` without force; one PR against main; no merge, auto-merge or reviewers | closed |
+| T-55-38 | Repudiation | `resume --agent <other>` refusal branches | medium | mitigate | both branches return `refuse_resume_handoff(...)` (pipeline_launch.rs:3374, :3511; fn at :2452); tests `resume_agent_with_a_hung_target_emits_the_timeout_event`, `a_resume_agent_target_hung_at_its_handoff_check_emits_the_timeout_event` | closed |
+| T-55-39 | Repudiation | `refuse_resume_handoff` | low | mitigate | event keyed on `agents::health_check_timed_out(refusal.reason())` (pipeline_launch.rs:2459); control `an_unhealthy_resume_agent_target_emits_no_timeout_event` | closed |
+| T-55-40 | Tampering | `resume_loaded` utilization routing | medium | mitigate | `crosses_boundary = advance.is_some() \|\| paused_at_a_loop_back_to_code(&state)` (pipeline_launch.rs:3395); controls `a_same_stage_pause_resume_never_routes_on_utilization`, `a_same_stage_resume_never_routes_on_utilization` | closed |
+| T-55-41 | Denial of service | loop-back resume, every member refused | low | mitigate | test `a_loop_back_pause_resume_with_every_member_refused_changes_nothing` | closed |
+| T-55-42 | Tampering | `resume_advance` reading the loop-back Code target | medium | mitigate | `.filter(\|to\| *to != state.stage)` under `pause_fired` (pipeline_launch.rs:3658-3662); test `resume_after_a_loop_back_pause_relaunches_code_with_its_fix` | closed |
+| T-55-43 | Tampering | Code target left after the loop-back resume | low | mitigate | target read only under `pause_fired`/`until_cap_fired`; `prepare_loop_back_to_code` writes `Some(Stage::Code)` with the pause halt (pipeline_gate.rs:689); control `a_same_stage_pause_resume_never_routes_on_utilization` | closed |
 | T-55-SC | Tampering | npm/pip/cargo installs | low | accept | Accepted risk AR-55-02; no package installed, no manifest dependency change in any plan | closed |
 
 *Status: open · closed · open — below high threshold (non-blocking)*
@@ -98,6 +104,7 @@ Register source: the `<threat_model>` blocks of 55-01..55-13-PLAN.md (authored a
 | Audit Date | Threats Total | Closed | Open | Run By |
 |------------|---------------|--------|------|--------|
 | 2026-12-16 | 35 | 35 | 0 | /gsd-secure-phase 55 (verify:post hook, L1 grep short-circuit; auditor not spawned per workflow Step 3) |
+| 2026-12-16 | 41 | 41 | 0 | /gsd-secure-phase 55 re-run after gap closure 55-14 (verify:post hook, L1 grep short-circuit; T-55-38..T-55-43 added) |
 
 ---
 
@@ -109,3 +116,11 @@ Register source: the `<threat_model>` blocks of 55-01..55-13-PLAN.md (authored a
 - [x] `status: verified` set in frontmatter
 
 **Approval:** verified 2026-12-16
+
+## Security Audit 2026-12-16
+
+| Metric | Count |
+|---|---|
+| Threats found | 41 |
+| Closed | 41 |
+| Open | 0 |
