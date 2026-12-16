@@ -2453,6 +2453,21 @@ pub(crate) fn capture_rate_limit_denial(project_root: &Path, phase: PhaseId) -> 
     classify_capture_denial(&ParsedCapture::parse(&raw)).0
 }
 
+/// The highest live quota utilization a finished stage capture reports, or
+/// `None` when it reports none (D-08, Phase 55; operator answer Q3).
+///
+/// Stub: returns `None` until the reader lands.
+pub fn capture_utilization(_capture: &str, _now_epoch: i64) -> Option<f64> {
+    None
+}
+
+/// [`capture_utilization`] of the phase's stage capture (D-08, Q3).
+///
+/// Stub: returns `None` until the reader lands.
+pub fn stage_utilization(_project_root: &Path, _phase: PhaseId, _now_epoch: i64) -> Option<f64> {
+    None
+}
+
 /// The one precedence rule for a capture's denial answer, shared by the
 /// monitor ([`capture_rate_limit_denial`]) and the verdict
 /// ([`parse_claude_event_result`]) so the two answer alike for the same
@@ -10748,5 +10763,263 @@ mod tests {
         );
         assert_eq!(got.status, AgentStatus::Failed);
         assert_eq!(got.decided_by_layer, Some(1));
+    }
+
+    /// One top-level `rate_limit_event` line carrying `info` as its
+    /// `rate_limit_info`.
+    fn utilization_event(info: serde_json::Value) -> String {
+        serde_json::json!({"type": "rate_limit_event", "rate_limit_info": info}).to_string()
+    }
+
+    /// A `rate_limit_info` whose only live figures are the `unifiedWindows`
+    /// entries given as `(name, utilization, resetsAt)`.
+    fn windows_only(windows: &[(&str, serde_json::Value, serde_json::Value)]) -> serde_json::Value {
+        let mut map = serde_json::Map::new();
+        for (name, utilization, resets_at) in windows {
+            map.insert(
+                (*name).to_string(),
+                serde_json::json!({"utilization": utilization, "resetsAt": resets_at}),
+            );
+        }
+        serde_json::json!({"status": "allowed", "unifiedWindows": map})
+    }
+
+    /// The phase 44 live line's earlier reset (`five_hour`), so a `now` before
+    /// it is before both of its resets.
+    const PHASE44_FIVE_HOUR_RESET: i64 = 1_787_838_600;
+
+    #[test]
+    fn stage_utilization_takes_the_highest_window() {
+        // D-08's exemplar: 0.77 top-level, five_hour 0.11, seven_day 0.77.
+        assert_eq!(
+            capture_utilization(
+                crate::test_support::LIVE_RATE_LIMIT_EVENT_PHASE44,
+                PHASE44_FIVE_HOUR_RESET - 600
+            ),
+            Some(0.77),
+            "windows that disagree route on the highest"
+        );
+
+        let now = 1_800_000_000_i64;
+        let line = utilization_event(serde_json::json!({
+            "status": "allowed_warning",
+            "utilization": 0.2,
+            "resetsAt": now + 3600,
+            "unifiedWindows": {
+                "five_hour": {"utilization": 0.95, "resetsAt": now + 3600},
+                "seven_day": {"utilization": 0.4, "resetsAt": now + 86_400},
+            },
+        }));
+        assert_eq!(
+            capture_utilization(&line, now),
+            Some(0.95),
+            "a window above the top-level figure wins"
+        );
+    }
+
+    #[test]
+    fn stage_utilization_ignores_windows_that_have_reset() {
+        let now = 1_800_000_000_i64;
+        let line = utilization_event(serde_json::json!({
+            "status": "allowed",
+            "utilization": 0.99,
+            "resetsAt": now,
+            "unifiedWindows": {
+                "five_hour": {"utilization": 0.95, "resetsAt": now},
+                "seven_day": {"utilization": 0.5, "resetsAt": now + 1},
+            },
+        }));
+        assert_eq!(
+            capture_utilization(&line, now),
+            Some(0.5),
+            "a figure whose reset is at now is spent; the next highest live one counts"
+        );
+
+        let all_reset = utilization_event(windows_only(&[
+            ("five_hour", 0.95.into(), (now - 1).into()),
+            ("seven_day", 0.5.into(), now.into()),
+        ]));
+        assert_eq!(
+            capture_utilization(&all_reset, now),
+            None,
+            "every window reset leaves no utilization"
+        );
+
+        // The phase 44 line after its five_hour reset still reads seven_day.
+        assert_eq!(
+            capture_utilization(
+                crate::test_support::LIVE_RATE_LIMIT_EVENT_PHASE44,
+                PHASE44_FIVE_HOUR_RESET
+            ),
+            Some(0.77)
+        );
+    }
+
+    #[test]
+    fn stage_utilization_reads_only_the_last_top_level_event() {
+        let now = 1_800_000_000_i64;
+        let at = |utilization: f64| {
+            utilization_event(windows_only(&[(
+                "five_hour",
+                utilization.into(),
+                (now + 3600).into(),
+            )]))
+        };
+        let earlier_high = format!("{}\n{}\n", at(0.99), at(0.3));
+        assert_eq!(
+            capture_utilization(&earlier_high, now),
+            Some(0.3),
+            "the last top-level event is the current reading"
+        );
+
+        let mut subagent: serde_json::Value = serde_json::from_str(&at(0.99)).unwrap();
+        subagent["parent_tool_use_id"] = serde_json::json!("toolu_01");
+        let with_subagent = format!("{}\n{}\n{subagent}\n", at(0.1), at(0.3));
+        assert_eq!(
+            capture_utilization(&with_subagent, now),
+            Some(0.3),
+            "a subagent's later event never supplies utilization"
+        );
+
+        let mut explicit_null: serde_json::Value = serde_json::from_str(&at(0.6)).unwrap();
+        explicit_null["parent_tool_use_id"] = serde_json::Value::Null;
+        let with_null = format!("{}\n{explicit_null}\n", at(0.3));
+        assert_eq!(
+            capture_utilization(&with_null, now),
+            Some(0.6),
+            "a null parent_tool_use_id is top-level"
+        );
+    }
+
+    #[test]
+    fn a_capture_without_telemetry_has_no_utilization() {
+        let now = 1_700_000_000_i64;
+        assert_eq!(capture_utilization("", now), None, "an empty capture");
+
+        let no_event = concat!(
+            "{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s1\"}\n",
+            "{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"done\"}\n",
+        );
+        assert_eq!(
+            capture_utilization(no_event, now),
+            None,
+            "a stream with no rate_limit_event"
+        );
+
+        assert_eq!(
+            capture_utilization(V3_RATE_LIMIT_EVENT_ALLOWED, now),
+            None,
+            "the older event shape carries no utilization fields"
+        );
+
+        // The last top-level event decides: an older-shape event after a
+        // windowed one leaves no current reading.
+        let older_last = format!(
+            "{}\n{V3_RATE_LIMIT_EVENT_ALLOWED}\n",
+            crate::test_support::LIVE_RATE_LIMIT_EVENT_PHASE44
+        );
+        assert_eq!(capture_utilization(&older_last, now), None);
+
+        let codex = concat!(
+            "{\"type\":\"thread.started\",\"thread_id\":\"t1\"}\n",
+            "{\"type\":\"turn.started\"}\n",
+            "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"utilization 0.99\"}}\n",
+            "{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":10,\"output_tokens\":5}}\n",
+        );
+        assert_eq!(
+            capture_utilization(codex, now),
+            None,
+            "a Codex JSONL capture has no utilization"
+        );
+    }
+
+    #[test]
+    fn utilization_values_outside_zero_to_one_are_ignored() {
+        let now = 1_800_000_000_i64;
+        let later: serde_json::Value = (now + 3600).into();
+        let only = |utilization: serde_json::Value| {
+            capture_utilization(
+                &utilization_event(windows_only(&[("five_hour", utilization, later.clone())])),
+                now,
+            )
+        };
+        assert_eq!(only(1.5.into()), None, "above 1 is skipped");
+        assert_eq!(only((-0.1).into()), None, "below 0 is skipped");
+        assert_eq!(only("0.9".into()), None, "a string is skipped");
+        assert_eq!(only(serde_json::Value::Null), None, "null is skipped");
+        assert_eq!(only(0.0.into()), Some(0.0), "0.0 counts");
+        assert_eq!(only(1.0.into()), Some(1.0), "1.0 counts");
+
+        // Skipped, never clamped: a clamped 1.5 would read 1.0.
+        let mixed = utilization_event(windows_only(&[
+            ("five_hour", 1.5.into(), later.clone()),
+            ("seven_day", 0.4.into(), later.clone()),
+        ]));
+        assert_eq!(capture_utilization(&mixed, now), Some(0.4));
+    }
+
+    #[test]
+    fn stage_utilization_reads_the_phase_capture() {
+        let dir = tempfile::tempdir().unwrap();
+        let phase = PhaseId::new(55);
+        let now = PHASE44_FIVE_HOUR_RESET - 600;
+        assert_eq!(
+            stage_utilization(dir.path(), phase, now),
+            None,
+            "no capture, no utilization"
+        );
+
+        let capture = format!(
+            "{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s1\"}}\n{}\n\
+             {{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"done\"}}\n",
+            crate::test_support::LIVE_RATE_LIMIT_EVENT_PHASE44
+        );
+        std::fs::create_dir_all(dir.path().join(".devflow")).unwrap();
+        std::fs::write(stdout_path(dir.path(), phase), &capture).unwrap();
+        assert_eq!(
+            stage_utilization(dir.path(), phase, now),
+            capture_utilization(&capture, now)
+        );
+        assert_eq!(stage_utilization(dir.path(), phase, now), Some(0.77));
+    }
+
+    #[test]
+    fn a_float_reset_expires_and_a_malformed_reset_drops_its_window() {
+        let now = 1_800_000_000_i64;
+        let future: serde_json::Value = (now + 3600).into();
+        let with_five_hour_reset = |reset: serde_json::Value, seven_day: bool| {
+            let mut windows = vec![("five_hour", serde_json::Value::from(0.95), reset)];
+            if seven_day {
+                windows.push(("seven_day", 0.4.into(), future.clone()));
+            }
+            capture_utilization(&utilization_event(windows_only(&windows)), now)
+        };
+
+        assert_eq!(
+            with_five_hour_reset((now as f64 + 0.5).into(), false),
+            Some(0.95),
+            "a float reset half a second ahead is still live"
+        );
+        assert_eq!(
+            with_five_hour_reset((now as f64 - 0.5).into(), true),
+            Some(0.4),
+            "a float reset half a second past has expired"
+        );
+        assert_eq!(with_five_hour_reset((now as f64 - 0.5).into(), false), None);
+        assert_eq!(
+            with_five_hour_reset("9999999999".into(), true),
+            Some(0.4),
+            "a string reset drops its window"
+        );
+        assert_eq!(
+            with_five_hour_reset(true.into(), true),
+            Some(0.4),
+            "a boolean reset drops its window"
+        );
+        assert_eq!(
+            with_five_hour_reset(serde_json::Value::Null, false),
+            None,
+            "a null reset drops its window"
+        );
     }
 }
