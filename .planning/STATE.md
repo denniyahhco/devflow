@@ -5,16 +5,16 @@ milestone_name: milestone (ACTIVE — Session Continuity)
 current_phase: 55
 current_phase_name: Failover Generalized
 status: executing
-stopped_at: Completed 55-02-PLAN.md
-last_updated: "2026-12-16T00:28:36.731Z"
+stopped_at: Completed 55-03-PLAN.md
+last_updated: "2026-12-16T00:51:59.250Z"
 last_activity: 2026-12-15
 last_activity_desc: Phase 55 execution started
-state_head: f7313685a3e71a46cf8723f14a90806bfb236cc6
+state_head: a30c11d24dfa475774bfa19f8c0b009bb45a9de1
 progress:
   total_phases: 17
   completed_phases: 1
   total_plans: 286
-  completed_plans: 275
+  completed_plans: 276
   percent: 6
 last_gate_trip: 54.8-43/1
 ---
@@ -180,7 +180,7 @@ change earns 2.0.
 ## Current Position
 
 Phase: 55 (Failover Generalized) — EXECUTING
-Plan: 3 of 13
+Plan: 4 of 13
 Status: Ready to execute
 Last activity: 2026-12-15 — Phase 55 execution started
 ## Recently Shipped
@@ -1361,6 +1361,8 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 55]: 55-02: the stream reader keeps unterminated bytes in a shared pending buffer that the bounded close appends inside its deadline-bounded try_lock (FAIL-04 order 2, #302)
 - [Phase 55]: 55-02: a denial suppression at the idle check is returned and judged again on the final capture; a torn capture gets the torn-flagged idle-timeout record (FAIL-04 order 1, #255)
 - [Phase 55]: 55-02: #548 needs no code change; wait_owned_agent's group SIGKILL already runs before the bounded stdout wait
+- [Phase 55]: 55-03: a Codex quota turn.failed (usage limit, out of credits, Quota exceeded, retry-exhausted 429) is RateLimited from the final error.message prefix only; empty try-again text falls back to usage limit (#571)
+- [Phase 55]: 55-03: the single-document rate-limit decision and retry text read top-level fields only, with is_top_level; the recursive json_scan helpers are removed (#272)
 
 ## Roadmap Evolution
 
@@ -1745,11 +1747,12 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 54.8 P51 | 33min | 2 tasks | 0 files |
 | Phase 55 P01 | 29 min | 3 tasks | 9 files |
 | Phase 55 P02 | 17 min | 3 tasks | 4 files |
+| Phase 55 P03 | 19 min | 2 tasks | 1 files |
 
 ## Session
 
-**Last session:** 2026-12-16T00:27:46.296Z
-**Stopped at:** Completed 55-02-PLAN.md
+**Last session:** 2026-12-16T00:51:51.231Z
+**Stopped at:** Completed 55-03-PLAN.md
 **Resume file:** None
 
 ## Operator Next Steps
