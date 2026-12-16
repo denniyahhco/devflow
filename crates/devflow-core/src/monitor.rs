@@ -6943,6 +6943,78 @@ exit 0
         );
     }
 
+    /// #548 (D-15, RESEARCH Open Question 5): a leftover that stays in the
+    /// agent's process group (a plain `&`, no `setsid`; the agent leads its
+    /// own group, #451) and holds the agent's stdout is killed by the
+    /// exit-time group SIGKILL (`wait_owned_agent`, #317) before the bounded
+    /// stdout wait, so the run returns in less than `READER_DRAIN_WAIT`,
+    /// records no `stream_wait_bounded` event, and the leftover is gone.
+    #[test]
+    fn a_same_group_leftover_holding_stdout_is_killed_before_the_bounded_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join(".devflow")).unwrap();
+        let record = root.join("leftover");
+        let script = format!(
+            "PATH=/usr/bin:/bin\n\
+             IFS= read -r _turn || exit 91\n\
+             printf '%s\\n' '{INIT_LINE}'\n\
+             sleep 60 &\n\
+             leftover=$!\n\
+             echo \"$leftover $(cut -d' ' -f22 /proc/$leftover/stat)\" > '{record}.tmp'\n\
+             mv '{record}.tmp' '{record}'\n\
+             exit 0\n",
+            record = record.display()
+        );
+        let started = Instant::now();
+        let result = supervise_stream_on_thread(root, script);
+        let returned = result.recv_timeout(Duration::from_secs(30));
+        let elapsed = started.elapsed();
+
+        let text =
+            std::fs::read_to_string(&record).expect("FIXTURE: the agent recorded its leftover");
+        let fields: Vec<&str> = text.split_whitespace().collect();
+        let (pid, start) = match fields.as_slice() {
+            [pid, start] => (
+                pid.parse::<u32>().expect("FIXTURE: a pid"),
+                start.parse::<u64>().expect("FIXTURE: a start time"),
+            ),
+            _ => panic!("FIXTURE: the leftover record is not `<pid> <start>`: {text:?}"),
+        };
+        let leftover_alive = || {
+            crate::agent::is_same_process(pid, start) && crate::test_support::process_is_live(pid)
+        };
+        let killed = stage_wait_until(Duration::from_secs(5), || !leftover_alive());
+        if !killed {
+            // Never leave the fixture's leftover running past the test: by its
+            // recorded pid, and only while it is still that process.
+            if let Ok(raw) = libc::pid_t::try_from(pid)
+                && raw > 1
+                && leftover_alive()
+            {
+                // SAFETY: `raw > 1` is the leftover this test's agent
+                // recorded, confirmed by its start time to still be it.
+                unsafe { libc::kill(raw, libc::SIGKILL) };
+            }
+        }
+
+        assert!(
+            matches!(returned, Ok(Ok(0))),
+            "#548: the stream supervisor did not return 0: {returned:?}"
+        );
+        assert!(
+            elapsed < READER_DRAIN_WAIT,
+            "#548: a same-group leftover holding stdout delayed the run by the bounded wait: \
+             returned after {elapsed:?}"
+        );
+        let events = stream_wait_events(root, STAGE_PHASE);
+        assert!(
+            events.is_empty(),
+            "#548: a same-group leftover must not cost a bounded wait: {events:?}"
+        );
+        assert!(killed, "#548: the same-group leftover {pid} is still alive");
+    }
+
     /// The line F's leftover writes every 0.2 s.
     const NOISE_LINE: &str = "NOISE-LINE";
 
