@@ -1,6 +1,6 @@
 //! End-to-end proof of the rate-limit failover at the Code stage (Phase 51,
-//! SUPV-02, D-11) through the real `devflow` binary, on the two agents that
-//! stay launchable: Claude and Codex.
+//! SUPV-02, D-11) through the real `devflow` binary, on Claude and Codex, and
+//! since Phase 55 (FAIL-01) on a rotation that walks on to pi.
 //!
 //! `devflow start --until code` drives Plan and Code under stub agents. The
 //! primary is rate-limited on its Code turn and the supervisor hands the stage
@@ -17,7 +17,9 @@
 //! pipeline inspects.
 //!
 //! What these tests do not establish: the stubs' output shapes are copied from
-//! DevFlow's own tests, not from a live Claude or Codex CLI; the Claude stub
+//! DevFlow's own tests, not from a live Claude, Codex or pi CLI (the Claude
+//! denial is a live `allowed_warning` line with only its status set to
+//! `rejected`; the Codex JSONL quota envelope was not observed live); the Claude stub
 //! exits after its rate-limit event, so the stream path's idle-timeout route is
 //! not exercised; the Plan turn only commits a stub plan and prints success.
 
@@ -41,12 +43,26 @@ const RUN_WAIT: Duration = Duration::from_secs(120);
 /// the capture as a Claude event stream.
 const CLAUDE_INIT_EVENT: &str = r#"{"type":"system","subtype":"init","cwd":"/tmp/scratchpad/999.64-experiment","session_id":"559fef4d-2053-459e-b7a7-f3200c3b3790","tools":["Task","Bash","Read","Write"],"mcp_servers":[{"name":"github","status":"pending"}],"model":"claude-opus-5[1m]","permissionMode":"bypassPermissions","slash_commands":["gsd-execute-phase"],"capabilities":["interrupt_receipt_v1","interrupt_cancel_queued_v1","msg_lifecycle_v1"],"uuid":"597e1613-77cb-4cdd-a716-2aa75dc58c0b"}"#;
 
-/// `v3_rate_limit_event("rejected")` from `devflow-core/src/agent_result.rs`:
-/// the archived `allowed` event with only its top-level `status` replaced. Its
-/// `resetsAt` is the `@RESETS_AT@` placeholder, which the [`Rig`] fills with an
-/// epoch the test computes from the current time (or `null`, for a denial with
-/// no reset time): the reset time the no-fallback gate names.
-const CLAUDE_REJECTED_RATE_LIMIT_EVENT: &str = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":@RESETS_AT@,"rateLimitType":"five_hour","overageStatus":"rejected","overageDisabledReason":"out_of_credits","isUsingOverage":false},"uuid":"e73e6774-a79d-4cdf-90bd-53a695f44f5a","session_id":"559fef4d-2053-459e-b7a7-f3200c3b3790"}"#;
+/// The Claude quota denial in the live event shape (D-14):
+/// `live_shape_denial_event` over the committed phase 44 line, which carries
+/// `utilization` and `unifiedWindows`, with `rate_limit_info.status` set to
+/// `rejected`. Its top-level `resetsAt` is `resets_at`, the epoch the test
+/// computes from the current time, or `null` for `None` (a denial with no reset
+/// time): the reset time the no-fallback gate names. The [`Rig`] substitutes it
+/// for `@CLAUDE_RATE_LIMIT@`; the line holds no `'`, so the stub's single-quoted
+/// `printf` carries it as is.
+fn claude_rejected_rate_limit_event(resets_at: Option<i64>) -> String {
+    let event = devflow_core::test_support::live_shape_denial_event(
+        devflow_core::test_support::LIVE_RATE_LIMIT_EVENT_PHASE44,
+        resets_at,
+    );
+    if resets_at.is_some() {
+        return event;
+    }
+    let mut event: Value = serde_json::from_str(&event).unwrap();
+    event["rate_limit_info"]["resetsAt"] = Value::Null;
+    event.to_string()
+}
 
 /// A Claude stream `result` carrying the success marker.
 const CLAUDE_SUCCESS_RESULT: &str = r#"{"type":"result","subtype":"success","is_error":false,"session_id":"559fef4d-2053-459e-b7a7-f3200c3b3790","result":"DEVFLOW_RESULT: {\"status\":\"success\"}"}"#;
@@ -110,8 +126,8 @@ const CLAUDE_CANARY_WITHHOLDS_TOKEN: &str = r#"printf '%s\n' '{"type":"result","
 /// apart by the GSD workflow file its prompt names (the last argument,
 /// `render_workflow_style`), and `unexpected turn` for any other turn. Plan
 /// commits a minimal plan file with no checkpoint; Code runs
-/// `@CODEX_CODE_TURN@`. A turn that does not exit early prints the success
-/// marker.
+/// `@CODEX_CODE_TURN@`, after recording its prompt in `codex-code-prompt`. A
+/// turn that does not exit early prints the success marker.
 const CODEX_STUB: &str = r#"#!/bin/sh
 log='@LOGS@/codex.log'
 if [ "$1" = "--version" ]; then echo health >> "$log"; echo "codex-cli 0.0.0-stub"; exit 0; fi
@@ -119,6 +135,7 @@ for prompt; do :; done
 case "$prompt" in
   *execute-phase.md*)
     echo 'stage code' >> "$log"
+    printf '%s' "$prompt" > '@LOGS@/codex-code-prompt'
 @CODEX_CODE_TURN@
     ;;
   *plan-phase.md*)
@@ -143,6 +160,49 @@ const CODEX_CODE_TURN_IS_RATE_LIMITED: &str = r#"    git commit -q --allow-empty
     git rev-parse HEAD > '@LOGS@/codex-code-commit'
     printf '%s\n' 'Rate limit exceeded. Try again at 17:00.'
     exit 0"#;
+
+/// A Codex Code turn denied for quota in the `exec --json` shape (D-14): it
+/// records where it ran, then prints `thread.started`, `turn.started`, the
+/// `error` and the `turn.failed` lines a real Codex quota denial carries, with
+/// the U+2019 apostrophe and a local-time reset with no zone, which
+/// `parse_reset_time` reads as none, and exits non-zero.
+const CODEX_CODE_TURN_IS_JSONL_QUOTA_DENIED: &str = r#"    pwd -P > '@LOGS@/codex-cwd'
+    git rev-parse --abbrev-ref HEAD > '@LOGS@/codex-branch'
+    printf '%s\n' '{"type":"thread.started","thread_id":"t-stub"}'
+    printf '%s\n' '{"type":"turn.started"}'
+    printf '%s\n' '{"type":"error","message":"You’ve hit your usage limit. Try again at 3:36 PM."}'
+    printf '%s\n' '{"type":"turn.failed","error":{"message":"You’ve hit your usage limit. Try again at 3:36 PM."}}'
+    exit 1"#;
+
+/// The `pi` stub. `pi auth check --json …` (any provider, `--no-refresh`) prints
+/// `{"status":"ready"}` and exits 0, so `PiDriver::health` passes; `pi list` and
+/// `--version` exit 0. Each health check appends `health` to `pi.log` and each
+/// stage turn `stage code` or `unexpected turn`, told apart by the GSD workflow
+/// file its prompt (the last argument) names. Its Code turn records its prompt
+/// and where it ran, then completes like [`CODEX_CODE_TURN_COMPLETES`]. Pi needs
+/// no `devflow_ask` registration planted: its `ask_support` is `Ok`.
+const PI_STUB: &str = r#"#!/bin/sh
+log='@LOGS@/pi.log'
+case "$1" in
+  auth) echo health >> "$log"; printf '%s\n' '{"status":"ready"}'; exit 0 ;;
+  list|--version) exit 0 ;;
+esac
+for prompt; do :; done
+case "$prompt" in
+  *execute-phase.md*)
+    echo 'stage code' >> "$log"
+    printf '%s' "$prompt" > '@LOGS@/pi-code-prompt'
+    pwd -P > '@LOGS@/pi-cwd'
+    git rev-parse --abbrev-ref HEAD > '@LOGS@/pi-branch'
+    git commit -q --allow-empty -m 'pi code work' || exit 1
+    git rev-parse HEAD > '@LOGS@/pi-code-commit'
+    ;;
+  *)
+    echo 'unexpected turn' >> "$log"
+    ;;
+esac
+printf '%s\n' 'DEVFLOW_RESULT: {"status":"success"}'
+exit 0"#;
 
 /// A fallback Codex Code turn: it runs `@STAGE_PROBE@` (empty unless the rig
 /// records what the fallback inherited), commits once and records that commit.
@@ -255,6 +315,8 @@ enum CodexCode {
     IsRateLimited,
     /// The fallback's turn: [`CODEX_CODE_TURN_COMPLETES`].
     Completes,
+    /// A fallback's turn denied for quota: [`CODEX_CODE_TURN_IS_JSONL_QUOTA_DENIED`].
+    IsJsonlQuotaDenied,
 }
 
 /// Which agent starts the run, in which mode, and how the stubs behave.
@@ -290,6 +352,20 @@ const CODEX_TO_A_FAILED_CLAUDE_CANARY: Shape = Shape {
     canary: ClaudeCanary::WithholdsToken,
     codex_code: CodexCode::IsRateLimited,
 };
+
+/// A Claude primary whose Code denial hands to a Codex whose own Code turn is
+/// denied in the JSONL quota shape, supervised. Started with the rotation
+/// `[codex, pi]` it hops twice ([`a_two_hop_rotation_leaves_codex_on_its_jsonl_quota_denial`]).
+const CLAUDE_TO_CODEX_TO_PI: Shape = Shape {
+    primary: "claude",
+    mode: "supervise",
+    canary: ClaudeCanary::ReturnsToken,
+    codex_code: CodexCode::IsJsonlQuotaDenied,
+};
+
+/// The same stubs started with the rotation `[codex]` alone: the run ends at the
+/// rate-limit gate on codex ([`a_rotation_exhausted_on_codex_waits_at_a_plain_gate`]).
+const CLAUDE_TO_A_LAST_DENIED_CODEX: Shape = CLAUDE_TO_CODEX_TO_PI;
 
 /// One phase's fixture: a hermetic home, a repository, the two stubs on a
 /// fake-bin dir and a log dir outside the repository. Bind a
@@ -380,10 +456,9 @@ impl Rig {
             .replace("@LOGS@", &logs_path)
             .replace("@PADDED@", &padded)
             .replace("@CLAUDE_INIT@", CLAUDE_INIT_EVENT)
-            .replace("@CLAUDE_RATE_LIMIT@", CLAUDE_REJECTED_RATE_LIMIT_EVENT)
             .replace(
-                "@RESETS_AT@",
-                &resets_at.map_or_else(|| "null".to_string(), |at| at.to_string()),
+                "@CLAUDE_RATE_LIMIT@",
+                &claude_rejected_rate_limit_event(resets_at),
             )
             .replace("@CLAUDE_SUCCESS@", CLAUDE_SUCCESS_RESULT);
         let fake_bin = common::fake_bin_dir_for("claude", &claude);
@@ -391,6 +466,7 @@ impl Rig {
         let codex_code_turn = match shape.codex_code {
             CodexCode::IsRateLimited => CODEX_CODE_TURN_IS_RATE_LIMITED,
             CodexCode::Completes => CODEX_CODE_TURN_COMPLETES,
+            CodexCode::IsJsonlQuotaDenied => CODEX_CODE_TURN_IS_JSONL_QUOTA_DENIED,
         };
         let codex = CODEX_STUB
             .replace("@CODEX_CODE_TURN@", codex_code_turn)
@@ -398,6 +474,8 @@ impl Rig {
             .replace("@LOGS@", &logs_path)
             .replace("@PADDED@", &padded);
         write_executable(&fake_bin.path.join("codex"), &codex);
+        let pi = PI_STUB.replace("@LOGS@", &logs_path);
+        write_executable(&fake_bin.path.join("pi"), &pi);
 
         Self {
             home,
@@ -640,6 +718,12 @@ impl Rig {
             .arg(&self.root)
             .output()
             .expect("run devflow gate")
+    }
+
+    /// A file a stub wrote under the log dir, outside the repository.
+    fn recorded(&self, name: &str) -> String {
+        fs::read_to_string(self.logs.path().join(name))
+            .unwrap_or_else(|err| panic!("{name} was not recorded: {err}"))
     }
 
     /// A commit id a stub recorded, outside the repository.
@@ -1730,4 +1814,145 @@ fn a_handoff_inside_a_phase_worktree_keeps_the_tree_branch_and_uncommitted_work(
         rig.recorded_commit("claude-code-commit"),
         "the fallback built on the primary's Code-turn commit in the worktree"
     );
+}
+
+/// FAIL-01/FAIL-03 end to end (D-05, D-07b, D-10, D-14): `start --agent claude
+/// --fallback-agent codex --fallback-agent pi` hops twice at Code. Claude's Code turn
+/// prints the live-shape quota denial, codex's prints the `exec --json` quota
+/// denial (the U+2019 apostrophe, a local-time reset), and pi completes Code. Two
+/// `agent_handoff` events, in order (claude to codex, codex to pi, both
+/// `rate_limited`); both fallbacks ran in the same tree on the phase branch; the
+/// state spends claude then codex; and each new agent's prompt ends with the block
+/// naming the agent it took over from. Asserted first: exactly two hops.
+#[test]
+fn a_two_hop_rotation_leaves_codex_on_its_jsonl_quota_denial() {
+    assert!(
+        CODEX_CODE_TURN_IS_JSONL_QUOTA_DENIED.contains('\u{2019}'),
+        "the Codex denial carries the U+2019 apostrophe of the live message"
+    );
+    let phase = PhaseId::new(5135);
+    let rig = Rig::new(phase, CLAUDE_TO_CODEX_TO_PI);
+    let _reaper = common::LaunchedRunReaper::for_home(&rig.home, &rig.root, phase);
+
+    rig.assert_at_code_cap(rig.start(&["--fallback-agent", "codex", "--fallback-agent", "pi"]));
+    rig.wait_for_any(&["workflow_finished", "gate_fired"]);
+    let log = rig.events_text();
+
+    let handoffs = rig.events_named("agent_handoff");
+    assert_eq!(handoffs.len(), 2, "exactly two hops; events:\n{log}");
+    for (handoff, (from, to)) in handoffs.iter().zip([("claude", "codex"), ("codex", "pi")]) {
+        assert_eq!(handoff["stage"], "code", "{handoff}");
+        assert_eq!(handoff["from_agent"], from, "{handoff}");
+        assert_eq!(handoff["to_agent"], to, "{handoff}");
+        assert_eq!(handoff["reason"], "rate_limited", "{handoff}");
+    }
+    assert!(
+        rig.events_named("gate_fired").is_empty(),
+        "no gate on the way; events:\n{log}"
+    );
+
+    let branch = format!("feature/phase-{}", phase.padded());
+    assert_eq!(
+        git_out(&rig.root, &["rev-parse", "--abbrev-ref", "HEAD"]),
+        branch
+    );
+    let root = rig.root.display().to_string();
+    for agent in ["codex", "pi"] {
+        assert_eq!(
+            rig.recorded(&format!("{agent}-cwd")).trim(),
+            root,
+            "{agent} ran in the run's tree"
+        );
+        assert_eq!(
+            rig.recorded(&format!("{agent}-branch")).trim(),
+            branch,
+            "{agent} ran on the phase branch"
+        );
+    }
+
+    let state = rig.state();
+    assert_eq!(state.agent, AgentKind::Pi);
+    assert_eq!(
+        state.fallback_spent,
+        vec![AgentKind::Claude, AgentKind::Codex]
+    );
+    assert!(state.fallback_agents.is_empty(), "the rotation is used up");
+
+    let block = |from| {
+        devflow_core::prompt::handoff_block(from, devflow_core::prompt::HandoffCause::RateLimited)
+    };
+    assert!(
+        rig.recorded("codex-code-prompt")
+            .ends_with(&block(AgentKind::Claude)),
+        "codex is told it took over from claude: {}",
+        rig.recorded("codex-code-prompt")
+    );
+    assert!(
+        rig.recorded("pi-code-prompt")
+            .ends_with(&block(AgentKind::Codex)),
+        "pi is told it took over from codex: {}",
+        rig.recorded("pi-code-prompt")
+    );
+    assert_eq!(rig.invocations("codex"), ["stage code"]);
+    assert_eq!(rig.invocations("pi"), ["stage code"]);
+    assert_eq!(
+        git_out(&rig.root, &["rev-parse", "HEAD"]),
+        rig.recorded_commit("pi-code-commit"),
+        "pi's Code commit is the branch head"
+    );
+}
+
+/// D-06/D-16 end to end: with the rotation `[codex]` alone, claude's denial hops to
+/// codex once, and codex's own JSONL quota denial ends at 52's rate-limit gate on
+/// codex: it names `--agent codex`, says the rotation is exhausted with claude
+/// spent, and says the denial carried no reset time (a Codex reset is local time
+/// with no zone, so nothing is guessed). No `not_before`, so no timer fires and
+/// nothing relaunches. Asserted first: exactly one hop.
+#[test]
+fn a_rotation_exhausted_on_codex_waits_at_a_plain_gate() {
+    let phase = PhaseId::new(5136);
+    let rig = Rig::new(phase, CLAUDE_TO_A_LAST_DENIED_CODEX);
+    let _reaper = common::LaunchedRunReaper::for_home(&rig.home, &rig.root, phase);
+
+    rig.assert_at_rate_limit_gate(rig.start(&["--fallback-agent", "codex"]));
+    wait_for_gates(&rig, 1);
+    std::thread::sleep(NO_MORE_LAUNCHES_WITHIN);
+    let log = rig.events_text();
+
+    let handoffs = rig.events_named("agent_handoff");
+    assert_eq!(handoffs.len(), 1, "exactly one hop; events:\n{log}");
+    assert_eq!(handoffs[0]["from_agent"], "claude", "{}", handoffs[0]);
+    assert_eq!(handoffs[0]["to_agent"], "codex", "{}", handoffs[0]);
+
+    let gate = rig.code_gate().expect("the gate stays open");
+    assert_eq!(gate["gate_kind"], "rate_limit", "{gate}");
+    assert!(
+        gate.get("not_before").is_none(),
+        "no reset, no not-before time: {gate}"
+    );
+    let context = gate["context"].as_str().unwrap_or_default();
+    for wanted in [
+        format!("devflow resume --phase {phase} --agent codex"),
+        "the fallback rotation is exhausted (spent: claude; refused: none)".to_string(),
+        "the denial carried no reset time".to_string(),
+    ] {
+        assert!(
+            context.contains(&wanted),
+            "`{wanted}` in the gate: {context}"
+        );
+    }
+    assert_eq!(
+        rig.events_named("gate_fired").len(),
+        1,
+        "one gate; events:\n{log}"
+    );
+    assert_eq!(rig.invocations("codex"), ["stage code"], "no relaunch");
+    assert!(
+        rig.events_named("rate_limit_timer_fired").is_empty(),
+        "no timer; events:\n{log}"
+    );
+    let state = rig.state();
+    assert_eq!(state.agent, AgentKind::Codex);
+    assert_eq!(state.fallback_spent, vec![AgentKind::Claude]);
+    assert!(state.fallback_agents.is_empty());
 }
