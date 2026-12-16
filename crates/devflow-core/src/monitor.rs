@@ -1576,6 +1576,9 @@ pub fn run_stage(
         crate::workflow::ensure_devflow_dir(parent)?;
     }
 
+    // Names this capture for its first-denial archive (D-13), taken once
+    // before the agent can write to it.
+    let capture_started_ms = epoch_millis_now();
     let (mut child, stream_capture) = spawn_stage_agent(&spec)?;
     let pid = child.id();
 
@@ -1689,9 +1692,29 @@ pub fn run_stage(
         if let Some(suppressed) = suppressed {
             withdraw_denial_suppression_if_torn(&spec.project_root, spec.phase, &suppressed);
         }
+        // Keep the capture's first denial event where capture pruning cannot
+        // reach it (D-13). Evidence only: a failure never fails the stage.
+        if let Err(err) = crate::agent_result::archive_first_denial_event(
+            &spec.project_root,
+            spec.phase,
+            spec.stage,
+            &stdout_file,
+            capture_started_ms,
+        ) {
+            warn!("could not archive the capture's first rate-limit denial event: {err}");
+        }
     }
     info!("{} agent {pid} ended: {outcome:?}", spec.io.label());
     Ok(outcome)
+}
+
+/// Milliseconds since the Unix epoch, or 0 for a clock set before it.
+fn epoch_millis_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| {
+            u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+        })
 }
 
 /// How long [`stream_wait_test_hold`] waits for its release file: above the

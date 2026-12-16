@@ -2400,6 +2400,9 @@ fn idle_timeout_clause(segments: &[String]) -> Option<String> {
 /// re-implementing the check. Two independent notions of "is this a rate limit"
 /// would be free to disagree, and the disagreement would be invisible.
 #[must_use]
+#[deprecated(
+    note = "hides a torn final line, a third answer the crate's own classifier distinguishes (#274); scheduled for removal"
+)]
 pub fn capture_shows_rate_limit_denial(project_root: &Path, phase: PhaseId) -> bool {
     matches!(
         capture_rate_limit_denial(project_root, phase),
@@ -3510,7 +3513,37 @@ pub(crate) fn rate_limit_events_dir(project_root: &Path) -> PathBuf {
         .join("rate-limit-events")
 }
 
-/// Archive the first denial `rate_limit_event` of one stage capture (D-13).
+/// The `rate_limit_info.status` values that are not a denial for the archive
+/// (D-13). Every other string status is archived, which is wider than
+/// [`CLAUDE_STREAM_RATE_LIMIT_DENIAL_STATUSES`]: an unknown status is kept as
+/// evidence although the classifier defers on it.
+const RATE_LIMIT_ALLOWED_STATUSES: &[&str] = &["allowed", "allowed_warning"];
+
+/// The longest `uuid` used verbatim as an archive key.
+const ARCHIVE_UUID_MAX_LEN: usize = 64;
+
+/// Archive the first denial `rate_limit_event` of one stage capture, verbatim,
+/// where capture pruning cannot reach it (D-13, FAIL-05).
+///
+/// The first line of `capture` that parses as a top-level ([`is_top_level`])
+/// `rate_limit_event` whose `rate_limit_info.status` is a string other than
+/// `allowed` and `allowed_warning` is written, as its raw bytes plus `\n`, to
+/// [`rate_limit_events_dir`]` / phase-{NN}-{stage}-{capture_started_ms}-{key}.json`.
+/// `stage` is the stage's `Display` form, or `unstaged` for `None`. `key` is
+/// the event's `uuid` when that is 1-64 ASCII hex digits and dashes, else a
+/// 64-bit FNV-1a hash of the line bytes as 16 hex digits, so no capture text
+/// other than a validated uuid reaches the file name (T-55-14).
+///
+/// Dedup is per capture: `capture_started_ms` names the capture, so a second
+/// call for the same capture finds its own file and returns `Ok(None)`, while
+/// another capture with byte-identical denial bytes gets its own file. The
+/// file is written to a dot-prefixed temporary name and renamed into place.
+///
+/// Returns the archive's path when one was written, `Ok(None)` when the
+/// capture is absent, holds no such event, or was already archived.
+///
+/// # Errors
+/// The capture could not be read, or the archive could not be written.
 pub(crate) fn archive_first_denial_event(
     project_root: &Path,
     phase: PhaseId,
@@ -3518,8 +3551,69 @@ pub(crate) fn archive_first_denial_event(
     capture: &Path,
     capture_started_ms: u64,
 ) -> std::io::Result<Option<PathBuf>> {
-    let _ = (project_root, phase, stage, capture, capture_started_ms);
-    Ok(None)
+    let bytes = match std::fs::read(capture) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    let Some((line, event)) = bytes.split(|byte| *byte == b'\n').find_map(|line| {
+        let event: serde_json::Value = serde_json::from_slice(line).ok()?;
+        is_archivable_denial(&event).then_some((line, event))
+    }) else {
+        return Ok(None);
+    };
+
+    let key = event
+        .get("uuid")
+        .and_then(serde_json::Value::as_str)
+        .filter(|uuid| is_safe_archive_uuid(uuid))
+        .map_or_else(|| format!("{:016x}", fnv1a_64(line)), str::to_owned);
+    let label = stage.map_or_else(|| "unstaged".to_owned(), |stage| stage.to_string());
+    let name = format!(
+        "phase-{}-{label}-{capture_started_ms}-{key}.json",
+        phase.padded()
+    );
+    let dir = rate_limit_events_dir(project_root);
+    let path = dir.join(&name);
+    if path.try_exists()? {
+        return Ok(None);
+    }
+    std::fs::create_dir_all(&dir)?;
+    let temp = dir.join(format!(".{name}.tmp"));
+    let mut content = line.to_vec();
+    content.push(b'\n');
+    std::fs::write(&temp, content)?;
+    std::fs::rename(&temp, &path)?;
+    Ok(Some(path))
+}
+
+/// A top-level `rate_limit_event` whose `rate_limit_info.status` is a string
+/// other than `allowed` and `allowed_warning` (D-13).
+fn is_archivable_denial(event: &serde_json::Value) -> bool {
+    is_top_level(event)
+        && event.get("type").and_then(serde_json::Value::as_str) == Some("rate_limit_event")
+        && event
+            .get("rate_limit_info")
+            .and_then(|info| info.get("status"))
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|status| !RATE_LIMIT_ALLOWED_STATUSES.contains(&status))
+}
+
+/// A `uuid` safe to use as an archive file-name key: 1-64 characters, each
+/// an ASCII hex digit or `-` (T-55-14).
+fn is_safe_archive_uuid(uuid: &str) -> bool {
+    (1..=ARCHIVE_UUID_MAX_LEN).contains(&uuid.len())
+        && uuid.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
+}
+
+/// 64-bit FNV-1a over `bytes`: the archive key of a denial line without a
+/// safe `uuid`. No new dependency for one stable, non-cryptographic hash.
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    bytes.iter().fold(OFFSET_BASIS, |hash, byte| {
+        (hash ^ u64::from(*byte)).wrapping_mul(PRIME)
+    })
 }
 
 /// Monotonically increasing tie-breaker appended to the nanosecond timestamp
@@ -8510,6 +8604,7 @@ mod tests {
     /// / `out_of_credits` denial silenced the agent, the idle timer fired, and
     /// the resulting record shadowed the classifier that had the right answer.
     #[test]
+    #[allow(deprecated)] // #274: pinned until removal
     fn a_quota_denial_in_the_capture_is_visible_to_the_monitor() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -8536,6 +8631,7 @@ mod tests {
     /// routinely while healthy, and `overageStatus: "rejected"` sits one level
     /// below `status: "allowed"`, so any loose nested search matches it.
     #[test]
+    #[allow(deprecated)] // #274: pinned until removal
     fn an_ordinary_capture_is_not_mistaken_for_a_quota_denial() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -8608,7 +8704,10 @@ mod tests {
         let lines = [
             V3_INIT_EVENT.to_string(),
             rate_limit_line("allowed", Some("00000000-0000-4000-8000-000000000001")),
-            rate_limit_line("allowed_warning", Some("00000000-0000-4000-8000-000000000002")),
+            rate_limit_line(
+                "allowed_warning",
+                Some("00000000-0000-4000-8000-000000000002"),
+            ),
             line_a.clone(),
             rate_limit_line("rejected", Some("bbbbbbbb-0000-4000-8000-00000000000b")),
         ];
@@ -8630,7 +8729,10 @@ mod tests {
 
         let again =
             archive_first_denial_event(root, phase, Some(Stage::Code), &capture, 1000).unwrap();
-        assert_eq!(again, None, "re-reading the same capture wrote a second file");
+        assert_eq!(
+            again, None,
+            "re-reading the same capture wrote a second file"
+        );
         assert_eq!(archived_denials(root).len(), 1);
 
         let line_c = rate_limit_line("rejected", Some("cccccccc-0000-4000-8000-00000000000c"));
@@ -8664,7 +8766,10 @@ mod tests {
         let files = archived_denials(root);
         assert_eq!(files.len(), 2, "{files:?}");
         for file in &files {
-            assert_eq!(std::fs::read_to_string(file).unwrap(), format!("{denial}\n"));
+            assert_eq!(
+                std::fs::read_to_string(file).unwrap(),
+                format!("{denial}\n")
+            );
         }
         for started in [1000, 2000] {
             assert_eq!(
@@ -8709,7 +8814,10 @@ mod tests {
             &[
                 V3_INIT_EVENT.to_string(),
                 rate_limit_line("allowed", Some("00000000-0000-4000-8000-000000000001")),
-                rate_limit_line("allowed_warning", Some("00000000-0000-4000-8000-000000000002")),
+                rate_limit_line(
+                    "allowed_warning",
+                    Some("00000000-0000-4000-8000-000000000002"),
+                ),
                 crate::test_support::LIVE_RATE_LIMIT_EVENT_WINDOW_STATUS
                     .trim_end()
                     .to_owned(),
@@ -8811,7 +8919,10 @@ mod tests {
         )
         .unwrap()
         .expect("a denial with an unsafe uuid is still archived");
-        assert_eq!(archived.parent(), Some(rate_limit_events_dir(root).as_path()));
+        assert_eq!(
+            archived.parent(),
+            Some(rate_limit_events_dir(root).as_path())
+        );
         let name = archived.file_name().unwrap().to_str().unwrap();
         let key = name
             .strip_prefix("phase-87-code-1000-")
@@ -8842,10 +8953,9 @@ mod tests {
                 rate_limit_line("rejected", Some("aaaaaaaa-0000-4000-8000-00000000000a")),
             ],
         );
-        let archive_a =
-            archive_first_denial_event(root, phase, Some(Stage::Code), &capture, 1000)
-                .unwrap()
-                .expect("capture A's denial is archived");
+        let archive_a = archive_first_denial_event(root, phase, Some(Stage::Code), &capture, 1000)
+            .unwrap()
+            .expect("capture A's denial is archived");
         let stamp_a = archive_phase_files(root, root, phase, 1)
             .unwrap()
             .expect("capture A rolls into history");
@@ -8858,10 +8968,9 @@ mod tests {
                 rate_limit_line("rejected", Some("bbbbbbbb-0000-4000-8000-00000000000b")),
             ],
         );
-        let archive_b =
-            archive_first_denial_event(root, phase, Some(Stage::Code), &capture, 2000)
-                .unwrap()
-                .expect("capture B's denial is archived");
+        let archive_b = archive_first_denial_event(root, phase, Some(Stage::Code), &capture, 2000)
+            .unwrap()
+            .expect("capture B's denial is archived");
         archive_phase_files(root, root, phase, 1)
             .unwrap()
             .expect("capture B rolls into history");
@@ -8874,7 +8983,10 @@ mod tests {
         let history = history_dir(root, phase);
         for archive in [&archive_a, &archive_b] {
             assert!(archive.exists(), "pruning removed {}", archive.display());
-            assert_eq!(archive.parent(), Some(rate_limit_events_dir(root).as_path()));
+            assert_eq!(
+                archive.parent(),
+                Some(rate_limit_events_dir(root).as_path())
+            );
             assert_ne!(archive.parent(), Some(history.as_path()));
         }
         assert!(
