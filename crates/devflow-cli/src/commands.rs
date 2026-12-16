@@ -435,6 +435,10 @@ pub(crate) fn start(
     }
     state.auto_answer_off = no_auto_answer;
 
+    // FAIL-02: a `rotate_at_utilization` that cannot be read refuses the start before
+    // `dry_run` and any write, so a bad value never reaches a run's boundary.
+    devflow_core::config::rotate_at_utilization(project_root).map_err(CliError::Message)?;
+
     if dry_run {
         return start_dry_run(project_root, &state).map(|()| None);
     }

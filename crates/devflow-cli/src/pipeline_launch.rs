@@ -2232,6 +2232,13 @@ enum HandoffOutcome {
 /// re-arm is written with the switch (#299) and no state between two writes names the
 /// new agent in its own rotation. `extras.telemetry` is the reading and the threshold a
 /// [`HandoffReason::Utilization`] handoff records in its `agent_handoff` event (D-09).
+///
+/// `extras.advance` is a resume's advance to the next stage (FAIL-02, review round 1
+/// item 7): `to` is judged at the stage it will run, on a copy with
+/// [`apply_resume_advance`] applied, and the ONE commit applies the advance before the
+/// handoff fields, so a member refused here leaves nothing written and an admitted one
+/// never leaves the run advanced but not handed off. A `transition` event then precedes
+/// `agent_handoff`.
 fn hand_off_agent(
     project_root: &Path,
     state: &mut State,
@@ -2240,9 +2247,17 @@ fn hand_off_agent(
     extras: HandoffExtras,
     report: &mut dyn std::io::Write,
 ) -> Result<HandoffOutcome, CliError> {
-    let HandoffExtras { rearm, telemetry } = extras;
+    let HandoffExtras {
+        rearm,
+        telemetry,
+        advance,
+    } = extras;
     let from = state.agent;
-    if let Some(refusal) = handoff_refusal(project_root, state, to, report) {
+    let mut judged = state.clone();
+    if let Some((stage_from, stage_to)) = advance {
+        apply_resume_advance(&mut judged, stage_from, stage_to);
+    }
+    if let Some(refusal) = handoff_refusal(project_root, &judged, to, report) {
         return Ok(HandoffOutcome::Refused(refusal));
     }
 
@@ -2258,6 +2273,10 @@ fn hand_off_agent(
     );
 
     commit(state, |s| {
+        // Review round 1 item 7: a resume's advance rides the switch's commit.
+        if let Some((stage_from, stage_to)) = advance {
+            apply_resume_advance(s, stage_from, stage_to);
+        }
         s.agent = to;
         // FAIL-01 (D-02): a rate-limit hop records the agent it leaves as spent, and
         // so does a utilization hop, which leaves it before its denial (FAIL-02, D-08).
@@ -2285,6 +2304,17 @@ fn hand_off_agent(
         // names `to`, and a reason added later gets the removal without code of its own.
         s.fallback_agents.retain(|member| *member != to);
     })?;
+    if let Some((stage_from, stage_to)) = advance {
+        events::emit(
+            project_root,
+            state.phase,
+            "transition",
+            serde_json::json!({
+                "from": stage_from.to_string(),
+                "to": stage_to.to_string(),
+            }),
+        );
+    }
     let mut payload = serde_json::json!({
         "stage": state.stage.to_string(),
         "from_agent": from.to_string(),
@@ -2323,6 +2353,23 @@ pub(crate) struct HandoffExtras {
     rearm: Option<Vec<AgentKind>>,
     /// A utilization handoff's reading and threshold (D-09).
     telemetry: Option<HandoffTelemetry>,
+    /// A resume's advance `(from, to)`, written in the switch's commit (review round 1
+    /// item 7).
+    advance: Option<(Stage, Stage)>,
+}
+
+/// The bookkeeping a resume's advance from `from` to `to` writes (999.251, D-02): the
+/// cap is spent only by the advance its own halt asked for, so a later plain resume
+/// after a refused handoff cannot re-halt on it, while a pause halt keeps it (#342,
+/// D-02): the capped stage has not run yet. Read before
+/// [`crate::pipeline_gate::enter_stage`], which moves the stage the check compares.
+/// Shared by the plain advance commit and a utilization handoff's, so they cannot drift.
+fn apply_resume_advance(s: &mut State, from: Stage, to: Stage) {
+    let cap_fired = crate::pipeline_gate::until_cap_fired(s);
+    crate::pipeline_gate::enter_stage(s, from, to);
+    if cap_fired {
+        s.stop_until = None;
+    }
 }
 
 /// The checks [`hand_off_agent`] makes before it writes anything, on a copy of `state`
@@ -2528,9 +2575,10 @@ pub(crate) fn walk_rotation(
     if candidates.is_empty() {
         return Ok(RotationWalk::Empty);
     }
+    // The stage a refused member would have run: the advanced one for a resume's advance.
+    let stage = extras.advance.map_or(state.stage, |(_, to)| to);
     let mut refused = Vec::new();
     for to in candidates {
-        let stage = state.stage;
         match hand_off_agent(project_root, state, to, reason, extras.clone(), report)? {
             HandoffOutcome::HandedOff { from } => return Ok(RotationWalk::HandedOff { from, to }),
             HandoffOutcome::Refused(refusal) => {
@@ -3160,6 +3208,27 @@ fn record_leftover_question(project_root: &Path, phase: PhaseId, stage: Stage) {
     }
 }
 
+/// A resume's advance as its own commit ([`apply_resume_advance`]), then its
+/// `transition` event: the path with no utilization handoff to carry the advance.
+fn commit_resume_advance(
+    project_root: &Path,
+    state: &mut State,
+    from: Stage,
+    to: Stage,
+) -> Result<(), CliError> {
+    commit(state, |s| apply_resume_advance(s, from, to))?;
+    events::emit(
+        project_root,
+        state.phase,
+        "transition",
+        serde_json::json!({
+            "from": from.to_string(),
+            "to": to.to_string(),
+        }),
+    );
+    Ok(())
+}
+
 #[cfg(test)]
 thread_local! {
     static AFTER_HANDOFF: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
@@ -3220,6 +3289,10 @@ fn resume_loaded(
     {
         return Err(refusal);
     }
+    // FAIL-02: a `rotate_at_utilization` this resume cannot read refuses it before any
+    // write, as it refuses `start`, so a bad value never reaches a run's boundary.
+    let threshold =
+        devflow_core::config::rotate_at_utilization(project_root).map_err(CliError::Message)?;
     // 999.251 (D-02): a run its own `--until` cap halted resumes at the next stage;
     // any other stop reruns the stage it stopped in.
     let saved_stage = state.stage;
@@ -3271,33 +3344,90 @@ fn resume_loaded(
             return Err(resume_handoff_refused(requested, judged.stage, refusal));
         }
     }
-    if let Some((from, to)) = advance {
-        // The cap is spent only by the advance its own halt asked for, so a later plain
-        // resume after a raced handoff refusal below cannot re-halt on it. A pause halt
-        // keeps it (#342, D-02): the capped stage has not run yet. Read before
-        // `enter_stage`, which moves the stage the check compares.
-        commit(&mut state, |s| {
-            let cap_fired = crate::pipeline_gate::until_cap_fired(s);
-            crate::pipeline_gate::enter_stage(s, from, to);
-            if cap_fired {
-                s.stop_until = None;
-            }
-        })?;
-        events::emit(
-            project_root,
-            phase,
-            "transition",
-            serde_json::json!({
-                "from": from.to_string(),
-                "to": to.to_string(),
-            }),
-        );
-    }
     // #299: set once a handoff commit carried the re-arm, so the final commit below
     // writes it only when no handoff did, and can never put back a member a handoff
     // commit just removed.
     let rearm = (!fallback_agents.is_empty()).then(|| fallback_agents.clone());
     let mut rearm_written = false;
+    // FAIL-02 (D-08, review round 1 item 6): a resume routes on utilization only when it
+    // launches the NEXT stage, with no `--agent`; a same-stage resume never does. The
+    // members are the rotation this resume leaves armed: the `--fallback-agent` list,
+    // else the saved one. No member other than the run's agent continues on it below.
+    let utilization_route = match (agent, advance, threshold) {
+        (None, Some(stages), Some(threshold)) => {
+            utilization_trigger(project_root, &judged, phase, threshold).and_then(|utilization| {
+                let armed = rearm.as_ref().unwrap_or(&state.fallback_agents);
+                let members: Vec<AgentKind> = armed
+                    .iter()
+                    .copied()
+                    .filter(|member| *member != state.agent)
+                    .collect();
+                (!members.is_empty()).then_some((stages, utilization, threshold, members))
+            })
+        }
+        _ => None,
+    };
+    if let Some(((from, to), utilization, threshold, members)) = utilization_route {
+        // Review round 1 item 7: no separate advance commit and no pre-check. Each member
+        // is checked once, inside `hand_off_agent`, right before the one commit that
+        // writes the advance, the re-arm, the switch and the spend together.
+        let mut report = Vec::new();
+        let walked = walk_rotation(
+            project_root,
+            &mut state,
+            HandoffReason::Utilization,
+            &members,
+            HandoffExtras {
+                rearm: rearm.clone(),
+                telemetry: Some(HandoffTelemetry {
+                    utilization,
+                    threshold,
+                }),
+                advance: Some((from, to)),
+            },
+            &mut report,
+        );
+        write_handoff_report(
+            &report,
+            !matches!(walked, Ok(RotationWalk::HandedOff { .. })),
+        );
+        match walked? {
+            RotationWalk::HandedOff {
+                from: left,
+                to: new,
+            } => {
+                rearm_written = rearm.is_some();
+                eprintln!("handoff: {left} → {new}");
+                #[cfg(test)]
+                {
+                    if let Some(effect) = AFTER_HANDOFF.with_borrow_mut(Option::take) {
+                        effect();
+                    }
+                }
+            }
+            // Every refusal happened before any commit, so nothing was written. A resume
+            // cannot open the plain utilization gate itself (it holds no runner, and
+            // `runner_first_step` refuses a state left `gate_pending`), so it refuses
+            // with that gate's facts (operator, 2026-12-15).
+            RotationWalk::AllRefused(refused) => {
+                return Err(CliError::Message(format!(
+                    "{} after rate-limit utilization {utilization:.2} reached \
+                     rotate_at_utilization {threshold:.2}; nothing was changed: \
+                     `devflow resume --phase {phase} --agent {agent}` continues on the same \
+                     agent, or pass --fallback-agent to arm another rotation.",
+                    crate::pipeline_outcomes::rotation_exhausted_clause(
+                        &state.fallback_spent,
+                        &refused
+                    ),
+                    agent = state.agent,
+                )));
+            }
+            // `members` names an agent other than the run's, so the walk tried one.
+            RotationWalk::Empty => commit_resume_advance(project_root, &mut state, from, to)?,
+        }
+    } else if let Some((from, to)) = advance {
+        commit_resume_advance(project_root, &mut state, from, to)?;
+    }
     if let Some(requested) = handoff_to {
         // The shared substitution (D-04): every check runs before anything is
         // mutated, so a refusal leaves the state byte-identical.
