@@ -114,7 +114,7 @@ impl super::AgentDriver for OpenCodeDriver {
 /// before being killed (43-REVIEW.md WR-02). `opencode providers list` and
 /// `opencode agent list` are local, non-interactive, small-output commands —
 /// 5s is generous headroom, not a tuned budget.
-const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+pub(super) const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// How often [`spawn_with_timeout`] polls the child for exit.
 const PROBE_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(20);
@@ -1618,7 +1618,10 @@ mod tests {
             let err = OpenCodeDriver
                 .health(&test_state())
                 .expect_err("a hung `opencode providers list` must fail closed, not hang forever");
-            assert!(!err.is_empty());
+            assert!(
+                err.starts_with(crate::agents::HEALTH_CHECK_TIMED_OUT),
+                "a timed-out probe must carry the named timeout prefix (#287): {err}"
+            );
             return;
         }
         let stub_dir = stub_hanging_opencode_on_path(60);

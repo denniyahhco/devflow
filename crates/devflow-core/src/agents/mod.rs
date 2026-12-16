@@ -307,6 +307,12 @@ fn ask_declarations_agree<D: AgentDriver + ?Sized>(driver: &D) -> bool {
     }
 }
 
+/// The prefix of every [`AgentDriver::health`] error that means the health
+/// probe did not finish within its bound and was killed (#287). A caller that
+/// must tell a hung check from a failed one tests for it with
+/// [`health_check_timed_out`].
+pub const HEALTH_CHECK_TIMED_OUT: &str = "health check timed out";
+
 /// Return the driver for a configured agent kind.
 pub fn driver_for(kind: AgentKind) -> Box<dyn AgentDriver> {
     match kind {
@@ -332,6 +338,37 @@ pub use codex::CodexDriver;
 pub use hermes::HermesDriver;
 pub use opencode::OpenCodeDriver;
 pub use pi::PiDriver;
+
+/// Writes an executable `program` stub into `dir` that starts `sleep
+/// sleep_secs` in the background, records that child's pid to
+/// `<dir>/<program>.pid` and waits on it, so a health probe of `program` hangs
+/// until it is killed. `dir` gets a `sleep` link because the child tests put
+/// only `dir` on `PATH`.
+#[cfg(test)]
+fn write_hanging_stub(dir: &std::path::Path, program: &str, sleep_secs: u64) {
+    let script = format!(
+        "#!/bin/sh\nsleep {sleep_secs} &\nchild=$!\nprintf '%s\\n' \"$child\" > \"$0.pid\"\nwait \"$child\"\n"
+    );
+    crate::test_support::write_executable(&dir.join(program), &script);
+    let sleep = dir.join("sleep");
+    if !sleep.exists() {
+        std::os::unix::fs::symlink("/usr/bin/sleep", &sleep)
+            .expect("link the required sleep utility into the isolated PATH");
+    }
+}
+
+/// The pid [`write_hanging_stub`]'s `program` recorded for its `sleep` child,
+/// or `None` when that stub never ran.
+#[cfg(test)]
+fn hanging_stub_pid(dir: &std::path::Path, program: &str) -> Option<u32> {
+    let recorded = std::fs::read_to_string(dir.join(format!("{program}.pid"))).ok()?;
+    Some(
+        recorded
+            .trim()
+            .parse()
+            .expect("hanging stub pid is numeric"),
+    )
+}
 
 #[cfg(test)]
 mod tests {
