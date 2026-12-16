@@ -4,7 +4,7 @@ slug: "failover-generalized"
 # status lifecycle: draft (seeded by plan-phase) → validated (set by validate-phase §6)
 # audit-milestone §5.5 distinguishes NOT-VALIDATED (draft) from PARTIAL (validated + nyquist_compliant: false) (#2117)
 status: validated
-nyquist_compliant: false
+nyquist_compliant: true
 wave_0_complete: true
 created: "2026-12-14"
 ---
@@ -76,9 +76,11 @@ Requirement-level map, filled in by validate-phase on 2026-12-16 from the tests 
 | #548 | Same-group leftover killed before the bounded wait | integration | `monitor::tests::a_same_group_leftover_holding_stdout_is_killed_before_the_bounded_wait` | ✅ | ✅ green |
 | D-01 (config) | Rotation list key and repeated flag; old key refused | unit + integration | `config::tests::fallback_agents_key_resolves_and_the_old_key_is_refused`, `commands::tests::status_shows_the_unused_and_spent_rotation`, `tests::start_accepts_a_repeated_fallback_agent_flag`, `devflow --test fallback_agent_config`: `fallback_flag_wins_over_the_config_key`, `the_old_fallback_agent_key_refuses_start_with_the_rename_message` | ✅ | ✅ green |
 | D-01 | `devflow-core` change additive | tool | `cargo semver-checks check-release -p devflow-core --baseline-rev origin/develop --release-type minor`: exit 0, 208 checks pass, quoted in 55-01/05/06/07/09/12 SUMMARYs | n/a | ✅ green |
+| FAIL-02 / D-08 (B1, 55-14) | A resume without `--agent` after a pause at a loop-back to Code routes the Code fix pass on utilization; below the threshold and after a same-stage pause it stays; all refused changes nothing | unit | `pipeline_launch::tests::a_resume_after_a_loop_back_pause_routes_code_on_utilization`, `pipeline_launch::tests::a_resume_after_a_code_gate_loop_back_pause_routes_code_on_utilization`, `pipeline_launch::tests::a_loop_back_pause_resume_below_the_threshold_stays`, `pipeline_launch::tests::a_same_stage_pause_resume_never_routes_on_utilization`, `pipeline_launch::tests::a_loop_back_pause_resume_with_every_member_refused_changes_nothing`, `pipeline_launch::tests::resume_after_a_loop_back_pause_relaunches_code_with_its_fix` | ✅ | ✅ green |
+| D-17 / #287 (B2, 55-14) | A hung `resume --agent <other>` target writes one `agent_health_check_timed_out` (`during: resume`) at the pre-check and at the handoff check; an unhealthy target writes none; OPERATIONS.md names the case | unit | `pipeline_launch::tests::resume_agent_with_a_hung_target_emits_the_timeout_event`, `pipeline_launch::tests::a_resume_agent_target_hung_at_its_handoff_check_emits_the_timeout_event`, `pipeline_launch::tests::an_unhealthy_resume_agent_target_emits_no_timeout_event`, `devflow-core --lib`: `doc_check::operations_md_documents_the_fallback_agent_and_its_events` | ✅ | ✅ green |
 | D-19 (#434) | Unused launch guard removed on a pushed agent-hooks branch with a PR | process | 55-13 Task 1 gates: denniyahh/agent-hooks PR #24 open at `58f3528`, `test` check passed; #434 comment posted. Merge, `chezmoi apply` and closing #434 are operator steps | n/a | ✅ green |
 
-Targets: `pipeline_launch`, `pipeline_outcomes`, `pipeline_gate`, `commands`, `preflight` and `tests::` (main.rs) run under `-p devflow --bin devflow`; `agent_result`, `monitor`, `prompt`, `config` and `agents::*` under `-p devflow-core --lib`; `failover_e2e` and `fallback_agent_config` are `-p devflow --test <file>`. Each is run as `cargo nextest run -p <pkg> <target> --no-tests=fail -E 'test(=<path>)'`. Run 2026-12-16 by validate-phase: devflow-core lib 28/28, devflow bin 22/22, failover_e2e 5/5, fallback_agent_config 2/2.
+Targets: `pipeline_launch`, `pipeline_outcomes`, `pipeline_gate`, `commands`, `preflight` and `tests::` (main.rs) run under `-p devflow --bin devflow`; `agent_result`, `monitor`, `prompt`, `config` and `agents::*` under `-p devflow-core --lib`; `failover_e2e` and `fallback_agent_config` are `-p devflow --test <file>`. Each is run as `cargo nextest run -p <pkg> <target> --no-tests=fail -E 'test(=<path>)'`. Run 2026-12-16 by validate-phase: devflow-core lib 28/28, devflow bin 22/22, failover_e2e 5/5, fallback_agent_config 2/2. Re-audit 2026-12-16 at 6ed3b29 (after 55-14): the 10 B1/B2 tests one named command each, 1 passed each; whole targets `-p devflow-core --lib` 1519/1519, `-p devflow --bin devflow` 1185/1185 (3 ignored, none in this map), `failover_e2e` + `fallback_agent_config` 32/32 (2 ignored harness entries).
 
 **#433 is measured at the diff review, not in Code** (55-REVIEWS.md item 13, operator 2026-12-15). The one timed
 cargo-mutants run on the phase diff (D-19) belongs to the diff review after Code, run in a Linux container (the
@@ -108,12 +110,14 @@ The hand-off and its reasons are in 55-RUN-NOTES.md (entry "#433 moved to the di
 
 ## Blocked on Missing Implementation
 
+**Resolved 2026-12-16 by plan 55-14** (commits 0067992..eea7e27); both rows moved to the Per-Task Verification Map as green. Kept below as the record.
+
 Verification (`55-VERIFICATION.md`, b2970dc, 13/15) found two implementation gaps after the first audit. Both are confirmed in code at 32f05b6..HEAD (no `crates/` change since). They are not Manual-Only: no human verified them, and the behaviour is not built. A test for either would be red until a gap-closure plan changes the implementation, so no nyquist auditor was spawned (operator decision 2026-12-16 via devflow_ask, option `blocked`, answered by denniyahh). Each row is the acceptance test for the `--gaps` replan.
 
 | # | Requirement | Behaviour missing | Blocked by | Acceptance test (to add with the fix) | Status |
 |---|-------------|-------------------|------------|----------------------------------------|--------|
-| B1 | FAIL-02 / D-08 | A resume without `--agent` after a pause halt at the Validate→Code loop-back routes the Code fix pass on the finished Validate capture's utilization | `resume_loaded` routes only on `(None, Some(advance), Some(threshold))` (`pipeline_launch.rs:3356`); the loop-back pause halt sets no `until_halt_target`, so `resume_advance` returns `None` | Validate capture at 0.95 vs `rotate_at_utilization` 0.9, pause pending at the loop-back, resume without `--agent`: Code launches on the next member with one `agent_handoff` reason `utilization`; control: below the threshold stays | ❌ blocked |
-| B2 | D-17 / #287 (55-08) | `resume --agent <other>` refused on a health-check timeout writes one `agent_health_check_timed_out` (`during: resume`) event; OPERATIONS.md names that case | Both refusal branches return `resume_handoff_refused(...)` with no timeout check (`pipeline_launch.rs:3344`, `:3463`) | Hanging stub as the `--agent` target: refused, event written once, state unchanged; control: a non-timeout refusal writes no such event | ❌ blocked |
+| B1 | FAIL-02 / D-08 | A resume without `--agent` after a pause halt at the Validate→Code loop-back routes the Code fix pass on the finished Validate capture's utilization | `resume_loaded` routes only on `(None, Some(advance), Some(threshold))` (`pipeline_launch.rs:3356`); the loop-back pause halt sets no `until_halt_target`, so `resume_advance` returns `None` | Validate capture at 0.95 vs `rotate_at_utilization` 0.9, pause pending at the loop-back, resume without `--agent`: Code launches on the next member with one `agent_handoff` reason `utilization`; control: below the threshold stays | ✅ resolved (55-14) |
+| B2 | D-17 / #287 (55-08) | `resume --agent <other>` refused on a health-check timeout writes one `agent_health_check_timed_out` (`during: resume`) event; OPERATIONS.md names that case | Both refusal branches return `resume_handoff_refused(...)` with no timeout check (`pipeline_launch.rs:3344`, `:3463`) | Hanging stub as the `--agent` target: refused, event written once, state unchanged; control: a non-timeout refusal writes no such event | ✅ resolved (55-14) |
 
 ---
 
@@ -124,9 +128,9 @@ Verification (`55-VERIFICATION.md`, b2970dc, 13/15) found two implementation gap
 - [x] Wave 0 covers all MISSING references
 - [x] No watch-mode flags
 - [x] Feedback latency < 60s
-- [ ] `nyquist_compliant: true` set in frontmatter (false: rows B1, B2 blocked on implementation)
+- [x] `nyquist_compliant: true` set in frontmatter (B1, B2 closed by 55-14)
 
-**Approval:** approved 2026-12-16 (validate-phase, no gaps found). Re-audit 2026-12-16 after verification: PARTIAL, 2 rows blocked on implementation (B1, B2)
+**Approval:** approved 2026-12-16 (validate-phase, no gaps found). Re-audit 2026-12-16 after verification: PARTIAL, 2 rows blocked on implementation (B1, B2). Re-audit 2026-12-16 after 55-14: compliant, 0 gaps
 
 ## Validation Audit 2026-12-16
 
@@ -144,3 +148,11 @@ Verification (`55-VERIFICATION.md`, b2970dc, 13/15) found two implementation gap
 | Resolved | 0 |
 | Escalated | 0 |
 | Blocked on implementation | 2 |
+
+## Validation Audit 2026-12-16
+
+| Metric | Count |
+|---|---|
+| Gaps found | 0 |
+| Resolved | 2 |
+| Escalated | 0 |
