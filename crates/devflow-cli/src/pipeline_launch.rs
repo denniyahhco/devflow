@@ -21,12 +21,13 @@
 
 use crate::CliError;
 use crate::pipeline_outcomes::{
-    ValidateOutcome, classify_validate_outcome, gate_or_abort_infra, handle_infra_outcome,
-    handle_rate_limited_outcome, handle_stage_failure, handle_validate_outcome, truncate_reason,
+    ValidateOutcome, classify_validate_outcome, gate_or_abort_infra,
+    handle_exhausted_rotation_outcome, handle_infra_outcome, handle_rate_limited_outcome,
+    handle_stage_failure, handle_validate_outcome, truncate_reason,
 };
 use crate::preflight::{
-    PreflightOutcome, RotationSource, agent_program, ensure_agent_binary, print_rotation_notice_to,
-    run_preflight, validate_fallback_rotation, worktree_writable_roots,
+    PreflightOutcome, RotationRefusal, RotationSource, agent_program, ensure_agent_binary,
+    print_rotation_notice_to, run_preflight, validate_fallback_rotation, worktree_writable_roots,
 };
 use crate::wait::StopKind;
 use devflow_core::config::capture_retention;
@@ -2345,21 +2346,27 @@ fn resume_handoff_refused(requested: AgentKind, stage: Stage, refusal: HandoffRe
     })
 }
 
-/// Continue a rate-limited stage under the rotation member `to` (SUPV-02, FAIL-01).
+/// Walk the fallback rotation for a rate-limited stage (SUPV-02, FAIL-01, D-07).
 ///
-/// Reached only from the explicit `RateLimited` arm of `advance_with`, after
-/// [`next_rotation_member`] selected `to`, instead of [`handle_rate_limited_outcome`]'s
-/// gate. A hop is not an infra fault, so a successful one leaves
-/// `infra_failures` alone (D-06). Once handed off, the same stage is relaunched
-/// under the new driver — the tail of [`handle_ambiguous_outcome`] without its
-/// bump and ceiling check. No commit-count precondition applies (D-08) and the
-/// worktree is handed over untouched (D-10).
+/// Reached only from the explicit `RateLimited` arm of `advance_with`, when
+/// [`next_rotation_member`] has a member, instead of [`handle_rate_limited_outcome`]'s
+/// gate. The walk tries each member of a snapshot of the unused rotation once, in
+/// order, skipping any equal to the run's agent, and hands the run to the first
+/// [`hand_off_agent`] admits. A hop is not an infra fault, so a successful one leaves
+/// `infra_failures` alone (D-06). Once handed off, the same stage is relaunched under
+/// the new driver — the tail of [`handle_ambiguous_outcome`] without its bump and
+/// ceiling check. No commit-count precondition applies (D-08) and the worktree is
+/// handed over untouched (D-10).
 ///
-/// A refused handoff is never a silent skip (D-07): `agent_handoff_refused`
-/// names the fallback and the refusal, then the run waits at the rate-limit
-/// gate exactly as it would have with no fallback, given the ORIGINAL
-/// rate-limit reason so the gate still names its reset time. Only a committed hop pops the
-/// member from the rotation (D-02), so a refusal leaves it unused.
+/// A refused member is never a silent skip (D-07, operator Q2):
+/// `agent_handoff_refused` names it and the refusal, and a refusal whose health check
+/// timed out also emits `agent_health_check_timed_out` (`during: handoff`, D-17,
+/// #287). The walk then tries the next member. Only a committed hop pops a member
+/// from the rotation (D-02), so a refused one stays unused. With no member handed
+/// off, the run waits at 52's rate-limit gate ([`handle_exhausted_rotation_outcome`])
+/// given the ORIGINAL rate-limit reason, so the gate still names its reset, and the
+/// members this walk refused. The snapshot is finite and walked once, so an
+/// exhausted rotation ends at a gate, never a loop (D-02 no wrap-around, T-55-17).
 ///
 /// A relaunch that fails AFTER the handoff commit is never silent either (D-04,
 /// R2-D1): `agent_handoff_relaunch_failed` names the stage, both agents and the
@@ -2372,57 +2379,78 @@ fn fail_over_on_rate_limit(
     state: &mut State,
     phase: PhaseId,
     stage: Stage,
-    to: AgentKind,
     reason: Option<String>,
 ) -> Result<Option<StageLaunch>, CliError> {
-    match hand_off_agent(
-        project_root,
-        state,
-        to,
-        HandoffReason::RateLimited,
-        None,
-        &mut std::io::stdout(),
-    )? {
-        HandoffOutcome::HandedOff { from } => {
-            #[cfg(test)]
-            test_hold("after_failover_commit");
-            let relaunch = HandoffRelaunch {
-                from,
-                to,
-                rate_limit: reason,
-            };
-            let relaunched = launch_stage(state, None, Some(stage));
-            match relaunched {
-                // Inside the runner the launch comes back here: it carries the handoff,
-                // so a start the runner cannot make names it (`failed_start`).
-                Ok(Some(mut launch)) => {
-                    launch.relaunch = Some(relaunch);
-                    Ok(Some(launch))
+    let members: Vec<AgentKind> = state
+        .fallback_agents
+        .iter()
+        .copied()
+        .filter(|member| *member != state.agent)
+        .collect();
+    let mut refused = Vec::new();
+    for to in members {
+        match hand_off_agent(
+            project_root,
+            state,
+            to,
+            HandoffReason::RateLimited,
+            None,
+            &mut std::io::stdout(),
+        )? {
+            HandoffOutcome::HandedOff { from } => {
+                #[cfg(test)]
+                test_hold("after_failover_commit");
+                let relaunch = HandoffRelaunch {
+                    from,
+                    to,
+                    rate_limit: reason,
+                };
+                let relaunched = launch_stage(state, None, Some(stage));
+                return match relaunched {
+                    // Inside the runner the launch comes back here: it carries the
+                    // handoff, so a start the runner cannot make names it (`failed_start`).
+                    Ok(Some(mut launch)) => {
+                        launch.relaunch = Some(relaunch);
+                        Ok(Some(launch))
+                    }
+                    Ok(None) => Ok(None),
+                    Err(err) => {
+                        let (event, payload, infra_reason) =
+                            failed_start(stage, state.agent, Some(&relaunch), &err.to_string());
+                        events::emit(project_root, phase, event, payload);
+                        handle_infra_outcome(project_root, state, stage, Some(infra_reason))
+                    }
+                };
+            }
+            HandoffOutcome::Refused(refusal) => {
+                events::emit(
+                    project_root,
+                    phase,
+                    "agent_handoff_refused",
+                    serde_json::json!({
+                        "stage": stage.to_string(),
+                        "from_agent": state.agent.to_string(),
+                        "to_agent": to.to_string(),
+                        "reason": refusal.reason(),
+                    }),
+                );
+                if agents::health_check_timed_out(refusal.reason()) {
+                    events::emit(
+                        project_root,
+                        phase,
+                        "agent_health_check_timed_out",
+                        serde_json::json!({
+                            "stage": stage.to_string(),
+                            "agent": to.to_string(),
+                            "during": "handoff",
+                        }),
+                    );
                 }
-                Ok(None) => Ok(None),
-                Err(err) => {
-                    let (event, payload, infra_reason) =
-                        failed_start(stage, state.agent, Some(&relaunch), &err.to_string());
-                    events::emit(project_root, phase, event, payload);
-                    handle_infra_outcome(project_root, state, stage, Some(infra_reason))
-                }
+                refused.push(to);
             }
         }
-        HandoffOutcome::Refused(refusal) => {
-            events::emit(
-                project_root,
-                phase,
-                "agent_handoff_refused",
-                serde_json::json!({
-                    "stage": stage.to_string(),
-                    "from_agent": state.agent.to_string(),
-                    "to_agent": to.to_string(),
-                    "reason": refusal.reason(),
-                }),
-            );
-            handle_rate_limited_outcome(project_root, state, phase, stage, reason)
-        }
     }
+    handle_exhausted_rotation_outcome(project_root, state, phase, stage, reason, &refused)
 }
 
 /// [`resume_with_fallback`] with no `--fallback-agent`: the shorthand the tests use.
@@ -2993,7 +3021,23 @@ fn resume_loaded(
     }
     // D-01, D-02, D-03: every fallback check runs here, BEFORE any commit below, so a
     // refused resume commits nothing at all (review B-3).
-    refuse_fallback_for_resume(&judged, agent, &fallback_agents)?;
+    if let Err(refusal) = refuse_fallback_for_resume(&judged, agent, &fallback_agents) {
+        // D-17 (#287): a member whose health check timed out is recorded in the run's
+        // log; the refusal itself names the timeout. Nothing else is written.
+        if let Some(member) = refusal.timed_out {
+            events::emit(
+                project_root,
+                phase,
+                "agent_health_check_timed_out",
+                serde_json::json!({
+                    "stage": judged.stage.to_string(),
+                    "agent": member.to_string(),
+                    "during": "resume",
+                }),
+            );
+        }
+        return Err(refusal.error);
+    }
     refuse_recorded_canary_for_resume(&judged, agent)?;
     let handoff_to = agent.filter(|requested| *requested != state.agent);
     if let Some(requested) = handoff_to {
@@ -3281,14 +3325,13 @@ fn refuse_fallback_for_resume(
     state: &State,
     agent: Option<AgentKind>,
     fallback_agents: &[AgentKind],
-) -> Result<(), CliError> {
+) -> Result<(), RotationRefusal> {
     if fallback_agents.is_empty() {
         return Ok(());
     }
     let mut candidate = state.clone();
     candidate.agent = agent.unwrap_or(state.agent);
     validate_fallback_rotation(&candidate, fallback_agents, RotationSource::Flag)
-        .map_err(CliError::from)
 }
 
 /// The single active phase: `Ok(Some)` when exactly one is active, `Ok(None)`
@@ -3542,14 +3585,9 @@ pub(crate) fn advance_with(
             // and only `RateLimited` reaches it; the wildcard below never fails
             // over.
             agent_result::AgentStatus::RateLimited => match next_rotation_member(&state) {
-                Some(to) => fail_over_on_rate_limit(
-                    project_root,
-                    &mut state,
-                    phase,
-                    stage,
-                    to,
-                    result.reason,
-                ),
+                Some(_) => {
+                    fail_over_on_rate_limit(project_root, &mut state, phase, stage, result.reason)
+                }
                 None => handle_rate_limited_outcome(
                     project_root,
                     &mut state,
@@ -10077,6 +10115,9 @@ mod tests {
         let root = dir.path();
         let phase = PhaseId::new(5881);
         save_rate_limited_claude_code_run(root, phase, &[AgentKind::Codex, AgentKind::Pi]);
+        // A live-shape denial an hour out: the near lead, which carries the whole clause.
+        let reset = epoch_now() + 3600;
+        write_live_denial_capture(root, phase, reset);
 
         let reloaded = state_on_disk_at_gate(root, phase, Stage::Code, || {
             advance(root, Some(phase)).unwrap();
@@ -10096,8 +10137,6 @@ mod tests {
             .as_str()
             .unwrap_or_default()
             .to_string();
-        let reset = devflow_core::reset_time::parse_reset_time("2099-06-18T15:45:30Z")
-            .expect("the envelope's reset parses");
         assert!(
             context.contains(&format!(
                 "the limit resets at {}",
@@ -10161,6 +10200,30 @@ mod tests {
     /// presence makes Layer 1 read a capture as a Claude event stream.
     const CLAUDE_INIT_EVENT: &str = r#"{"type":"system","subtype":"init","cwd":"/tmp/scratchpad/999.64-experiment","session_id":"559fef4d-2053-459e-b7a7-f3200c3b3790","tools":["Task","Bash","Read","Write"],"mcp_servers":[{"name":"github","status":"pending"}],"model":"claude-opus-5[1m]","permissionMode":"bypassPermissions","slash_commands":["gsd-execute-phase"],"capabilities":["interrupt_receipt_v1","interrupt_cancel_queued_v1","msg_lifecycle_v1"],"uuid":"597e1613-77cb-4cdd-a716-2aa75dc58c0b"}"#;
 
+    /// The current time in Unix epoch seconds, the base a test's reset is computed
+    /// from, so no fixed epoch ages from future to past.
+    fn epoch_now() -> i64 {
+        i64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+        )
+        .unwrap()
+    }
+
+    /// Write `phase`'s capture as a Claude stream holding the live-shape quota denial
+    /// (D-14) whose `resetsAt` is `reset`, for an advance run with no agent.
+    fn write_live_denial_capture(root: &Path, phase: PhaseId, reset: i64) {
+        let denial = devflow_core::test_support::live_shape_denial_event(
+            devflow_core::test_support::LIVE_RATE_LIMIT_EVENT_PHASE44,
+            Some(reset),
+        );
+        let stdout = devflow_core::agent_result::stdout_path(root, phase);
+        std::fs::create_dir_all(stdout.parent().unwrap()).unwrap();
+        std::fs::write(&stdout, format!("{CLAUDE_INIT_EVENT}\n{denial}\n")).unwrap();
+    }
+
     /// D-06 control (review round 1 should-fix): after a hop from a codex start (run
     /// on claude, codex spent, nothing unused), a live-shape claude denial with a known
     /// reset ends at 52's rate-limit gate exactly as with no rotation: `not_before` is
@@ -10188,21 +10251,8 @@ mod tests {
             "fixture: the run's agent is never spent"
         );
         workflow::save_state(&state).unwrap();
-        let now = i64::try_from(
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_secs(),
-        )
-        .unwrap();
-        let reset = now + 3600;
-        let denial = devflow_core::test_support::live_shape_denial_event(
-            devflow_core::test_support::LIVE_RATE_LIMIT_EVENT_PHASE44,
-            Some(reset),
-        );
-        let stdout = devflow_core::agent_result::stdout_path(root, phase);
-        std::fs::create_dir_all(stdout.parent().unwrap()).unwrap();
-        std::fs::write(&stdout, format!("{CLAUDE_INIT_EVENT}\n{denial}\n")).unwrap();
+        let reset = epoch_now() + 3600;
+        write_live_denial_capture(root, phase, reset);
 
         let gate_path = Gates::gate_path(root, phase, Stage::Code);
         let (gate, on_disk) = std::thread::scope(|scope| {
