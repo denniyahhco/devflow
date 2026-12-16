@@ -4,17 +4,17 @@ milestone: v4.0
 milestone_name: milestone (ACTIVE — Session Continuity)
 current_phase: 55
 current_phase_name: Failover Generalized
-status: executing
-stopped_at: Completed 55-13-PLAN.md
-last_updated: "2026-12-16T19:10:56.953Z"
-last_activity: 2026-12-15
+status: verifying
+stopped_at: Completed 55-14-PLAN.md
+last_updated: "2026-12-16T19:49:13.411Z"
+last_activity: 2026-12-16
 last_activity_desc: Phase 55 execution started
-state_head: f075a1de20c03d77e19c32eda9c325d0ad77a7b9
+state_head: 79bc16096758331f3e6c0cc49f8bb15420361a4a
 progress:
   total_phases: 17
   completed_phases: 1
   total_plans: 287
-  completed_plans: 286
+  completed_plans: 287
   percent: 6
 last_gate_trip: 54.8-43/1
 ---
@@ -179,10 +179,10 @@ change earns 2.0.
 
 ## Current Position
 
-Phase: 55 (Failover Generalized) — READY TO EXECUTE
-Plan: 13 of 13
-Status: Ready to execute
-Last activity: 2026-12-15 — Phase 55 execution started
+Phase: 55 (Failover Generalized) — EXECUTING
+Plan: 14 of 14
+Status: Phase complete — ready for verification
+Last activity: 2026-12-16 — Phase 55 execution started
 ## Recently Shipped
 
 - **Phase 21 — Operator Legibility & Observability (Complete + Verified +
@@ -1388,6 +1388,8 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 55]: 55-12 operator decision (55-11, own opening line now): the plain utilization gate leads with its own line; the RateLimit gate text is unchanged
 - [Phase 55]: 55-12 (D-14): no real denial was archived during the phase, so no real-denial fixture was added
 - [Phase 55]: 55-13: #434 launch guard removed on agent-hooks PR #24 (58f3528, CI green); merge and chezmoi refresh left to the operator
+- [Phase 55]: 55-14: the loop-back pause halt records until_halt_target Some(Code) (no new field); resume_advance ignores a pause target equal to the halted stage, and paused_at_a_loop_back_to_code routes the resumed Code fix pass on utilization
+- [Phase 55]: 55-14: refuse_resume_handoff records agent_health_check_timed_out (during resume) for both resume --agent refusal branches, keyed on health_check_timed_out
 
 ## Roadmap Evolution
 
@@ -1783,11 +1785,12 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 55 P11 | 27min | 3 tasks | 5 files |
 | Phase 55 P12 | 38 min | 2 tasks | 12 files |
 | Phase 55 P13 | 5min | 1 tasks | 2 files |
+| Phase 55 P14 | 33 min | 3 tasks | 5 files |
 
 ## Session
 
-**Last session:** 2026-12-16T14:44:25.115Z
-**Stopped at:** Completed 55-13-PLAN.md
+**Last session:** 2026-12-16T19:49:06.738Z
+**Stopped at:** Completed 55-14-PLAN.md
 **Resume file:** None
 
 ## Operator Next Steps

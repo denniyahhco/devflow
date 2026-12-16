@@ -1109,7 +1109,7 @@ synthetic denial (claude → codex, 2026-11-08) and no surviving raw capture of 
      old shape fails; a second canary refusal for the same agent ends at a gate again, not in a loop. (FAIL-05,
      FAIL-06; closes 999.212, 999.194)
 
-**Plans**: 13/14 plans executed
+**Plans**: 14/14 plans executed
 **Wave 1**
 - [x] 55-01-PLAN.md
 - [x] 55-02-PLAN.md
@@ -1136,7 +1136,7 @@ synthetic denial (claude → codex, 2026-11-08) and no surviving raw capture of 
 
 **Wave 7** *(blocked on Wave 6 completion)*
 - [x] 55-13-PLAN.md
-- [ ] 55-14-PLAN.md — gap closure: utilization routing after a loop-back pause (FAIL-02); timeout event at `resume --agent` (D-17, #287)
+- [x] 55-14-PLAN.md — gap closure: utilization routing after a loop-back pause (FAIL-02); timeout event at `resume --agent` (D-17, #287)
 **UI hint**: no
 
 ### Phase 56: devflow init and run chaining
@@ -1310,7 +1310,7 @@ exists to fix, only the (unused-by-HYGIENE-03) plans-total figure.
 | 52.2 | 26/26 | Complete | 2026-11-17 |
 | 53 | 14/14 | Complete | 2026-11-20 |
 | 54 | 16/16 | Complete | 2026-11-27 |
-| 55 | 13/13 | In Progress | — |
+| 55 | 14/14 | In Progress | — |
 | 53.1. Phase 53 remediation | 8/8 | Complete | 2026-11-21 |
 | 53.2. wsx/UDE first-use and dogfood remediation | 19/19 | Complete | 2026-11-23 |
 | 54.1. Pause at the stage boundary | 5/5 | Complete    | 2026-11-30 |
