@@ -711,6 +711,15 @@ pub fn user_turn_line_for(agent: AgentKind, prompt: &str) -> String {
 /// reader then discards what it reads and keeps reading to EOF.
 type SharedCapture = Arc<Mutex<Option<std::fs::File>>>;
 
+/// The bytes of the line the stream reader has read but not yet seen end
+/// (FAIL-04 order 2, D-12): at most one unterminated line, emptied each time
+/// a line completes, whether [`CaptureFilter`] keeps it or not. Shared with
+/// [`StreamThreads`] so the bounded close ([`close_shared_capture`]) can
+/// append bytes an escaped process keeps from ever reaching EOF.
+///
+/// Lock order, wherever both are held: the capture first, then this.
+type PendingLine = Arc<Mutex<Vec<u8>>>;
+
 /// How long [`run_stage`] waits for a stream stage's threads once
 /// the agent has exited (WR-03). The agent's own output is already in the
 /// pipe by then and drains in milliseconds; a thread still running at the
@@ -726,6 +735,7 @@ struct StreamThreads {
     reader: std::thread::JoinHandle<()>,
     exit_watch: std::thread::JoinHandle<()>,
     capture: SharedCapture,
+    pending: PendingLine,
 }
 
 /// What [`StreamThreads::join_within`] left running at its bound.
@@ -738,6 +748,19 @@ struct UnjoinedStreamThreads {
     /// Whether the capture file was taken from the reader (and closed), so
     /// nothing more reaches it.
     capture_closed: bool,
+    /// Whether the reader's unterminated bytes were appended to the capture
+    /// before it closed (FAIL-04 order 2).
+    pending_bytes_appended: bool,
+}
+
+/// What [`close_shared_capture`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CaptureClose {
+    /// The capture was taken from the reader and closed.
+    closed: bool,
+    /// Unterminated bytes the reader had read were written to the capture,
+    /// with no newline, before it closed.
+    pending_bytes_appended: bool,
 }
 
 impl StreamThreads {
@@ -764,6 +787,7 @@ impl StreamThreads {
             reader,
             exit_watch,
             capture,
+            pending,
         } = self;
         let mut unfinished = Vec::new();
         for (name, handle) in [
@@ -781,44 +805,85 @@ impl StreamThreads {
         if unfinished.is_empty() {
             return None;
         }
+        let close = close_shared_capture(&capture, &pending, wait);
         Some(UnjoinedStreamThreads {
             unfinished,
             waited,
-            capture_closed: close_shared_capture(&capture, wait),
+            capture_closed: close.closed,
+            pending_bytes_appended: close.pending_bytes_appended,
         })
     }
 }
 
 /// Take the capture from the reader and close it: `try_lock`, retried every
 /// [`crate::agent::TERMINATE_VERIFY_POLL`] for at most `wait`. A poisoned
-/// lock is recovered, as `runtime.rs` does. `false` when the lock stayed
-/// held for the whole wait (a capture write blocked), leaving it in place.
-fn close_shared_capture(capture: &SharedCapture, wait: Duration) -> bool {
+/// lock is recovered, as `runtime.rs` does.
+///
+/// Under that same lock, before the close, the reader's unterminated bytes
+/// (`pending`) are appended with no newline (FAIL-04 order 2, D-12): a partial
+/// line that an escaped process keeps from reaching EOF then reaches the
+/// capture as the torn tail it is, instead of vanishing with the detached
+/// reader. The reader holds `pending` only for in-memory updates, never while
+/// blocked on I/O, so taking it here cannot outlast the bound.
+///
+/// `closed: false` (and nothing appended) when the capture lock stayed held
+/// for the whole wait (a capture write blocked), leaving it in place: the
+/// append never waits on the capture past `wait`.
+fn close_shared_capture(
+    capture: &SharedCapture,
+    pending: &PendingLine,
+    wait: Duration,
+) -> CaptureClose {
     let started = std::time::Instant::now();
     loop {
-        match capture.try_lock() {
-            Ok(mut slot) => {
-                *slot = None;
-                return true;
-            }
-            Err(TryLockError::Poisoned(poisoned)) => {
-                *poisoned.into_inner() = None;
-                return true;
-            }
-            Err(TryLockError::WouldBlock) => {}
+        let slot = match capture.try_lock() {
+            Ok(slot) => Some(slot),
+            Err(TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+            Err(TryLockError::WouldBlock) => None,
+        };
+        if let Some(mut slot) = slot {
+            let pending_bytes_appended = append_pending_bytes(&mut slot, pending);
+            *slot = None;
+            return CaptureClose {
+                closed: true,
+                pending_bytes_appended,
+            };
         }
         if started.elapsed() >= wait {
-            return false;
+            return CaptureClose {
+                closed: false,
+                pending_bytes_appended: false,
+            };
         }
         std::thread::sleep(crate::agent::TERMINATE_VERIFY_POLL);
     }
 }
 
+/// Write and empty `pending` into the capture `slot` the caller holds, with
+/// no trailing newline; `true` when bytes were written. Emptying it makes
+/// each byte the reader published reach the capture once: through the
+/// reader's own line write, or through this append, never both.
+fn append_pending_bytes(slot: &mut Option<std::fs::File>, pending: &PendingLine) -> bool {
+    let bytes = std::mem::take(&mut *pending.lock().unwrap_or_else(PoisonError::into_inner));
+    let Some(file) = slot.as_mut() else {
+        return false;
+    };
+    if bytes.is_empty() {
+        return false;
+    }
+    if let Err(err) = file.write_all(&bytes) {
+        warn!("could not append the reader's unterminated bytes to the capture file: {err}");
+        return false;
+    }
+    let _ = file.flush();
+    true
+}
+
 /// Wait at most [`READER_DRAIN_WAIT`] for a stream stage's threads, and when
 /// one is still running at the bound, log it and record a
 /// `stream_wait_bounded` event (`stage`, `waited_ms`, `unfinished`,
-/// `capture_closed`): the event is the run's on-disk record of the bound
-/// (WR-03).
+/// `capture_closed`, `pending_bytes_appended`): the event is the run's
+/// on-disk record of the bound (WR-03, FAIL-04).
 fn finish_stream_threads(
     threads: StreamThreads,
     project_root: &Path,
@@ -830,8 +895,9 @@ fn finish_stream_threads(
     };
     warn!(
         "stream threads {:?} still running {:?} after the agent exited: a process the agent \
-         started still holds its stdout or stdin; detaching them (capture closed: {})",
-        report.unfinished, report.waited, report.capture_closed
+         started still holds its stdout or stdin; detaching them (capture closed: {}, \
+         unterminated bytes appended: {})",
+        report.unfinished, report.waited, report.capture_closed, report.pending_bytes_appended
     );
     crate::events::emit(
         project_root,
@@ -842,6 +908,7 @@ fn finish_stream_threads(
             "waited_ms": u64::try_from(report.waited.as_millis()).unwrap_or(u64::MAX),
             "unfinished": report.unfinished,
             "capture_closed": report.capture_closed,
+            "pending_bytes_appended": report.pending_bytes_appended,
         }),
     );
 }
@@ -857,17 +924,51 @@ enum StreamEvent {
     AgentExited,
 }
 
-/// Append `line` to the shared capture and flush, exactly as the reader
-/// always teed; discard it once the capture has been taken. The lock is
-/// released before the line is forwarded.
-fn tee_to_capture(capture: &SharedCapture, line: &str) {
-    let mut slot = capture.lock().unwrap_or_else(PoisonError::into_inner);
+/// Append `line` and a newline to the capture `slot` the caller already
+/// holds, and flush; discard it once the capture has been taken. Takes no
+/// lock itself (review round 1 item 9): the reader calls it with the capture
+/// guard it holds, and std's `Mutex` is not reentrant.
+fn write_capture_line(slot: &mut Option<std::fs::File>, line: &str) {
     if let Some(file) = slot.as_mut() {
         if let Err(err) = writeln!(file, "{line}") {
             warn!("could not append to the capture file: {err}");
         }
         let _ = file.flush();
     }
+}
+
+/// One line the stream reader has seen end (or the last bytes at EOF).
+/// Inside one critical section that holds the capture, then `pending`: append
+/// `segment` to `pending`, take the whole line out of it (emptying it for
+/// every completed line, kept by `filter` or not, review round 1 item 9),
+/// strip trailing `\n`/`\r`, decode lossily and, when `filter` keeps it,
+/// write it through the held guard. Returns the decoded line.
+fn complete_stream_line(
+    capture: &SharedCapture,
+    pending: &PendingLine,
+    filter: &mut CaptureFilter,
+    segment: &[u8],
+) -> String {
+    let mut slot = capture.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut raw = {
+        let mut held = pending.lock().unwrap_or_else(PoisonError::into_inner);
+        held.extend_from_slice(segment);
+        std::mem::take(&mut *held)
+    };
+    while raw.last().is_some_and(|b| *b == b'\n' || *b == b'\r') {
+        raw.pop();
+    }
+    let line = String::from_utf8_lossy(&raw).into_owned();
+    // Tee VERBATIM before any interpretation: the whole Layer 1 cascade reads
+    // this file, and a line the close rule ignores (unparseable noise,
+    // interleaved prose) must still reach it. The one exception is a Claude
+    // partial message (D-11): it is redundant with the final assistant
+    // message, which still arrives whole, so `CaptureFilter` keeps it out. It
+    // is still forwarded by the reader, because it is liveness.
+    if filter.keep(&line) {
+        write_capture_line(&mut slot, &line);
+    }
+    line
 }
 
 /// Whether `line` is a Claude partial-message line (D-11, #362): it parses as
@@ -1020,9 +1121,11 @@ fn drive_stream_io(
     });
 
     let capture: SharedCapture = Arc::new(Mutex::new(Some(capture)));
+    let pending: PendingLine = Arc::new(Mutex::new(Vec::new()));
     let (event_tx, event_rx) = mpsc::channel::<StreamEvent>();
     let reader_tx = event_tx.clone();
     let reader_capture = Arc::clone(&capture);
+    let reader_pending = Arc::clone(&pending);
     // Lines the reader has read, counted before the tee and the send, so a
     // wake can tell a line still on its way from a real silence (review #9).
     let lines_read = Arc::new(AtomicU64::new(0));
@@ -1039,42 +1142,67 @@ fn drive_stream_io(
         // Decoding is now lossy and NON-fatal: undecodable bytes become U+FFFD
         // and the line still reaches the capture and the close rule. A genuine
         // I/O error still ends the loop, because that one really is EOF.
+        //
+        // The line is split here over `fill_buf`/`consume`, not by
+        // `read_until` (FAIL-04 order 2, D-12): `read_until` keeps an
+        // unterminated line in a buffer local to this thread, so when an
+        // escaped process holds stdout and the bounded close detaches this
+        // reader, those bytes never reached the capture and the verdict saw a
+        // clean denial instead of a torn tail. The unterminated bytes live in
+        // `pending` instead, shared with the bounded close.
         let mut reader_buf = BufReader::new(child_stdout);
-        let mut raw = Vec::new();
         let mut forwarding = true;
         let mut filter = CaptureFilter::new(agent);
-        loop {
-            raw.clear();
-            match reader_buf.read_until(b'\n', &mut raw) {
-                Ok(0) => break, // real EOF
-                Ok(_) => {}
-                Err(err) => {
-                    warn!("stdout read error, treating as EOF: {err}");
-                    break;
-                }
-            }
-            reader_lines_read.fetch_add(1, Ordering::Release);
-            while raw.last().is_some_and(|b| *b == b'\n' || *b == b'\r') {
-                raw.pop();
-            }
-            let line = String::from_utf8_lossy(&raw).into_owned();
-            // Tee VERBATIM before any interpretation: the whole Layer 1
-            // cascade reads this file, and a line the close rule ignores
-            // (unparseable noise, interleaved prose) must still reach it.
-            // The one exception is a Claude partial message (D-11): it is
-            // redundant with the final assistant message, which still arrives
-            // whole, so `CaptureFilter` keeps it out. It is still sent below,
-            // because it is liveness.
-            if filter.keep(&line) {
-                tee_to_capture(&reader_capture, &line);
-            }
+        let forward = |line: String, forwarding: &mut bool| {
             // A failed send means the loop below has ended. Keep reading:
             // the agent's last buffered lines still reach the capture, and
             // the pipe's read end stays open and drained, so a leftover
             // writer is never killed by SIGPIPE while this process lives.
-            if forwarding && reader_tx.send(StreamEvent::Line(line)).is_err() {
-                forwarding = false;
+            if *forwarding && reader_tx.send(StreamEvent::Line(line)).is_err() {
+                *forwarding = false;
             }
+        };
+        loop {
+            let chunk = match reader_buf.fill_buf() {
+                Ok([]) => break, // real EOF
+                Ok(chunk) => chunk,
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err) => {
+                    warn!("stdout read error, treating as EOF: {err}");
+                    break;
+                }
+            };
+            let Some(newline) = chunk.iter().position(|b| *b == b'\n') else {
+                // No line ended in this read: publish its bytes and read on.
+                let read = chunk.len();
+                reader_pending
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .extend_from_slice(chunk);
+                reader_buf.consume(read);
+                continue;
+            };
+            reader_lines_read.fetch_add(1, Ordering::Release);
+            let line = complete_stream_line(
+                &reader_capture,
+                &reader_pending,
+                &mut filter,
+                &chunk[..=newline],
+            );
+            reader_buf.consume(newline + 1);
+            forward(line, &mut forwarding);
+        }
+        // At EOF an unterminated last line is still a line, exactly as
+        // `read_until` returned it (FAIL-04 order 1 relies on this). Nothing
+        // is left when the bounded close already appended it.
+        let unterminated = !reader_pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty();
+        if unterminated {
+            reader_lines_read.fetch_add(1, Ordering::Release);
+            let line = complete_stream_line(&reader_capture, &reader_pending, &mut filter, &[]);
+            forward(line, &mut forwarding);
         }
         let _ = reader_tx.send(StreamEvent::Eof);
     });
@@ -1276,6 +1404,7 @@ fn drive_stream_io(
         reader,
         exit_watch,
         capture,
+        pending,
     })
 }
 
@@ -6583,6 +6712,62 @@ exit 0
             "the bounded close records that it appended nothing: {events:?}"
         );
         drop(held);
+    }
+
+    /// Control for the bounded close (review round 1 item 9): a capture lock
+    /// held past the deadline (a blocked capture write) appends nothing and
+    /// returns on time. An unbounded `lock()` in the close would block until
+    /// the helper releases the lock and fail the bound. The helper holds it
+    /// for ten times the wait (3 s), above the wait plus the 1 s slack, so
+    /// the timing assertion itself catches a blocking close, not only the
+    /// `closed` answer.
+    #[test]
+    fn a_capture_lock_held_past_the_deadline_appends_nothing_and_returns_on_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("capture");
+        let capture: SharedCapture =
+            Arc::new(Mutex::new(Some(std::fs::File::create(&path).unwrap())));
+        let pending: PendingLine = Arc::new(Mutex::new(b"{\"type\":\"rate_lim".to_vec()));
+        let wait = Duration::from_millis(300);
+
+        let (locked_tx, locked_rx) = mpsc::channel();
+        let holder_capture = Arc::clone(&capture);
+        let helper = std::thread::spawn(move || {
+            let _guard = holder_capture
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            locked_tx.send(()).unwrap();
+            std::thread::sleep(wait * 10);
+        });
+        locked_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the helper takes the capture lock");
+
+        let started = Instant::now();
+        let close = close_shared_capture(&capture, &pending, wait);
+        let elapsed = started.elapsed();
+        helper.join().expect("the helper thread");
+
+        assert!(
+            elapsed <= wait + Duration::from_secs(1),
+            "the bounded close must return within its wait plus 1 s, took {elapsed:?}"
+        );
+        assert_eq!(
+            close,
+            CaptureClose {
+                closed: false,
+                pending_bytes_appended: false,
+            }
+        );
+        assert!(
+            capture.lock().unwrap().is_some(),
+            "a capture the close could not take stays in place"
+        );
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            Vec::<u8>::new(),
+            "no pending byte reached the capture"
+        );
     }
 
     /// The line F's leftover writes every 0.2 s.
