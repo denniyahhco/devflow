@@ -5,16 +5,16 @@ milestone_name: milestone (ACTIVE — Session Continuity)
 current_phase: 55
 current_phase_name: Failover Generalized
 status: executing
-stopped_at: Completed 55-07-PLAN.md
-last_updated: "2026-12-16T02:08:38.645Z"
+stopped_at: Completed 55-08-PLAN.md
+last_updated: "2026-12-16T02:52:10.996Z"
 last_activity: 2026-12-15
 last_activity_desc: Phase 55 execution started
-state_head: d47648eafe6cfac296f04b899a1e6b3f4b515eeb
+state_head: 1b40c49f02dff47bccb189d40f882c30b0d710dc
 progress:
   total_phases: 17
   completed_phases: 1
   total_plans: 286
-  completed_plans: 280
+  completed_plans: 281
   percent: 6
 last_gate_trip: 54.8-43/1
 ---
@@ -180,7 +180,7 @@ change earns 2.0.
 ## Current Position
 
 Phase: 55 (Failover Generalized) — EXECUTING
-Plan: 8 of 13
+Plan: 9 of 13
 Status: Ready to execute
 Last activity: 2026-12-15 — Phase 55 execution started
 ## Recently Shipped
@@ -1372,6 +1372,9 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 55]: 55-07: the newer live fixture is .devflow/phase-53.2-stdout line 21 (keys type, rate_limit_info, uuid, session_id; no written_at), copied verbatim
 - [Phase 55]: 55-07: archive_first_denial_event returns Ok(None) for a missing capture and runs for the stream shape only, after finish_stream_threads; a failure is a warning
 - [Phase 55]: 55-07: capture_started_ms is taken just before the agent is spawned and names the capture for exact-name per-capture dedup
+- [Phase 55]: 55-08: the far exhausted-rotation gate lead opens with fixed words and names spent/refused after its two commands, keeping the D-04 route inside the 450-char display cut (plan wording overflowed it); operator to review
+- [Phase 55]: 55-08: a timed-out health check is carried as RotationRefusal.timed_out and emitted as agent_health_check_timed_out at handoff, preflight and resume (#287)
+- [Phase 55]: 55-08: a failed relaunch at MAX_INFRA_FAILURES - 1 aborts (gate_or_abort_infra); one lower it gates (#323)
 
 ## Roadmap Evolution
 
@@ -1761,11 +1764,12 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 55 P05 | 14 min | 2 tasks | 5 files |
 | Phase 55 P06 | 19 min | 2 tasks | 4 files |
 | Phase 55 P07 | 12 min | 3 tasks | 5 files |
+| Phase 55 P08 | 40min | 3 tasks | 4 files |
 
 ## Session
 
-**Last session:** 2026-12-16T02:08:30.837Z
-**Stopped at:** Completed 55-07-PLAN.md
+**Last session:** 2026-12-16T02:52:05.154Z
+**Stopped at:** Completed 55-08-PLAN.md
 **Resume file:** None
 
 ## Operator Next Steps
