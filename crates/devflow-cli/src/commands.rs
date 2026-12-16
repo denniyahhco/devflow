@@ -21263,7 +21263,7 @@ mod tests {
             );
             let fallback_line =
                 "fallback rotation after codex: claude (in order, on a rate limit at any stage)";
-            let note = "note: fallback agent claude set by devflow.toml (fallback_agent)";
+            let note = "note: fallback rotation claude set by devflow.toml (fallback_agents)";
             let report = "not checked by the dry run:";
             for line in [fallback_line, note, report] {
                 assert!(stdout.contains(line), "`{line}` is not on stdout{context}");
@@ -21277,7 +21277,11 @@ mod tests {
         let root = dir.path();
         let phase = PhaseId::new(5143);
         init_start_repo(root, phase);
-        std::fs::write(root.join("devflow.toml"), "fallback_agent = \"claude\"\n").unwrap();
+        std::fs::write(
+            root.join("devflow.toml"),
+            "fallback_agents = [\"claude\"]\n",
+        )
+        .unwrap();
 
         start(
             root,
