@@ -49,3 +49,14 @@ directory supersedes it.
 - Search "bash-command-guard Before Code guard removal agent-hooks #434" (wing devflow, MCP) returned only drawers
   filed from the current 55-13-PLAN.md (2026-12-15T20:22Z). No new prior decision; the plan's #434 Task 2 is the
   palace's latest record.
+
+## Gap-closure recall (2026-12-16, `/gsd-plan-phase 55 --gaps`)
+- 55-11 limited resume-time utilization routing to an advancing resume (`resume_advance` is `Some`) and pinned
+  `a_same_stage_resume_never_routes_on_utilization` (review round 1 item 6); a gap-1 fix must keep that control green
+  and still not route at a same-stage resume — 55-11-PLAN (drawer_devflow_planning_4ef37d5fcd8323fc55813f1b, 2026-12-15)
+- T-55-30: the advance and the utilization handoff are one commit, each member checked once immediately before it
+  (`a_utilization_handoff_on_resume_advances_and_hands_off_in_one_write`) — 55-11-PLAN
+  (drawer_devflow_planning_e7adc3cf29248987f796ad36)
+- Phase 54.1-03: resume after a pause continues at the stage the halted move was going to, including Code with its
+  kept fix after the auto loop-back; that pause halt is what gap 1's resume crosses — 54.1-03-SUMMARY
+  (drawer_devflow_milestones_7f6a25c8f063800a3d3e7f01, 2026-11-30)

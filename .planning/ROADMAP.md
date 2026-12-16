@@ -1109,20 +1109,34 @@ synthetic denial (claude → codex, 2026-11-08) and no surviving raw capture of 
      old shape fails; a second canary refusal for the same agent ends at a gate again, not in a loop. (FAIL-05,
      FAIL-06; closes 999.212, 999.194)
 
-**Plans**: 13/13 plans executed
+**Plans**: 13/14 plans executed
+**Wave 1**
 - [x] 55-01-PLAN.md
 - [x] 55-02-PLAN.md
 - [x] 55-03-PLAN.md
 - [x] 55-04-PLAN.md
+
+**Wave 2** *(blocked on Wave 1 completion)*
 - [x] 55-05-PLAN.md
 - [x] 55-06-PLAN.md
 - [x] 55-07-PLAN.md
+
+**Wave 3** *(blocked on Wave 2 completion)*
 - [x] 55-08-PLAN.md
 - [x] 55-09-PLAN.md
+
+**Wave 4** *(blocked on Wave 3 completion)*
 - [x] 55-10-PLAN.md
+
+**Wave 5** *(blocked on Wave 4 completion)*
 - [x] 55-11-PLAN.md
+
+**Wave 6** *(blocked on Wave 5 completion)*
 - [x] 55-12-PLAN.md
+
+**Wave 7** *(blocked on Wave 6 completion)*
 - [x] 55-13-PLAN.md
+- [ ] 55-14-PLAN.md — gap closure: utilization routing after a loop-back pause (FAIL-02); timeout event at `resume --agent` (D-17, #287)
 **UI hint**: no
 
 ### Phase 56: devflow init and run chaining
