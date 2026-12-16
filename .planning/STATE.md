@@ -5,16 +5,16 @@ milestone_name: milestone (ACTIVE — Session Continuity)
 current_phase: 55
 current_phase_name: Failover Generalized
 status: executing
-stopped_at: Phase 55 context gathered
-last_updated: "2026-12-15T20:58:19.512Z"
-last_activity: 2026-12-13
-last_activity_desc: Phase 54.8 complete, transitioned to Phase 55
-state_head: 4eec40c4bf5b3dd5dfccbead8009877761f4152f
+stopped_at: Completed 55-01-PLAN.md
+last_updated: "2026-12-16T00:06:26.650Z"
+last_activity: 2026-12-15
+last_activity_desc: Phase 55 execution started
+state_head: 61f7712fe2a0fe3c7eaf5a6c4c451a8c44b5f4b5
 progress:
   total_phases: 17
   completed_phases: 1
   total_plans: 286
-  completed_plans: 273
+  completed_plans: 274
   percent: 6
 last_gate_trip: 54.8-43/1
 ---
@@ -83,7 +83,7 @@ See: `.planning/PROJECT.md` (updated 2026-11-27)
 **Core value:** a coding session that outlives any one agent — the session is the repository, so another agent
 continues the same work when one runs out of quota or budget, and the run asks a human only for the decisions nothing
 else can make (restated by the operator 2026-11-08).
-**Current focus:** Phase 54.8 — Stop, state and recovery integrity
+**Current focus:** Phase 55 — Failover Generalized
 
 ## Operator Next Steps
 
@@ -179,10 +179,10 @@ change earns 2.0.
 
 ## Current Position
 
-Phase: 55 (Failover Generalized) — READY TO EXECUTE
-Plan: Not started
+Phase: 55 (Failover Generalized) — EXECUTING
+Plan: 2 of 13
 Status: Ready to execute
-Last activity: 2026-12-13 — Phase 54.8 complete, transitioned to Phase 55
+Last activity: 2026-12-15 — Phase 55 execution started
 ## Recently Shipped
 
 - **Phase 21 — Operator Legibility & Observability (Complete + Verified +
@@ -1355,6 +1355,9 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 54.8]: Operator denniyahh selected require_archive_event in 18e1a5cff1877ee9. A retained capture requires an exact marker with unambiguous launch ownership to supply a hint or logs output.
 - [Phase 54.8]: Verified the final #500 phase head and tree with both SC3 gates, including the configured Mac pinned-image route and Docker cache retention check.
 - [Phase 54.8]: Used the successful host gate invocation for its identical automated tracer verification.
+- [Phase 55]: 55-01: the fallback rotation (fallback_agents, fallback_spent) is walked once at every stage; every handoff commit removes its target, a rate-limit hop appends the agent it leaves to fallback_spent
+- [Phase 55]: 55-01: resume --fallback-agent replaces the unused rotation; the final resume commit writes the re-arm only when no handoff commit carried it (rearm_written)
+- [Phase 55]: 55-01: start prints the rotation notice only for a non-empty rotation; the far rate-limit gate names the last spent agent, never an unused member
 
 ## Roadmap Evolution
 
@@ -1737,12 +1740,13 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 54.8 P49 | 10 min | 2 tasks | 5 files |
 | Phase 54.8 P50 | 9min | 2 tasks | 3 files |
 | Phase 54.8 P51 | 33min | 2 tasks | 0 files |
+| Phase 55 P01 | 29 min | 3 tasks | 9 files |
 
 ## Session
 
-**Last session:** 2026-12-13T21:00:13.763Z
-**Stopped at:** Phase 55 context gathered
-**Resume file:** .planning/phases/55-failover-generalized/55-CONTEXT.md
+**Last session:** 2026-12-16T00:06:20.818Z
+**Stopped at:** Completed 55-01-PLAN.md
+**Resume file:** None
 
 ## Operator Next Steps
 
