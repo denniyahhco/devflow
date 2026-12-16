@@ -243,8 +243,14 @@ None.
 
 ## Next Phase Readiness
 
-This is the phase's last plan. Phase 55 is ready for verification and close-out.
+Ready for 55-13 (#434, the agent-hooks launch-guard removal), the phase's last plan. FAIL-01, FAIL-02, FAIL-05 and FAIL-06 have no open sibling plan after this one.
 
 ---
 *Phase: 55-failover-generalized*
 *Completed: 2026-12-16*
+
+## Self-Check: PASSED
+
+- All nine modified files and this SUMMARY exist.
+- Commits b5755f4, 7bbf4b2, 4648f24, a4acad7, 3ec8329, ab85312, d9cc37b and a02b2f5 are ancestors of HEAD. `gsd_run check evaluation-scope --plan 55-12 --commits-only` resolves the plan's commits on this branch.
+- Acceptance re-run: `#[deprecated(` is directly above `pub fallback_agent:`, `pub fallback_consumed:` and `pub fn fallback_agent(`. There is no `#![allow(deprecated)]`. `FALLBACK_ROW_FRAGMENTS` holds `fallback_agents` and no entry that is exactly `fallback_agent`. The stale list holds all ten literals.
