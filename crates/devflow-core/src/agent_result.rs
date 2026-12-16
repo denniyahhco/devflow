@@ -4099,24 +4099,81 @@ mod tests {
         );
     }
 
+    /// #272 / D-15 / T-55-07: the single-document classifier decides a rate
+    /// limit on top-level fields only, as OPERATIONS.md promises ("Only
+    /// top-level events decide a rate limit"). A 429 nested in a tool result
+    /// and a subagent's quota result (non-null `parent_tool_use_id`) decide
+    /// nothing; a top-level `error_rate_limit` result and a top-level
+    /// `api_error_status` 429 still do.
+    #[test]
+    fn the_single_document_classifier_reads_top_level_fields_only() {
+        for nested in [
+            r#"{"type":"result","subtype":"success","tool_result":{"status_code":429}}"#,
+            r#"{"type":"result","subtype":"error_rate_limit","is_error":true,"parent_tool_use_id":"toolu_1"}"#,
+        ] {
+            assert_eq!(
+                detect_rate_limit(nested),
+                None,
+                "{nested}: a nested or subagent field decided a rate limit"
+            );
+        }
+        for top_level in [
+            r#"{"type":"result","subtype":"error_rate_limit","is_error":true}"#,
+            r#"{"type":"result","api_error_status":429}"#,
+        ] {
+            assert!(
+                detect_rate_limit(top_level).is_some(),
+                "{top_level}: a top-level rate limit was missed"
+            );
+        }
+    }
+
+    /// #272, review round 1 item 11, T-55-29: the single-document retry text
+    /// becomes the reason's `rate limited until {retry}`, which
+    /// `pipeline_outcomes` passes to `reset_time::parse_reset_time` for the
+    /// gate's `not_before` and the auto-relaunch timer. A nested `retry_after`
+    /// must never set it; the top-level field and the exact `error.message`
+    /// path still do.
+    #[test]
+    fn the_single_document_retry_text_is_read_from_top_level_fields_only() {
+        let nested_only = r#"{"type":"result","subtype":"error_rate_limit","is_error":true,"tool_result":{"retry_after":"1700000000"}}"#;
+        let retry = detect_rate_limit(nested_only);
+        assert_eq!(retry.as_deref(), Some("usage limit"));
+        assert_eq!(
+            crate::reset_time::parse_reset_time(retry.as_deref().unwrap()),
+            None,
+            "a nested retry_after must not yield a relaunch time"
+        );
+
+        let both = r#"{"type":"result","subtype":"error_rate_limit","retry_after":"2099-06-18T15:45:30Z","tool_result":{"retry_after":"1700000000"}}"#;
+        assert_eq!(
+            detect_rate_limit(both).as_deref(),
+            Some("2099-06-18T15:45:30Z")
+        );
+
+        let error_message = r#"{"type":"result","api_error_status":429,"error":{"message":"Too many requests. Try later."}}"#;
+        assert_eq!(
+            detect_rate_limit(error_message).as_deref(),
+            Some("Too many requests. Try later.")
+        );
+    }
+
     #[test]
     fn detect_codex_try_again_rate_limit() {
         let stdout = "Usage limit reached. Try again at 3:45 PM.\n";
         assert_eq!(detect_rate_limit(stdout).as_deref(), Some("3:45 PM"));
     }
 
-    /// WR-12 (13-REVIEW.md), revised: `json_has_str`/`json_has_i64`/
-    /// `json_find_key` run on the coding agent's raw stdout via
-    /// `detect_claude_rate_limit`, which every `devflow advance` invocation
-    /// goes through. Deeply nested JSON — accidental or adversarial — must
-    /// not stack-overflow the process, and a real marker at any depth
-    /// serde_json will parse (its default recursion limit is exactly 128)
-    /// must still be FOUND — the first WR-12 fix capped traversal at 64 and
-    /// silently misclassified rate-limit markers at depths 64–128.
+    /// WR-12 (13-REVIEW.md), revised for #272: `detect_claude_rate_limit` runs
+    /// on the coding agent's raw stdout, which every `devflow advance`
+    /// invocation goes through, so deeply nested JSON — accidental or
+    /// adversarial — must not stack-overflow the process. Since #272 the
+    /// classifier reads top-level fields only (the recursive scan removed in
+    /// #272 used to FIND this marker), so a marker buried 100 levels deep is
+    /// not a rate limit; the call must still return without overflow.
     #[test]
-    fn detect_rate_limit_finds_marker_in_deeply_nested_json_without_overflow() {
-        // 100 levels: parseable by serde_json (limit 128), deeper than the
-        // removed 64-level traversal cap that used to hide the marker.
+    fn detect_rate_limit_ignores_a_deeply_nested_marker_without_overflow() {
+        // 100 levels: parseable by serde_json (limit 128).
         const DEPTH: usize = 100;
         let mut stdout = String::new();
         for _ in 0..DEPTH {
@@ -4127,9 +4184,9 @@ mod tests {
             stdout.push('}');
         }
 
-        // Must return promptly without crashing AND find the buried marker —
-        // the iterative worklist traversal has no silent-miss window.
-        assert_eq!(detect_rate_limit(&stdout).as_deref(), Some("deep"));
+        // Must return promptly without crashing, and the buried marker is not
+        // a top-level field, so it decides nothing.
+        assert_eq!(detect_rate_limit(&stdout), None);
     }
 
     #[test]
