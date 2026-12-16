@@ -1961,7 +1961,10 @@ fn stage_launch(
 /// and `-exit` move into history and `-idle-timeout` and `-agent-pid` are removed
 /// ([`agent_result::archive_phase_files`]), with a `capture_archived` event when
 /// anything was archived.
-fn archive_prior_capture(state: &State, archived_stage: Option<Stage>) -> Result<(), CliError> {
+pub(crate) fn archive_prior_capture(
+    state: &State,
+    archived_stage: Option<Stage>,
+) -> Result<(), CliError> {
     if let Some(stamp) = agent_result::archive_phase_files(
         &state.project_root,
         state
