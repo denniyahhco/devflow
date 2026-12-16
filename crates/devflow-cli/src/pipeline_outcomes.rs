@@ -186,9 +186,12 @@ pub(crate) fn handle_exhausted_rotation_outcome(
 /// `from` is the stage that finished. Its capture is archived under `from` before the
 /// gate opens, so approving the gate (which launches with the gate's stage as the
 /// archived stage) finds nothing to archive under the new stage's label (review round 1
-/// item 8). The context, behind the routers' way-on lead, names the exhausted rotation,
-/// the reading, the threshold and every resume command with an explicit `--agent`,
-/// also for claude, since a resume without one would route on the same reading. The
+/// item 8). The context leads with its own line, since no limit was hit (operator
+/// decision 2026-12-16, 55-11): the reading reached the threshold and every member was
+/// refused. It then names the exhausted rotation, the reading, the threshold and every
+/// resume command with an explicit `--agent`, also for claude, since a resume without
+/// one would route on the same reading. The rate-limit way-on sentence is not used: its
+/// approve clause says the relaunch runs into the same limit until it resets. The
 /// answer dispatches as any rate-limit gate's does.
 pub(crate) fn handle_utilization_exhausted(
     project_root: &Path,
@@ -201,18 +204,14 @@ pub(crate) fn handle_utilization_exhausted(
     crate::pipeline_launch::archive_prior_capture(state, Some(from))?;
     let (phase, stage, agent) = (state.phase, state.stage, state.agent);
     let clause = rotation_exhausted_clause(&state.fallback_spent, refused);
-    let context = lead_with_way_on(
-        GateKind::RateLimit,
-        (phase, stage),
-        None,
-        &format!(
-            "[never-silent] {clause} after rate-limit utilization {utilization:.2} reached \
-             rotate_at_utilization {threshold:.2}; no reset time is known, so nothing \
-             relaunches by itself; approving this gate continues {stage} on {agent}; once \
-             this waiting runner has ended, `devflow resume --phase {phase} --agent {agent}` \
-             does the same, or `devflow resume --phase {phase} --agent <other>` hands the \
-             stage to another agent."
-        ),
+    let context = format!(
+        "[never-silent] Utilization reached rotate_at_utilization ({utilization:.2} >= \
+         {threshold:.2}) and every fallback member was refused. {clause} after rate-limit \
+         utilization {utilization:.2} reached rotate_at_utilization {threshold:.2}; no reset \
+         time is known, so nothing relaunches by itself; approving this gate continues \
+         {stage} on {agent}; once this waiting runner has ended, `devflow resume --phase \
+         {phase} --agent {agent}` does the same, or `devflow resume --phase {phase} --agent \
+         <other>` hands the stage to another agent."
     );
     let answer = run_gate(
         project_root,

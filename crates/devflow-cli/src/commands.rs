@@ -3111,9 +3111,9 @@ pub(crate) enum RunStatus {
     },
     /// The run finished.
     Finished,
-    /// The run was stopped; `resume` is the verb that continues it.
+    /// The run was stopped; `resume` is the way on that continues it.
     Stopped {
-        /// The resume line for this run.
+        /// The way on for this run, from [`resume_way_on`] (commands in backticks).
         resume: String,
     },
     /// The runner is gone and the run neither finished nor stopped.
@@ -3122,7 +3122,7 @@ pub(crate) enum RunStatus {
         stage: Stage,
         /// Whether the state records a pending gate nothing waits on now.
         gate_pending: bool,
-        /// The resume line for this run.
+        /// The way on for this run, from [`resume_way_on`] (commands in backticks).
         resume: String,
     },
     /// D-20: the state loads and [`run_never_prepared`] holds, read once the run is not
@@ -3201,7 +3201,7 @@ impl RunStatus {
                 format!("{word} — close the phase out, then remove its run with {discard}")
             }
             RunStatus::Stopped { resume } => {
-                format!("{word} — continue it with `{resume}`, or remove it with {discard}")
+                format!("{word} — continue it with {resume}, or remove it with {discard}")
             }
             RunStatus::Crashed {
                 stage,
@@ -3209,7 +3209,7 @@ impl RunStatus {
                 resume,
             } => format!(
                 "{word} — its runner is gone at {stage}{gate} and nothing advances it; continue \
-                 it with `{resume}`, or remove it with {discard}",
+                 it with {resume}, or remove it with {discard}",
                 gate = if *gate_pending {
                     " with a gate pending"
                 } else {
@@ -3244,13 +3244,31 @@ fn runner_note(pid: Option<u32>) -> String {
 /// The verb that continues a stopped or crashed run: `resume --agent <other>` while
 /// its recorded delivery canary refuses the agent, as `resume` judges it
 /// ([`recorded_canary_refusal`](crate::pipeline_launch::recorded_canary_refusal)), since
-/// only a handoff clears that canary.
+/// a plain `resume` is refused then. A handoff clears that canary, and so does `resume
+/// --agent <same>`, which runs the canary once more (D-16); [`resume_way_on`] names both.
 pub(crate) fn resume_verb(state: &State) -> String {
     let phase = state.phase;
     if crate::pipeline_launch::recorded_canary_refusal(state).is_some() {
         format!("devflow resume --phase {phase} --agent <other>")
     } else {
         format!("devflow resume --phase {phase}")
+    }
+}
+
+/// The way on `status` names for a stopped or crashed run, each command in backticks:
+/// the plain `resume`, or, while its recorded delivery canary refuses the agent, both
+/// ways out (operator decision 2026-12-16, 55-10): `resume --agent <same>`, which runs
+/// the canary once more, and `resume --agent <other>`, which hands off.
+pub(crate) fn resume_way_on(state: &State) -> String {
+    let phase = state.phase;
+    if crate::pipeline_launch::recorded_canary_refusal(state).is_some() {
+        format!(
+            "`devflow resume --phase {phase} --agent {agent}` (runs the delivery canary \
+             again) or `devflow resume --phase {phase} --agent <other>` (hands off)",
+            agent = state.agent,
+        )
+    } else {
+        format!("`devflow resume --phase {phase}`")
     }
 }
 
@@ -3308,12 +3326,12 @@ fn not_live_status(
         },
         workflow::Existing::Loaded(state) if state.finished => RunStatus::Finished,
         workflow::Existing::Loaded(state) if state.stopped => RunStatus::Stopped {
-            resume: resume_verb(state),
+            resume: resume_way_on(state),
         },
         workflow::Existing::Loaded(state) => RunStatus::Crashed {
             stage: state.stage,
             gate_pending: state.gate_pending,
-            resume: resume_verb(state),
+            resume: resume_way_on(state),
         },
     })
 }
@@ -6490,7 +6508,7 @@ pub(crate) fn pause_report(project_root: &Path, phase: PhaseId) -> Result<String
                 return Ok((None, is(RunStatus::Finished)));
             }
             if s.stopped {
-                let resume = resume_verb(&s);
+                let resume = resume_way_on(&s);
                 return Ok((None, is(RunStatus::Stopped { resume })));
             }
             // D-08: the runner may have exited while this pause waited for the lock, and
@@ -6503,7 +6521,7 @@ pub(crate) fn pause_report(project_root: &Path, phase: PhaseId) -> Result<String
                     let line = RunStatus::Crashed {
                         stage: s.stage,
                         gate_pending: s.gate_pending,
-                        resume: resume_verb(&s),
+                        resume: resume_way_on(&s),
                     }
                     .line(phase);
                     return Ok((
