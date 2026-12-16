@@ -2132,6 +2132,10 @@ fn next_rotation_member(state: &State) -> Option<AgentKind> {
 enum HandoffReason {
     /// The operator's `devflow resume --agent`.
     ResumeAgent,
+    /// The operator's `devflow resume --agent <other>` on a run whose recorded delivery
+    /// canary refused its agent (FAIL-06, D-11, D-16): an operator's move like
+    /// [`HandoffReason::ResumeAgent`], whose note names the canary refusal as the cause.
+    ResumeAfterCanaryRefusal,
     /// A rate limit at any stage with an unused rotation member (FAIL-01).
     RateLimited,
 }
@@ -2139,7 +2143,11 @@ enum HandoffReason {
 impl HandoffReason {
     fn as_wire_str(self) -> &'static str {
         match self {
-            HandoffReason::ResumeAgent => "resume --agent",
+            // The operator's command either way: the OPERATIONS events table and
+            // doc_check pin this string, and the cause rides the handoff note.
+            HandoffReason::ResumeAgent | HandoffReason::ResumeAfterCanaryRefusal => {
+                "resume --agent"
+            }
             HandoffReason::RateLimited => "rate_limited",
         }
     }
@@ -2149,6 +2157,7 @@ impl HandoffReason {
     fn cause(self) -> prompt::HandoffCause {
         match self {
             HandoffReason::ResumeAgent => prompt::HandoffCause::OperatorResume,
+            HandoffReason::ResumeAfterCanaryRefusal => prompt::HandoffCause::CanaryRefused,
             HandoffReason::RateLimited => prompt::HandoffCause::RateLimited,
         }
     }
@@ -3039,6 +3048,18 @@ fn resume_loaded(
         return Err(refusal.error);
     }
     refuse_recorded_canary_for_resume(&judged, agent)?;
+    // D-16, the three `--agent` cases: without one, a recorded canary refusal was refused
+    // above; `--agent <same>` clears a recorded refusal in the final commit below, so
+    // the relaunch runs the canary again; `--agent <other>` hands off, and after a recorded
+    // refusal the handoff's note names that refusal as the cause (D-11).
+    let canary_refused = recorded_canary_refusal(&judged).is_some();
+    let same_agent = agent == Some(state.agent);
+    let rerun_canary = same_agent && canary_refused;
+    let handoff_reason = if canary_refused {
+        HandoffReason::ResumeAfterCanaryRefusal
+    } else {
+        HandoffReason::ResumeAgent
+    };
     let handoff_to = agent.filter(|requested| *requested != state.agent);
     if let Some(requested) = handoff_to {
         let mut report = Vec::new();
@@ -3084,7 +3105,7 @@ fn resume_loaded(
             project_root,
             &mut state,
             requested,
-            HandoffReason::ResumeAgent,
+            handoff_reason,
             rearm.clone(),
             &mut report,
         );
@@ -3173,7 +3194,28 @@ fn resume_loaded(
         if let Some(rotation) = rearm.filter(|_| !rearm_written) {
             s.fallback_agents = rotation;
         }
+        // D-16 (closes 999.194): the operator's `--agent <same>` clears the refusal the
+        // run's canary recorded, so `canary_gate` runs the canary again on the relaunch.
+        // Only here, inside an operator's resume: a second refusal is recorded again and
+        // refuses every later launch, so nothing loops (T-55-22).
+        if rerun_canary {
+            s.canary = None;
+        }
     })?;
+    if rerun_canary {
+        events::emit(
+            project_root,
+            phase,
+            "canary_cleared_by_resume",
+            serde_json::json!({
+                "stage": state.stage.to_string(),
+                "agent": state.agent.to_string(),
+            }),
+        );
+    }
+    if same_agent {
+        eprintln!("{}", same_agent_resume_note(state.agent, rerun_canary));
+    }
     if cleared_pause {
         events::emit(
             project_root,
@@ -3282,19 +3324,21 @@ fn require_reviews_file_in_checkout(launch_root: &Path, phase: PhaseId) -> Resul
 /// Refuse a `resume` the run's recorded delivery canary would refuse, before it writes
 /// anything.
 ///
-/// A `--agent` naming another agent hands the run off, and the handoff clears the
-/// recorded canary, so it is never refused here.
-/// Otherwise a recorded refusal ([`recorded_canary_refusal`]) refuses every launch under
-/// the run's agent. Letting the resume go on would clear `stopped` and `stop_reason`,
-/// fail at [`canary_gate`], and re-mark the run stopped with a reason that no longer names
-/// the way on. Refused here, the stop reason that names it survives.
+/// Any `--agent` is the operator's explicit word on the canary, so it is never refused
+/// here (D-16): one naming another agent hands the run off, and the handoff clears the
+/// recorded canary; one naming the run's own agent clears a recorded refusal in the
+/// resume's commit, so the relaunch runs the canary again (closes 999.194).
+/// Without `--agent`, a recorded refusal ([`recorded_canary_refusal`]) refuses every
+/// launch under the run's agent. Letting the resume go on would clear `stopped` and
+/// `stop_reason`, fail at [`canary_gate`], and re-mark the run stopped with a reason that
+/// no longer names the way on. Refused here, the stop reason that names it survives.
 ///
 /// Reads no file and writes nothing; `state` is the copy `resume` loaded.
 fn refuse_recorded_canary_for_resume(
     state: &State,
     agent: Option<AgentKind>,
 ) -> Result<(), CliError> {
-    if agent.is_some_and(|requested| requested != state.agent) {
+    if agent.is_some() {
         return Ok(());
     }
     match recorded_canary_refusal(state) {
@@ -3311,10 +3355,18 @@ fn refuse_recorded_canary_for_resume(
     }
 }
 
-/// RED scaffold (55-10 Task 1): replaced by the implementation in the GREEN commit.
+/// The stderr line a `resume --agent <agent>` naming the run's own agent prints (D-16):
+/// with `cleared`, that the resume cleared the delivery canary refusal recorded for it,
+/// so the relaunch runs the canary again; without, that the flag changed nothing.
 fn same_agent_resume_note(agent: AgentKind, cleared: bool) -> String {
-    let _ = (agent, cleared);
-    String::new()
+    if cleared {
+        format!(
+            "resume: cleared the delivery canary refusal recorded for {agent}; the relaunch \
+             runs the canary again"
+        )
+    } else {
+        format!("resume: the run is already on {agent}; --agent {agent} changed nothing")
+    }
 }
 
 /// The fallback checks `resume` makes before it writes anything (D-01, D-02, D-03).
@@ -11393,6 +11445,11 @@ mod tests {
         let handoffs = events_named(root, "agent_handoff");
         assert_eq!(handoffs.len(), 1, "{handoffs:?}");
         assert_eq!(handoffs[0]["reason"], "resume --agent", "{}", handoffs[0]);
+        assert_eq!(
+            HandoffReason::ResumeAfterCanaryRefusal.as_wire_str(),
+            "resume --agent",
+            "the wire string the OPERATIONS events table pins"
+        );
         assert!(
             events_named(root, "canary_cleared_by_resume").is_empty(),
             "a handoff is not a same-agent clear"
