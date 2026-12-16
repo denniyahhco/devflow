@@ -3288,6 +3288,7 @@ fn refuse_fallback_for_resume(
     let mut candidate = state.clone();
     candidate.agent = agent.unwrap_or(state.agent);
     validate_fallback_rotation(&candidate, fallback_agents, RotationSource::Flag)
+        .map_err(CliError::from)
 }
 
 /// The single active phase: `Ok(Some)` when exactly one is active, `Ok(None)`
@@ -9947,6 +9948,350 @@ mod tests {
                 "phase {phase}: the rotation is unchanged"
             );
         }
+    }
+
+    // ---- 55-08: the rotation walk falls through and ends at 52's gate ----
+
+    /// The real `sleep`, linked into a stub PATH dir so a stub's wait works there.
+    fn link_sleep(path_dir: &Path) {
+        let real_sleep = ["/usr/bin/sleep", "/bin/sleep"]
+            .into_iter()
+            .map(Path::new)
+            .find(|path| path.is_file())
+            .expect("sleep must exist to run this test");
+        let link = path_dir.join("sleep");
+        if !link.exists() {
+            std::os::unix::fs::symlink(real_sleep, link).unwrap();
+        }
+    }
+
+    /// A `pi` that answers `pi auth check` ready (as `PiDriver::health` requires), exits
+    /// 0 for `pi list`, and otherwise waits (bounded, about 60 s) like the stubs of
+    /// [`waiting_agents_dir`], so a stage relaunched onto it stays running.
+    const PI_READY_WAITING_STUB: &str = "#!/bin/sh\ncase \"$1\" in\n  \
+         auth) printf '%s\\n' '{\"status\":\"ready\"}'; exit 0 ;;\n  list|--version) exit 0 ;;\nesac\n\
+         i=0\nwhile [ ! -e never-released ] && [ \"$i\" -lt 1200 ]; do sleep 0.05; i=$((i+1)); done\n\
+         exit 0\n";
+
+    /// A `pi` whose `pi auth check` hangs (60 s): the bounded probe (#287) times it out.
+    const PI_HUNG_STUB: &str =
+        "#!/bin/sh\ncase \"$1\" in\n  auth) exec sleep 60 ;;\nesac\nexit 0\n";
+
+    /// Run the child half of `name` with `path_dir` as its PATH; true in the parent.
+    fn parent_of_a_child_with(name: &str, path_dir: tempfile::TempDir) -> bool {
+        if devflow_core::test_support::in_child_test(name) {
+            return false;
+        }
+        let output = crate::test_support::run_hermetic_test_in_child(name, path_dir.path(), &[]);
+        devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, name);
+        true
+    }
+
+    /// A Supervise-mode Code run of `phase` under Claude at `root` with `rotation`
+    /// unused, nothing spent and a rate-limit capture for `advance` to read.
+    fn save_rate_limited_claude_code_run(root: &Path, phase: PhaseId, rotation: &[AgentKind]) {
+        init_repo(root);
+        ignore_devflow_dir(root);
+        let mut state = State::new(
+            phase,
+            AgentKind::Claude,
+            Mode::Supervise,
+            root.to_path_buf(),
+        );
+        state.stage = Stage::Code;
+        state.fallback_agents = rotation.to_vec();
+        workflow::save_state(&state).unwrap();
+        write_rate_limit_capture(root, phase);
+    }
+
+    /// FAIL-01 (D-07, operator Q2): a rotation member refused at runtime (here codex,
+    /// whose binary is absent) falls through to the next. One `agent_handoff_refused`
+    /// names codex, then one `agent_handoff` hands the run to pi and Code relaunches
+    /// under pi. The refused member stays unused; only the agent the hop left is spent.
+    #[test]
+    fn a_refused_rotation_member_falls_through_to_the_next() {
+        const NAME: &str =
+            "pipeline_launch::tests::a_refused_rotation_member_falls_through_to_the_next";
+        let path_dir = waiting_agents_dir();
+        std::fs::remove_file(path_dir.path().join("codex")).unwrap();
+        devflow_core::test_support::write_executable(
+            &path_dir.path().join("pi"),
+            PI_READY_WAITING_STUB,
+        );
+        if parent_of_a_child_with(NAME, path_dir) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5880);
+        save_rate_limited_claude_code_run(root, phase, &[AgentKind::Codex, AgentKind::Pi]);
+
+        let (probe, gate_opened, error) = advance_recording_launches(root, phase, Stage::Code);
+
+        assert!(
+            !gate_opened,
+            "a refused member falls through to the next instead of waiting at the gate"
+        );
+        assert_eq!(error, None, "advance failed");
+        let refused = events_named(root, "agent_handoff_refused");
+        assert_eq!(refused.len(), 1, "one refusal: {refused:?}");
+        assert_eq!(refused[0]["to_agent"], "codex", "{}", refused[0]);
+        assert_eq!(refused[0]["from_agent"], "claude", "{}", refused[0]);
+        assert!(
+            refused[0]["reason"]
+                .as_str()
+                .is_some_and(|reason| reason.contains("not found")),
+            "the refusal names the missing binary: {}",
+            refused[0]
+        );
+        let handoffs = events_named(root, "agent_handoff");
+        assert_eq!(handoffs.len(), 1, "one handoff: {handoffs:?}");
+        assert_eq!(handoffs[0]["from_agent"], "claude", "{}", handoffs[0]);
+        assert_eq!(handoffs[0]["to_agent"], "pi", "{}", handoffs[0]);
+        assert_eq!(handoffs[0]["reason"], "rate_limited", "{}", handoffs[0]);
+        assert_eq!(
+            probe,
+            vec![(Stage::Code, AgentKind::Pi)],
+            "Code is relaunched once, under pi"
+        );
+        let reloaded = workflow::load_state(root, phase).unwrap();
+        assert_eq!(reloaded.agent, AgentKind::Pi);
+        assert_eq!(
+            reloaded.fallback_agents,
+            vec![AgentKind::Codex],
+            "the refused member stays unused"
+        );
+        assert_eq!(reloaded.fallback_spent, vec![AgentKind::Claude]);
+    }
+
+    /// FAIL-01 (D-06, D-07): when every member is refused, each refusal is recorded
+    /// and the run waits at 52's rate-limit gate on the agent it is on. The gate keeps
+    /// the original reset clause and says the rotation is exhausted, naming the
+    /// members this walk refused (review round 1 should-fix).
+    #[test]
+    fn every_rotation_member_refused_waits_at_the_rate_limit_gate() {
+        const NAME: &str =
+            "pipeline_launch::tests::every_rotation_member_refused_waits_at_the_rate_limit_gate";
+        enter_agent_free_child!(NAME, "claude");
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5881);
+        save_rate_limited_claude_code_run(root, phase, &[AgentKind::Codex, AgentKind::Pi]);
+
+        let reloaded = state_on_disk_at_gate(root, phase, Stage::Code, || {
+            advance(root, Some(phase)).unwrap();
+        });
+
+        let refused = events_named(root, "agent_handoff_refused");
+        let targets: Vec<&serde_json::Value> =
+            refused.iter().map(|event| &event["to_agent"]).collect();
+        assert_eq!(
+            targets,
+            ["codex", "pi"],
+            "one refusal per member: {refused:?}"
+        );
+        assert!(events_named(root, "agent_handoff").is_empty(), "no hop");
+        assert_waited_at_the_gate(root, phase, Stage::Code);
+        let context = events_named(root, "gate_fired")[0]["context"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        let reset = devflow_core::reset_time::parse_reset_time("2099-06-18T15:45:30Z")
+            .expect("the envelope's reset parses");
+        assert!(
+            context.contains(&format!(
+                "the limit resets at {}",
+                devflow_core::reset_time::format_utc(reset)
+            )),
+            "the original reset clause: {context}"
+        );
+        assert!(
+            context
+                .contains("the fallback rotation is exhausted (spent: none; refused: codex, pi)"),
+            "the exhausted rotation and its refused members: {context}"
+        );
+        assert_eq!(reloaded.agent, AgentKind::Claude);
+        assert_eq!(
+            (reloaded.fallback_agents, reloaded.fallback_spent),
+            (vec![AgentKind::Codex, AgentKind::Pi], vec![]),
+            "refused members stay unused"
+        );
+    }
+
+    /// D-17 (#287): a member whose health check hangs is a named refusal at the
+    /// handoff: `agent_handoff_refused`'s reason starts with `HEALTH_CHECK_TIMED_OUT`,
+    /// and its own `agent_health_check_timed_out` event (`during: handoff`) names pi.
+    #[test]
+    fn a_hung_member_health_check_is_a_refused_handoff() {
+        const NAME: &str =
+            "pipeline_launch::tests::a_hung_member_health_check_is_a_refused_handoff";
+        let path_dir = agent_free_dir_with_agent_stub("claude");
+        devflow_core::test_support::write_executable(&path_dir.path().join("pi"), PI_HUNG_STUB);
+        link_sleep(path_dir.path());
+        if parent_of_a_child_with(NAME, path_dir) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5882);
+        save_rate_limited_claude_code_run(root, phase, &[AgentKind::Pi]);
+
+        state_on_disk_at_gate(root, phase, Stage::Code, || {
+            advance(root, Some(phase)).unwrap();
+        });
+
+        let refused = events_named(root, "agent_handoff_refused");
+        assert_eq!(refused.len(), 1, "{refused:?}");
+        assert_eq!(refused[0]["to_agent"], "pi", "{}", refused[0]);
+        assert!(
+            refused[0]["reason"]
+                .as_str()
+                .is_some_and(|reason| reason.starts_with(agents::HEALTH_CHECK_TIMED_OUT)),
+            "the refusal is named a timeout: {}",
+            refused[0]
+        );
+        let timed_out = events_named(root, "agent_health_check_timed_out");
+        assert_eq!(timed_out.len(), 1, "one timeout event: {timed_out:?}");
+        assert_eq!(timed_out[0]["agent"], "pi", "{}", timed_out[0]);
+        assert_eq!(timed_out[0]["stage"], "code", "{}", timed_out[0]);
+        assert_eq!(timed_out[0]["during"], "handoff", "{}", timed_out[0]);
+    }
+
+    /// The Claude stream `init` event (`V3_INIT_EVENT` in `agent_result.rs`), whose
+    /// presence makes Layer 1 read a capture as a Claude event stream.
+    const CLAUDE_INIT_EVENT: &str = r#"{"type":"system","subtype":"init","cwd":"/tmp/scratchpad/999.64-experiment","session_id":"559fef4d-2053-459e-b7a7-f3200c3b3790","tools":["Task","Bash","Read","Write"],"mcp_servers":[{"name":"github","status":"pending"}],"model":"claude-opus-5[1m]","permissionMode":"bypassPermissions","slash_commands":["gsd-execute-phase"],"capabilities":["interrupt_receipt_v1","interrupt_cancel_queued_v1","msg_lifecycle_v1"],"uuid":"597e1613-77cb-4cdd-a716-2aa75dc58c0b"}"#;
+
+    /// D-06 control (review round 1 should-fix): after a hop from a codex start (run
+    /// on claude, codex spent, nothing unused), a live-shape claude denial with a known
+    /// reset ends at 52's rate-limit gate exactly as with no rotation: `not_before` is
+    /// the reset plus `RATE_LIMIT_RELAUNCH_MARGIN_SECS` and the timer is armed. The
+    /// gate says the rotation is exhausted and names codex as spent.
+    #[test]
+    fn an_exhausted_rotation_with_a_known_reset_arms_the_timer() {
+        const NAME: &str =
+            "pipeline_launch::tests::an_exhausted_rotation_with_a_known_reset_arms_the_timer";
+        enter_agent_free_child!(NAME, "claude");
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        init_repo(root);
+        let phase = PhaseId::new(5883);
+        let mut state = State::new(
+            phase,
+            AgentKind::Claude,
+            Mode::Supervise,
+            root.to_path_buf(),
+        );
+        state.stage = Stage::Code;
+        state.fallback_spent = vec![AgentKind::Codex];
+        assert!(
+            !state.fallback_spent.contains(&state.agent),
+            "fixture: the run's agent is never spent"
+        );
+        workflow::save_state(&state).unwrap();
+        let now = i64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+        )
+        .unwrap();
+        let reset = now + 3600;
+        let denial = devflow_core::test_support::live_shape_denial_event(
+            devflow_core::test_support::LIVE_RATE_LIMIT_EVENT_PHASE44,
+            Some(reset),
+        );
+        let stdout = devflow_core::agent_result::stdout_path(root, phase);
+        std::fs::create_dir_all(stdout.parent().unwrap()).unwrap();
+        std::fs::write(&stdout, format!("{CLAUDE_INIT_EVENT}\n{denial}\n")).unwrap();
+
+        let gate_path = Gates::gate_path(root, phase, Stage::Code);
+        let (gate, on_disk) = std::thread::scope(|scope| {
+            let worker = scope.spawn(|| advance(root, Some(phase)));
+            let started = std::time::Instant::now();
+            while !gate_path.exists() {
+                assert!(!worker.is_finished(), "advance returned without a gate");
+                assert!(
+                    started.elapsed() < Duration::from_secs(30),
+                    "no gate within 30 s"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let gate: devflow_core::gates::GateFile =
+                serde_json::from_str(&std::fs::read_to_string(&gate_path).unwrap()).unwrap();
+            let on_disk = workflow::load_state(root, phase).unwrap();
+            answer_open_gate(
+                root,
+                phase,
+                Stage::Code,
+                &abort_response("abort: test cleanup"),
+            )
+            .unwrap();
+            let _ = worker.join().unwrap();
+            (gate, on_disk)
+        });
+
+        assert!(
+            events_named(root, "agent_handoff").is_empty(),
+            "no member, no hop"
+        );
+        assert_eq!(
+            gate.gate_kind,
+            Some(devflow_core::gates::GateKind::RateLimit),
+            "52's rate-limit gate"
+        );
+        let not_before = reset + devflow_core::reset_time::RATE_LIMIT_RELAUNCH_MARGIN_SECS;
+        assert_eq!(gate.not_before, Some(not_before), "reset plus the margin");
+        assert_eq!(
+            crate::pipeline_gate::rate_limit_timer_deadline(&on_disk, &gate),
+            Some(not_before),
+            "52's timer is armed after a rotation"
+        );
+        assert!(
+            gate.context
+                .contains("the fallback rotation is exhausted (spent: codex; refused: none)"),
+            "{}",
+            gate.context
+        );
+    }
+
+    /// D-17 (#287) at resume: `resume --fallback-agent pi` with a pi whose health check
+    /// hangs is refused within the bound, names the timeout, emits one
+    /// `agent_health_check_timed_out` (`during: resume`) naming pi, and leaves the
+    /// state file as it was.
+    #[test]
+    fn resume_with_a_hung_fallback_member_emits_the_timeout_event() {
+        const NAME: &str =
+            "pipeline_launch::tests::resume_with_a_hung_fallback_member_emits_the_timeout_event";
+        let path_dir = agent_free_dir_with_agent_stub("claude");
+        add_agent_stub(path_dir.path(), "codex");
+        devflow_core::test_support::write_executable(&path_dir.path().join("pi"), PI_HUNG_STUB);
+        link_sleep(path_dir.path());
+        if parent_of_a_child_with(NAME, path_dir) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5884);
+        save_stopped_code_run(root, phase, &[], &[]);
+        let state_file = workflow::state_path(root, phase);
+        let before = std::fs::read(&state_file).unwrap();
+
+        let err = resume_with_fallback(root, phase, None, vec![AgentKind::Pi], false, false)
+            .expect_err("a hung member is refused")
+            .to_string();
+
+        assert!(err.contains("--fallback-agent pi"), "{err}");
+        assert!(err.contains(agents::HEALTH_CHECK_TIMED_OUT), "{err}");
+        let timed_out = events_named(root, "agent_health_check_timed_out");
+        assert_eq!(timed_out.len(), 1, "one timeout event: {timed_out:?}");
+        assert_eq!(timed_out[0]["agent"], "pi", "{}", timed_out[0]);
+        assert_eq!(timed_out[0]["stage"], "code", "{}", timed_out[0]);
+        assert_eq!(timed_out[0]["during"], "resume", "{}", timed_out[0]);
+        assert_eq!(
+            std::fs::read(&state_file).unwrap(),
+            before,
+            "a refused resume leaves the state file as it was"
+        );
     }
 
     /// A transport cancel whose envelope still carries a success marker: the
