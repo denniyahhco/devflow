@@ -248,6 +248,26 @@ pub fn detect_rate_limit(stdout: &str) -> Option<String> {
     detect_claude_rate_limit(stdout).or_else(|| detect_codex_rate_limit(stdout))
 }
 
+/// The single-document Claude envelope's rate limit, decided on TOP-LEVEL
+/// fields only (#272, D-15; OPERATIONS.md: "Only top-level events decide a
+/// rate limit").
+///
+/// The decision: a top-level `subtype` of `error_rate_limit`, or a top-level
+/// `api_error_status`, `status` or `status_code` of 429, on an envelope that
+/// is itself top-level ([`is_top_level`]: no non-null `parent_tool_use_id`).
+/// A 429 nested in a tool result or a subagent's quota result decides nothing
+/// (T-55-07).
+///
+/// The retry text is behavioural, not cosmetic: it becomes the reason's
+/// `rate limited until {retry}`, which `pipeline_outcomes` passes to
+/// `reset_time::parse_reset_time` for the gate's `not_before` and the
+/// auto-relaunch timer. So it is read from top-level fields only, each with a
+/// direct [`serde_json::Value::get`], in this order: `retry_after`;
+/// `message`; `error` when it is a scalar; the exact one-level path `error`
+/// then `message`; else `usage limit` (T-55-29). The stream path's
+/// [`error_rate_limit_result_retry`] reads `retry_after` the same way. No
+/// recursive lookup: the recursive scan removed in #272 let a nested
+/// `retry_after` set the relaunch time.
 fn detect_claude_rate_limit(stdout: &str) -> Option<String> {
     // strip_corruption_padding, not trim(): this detector OUTRANKS the generic
     // envelope-failure detector, and rate-limit envelopes carry `is_error:
@@ -256,17 +276,26 @@ fn detect_claude_rate_limit(stdout: &str) -> Option<String> {
     // to auto-resume) decayed into a generic Failed (routes to review/gating).
     // Fifth adversarial pass, Medium 1.
     let value: serde_json::Value = serde_json::from_str(strip_corruption_padding(stdout)).ok()?;
-    let rate_limited = json_has_str(&value, "subtype", "error_rate_limit")
-        || json_has_i64(&value, "api_error_status", 429)
-        || json_has_i64(&value, "status", 429)
-        || json_has_i64(&value, "status_code", 429);
-    if !rate_limited {
+    let is_429 = |key: &str| value.get(key).and_then(serde_json::Value::as_i64) == Some(429);
+    let rate_limited = value.get("subtype").and_then(serde_json::Value::as_str)
+        == Some("error_rate_limit")
+        || is_429("api_error_status")
+        || is_429("status")
+        || is_429("status_code");
+    if !rate_limited || !is_top_level(&value) {
         return None;
     }
-    json_find_key(&value, "retry_after")
+    value
+        .get("retry_after")
         .and_then(json_scalar_to_string)
-        .or_else(|| json_find_key(&value, "message").and_then(json_scalar_to_string))
-        .or_else(|| json_find_key(&value, "error").and_then(json_scalar_to_string))
+        .or_else(|| value.get("message").and_then(json_scalar_to_string))
+        .or_else(|| value.get("error").and_then(json_scalar_to_string))
+        .or_else(|| {
+            value
+                .get("error")
+                .and_then(|error| error.get("message"))
+                .and_then(json_scalar_to_string)
+        })
         .or_else(|| Some("usage limit".to_string()))
 }
 
@@ -362,13 +391,14 @@ fn extract_json_result_text(stdout: &str) -> Option<String> {
 ///
 /// D-04 / T-28-04 (this plan's `<threat_model>`): deliberately reads ONLY the
 /// envelope's TOP-LEVEL `session_id` key via a direct [`serde_json::Value::get`],
-/// never the module's [`json_find_key`]/[`json_scan`] traversal helpers. Those
-/// helpers descend into nested objects, and the agent-authored `DEVFLOW_RESULT`
-/// marker payload — embedded inside this same envelope's `result` text and
-/// deserialized by [`parse_marker_lines`] directly into [`AgentResult`] — is
-/// reachable that way. A top-level `get` makes it true BY CONSTRUCTION that an
-/// agent cannot redirect the session DevFlow later resumes into by planting a
-/// different `session_id` key inside its own self-authored marker JSON.
+/// never a nested traversal like `json_find_key`/`json_scan` (the recursive
+/// scan removed in #272). Such a traversal descends into nested objects, and
+/// the agent-authored `DEVFLOW_RESULT` marker payload — embedded inside this
+/// same envelope's `result` text and deserialized by [`parse_marker_lines`]
+/// directly into [`AgentResult`] — is reachable that way. A top-level `get`
+/// makes it true BY CONSTRUCTION that an agent cannot redirect the session
+/// DevFlow later resumes into by planting a different `session_id` key inside
+/// its own self-authored marker JSON.
 /// Regression test: `session_id_in_devflow_result_marker_is_not_returned`.
 ///
 /// Deliberate deviation from RESEARCH.md § "Discretion Resolutions" item 5,
@@ -400,12 +430,13 @@ pub fn claude_session_id(stdout: &str) -> Option<String> {
 /// D-04 / T-28-04 discipline **for the same reason** — read its doc comment
 /// before changing anything here. Only the event's TOP-LEVEL `session_id` is
 /// read, via a direct [`serde_json::Value::get`]; the
-/// [`json_find_key`]/[`json_scan`] traversal helpers are NOT to be used. They
-/// descend into nested objects, and a stream carries agent-authored text in
-/// every `result` event — including the `DEVFLOW_RESULT` marker JSON that
-/// [`parse_marker_lines`] deserializes. A traversal would make a `session_id`
-/// the agent planted in its own marker reachable, handing it the ability to
-/// name the session DevFlow later resumes into (T-30-11). Regression test:
+/// `json_find_key`/`json_scan` traversal (the recursive scan removed in #272)
+/// must not come back here. It descended into nested objects, and a stream
+/// carries agent-authored text in every `result` event — including the
+/// `DEVFLOW_RESULT` marker JSON that [`parse_marker_lines`] deserializes. A
+/// traversal would make a `session_id` the agent planted in its own marker
+/// reachable, handing it the ability to name the session DevFlow later
+/// resumes into (T-30-11). Regression test:
 /// `claude_stream_session_id_ignores_agent_planted_value`.
 ///
 /// The LAST `init` event wins, consistent with the last-`result`-wins
@@ -503,63 +534,6 @@ fn read_capture(path: &Path) -> Option<String> {
 /// how the fourth pass's marker-fabrication High happened.
 fn strip_corruption_padding(s: &str) -> &str {
     s.trim_matches(|c: char| c.is_whitespace() || c == '\u{FFFD}')
-}
-
-// WR-12 (13-REVIEW.md), revised: these traversal helpers run on the coding
-// agent's raw stdout (via detect_claude_rate_limit, which every `devflow
-// advance` invocation runs through evaluate_layer1), so deeply nested JSON —
-// accidental or adversarial — must not stack-overflow the process. The
-// traversal is iterative (an explicit worklist), so nesting depth never
-// consumes call stack and no depth cap is needed. The first WR-12 fix capped
-// recursion at 64, which silently missed keys at depths 64–128 — nesting
-// serde_json's default 128-level parse recursion limit (the only producer of
-// these `Value`s) accepts just fine.
-
-/// Depth-first pre-order scan over every JSON object in `value`, returning
-/// the first `Some` produced by `visit` on an object's map.
-fn json_scan<'a, T>(
-    value: &'a serde_json::Value,
-    visit: impl Fn(&'a serde_json::Map<String, serde_json::Value>) -> Option<T>,
-) -> Option<T> {
-    let mut stack = vec![value];
-    while let Some(current) = stack.pop() {
-        match current {
-            serde_json::Value::Object(map) => {
-                if let Some(found) = visit(map) {
-                    return Some(found);
-                }
-                // Push in reverse so pop order preserves document order.
-                for child in map.values().rev() {
-                    stack.push(child);
-                }
-            }
-            serde_json::Value::Array(values) => {
-                for child in values.iter().rev() {
-                    stack.push(child);
-                }
-            }
-            _ => {}
-        }
-    }
-    None
-}
-
-fn json_has_str(value: &serde_json::Value, key: &str, expected: &str) -> bool {
-    json_scan(value, |map| {
-        (map.get(key)?.as_str()? == expected).then_some(())
-    })
-    .is_some()
-}
-
-fn json_has_i64(value: &serde_json::Value, key: &str, expected: i64) -> bool {
-    json_scan(value, |map| {
-        (map.get(key)?.as_i64()? == expected).then_some(())
-    })
-    .is_some()
-}
-
-fn json_find_key<'a>(value: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
-    json_scan(value, |map| map.get(key))
 }
 
 fn json_scalar_to_string(value: &serde_json::Value) -> Option<String> {
@@ -738,11 +712,11 @@ fn codex_quota_retry(message: &str) -> Option<String> {
 ///
 /// `turn.failed` is decisive: returns `AgentStatus::Failed` with `reason`
 /// from `error.message`, or `AgentStatus::RateLimited` when that message is
-/// one of the CLI's quota denials ([`codex_quota_retry`], D-07b). A final `turn.completed` with no `DEVFLOW_RESULT`
-/// marker returns `None` (defers to Layer 2) rather than an unconditional
-/// Success — a marker-less turn must not silently advance a stage (this is
-/// the composition fix that keeps a marker-less Validate run from
-/// false-passing to Ship).
+/// one of the CLI's quota denials ([`codex_quota_retry`], D-07b). A final
+/// `turn.completed` with no `DEVFLOW_RESULT` marker returns `None` (defers to
+/// Layer 2) rather than an unconditional Success — a marker-less turn must
+/// not silently advance a stage (this is the composition fix that keeps a
+/// marker-less Validate run from false-passing to Ship).
 ///
 /// NOTE: written against the documented `--json` event schema (thread.started
 /// / turn.started / item.* / turn.completed with usage / turn.failed with
@@ -1295,8 +1269,9 @@ fn is_top_level(event: &serde_json::Value) -> bool {
 /// T-30-01: selection runs over TOP-LEVEL objects only — each value here is one
 /// whole JSONL line. A `result`-shaped structure the agent writes inside its own
 /// message text is inert string content and structurally unreachable from this
-/// scan. Never route this through [`json_scan`]/[`json_find_key`], which descend
-/// into nested objects; that is the same protection class as D-04/T-28-04's
+/// scan. Never route this through a nested traversal like `json_scan`/
+/// `json_find_key` (the recursive scan removed in #272), which descended into
+/// nested objects; that is the same protection class as D-04/T-28-04's
 /// top-level-only `session_id` read.
 ///
 /// Provenance is ENFORCED via [`is_top_level`], not merely documented — the
@@ -1461,10 +1436,11 @@ const STREAM_DENIAL_WITHOUT_RESET: &str = "a reset time the denial did not give"
 /// `overageStatus` is `rejected` one level below `status: "allowed"`, so any
 /// nested search for the token also false-positives. Hence every field here is
 /// read with a direct [`serde_json::Value::get`] on the top-level event and its
-/// `rate_limit_info` child — never [`json_find_key`]/[`json_scan`], which
-/// descend into nested (and, elsewhere in the stream, agent-authored) content
-/// and would let the agent supply the retry hint that drives the resume cron's
-/// scheduling (T-30-12).
+/// `rate_limit_info` child — never a nested traversal like `json_find_key`/
+/// `json_scan` (the recursive scan removed in #272), which would descend into
+/// nested (and, elsewhere in the stream, agent-authored) content and would let
+/// the agent supply the retry hint that drives the resume cron's scheduling
+/// (T-30-12).
 ///
 /// Two independent guards, both required, neither a substitute for the other:
 ///
@@ -1569,7 +1545,8 @@ fn rate_limit_event_denial(
 /// final eligible top-level `result` has `subtype` exactly `error_rate_limit`
 /// (D-09). Its top-level `retry_after`, else `"usage limit"`, the
 /// single-document path's last rung. Both fields are read with a direct
-/// [`serde_json::Value::get`] on that one event, never [`json_find_key`]: the
+/// [`serde_json::Value::get`] on that one event, never a nested lookup like
+/// `json_find_key` (the recursive scan removed in #272): the
 /// event's `result` text is agent-authored and may nest arbitrary JSON
 /// (T-30-12).
 fn error_rate_limit_result_retry(eligible: &[serde_json::Value]) -> Option<String> {
@@ -5851,7 +5828,8 @@ mod tests {
     /// whether the run was blocked.
     ///
     /// Note the second trap one level down: `overageStatus` is `rejected`. Any
-    /// nested search for the token `rejected` (e.g. via [`json_find_key`]) also
+    /// nested search for the token `rejected` (e.g. via `json_find_key`, the
+    /// recursive scan removed in #272) also
     /// misclassifies this healthy event, which is why the classifier reads
     /// `rate_limit_info.status` and nothing else, by direct `.get()`.
     const V3_RATE_LIMIT_EVENT_ALLOWED: &str = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","resetsAt":1785645600,"rateLimitType":"five_hour","overageStatus":"rejected","overageDisabledReason":"out_of_credits","isUsingOverage":false},"uuid":"e73e6774-a79d-4cdf-90bd-53a695f44f5a","session_id":"559fef4d-2053-459e-b7a7-f3200c3b3790"}"#;
@@ -6188,7 +6166,8 @@ mod tests {
     /// same contract for the single-document envelope.
     ///
     /// The fixture defeats BOTH plausible wrong implementations at once: a
-    /// nested traversal (`json_find_key`/`json_scan`) would reach the
+    /// nested traversal (`json_find_key`/`json_scan`, the recursive scan removed
+    /// in #272) would reach the
     /// `session_id` the agent planted inside its own `DEVFLOW_RESULT` marker
     /// text, and a "last event carrying a `session_id`" scan would return the
     /// final `result` event's own key. Both are wrong; only the `init` event's
