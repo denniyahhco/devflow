@@ -21732,6 +21732,37 @@ mod tests {
         );
     }
 
+    /// D-08: an invalid `rotate_at_utilization` refuses `start` naming the key, before
+    /// anything is written.
+    #[test]
+    fn a_bad_rotation_threshold_refuses_start() {
+        const NAME: &str = "commands::tests::a_bad_rotation_threshold_refuses_start";
+        if run_in_an_agent_free_child(NAME) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(6140);
+        crate::test_support::write_rotate_at_utilization(root, "1.5");
+
+        let err = start_with_fallback(root, phase, AgentKind::Claude, Mode::Supervise, None)
+            .expect_err("a bad threshold refuses start")
+            .to_string();
+
+        assert!(
+            err.contains("rotate_at_utilization"),
+            "names the key: {err}"
+        );
+        assert!(
+            !workflow::state_path(root, phase).exists(),
+            "no state was written"
+        );
+        assert!(
+            !root.join(".devflow").exists(),
+            "nothing was written under .devflow"
+        );
+    }
+
     /// D-02, #393: in `--mode auto` an installed fallback without a `devflow_ask`
     /// registration is refused before anything is written, naming the fallback and the
     /// registration. The `opencode` stub on the PATH makes the refusal the registration's,
