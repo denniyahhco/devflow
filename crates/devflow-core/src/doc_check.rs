@@ -857,11 +857,14 @@ fn row_findings(text: &str, rows: &[(&str, &str)]) -> Vec<String> {
 /// OPERATIONS.md rows that must name the fallback rotation (51-11, Phase 55
 /// D-01): the flag and the `devflow.toml` key on `start`, and the flag on
 /// `resume`. The key is `fallback_agents`; the old `fallback_agent` is a
-/// substring of it, so it is never a fragment here (RESEARCH Pitfall 6).
+/// substring of it, so it is never a fragment here (RESEARCH Pitfall 6). The
+/// events table's `agent_health_check_timed_out` row names `devflow resume
+/// --agent`, whose refused handoff records that event too (D-17, #287).
 const FALLBACK_ROW_FRAGMENTS: &[(&str, &str)] = &[
     ("| `devflow start", "--fallback-agent"),
     ("| `devflow start", "fallback_agents"),
     ("| `devflow resume", "--fallback-agent"),
+    ("| `agent_health_check_timed_out`", "devflow resume --agent"),
 ];
 
 /// The failover events, reasons and keys an operator reads in `events.jsonl`,

@@ -11187,6 +11187,49 @@ mod tests {
         );
     }
 
+    /// D-17 (#287, review WR-03) at resume: `resume --agent pi` with a pi whose health
+    /// check hangs is refused at the pre-check, names the timeout, emits one
+    /// `agent_health_check_timed_out` (`during: resume`) naming pi and the stage the
+    /// resume launches, hands nothing off and leaves the state file as it was.
+    #[test]
+    fn resume_agent_with_a_hung_target_emits_the_timeout_event() {
+        const NAME: &str =
+            "pipeline_launch::tests::resume_agent_with_a_hung_target_emits_the_timeout_event";
+        let path_dir = agent_free_dir_with_agent_stub("claude");
+        devflow_core::test_support::write_executable(&path_dir.path().join("pi"), PI_HUNG_STUB);
+        link_sleep(path_dir.path());
+        if parent_of_a_child_with(NAME, path_dir) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(6141);
+        save_stopped_code_run(root, phase, &[], &[]);
+        let state_file = workflow::state_path(root, phase);
+        let before = std::fs::read(&state_file).unwrap();
+
+        let err = resume_with_fallback(root, phase, Some(AgentKind::Pi), vec![], false, false)
+            .expect_err("a hung --agent target is refused")
+            .to_string();
+
+        assert!(err.contains("handoff to pi refused"), "{err}");
+        assert!(err.contains(agents::HEALTH_CHECK_TIMED_OUT), "{err}");
+        let timed_out = events_named(root, "agent_health_check_timed_out");
+        assert_eq!(timed_out.len(), 1, "one timeout event: {timed_out:?}");
+        assert_eq!(timed_out[0]["agent"], "pi", "{}", timed_out[0]);
+        assert_eq!(timed_out[0]["stage"], "code", "{}", timed_out[0]);
+        assert_eq!(timed_out[0]["during"], "resume", "{}", timed_out[0]);
+        assert!(
+            events_named(root, "agent_handoff").is_empty(),
+            "a refused --agent resume hands nothing off"
+        );
+        assert_eq!(
+            std::fs::read(&state_file).unwrap(),
+            before,
+            "a refused resume leaves the state file as it was"
+        );
+    }
+
     /// A transport cancel whose envelope still carries a success marker: the
     /// Antigravity shape `agent_result` reads as [`agent_result::AgentStatus::Ambiguous`]
     /// at Layer 1, whatever the run's agent.
