@@ -129,17 +129,21 @@ impl AgentDriver for PiDriver {
         // never listed in `models.json`). Fall back to Pi's `--provider`
         // default (`google`) when `settings.json` carries no `defaultProvider`.
         let provider = configured_pi_provider().unwrap_or_else(|| "google".to_string());
-        let output = std::process::Command::new("pi")
-            .args([
-                "auth",
-                "check",
-                "--json",
-                "--provider",
-                &provider,
-                "--no-refresh",
-            ])
-            .output()
-            .map_err(|e| format!("could not run `pi auth check`: {e}"))?;
+        //
+        // The probe is bounded (#287): a hung check fails closed with a
+        // `HEALTH_CHECK_TIMED_OUT` error instead of parking the caller.
+        let mut cmd = std::process::Command::new("pi");
+        cmd.args([
+            "auth",
+            "check",
+            "--json",
+            "--provider",
+            &provider,
+            "--no-refresh",
+        ])
+        .stdin(std::process::Stdio::null());
+        let output = super::opencode::spawn_with_timeout(&mut cmd, super::opencode::PROBE_TIMEOUT)
+            .map_err(|e| super::health_probe_error("pi auth check", &e))?;
         classify_auth_check(&String::from_utf8_lossy(&output.stdout), output.status.success())
             .map_err(|reason| {
                 format!(

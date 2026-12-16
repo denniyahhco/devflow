@@ -313,6 +313,28 @@ fn ask_declarations_agree<D: AgentDriver + ?Sized>(driver: &D) -> bool {
 /// [`health_check_timed_out`].
 pub const HEALTH_CHECK_TIMED_OUT: &str = "health check timed out";
 
+/// Whether a [`AgentDriver::health`] error `reason` is a probe that timed out
+/// (it starts with [`HEALTH_CHECK_TIMED_OUT`]), as opposed to one that ran and
+/// reported the agent unhealthy (#287).
+pub fn health_check_timed_out(reason: &str) -> bool {
+    reason.starts_with(HEALTH_CHECK_TIMED_OUT)
+}
+
+/// The `health` error for a probe `command` that did not produce output: a
+/// [`HEALTH_CHECK_TIMED_OUT`] message naming the command and the bound when
+/// the bounded probe expired, otherwise the spawn failure. Names only the
+/// command and the bound, never probe output (T-55-09).
+fn health_probe_error(command: &str, error: &std::io::Error) -> String {
+    if error.kind() == std::io::ErrorKind::TimedOut {
+        format!(
+            "{HEALTH_CHECK_TIMED_OUT}: `{command}` did not finish within {}s",
+            opencode::PROBE_TIMEOUT.as_secs()
+        )
+    } else {
+        format!("could not run `{command}`: {error}")
+    }
+}
+
 /// Return the driver for a configured agent kind.
 pub fn driver_for(kind: AgentKind) -> Box<dyn AgentDriver> {
     match kind {
@@ -375,6 +397,35 @@ mod tests {
     use super::*;
     use crate::prompt::stage_prompt;
     use crate::stage::Stage;
+
+    /// #287: an expired probe reads as a named timeout that
+    /// `health_check_timed_out` recognises; a spawn failure keeps its
+    /// pre-#287 text and is not a timeout.
+    #[test]
+    fn health_probe_error_names_a_timeout_and_keeps_spawn_errors() {
+        let timed_out = health_probe_error(
+            "pi auth check",
+            &std::io::Error::new(std::io::ErrorKind::TimedOut, "probe did not exit within 5s"),
+        );
+        assert_eq!(
+            timed_out,
+            "health check timed out: `pi auth check` did not finish within 5s"
+        );
+        assert!(health_check_timed_out(&timed_out));
+
+        let missing = health_probe_error(
+            "pi auth check",
+            &std::io::Error::new(std::io::ErrorKind::NotFound, "No such file or directory"),
+        );
+        assert_eq!(
+            missing,
+            "could not run `pi auth check`: No such file or directory"
+        );
+        assert!(!health_check_timed_out(&missing));
+        assert!(!health_check_timed_out(
+            "no provider credential resolves for provider `google`"
+        ));
+    }
 
     #[test]
     fn driver_for_returns_correct_names() {
