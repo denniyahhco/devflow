@@ -7,15 +7,31 @@ reliability knobs.
 ```toml
 capture_retention = 5
 external_verify_enabled = true
-fallback_agent = "antigravity"   # optional: the rate-limit fallback for the Code stage
+fallback_agents = ["codex", "pi"]   # optional: the rate-limit fallback rotation, in order
+rotate_at_utilization = 0.9         # optional: move on before a denial at this quota utilization
 ```
 
-`fallback_agent` is armed by `devflow start` only, as the run's one-hop
-Code-stage fallback when `--fallback-agent` is not given; the flag overrides
-its value, `devflow resume` does not read it, and no environment variable sets
-it. A key that names no agent, or a `devflow.toml` that does not
-parse, still refuses `devflow start` even when `--fallback-agent` is given. See
-OPERATIONS.md's rate-limit failover section for what the fallback does.
+`fallback_agents` is the run's fallback rotation: the agents that take over, in
+order, when a stage (Plan, Code or Validate) is denied by a quota. Each is used
+once; there is no wrap-around. It is armed by `devflow start` only, when
+`--fallback-agent` is not given; the flag (repeatable) overrides the whole
+list, `devflow resume` does not read it, and no environment variable sets it.
+Each member needs a `devflow_ask` registration (`claude`, `codex` or `pi`;
+Antigravity has none and is refused), must differ from `--agent`, and may be
+listed once. A list that names no agent, a value that is not a list, or a
+`devflow.toml` that does not parse, still refuses `devflow start` even when
+`--fallback-agent` is given. The old single-value `fallback_agent` key is no
+longer read: a file that still has it is refused with a message naming the
+rename to `fallback_agents`.
+
+`rotate_at_utilization` turns on routing by quota utilization. It is off
+unless set, and must be a number strictly between 0 and 1; `start` and
+`resume` refuse any other value, naming the key. When a Claude stage's capture
+reports a utilization at or above it, the next stage launches on the next
+unused member of the rotation, before any denial, and the handoff is recorded
+with reason `utilization`. No flag or environment variable sets it. See
+OPERATIONS.md's rate-limit failover section for what the rotation and the
+threshold do.
 
 ## Auto-answer (`[auto_answer]`)
 

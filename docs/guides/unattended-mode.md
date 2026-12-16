@@ -84,15 +84,18 @@ malformed. Fix the file, or run in supervise mode.
 ### Which agents an auto run accepts
 
 `--mode auto` accepts `claude`, `codex` and `pi`, as the agent and as a
-`--fallback-agent` (or `devflow.toml`'s `fallback_agent` key). Agent choice is
+member of the fallback rotation (`--fallback-agent`, repeatable, or
+`devflow.toml`'s `fallback_agents` list). Agent choice is
 not a preflight condition: since 54.3 the runner engages the chain-flag guard
 for every launch shape, so no agent is refused for the shape it launches on.
 The one agent check is the `devflow_ask` registration: `opencode`, `hermes`
 and `antigravity` have none, and are refused at launch in every mode, auto and
-supervise alike. A fallback is checked at launch as far as launch can tell
-(it differs from the agent, its binary is installed, it has a `devflow_ask`
-registration, its driver is healthy); the full preflight runs again at the
-handoff, and a refusal there leaves the run waiting at the Code gate.
+supervise alike. Each rotation member is checked at launch as far as launch
+can tell (it differs from the agent and from the other members, its binary is
+installed, it has a `devflow_ask` registration, its driver is healthy); the
+full preflight runs again at each handoff, at Plan, Code or Validate. A member
+refused there is passed over for the next one, and when none is left the run
+waits at that stage's rate-limit gate.
 
 ### 2. No plan declares a checkpoint GSD never auto-approves
 
