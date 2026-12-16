@@ -199,3 +199,9 @@ Plan 55-11 can call `stage_utilization(project_root, phase, now)` and `rotate_at
 ---
 *Phase: 55-failover-generalized*
 *Completed: 2026-12-16*
+
+## Self-Check: PASSED
+
+- Commits a8bc794, 2e91bea, e3c332d and e6a3009 are ancestors of HEAD.
+- `55-09-SUMMARY.md` exists. Both modified source files carry the planned `pub fn` items.
+- `requirements.ready-ids` reports FAIL-02 blocked by a sibling plan that still has no SUMMARY, so it is not marked complete yet.
