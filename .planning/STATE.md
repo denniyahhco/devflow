@@ -5,16 +5,16 @@ milestone_name: milestone (ACTIVE — Session Continuity)
 current_phase: 55
 current_phase_name: Failover Generalized
 status: executing
-stopped_at: Completed 55-10-PLAN.md
-last_updated: "2026-12-16T12:27:38.770Z"
+stopped_at: Completed 55-11-PLAN.md
+last_updated: "2026-12-16T13:08:41.881Z"
 last_activity: 2026-12-15
 last_activity_desc: Phase 55 execution started
-state_head: c769a170e9a92dff9fa1ff90db66b4df8bbbfc1f
+state_head: d9cd6f58bfd9ca967eb9dd99d4026c853445bfe7
 progress:
   total_phases: 17
   completed_phases: 1
   total_plans: 286
-  completed_plans: 283
+  completed_plans: 284
   percent: 6
 last_gate_trip: 54.8-43/1
 ---
@@ -180,7 +180,7 @@ change earns 2.0.
 ## Current Position
 
 Phase: 55 (Failover Generalized) — EXECUTING
-Plan: 11 of 13
+Plan: 12 of 13
 Status: Ready to execute
 Last activity: 2026-12-15 — Phase 55 execution started
 ## Recently Shipped
@@ -1379,6 +1379,10 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 55]: 55-09: rotate_at_utilization refuses nan and inf (valid TOML floats) through the is_finite check
 - [Phase 55]: 55-10: any resume --agent passes the recorded-canary check; --agent <same> clears a recorded refusal in the resume's final commit and emits canary_cleared_by_resume; a plain resume still refuses (D-16)
 - [Phase 55]: 55-10: resume --agent <other> after a canary refusal uses HandoffReason::ResumeAfterCanaryRefusal (wire string resume --agent, cause CanaryRefused, no fallback_spent push) (D-11)
+- [Phase 55]: 55-11: routing at a resume is keyed on resume_advance being Some with no --agent; a same-stage resume never routes
+- [Phase 55]: 55-11: a resume's utilization handoff carries the advance (HandoffExtras.advance) so the advance, re-arm, spend and switch are one commit, each member checked once
+- [Phase 55]: 55-11: every member refused at a resume refuses it with nothing written (operator-confirmed 2026-12-15); at a boundary the run waits at a plain gate with no timer
+- [Phase 55]: 55-11: start and resume refuse an unreadable rotate_at_utilization; a boundary only warns and emits utilization_check_skipped
 
 ## Roadmap Evolution
 
@@ -1771,11 +1775,12 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 55 P08 | 40min | 3 tasks | 4 files |
 | Phase 55 P09 | 9 min | 2 tasks | 2 files |
 | Phase 55 P10 | 11 min | 2 tasks | 2 files |
+| Phase 55 P11 | 27min | 3 tasks | 5 files |
 
 ## Session
 
-**Last session:** 2026-12-16T12:27:33.004Z
-**Stopped at:** Completed 55-10-PLAN.md
+**Last session:** 2026-12-16T13:08:35.187Z
+**Stopped at:** Completed 55-11-PLAN.md
 **Resume file:** None
 
 ## Operator Next Steps
