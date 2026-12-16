@@ -3571,6 +3571,79 @@ exit 0
         }
     }
 
+    /// D-13 call site: after a stream stage, the capture's first denial event
+    /// is archived as `phase-NN-code-<capture_started_ms>-<uuid>.json`, with
+    /// `capture_started_ms` taken before the agent was spawned.
+    #[test]
+    fn a_stage_capture_with_a_denial_is_archived_after_the_stage() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(63);
+        std::fs::create_dir_all(root.join(".devflow")).unwrap();
+        let denial = crate::test_support::live_shape_denial_event(
+            crate::test_support::LIVE_RATE_LIMIT_EVENT_PHASE44,
+            None,
+        );
+        let uuid = serde_json::from_str::<serde_json::Value>(&denial).unwrap()["uuid"]
+            .as_str()
+            .expect("the live line carries a uuid")
+            .to_owned();
+        let script = format!(
+            "set -u\nIFS= read -r _turn || exit 91\nprintf '%s\\n' '{INIT_LINE}'\nprintf '%s\\n' '{denial}'\nexit 0\n"
+        );
+        let mut spec = StageSpec::new(
+            root.to_path_buf(),
+            phase,
+            AgentKind::Claude,
+            "sh".to_string(),
+            StageIo::Stream {
+                prompt: "prompt".to_string(),
+                idle_timeout: Duration::from_secs(60),
+            },
+        );
+        spec.stage = Some(Stage::Code);
+        spec.args = vec!["-c".to_string(), script];
+        let now_ms = || {
+            u64::try_from(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_millis(),
+            )
+            .unwrap()
+        };
+        let before = now_ms();
+        let token = crate::stop::StopToken::for_run();
+        run_stage(spec, &token).expect("the monitor supervises the stub");
+        let after = now_ms();
+
+        let files: Vec<String> =
+            std::fs::read_dir(crate::agent_result::rate_limit_events_dir(root))
+                .map(|entries| {
+                    entries
+                        .flatten()
+                        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                        .collect()
+                })
+                .unwrap_or_default();
+        assert_eq!(files.len(), 1, "exactly one archive expected: {files:?}");
+        let started: u64 = files[0]
+            .strip_prefix("phase-63-code-")
+            .and_then(|rest| rest.strip_suffix(&format!("-{uuid}.json")))
+            .unwrap_or_else(|| panic!("unexpected archive name {}", files[0]))
+            .parse()
+            .expect("the capture start is epoch milliseconds");
+        assert!(
+            (before..=after).contains(&started),
+            "capture_started_ms {started} is outside the stage run [{before}, {after}]"
+        );
+        let content = std::fs::read_to_string(
+            crate::agent_result::rate_limit_events_dir(root).join(&files[0]),
+        )
+        .unwrap();
+        assert_eq!(content, format!("{denial}\n"));
+    }
+
     /// Phase 53, review concern 13: an agent held on `devflow_ask` is silent
     /// while the operator decides; inside the question bound that silence is
     /// not a hang.
