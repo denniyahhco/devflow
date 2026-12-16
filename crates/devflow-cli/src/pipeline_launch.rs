@@ -10151,6 +10151,208 @@ mod tests {
         );
     }
 
+    /// FAIL-03 (D-10, D-11): after a rate-limit hop claude → codex at Code, the
+    /// relaunched codex prompt ends with the handoff block naming claude and the
+    /// quota denial, and the handoff commit persisted the note it was built from.
+    #[test]
+    fn a_handoff_relaunch_prompt_carries_the_handoff_block() {
+        const NAME: &str =
+            "pipeline_launch::tests::a_handoff_relaunch_prompt_carries_the_handoff_block";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            let path_dir = argv_recording_agents_dir();
+            let output =
+                crate::test_support::run_hermetic_test_in_child(NAME, path_dir.path(), &[]);
+            devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let phase = PhaseId::new(6061);
+        let argv = fail_over_from_code(dir.path(), phase, None);
+        let block = prompt::handoff_block(AgentKind::Claude, prompt::HandoffCause::RateLimited);
+        assert!(
+            argv.iter().any(|arg| arg.ends_with(&block)),
+            "the relaunched codex prompt ends with the handoff block: {argv:?}"
+        );
+        let reloaded = workflow::load_state(dir.path(), phase).unwrap();
+        assert_eq!(
+            reloaded.handoff_note,
+            Some(devflow_core::state::HandoffNote::new(
+                AgentKind::Claude,
+                prompt::HandoffCause::RateLimited
+            )),
+            "the handoff commit persisted the note"
+        );
+    }
+
+    /// FAIL-03 (D-10, ROADMAP criterion 3): a first launch, with no handoff,
+    /// carries none of the handoff block's text. Control in the same test, so
+    /// the absence can fail: the same launch with a handoff note carries the
+    /// block, last, after the operator-override block (T-55-13).
+    #[test]
+    fn a_first_launch_carries_no_handoff_block() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut state = override_launch_state(root);
+        let launch = prepare_stage_launch(&mut state, "stage prompt".to_string(), None).unwrap();
+        let text = delivered_text(&launch);
+        assert!(
+            !text.contains(prompt::HANDOFF_KEEP_UNCOMMITTED_WORK),
+            "a first launch has no uncommitted-work sentence:\n{text}"
+        );
+        assert!(
+            !text.contains("You are taking over this stage"),
+            "a first launch takes nothing over:\n{text}"
+        );
+
+        let run = state.started_at.clone();
+        append_events(
+            root,
+            &[
+                override_asked("q1"),
+                override_event("q1", "o1", "b", "a", &run),
+            ],
+        );
+        state.handoff_note = Some(devflow_core::state::HandoffNote::new(
+            AgentKind::Codex,
+            prompt::HandoffCause::CanaryRefused,
+        ));
+        let launch = prepare_stage_launch(&mut state, "stage prompt".to_string(), None).unwrap();
+        let text = delivered_text(&launch);
+        let block = prompt::handoff_block(AgentKind::Codex, prompt::HandoffCause::CanaryRefused);
+        assert!(
+            text.trim_end().ends_with(&block),
+            "control: a launch with a handoff note ends with the block:\n{text}"
+        );
+        let override_at = text
+            .find(prompt::OVERRIDE_INTRODUCTION)
+            .expect("control: the override block is present");
+        assert!(
+            override_at < text.find(&block).unwrap(),
+            "the handoff block follows the override block:\n{text}"
+        );
+    }
+
+    /// FAIL-03 (D-11, restart control): the run stops after the handoff commit and
+    /// before the relaunch, which is where `after_failover_commit` holds a runner, and
+    /// a plain `resume` then launches the replacement with the block, because the note
+    /// was persisted in the handoff commit rather than held in memory.
+    #[test]
+    fn a_resume_after_the_handoff_commit_keeps_the_handoff_block() {
+        const NAME: &str =
+            "pipeline_launch::tests::a_resume_after_the_handoff_commit_keeps_the_handoff_block";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            let path_dir = argv_recording_agents_dir();
+            let output =
+                crate::test_support::run_hermetic_test_in_child(NAME, path_dir.path(), &[]);
+            devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(6062);
+        init_repo(root);
+        let mut state = State::new(
+            phase,
+            AgentKind::Claude,
+            Mode::Supervise,
+            root.to_path_buf(),
+        );
+        state.verification_baseline_captured = true;
+        state.stage = Stage::Code;
+        state.fallback_agents = vec![AgentKind::Codex];
+        workflow::save_state(&state).unwrap();
+
+        // The commit `fail_over_on_rate_limit` makes, then the stop a runner held at
+        // `after_failover_commit` records when its token fires: nothing is relaunched.
+        let handed = hand_off_agent(
+            root,
+            &mut state,
+            AgentKind::Codex,
+            HandoffReason::RateLimited,
+            None,
+            &mut Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            handed,
+            HandoffOutcome::HandedOff {
+                from: AgentKind::Claude
+            }
+        );
+        let _ = crate::stop_record::record_runner_stop(root, phase, None);
+        let stopped = workflow::load_state(root, phase).unwrap();
+        assert!(
+            stopped.stopped,
+            "premise: the run is stopped before the relaunch"
+        );
+        assert!(
+            !root.join("codex-argv.done").exists(),
+            "premise: codex was never launched"
+        );
+
+        crate::service::double::set_full_runner(true);
+        let result = resume(root, phase, None);
+        let _runners = crate::service::double::LaunchedRunners;
+        result.unwrap();
+        let block = prompt::handoff_block(AgentKind::Claude, prompt::HandoffCause::RateLimited);
+        let argv = recorded_argv(root, "codex");
+        assert!(
+            argv.iter().any(|arg| arg.ends_with(&block)),
+            "the resumed replacement's prompt ends with the handoff block: {argv:?}"
+        );
+    }
+
+    /// FAIL-03 (D-11): `resume --agent codex` writes the note with the operator's
+    /// cause in the handoff commit, and the launched codex prompt ends with that
+    /// block.
+    #[test]
+    fn resume_agent_carries_the_operator_resume_cause() {
+        const NAME: &str = "pipeline_launch::tests::resume_agent_carries_the_operator_resume_cause";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            let path_dir = argv_recording_agents_dir();
+            let output =
+                crate::test_support::run_hermetic_test_in_child(NAME, path_dir.path(), &[]);
+            devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(6063);
+        save_stopped_code_run(root, phase, &[], &[]);
+
+        let snapshot: std::rc::Rc<std::cell::RefCell<Option<State>>> = std::rc::Rc::default();
+        let seen = std::rc::Rc::clone(&snapshot);
+        let hook_root = root.to_path_buf();
+        set_after_handoff(move || {
+            *seen.borrow_mut() = Some(workflow::load_state(&hook_root, phase).unwrap());
+        });
+
+        crate::service::double::set_full_runner(true);
+        let result =
+            resume_with_fallback(root, phase, Some(AgentKind::Codex), vec![], false, false);
+        let _runners = crate::service::double::LaunchedRunners;
+        result.expect("resume --agent codex hands off");
+
+        let between = snapshot
+            .borrow_mut()
+            .take()
+            .expect("the hook ran after the handoff");
+        assert_eq!(
+            between.handoff_note,
+            Some(devflow_core::state::HandoffNote::new(
+                AgentKind::Claude,
+                prompt::HandoffCause::OperatorResume
+            )),
+            "the handoff commit writes the operator's cause"
+        );
+        let block = prompt::handoff_block(AgentKind::Claude, prompt::HandoffCause::OperatorResume);
+        let argv = recorded_argv(root, "codex");
+        assert!(
+            argv.iter().any(|arg| arg.ends_with(&block)),
+            "the codex prompt ends with the operator-resume block: {argv:?}"
+        );
+    }
+
     /// Write a capture whose Layer 1 marker reads success, with exit code 0.
     fn write_success_capture(root: &Path, phase: PhaseId) {
         let stdout = devflow_core::agent_result::stdout_path(root, phase);

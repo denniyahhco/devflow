@@ -4094,6 +4094,116 @@ mod tests {
         );
     }
 
+    /// The handoff note the rows below seed: Codex took the stage over from Claude.
+    fn seeded_handoff() -> Option<devflow_core::state::HandoffNote> {
+        Some(devflow_core::state::HandoffNote::new(
+            AgentKind::Claude,
+            devflow_core::prompt::HandoffCause::RateLimited,
+        ))
+    }
+
+    /// FAIL-03 (D-11): `handoff_note` is for the stage the handoff happened in, so
+    /// it is `None` once the run leaves that stage: entering the next stage
+    /// (`enter_stage`, through `transition`), the Validate loop-back to Code
+    /// (`prepare_loop_back_to_code`), `finish_run` and the `--until` halt. Control,
+    /// so each cleared assertion can fail: a stop and resume at the same stage
+    /// keeps the note, because that agent is still the one that inherited the work.
+    #[test]
+    fn entering_the_next_stage_clears_the_handoff_note() {
+        const NAME: &str = "pipeline_gate::tests::entering_the_next_stage_clears_the_handoff_note";
+        enter_path_isolated_child!(NAME, waiting_codex_dir());
+
+        // `enter_stage`, through `transition` out of Plan and out of Code.
+        for (number, from, to) in [
+            (6064, Stage::Plan, Stage::Code),
+            (6065, Stage::Code, Stage::Validate),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let phase = PhaseId::new(number);
+            let mut state = noted_state(dir.path(), phase, from);
+            state.handoff_note = seeded_handoff();
+            workflow::save_state(&state).unwrap();
+            let result = transition(dir.path(), &mut state, to);
+            let moved = workflow::load_state(dir.path(), phase).unwrap();
+            result.unwrap();
+            assert_eq!(moved.stage, to);
+            assert_eq!(
+                moved.handoff_note, None,
+                "{from} -> {to}: entering the next stage clears the handoff note"
+            );
+        }
+
+        // Validate -> Code through the loop-back, which does not call `enter_stage`.
+        let dir = tempfile::tempdir().unwrap();
+        let phase = PhaseId::new(6066);
+        let mut state = noted_state(dir.path(), phase, Stage::Validate);
+        state.handoff_note = seeded_handoff();
+        workflow::save_state(&state).unwrap();
+        prepare_loop_back_to_code(
+            dir.path(),
+            &mut state,
+            FixType::GapsOnly,
+            None,
+            None,
+            LoopBackReason::GateResponse,
+            false,
+        )
+        .unwrap();
+        let looped = workflow::load_state(dir.path(), phase).unwrap();
+        assert_eq!(looped.stage, Stage::Code);
+        assert_eq!(
+            looped.handoff_note, None,
+            "the loop-back to Code clears Validate's handoff note"
+        );
+
+        // `finish_run` from Validate.
+        let dir = tempfile::tempdir().unwrap();
+        let phase = PhaseId::new(6067);
+        let mut state = noted_state(dir.path(), phase, Stage::Validate);
+        state.handoff_note = seeded_handoff();
+        workflow::save_state(&state).unwrap();
+        finish_run(dir.path(), &mut state, test_permit()).unwrap();
+        let finished = workflow::load_state(dir.path(), phase).unwrap();
+        assert!(finished.finished, "the run finished");
+        assert_eq!(
+            finished.handoff_note, None,
+            "the run's end clears the handoff note"
+        );
+
+        // The `--until` halt, `transition`'s early-return commit.
+        let dir = tempfile::tempdir().unwrap();
+        let phase = PhaseId::new(6068);
+        let mut state = noted_state(dir.path(), phase, Stage::Plan);
+        state.handoff_note = seeded_handoff();
+        state.stop_until = Some(Stage::Plan);
+        workflow::save_state(&state).unwrap();
+        transition(dir.path(), &mut state, Stage::Code).unwrap();
+        let halted = workflow::load_state(dir.path(), phase).unwrap();
+        assert!(halted.stopped, "the --until halt fired");
+        assert_eq!(
+            halted.handoff_note, None,
+            "the --until halt clears the handoff note"
+        );
+
+        // Control: a stop and resume at Plan, with no stage change, keeps it.
+        let dir = tempfile::tempdir().unwrap();
+        let phase = PhaseId::new(6069);
+        let mut state = noted_state(dir.path(), phase, Stage::Plan);
+        state.handoff_note = seeded_handoff();
+        state.stopped = true;
+        state.stop_reason = Some("stopped by the operator".to_string());
+        workflow::save_state(&state).unwrap();
+        let result = crate::pipeline_launch::resume(dir.path(), phase, None);
+        let resumed = workflow::load_state(dir.path(), phase).unwrap();
+        result.unwrap();
+        assert_eq!(resumed.stage, Stage::Plan);
+        assert_eq!(
+            resumed.handoff_note,
+            seeded_handoff(),
+            "control: a stop and resume at the same stage keeps the handoff note"
+        );
+    }
+
     /// One write of `State.stage` the stage-write scan found: the file, the
     /// 1-based line, the function it sits in, and the receiver written through.
     #[derive(Debug, Clone, PartialEq, Eq)]
