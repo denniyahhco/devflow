@@ -964,7 +964,7 @@ pub(crate) fn validate_fallback_agent(state: &State, fallback: AgentKind) -> Res
         .map_err(|reason| CliError::Message(format!("--fallback-agent {fallback} {reason}")))
 }
 
-/// Validate a fallback supplied by `devflow.toml`'s `fallback_agent` key:
+/// Validate a member supplied by `devflow.toml`'s `fallback_agents` key:
 /// applies the same checks as [`validate_fallback_agent`] while naming the
 /// config key rather than the `--fallback-agent` flag in the refusal reason.
 pub(crate) fn validate_fallback_agent_from_config(
@@ -973,9 +973,9 @@ pub(crate) fn validate_fallback_agent_from_config(
 ) -> Result<(), CliError> {
     validate_fallback_reason(state, fallback).map_err(|reason| {
         CliError::Message(format!(
-            "devflow.toml's fallback_agent ({fallback}) is refused: {fallback} {reason}\npass \
+            "devflow.toml's fallback_agents ({fallback}) is refused: {fallback} {reason}\npass \
              --fallback-agent <other> to choose another fallback, or remove \
-             fallback_agent from devflow.toml"
+             {fallback} from fallback_agents in devflow.toml"
         ))
     })
 }
@@ -1016,7 +1016,7 @@ pub(crate) fn validate_fallback_rotation(
                      once, so name each agent at most once"
                 ),
                 RotationSource::Config => format!(
-                    "devflow.toml's fallback rotation lists {member} twice; the rotation is \
+                    "devflow.toml's fallback_agents lists {member} twice; the rotation is \
                      walked once, so name each agent at most once"
                 ),
             }));
