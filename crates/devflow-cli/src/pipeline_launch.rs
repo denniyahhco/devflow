@@ -7339,6 +7339,455 @@ mod tests {
         );
     }
 
+    // ---- FAIL-02 at resume: a resume that launches the next stage (D-08) ----
+
+    /// An `--until plan` halt of `phase` on claude at `root` (a fresh repo), with
+    /// `rotation` saved unused, `rotate_at_utilization = 0.9`, and the Plan capture
+    /// reading `utilization`. Its delivery canary is recorded `Confirmed`.
+    fn save_until_plan_halt_at(
+        root: &Path,
+        phase: PhaseId,
+        rotation: &[AgentKind],
+        utilization: f64,
+    ) {
+        init_repo(root);
+        save_stopped_in_plan(
+            root,
+            phase,
+            AgentKind::Claude,
+            &crate::pipeline_gate::until_halt_reason(Stage::Plan),
+        );
+        workflow::update_state(root, phase, |s| {
+            s.fallback_agents = rotation.to_vec();
+            s.canary = Some(canary::CanaryOutcome::Confirmed);
+            Ok::<_, CliError>(())
+        })
+        .unwrap();
+        write_rotate_at_utilization(root, "0.9");
+        write_utilization_capture(root, phase, utilization);
+    }
+
+    /// The position of the first `name` event in `root`'s log.
+    fn first_event_at(root: &Path, name: &str) -> Option<usize> {
+        std::fs::read_to_string(devflow_core::events::events_path(root))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .position(|event| event["event"] == name)
+    }
+
+    /// A hook for [`set_after_handoff`] that records the state on disk right after the
+    /// handoff commit, and the cell it records into.
+    fn snapshot_after_handoff(
+        root: &Path,
+        phase: PhaseId,
+    ) -> std::rc::Rc<std::cell::RefCell<Option<State>>> {
+        let snapshot: std::rc::Rc<std::cell::RefCell<Option<State>>> = std::rc::Rc::default();
+        let seen = std::rc::Rc::clone(&snapshot);
+        let hook_root = root.to_path_buf();
+        set_after_handoff(move || {
+            *seen.borrow_mut() = Some(workflow::load_state(&hook_root, phase).unwrap());
+        });
+        snapshot
+    }
+
+    /// FAIL-02 (D-08, "including after a resume or a --until/pause stop"): a resume
+    /// without `--agent` of a run its `--until plan` cap halted launches Code, the next
+    /// stage, so it routes on the Plan capture's 0.95: Code launches under codex, the
+    /// `transition` precedes an `agent_handoff` with reason `utilization`, and the
+    /// handoff note survives the resume's final commit.
+    #[test]
+    fn resume_routes_on_utilization_when_no_agent_is_given() {
+        const NAME: &str =
+            "pipeline_launch::tests::resume_routes_on_utilization_when_no_agent_is_given";
+        if parent_of_a_claude_and_codex_child(NAME, &[]) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(6130);
+        save_until_plan_halt_at(root, phase, &[AgentKind::Codex], 0.95);
+
+        let result = resume(root, phase, None);
+        let _runners = crate::service::double::LaunchedRunners;
+        result.unwrap();
+
+        let moved_at = first_event_at(root, "transition");
+        let handed_at = first_event_at(root, "agent_handoff");
+        assert!(
+            moved_at.is_some() && moved_at < handed_at,
+            "the transition precedes the handoff: {moved_at:?} {handed_at:?}"
+        );
+        let handoffs = events_named(root, "agent_handoff");
+        assert_eq!(handoffs.len(), 1, "{handoffs:?}");
+        assert_eq!(handoffs[0]["reason"], "utilization", "{}", handoffs[0]);
+        assert_eq!(handoffs[0]["stage"], "code", "{}", handoffs[0]);
+        assert_eq!(handoffs[0]["utilization"], 0.95, "{}", handoffs[0]);
+        assert_eq!(handoffs[0]["threshold"], 0.9, "{}", handoffs[0]);
+        let reloaded = workflow::load_state(root, phase).unwrap();
+        assert_eq!(reloaded.stage, Stage::Code);
+        assert_eq!(reloaded.agent, AgentKind::Codex);
+        assert!(!reloaded.stopped);
+        assert_eq!(reloaded.fallback_spent, vec![AgentKind::Claude]);
+        assert_eq!(
+            reloaded.handoff_note,
+            Some(HandoffNote::new(
+                AgentKind::Claude,
+                prompt::HandoffCause::Utilization
+            )),
+            "the handoff note survives the final commit"
+        );
+        let (_, probe) = first_step_after_resume(root, phase);
+        assert_eq!(probe, vec![(Stage::Code, AgentKind::Codex)]);
+    }
+
+    /// Review round 1 item 6 (D-08, never mid-stage): a resume that relaunches the stage
+    /// it stopped in never routes, whatever the capture reads. (a) A run stopped in Code
+    /// (not an `--until` halt) relaunches Code on claude; (b) `resume --reviews` of an
+    /// `--until plan` halt reruns Plan on claude.
+    #[test]
+    fn a_same_stage_resume_never_routes_on_utilization() {
+        const NAME: &str =
+            "pipeline_launch::tests::a_same_stage_resume_never_routes_on_utilization";
+        if parent_of_a_claude_and_codex_child(NAME, &[]) {
+            return;
+        }
+        let code_dir = tempfile::tempdir().unwrap();
+        let root = code_dir.path();
+        let phase = PhaseId::new(6131);
+        save_stopped_code_run(root, phase, &[AgentKind::Codex], &[]);
+        write_rotate_at_utilization(root, "0.9");
+        write_utilization_capture(root, phase, 0.95);
+
+        let result = resume(root, phase, None);
+        let _runners = crate::service::double::LaunchedRunners;
+        result.unwrap();
+
+        assert!(
+            events_named(root, "agent_handoff").is_empty(),
+            "a same-stage resume does not route"
+        );
+        let reloaded = workflow::load_state(root, phase).unwrap();
+        assert_eq!(
+            (reloaded.stage, reloaded.agent),
+            (Stage::Code, AgentKind::Claude)
+        );
+        assert_eq!(reloaded.fallback_agents, vec![AgentKind::Codex]);
+
+        let reviews_dir = tempfile::tempdir().unwrap();
+        let root = reviews_dir.path();
+        let phase = PhaseId::new(6132);
+        save_until_plan_halt_at(root, phase, &[AgentKind::Codex], 0.95);
+        write_reviews_file(root, phase);
+
+        let result = resume_with_fallback(root, phase, None, vec![], true, false);
+        let _runners = crate::service::double::LaunchedRunners;
+        result.unwrap();
+
+        assert!(
+            events_named(root, "agent_handoff").is_empty(),
+            "a reviews resume does not route"
+        );
+        let reloaded = workflow::load_state(root, phase).unwrap();
+        assert_eq!(
+            (reloaded.stage, reloaded.agent),
+            (Stage::Plan, AgentKind::Claude)
+        );
+        assert!(reloaded.reviews_pass);
+        assert_eq!(reloaded.fallback_agents, vec![AgentKind::Codex]);
+    }
+
+    /// A `pi` stub whose `pi auth check` answers ready on its first call and not ready
+    /// on every later one, appending one line per call to `pi-auth-calls` beside itself.
+    const PI_READY_ONCE_STUB: &str = "#!/bin/sh\ncase \"$1\" in\n  auth)\n    \
+        calls=\"${0%/*}/pi-auth-calls\"\n    \
+        if [ -e \"$calls\" ]; then\n      echo call >> \"$calls\"\n      \
+        printf '%s\\n' '{\"status\":\"not_ready\"}'\n      exit 1\n    fi\n    \
+        echo call >> \"$calls\"\n    printf '%s\\n' '{\"status\":\"ready\"}'\n    exit 0 ;;\n\
+        esac\nexit 0\n";
+
+    /// Review round 1 item 7 (T-55-30): the advance and the utilization handoff are one
+    /// write, with each member checked once, immediately before it. pi answers ready
+    /// only on its first health check, so a resume that checked it twice would refuse
+    /// after advancing. The state on disk right after the handoff commit already reads
+    /// Code, pi and no `--until` cap; `transition` precedes `agent_handoff`; and the
+    /// parent half counts exactly one health check.
+    #[test]
+    fn a_utilization_handoff_on_resume_advances_and_hands_off_in_one_write() {
+        const NAME: &str = "pipeline_launch::tests::\
+                            a_utilization_handoff_on_resume_advances_and_hands_off_in_one_write";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            let path_dir = agent_free_dir_with_agent_stub("claude");
+            devflow_core::test_support::write_executable(
+                &path_dir.path().join("pi"),
+                PI_READY_ONCE_STUB,
+            );
+            let output =
+                crate::test_support::run_hermetic_test_in_child(NAME, path_dir.path(), &[]);
+            devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
+            let calls =
+                std::fs::read_to_string(path_dir.path().join("pi-auth-calls")).unwrap_or_default();
+            assert_eq!(calls.lines().count(), 1, "pi was checked once: {calls:?}");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(6133);
+        save_until_plan_halt_at(root, phase, &[AgentKind::Pi], 0.95);
+        let snapshot = snapshot_after_handoff(root, phase);
+        let state = workflow::load_state(root, phase).unwrap();
+
+        let result = resume_loaded(root, phase, state, None, vec![], false, false);
+
+        let between = snapshot
+            .borrow_mut()
+            .take()
+            .expect("the hook ran after the handoff");
+        result.expect("the resume hands Code to pi");
+        assert_eq!(
+            between.stage,
+            Stage::Code,
+            "the advance is in the handoff's write"
+        );
+        assert_eq!(between.agent, AgentKind::Pi, "the handoff committed");
+        assert_eq!(
+            between.stop_until, None,
+            "the fired cap is spent in the same write"
+        );
+        let moved_at = first_event_at(root, "transition");
+        let handed_at = first_event_at(root, "agent_handoff");
+        assert!(
+            moved_at.is_some() && moved_at < handed_at,
+            "the transition precedes the handoff: {moved_at:?} {handed_at:?}"
+        );
+        assert_eq!(
+            events_named(root, "agent_handoff")[0]["reason"],
+            "utilization"
+        );
+    }
+
+    /// The rotation notice a resume that leaves codex on the run prints, for `members`.
+    fn notice_after_codex(members: &[AgentKind]) -> String {
+        let mut notice = Vec::new();
+        print_rotation_notice_to(&mut notice, members, AgentKind::Codex);
+        String::from_utf8(notice).unwrap()
+    }
+
+    /// D-02, D-03 (#299), D-08 and review round 1 items 7 and 8: a resume with
+    /// `--fallback-agent` routes on the rotation it leaves armed, in one commit with its
+    /// re-arm and the target's removal. (a) No saved rotation, `--fallback-agent codex`:
+    /// Code goes to codex and nothing is left. (b) Saved `[pi]`, `--fallback-agent codex
+    /// --fallback-agent pi`: the hop takes codex, the re-armed rotation's first member,
+    /// not the saved pi, and pi is left. The run's agent is never in its own rotation,
+    /// and the parent half finds each rotation notice on the child's stderr, printed from
+    /// the rotation the state holds.
+    #[test]
+    fn a_rearming_resume_routes_on_the_new_rotation_in_one_commit() {
+        const NAME: &str =
+            "pipeline_launch::tests::a_rearming_resume_routes_on_the_new_rotation_in_one_commit";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            let path_dir = agent_free_dir_with_agent_stub("claude");
+            add_agent_stub(path_dir.path(), "codex");
+            devflow_core::test_support::write_executable(
+                &path_dir.path().join("pi"),
+                PI_READY_STUB,
+            );
+            let output =
+                crate::test_support::run_hermetic_test_in_child(NAME, path_dir.path(), &[]);
+            devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            for notice in [
+                notice_after_codex(&[]),
+                notice_after_codex(&[AgentKind::Pi]),
+            ] {
+                assert!(
+                    stderr.contains(notice.trim_end()),
+                    "`{}` is not on the child's stderr:\n{stderr}",
+                    notice.trim_end()
+                );
+            }
+            assert!(
+                !stderr.contains("fallback rotation after codex: codex"),
+                "no notice names codex as its own member:\n{stderr}"
+            );
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(6134);
+        save_until_plan_halt_at(root, phase, &[], 0.95);
+        let snapshot = snapshot_after_handoff(root, phase);
+
+        let result = resume_with_fallback(root, phase, None, vec![AgentKind::Codex], false, false);
+        let _runners = crate::service::double::LaunchedRunners;
+        result.unwrap();
+
+        let between = snapshot
+            .borrow_mut()
+            .take()
+            .expect("the hook ran after the handoff");
+        assert_eq!(
+            (between.stage, between.agent, between.fallback_agents),
+            (Stage::Code, AgentKind::Codex, vec![]),
+            "the advance, the handoff, the re-arm and codex's removal are one write"
+        );
+        let handoffs = events_named(root, "agent_handoff");
+        assert_eq!(handoffs.len(), 1, "{handoffs:?}");
+        assert_eq!(handoffs[0]["reason"], "utilization", "{}", handoffs[0]);
+        let reloaded = workflow::load_state(root, phase).unwrap();
+        assert_eq!(reloaded.agent, AgentKind::Codex);
+        assert!(reloaded.fallback_agents.is_empty());
+        assert_eq!(reloaded.fallback_spent, vec![AgentKind::Claude]);
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(6135);
+        save_until_plan_halt_at(root, phase, &[AgentKind::Pi], 0.95);
+        let snapshot = snapshot_after_handoff(root, phase);
+
+        let result = resume_with_fallback(
+            root,
+            phase,
+            None,
+            vec![AgentKind::Codex, AgentKind::Pi],
+            false,
+            false,
+        );
+        let _runners = crate::service::double::LaunchedRunners;
+        result.unwrap();
+
+        let between = snapshot
+            .borrow_mut()
+            .take()
+            .expect("the hook ran after the handoff");
+        assert_eq!(
+            (between.agent, between.fallback_agents.clone()),
+            (AgentKind::Codex, vec![AgentKind::Pi]),
+            "the hop takes the re-armed rotation's first member"
+        );
+        let handoffs = events_named(root, "agent_handoff");
+        assert_eq!(handoffs[0]["to_agent"], "codex", "{}", handoffs[0]);
+        let reloaded = workflow::load_state(root, phase).unwrap();
+        assert_eq!(reloaded.agent, AgentKind::Codex);
+        assert_eq!(reloaded.fallback_agents, vec![AgentKind::Pi]);
+        assert!(!reloaded.fallback_agents.contains(&reloaded.agent));
+    }
+
+    /// Operator Q2, confirmed 2026-12-15 for a resume: over the threshold with rotation
+    /// `[codex, pi]` and neither on the PATH, the foreground resume cannot open the plain
+    /// gate, so it is refused before any write, naming the exhausted rotation, the
+    /// reading, the threshold and `devflow resume --phase N --agent claude`. Each member
+    /// is refused once, no `transition` is recorded, the state file is unchanged and
+    /// nothing is launched.
+    #[test]
+    fn a_resume_whose_every_member_is_refused_is_refused_before_any_write() {
+        const NAME: &str = "pipeline_launch::tests::\
+                            a_resume_whose_every_member_is_refused_is_refused_before_any_write";
+        enter_agent_free_child!(NAME, "claude");
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(6136);
+        save_until_plan_halt_at(root, phase, &[AgentKind::Codex, AgentKind::Pi], 0.95);
+        let state_file = workflow::state_path(root, phase);
+        let before = std::fs::read(&state_file).unwrap();
+
+        let result = resume(root, phase, None);
+        let _runners = crate::service::double::LaunchedRunners;
+        let err = result
+            .expect_err("a resume with every member refused is refused")
+            .to_string();
+
+        for part in [
+            "the fallback rotation is exhausted (spent: none; refused: codex, pi)".to_string(),
+            "0.95".to_string(),
+            "0.90".to_string(),
+            format!("devflow resume --phase {phase} --agent claude"),
+        ] {
+            assert!(err.contains(&part), "`{part}` is not in: {err}");
+        }
+        let refused = events_named(root, "agent_handoff_refused");
+        let targets: Vec<&serde_json::Value> =
+            refused.iter().map(|event| &event["to_agent"]).collect();
+        assert_eq!(targets, ["codex", "pi"], "{refused:?}");
+        assert!(
+            events_named(root, "transition").is_empty(),
+            "nothing advanced"
+        );
+        assert_eq!(
+            std::fs::read(&state_file).unwrap(),
+            before,
+            "a refused resume changes nothing: {err}"
+        );
+        assert!(
+            crate::service::double::launched_units().is_empty(),
+            "nothing launched"
+        );
+    }
+
+    /// Control (D-08): `resume --agent claude` names the agent, so it never routes on
+    /// utilization: Code launches on claude with codex still unused.
+    #[test]
+    fn resume_with_an_agent_does_not_route_on_utilization() {
+        const NAME: &str =
+            "pipeline_launch::tests::resume_with_an_agent_does_not_route_on_utilization";
+        if parent_of_a_claude_and_codex_child(NAME, &[]) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(6137);
+        save_until_plan_halt_at(root, phase, &[AgentKind::Codex], 0.95);
+
+        let result = resume(root, phase, Some(AgentKind::Claude));
+        let _runners = crate::service::double::LaunchedRunners;
+        result.unwrap();
+
+        assert!(events_named(root, "agent_handoff").is_empty(), "no handoff");
+        let reloaded = workflow::load_state(root, phase).unwrap();
+        assert_eq!(
+            (reloaded.stage, reloaded.agent),
+            (Stage::Code, AgentKind::Claude)
+        );
+        assert_eq!(reloaded.fallback_agents, vec![AgentKind::Codex]);
+    }
+
+    /// D-08: an invalid `rotate_at_utilization` refuses `resume` naming the key, with
+    /// nothing written and nothing launched.
+    #[test]
+    fn a_bad_rotation_threshold_refuses_resume() {
+        const NAME: &str = "pipeline_launch::tests::a_bad_rotation_threshold_refuses_resume";
+        if parent_of_a_claude_and_codex_child(NAME, &[]) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(6138);
+        save_until_plan_halt_at(root, phase, &[AgentKind::Codex], 0.95);
+        write_rotate_at_utilization(root, "1.5");
+        let state_file = workflow::state_path(root, phase);
+        let before = std::fs::read(&state_file).unwrap();
+
+        let result = resume(root, phase, None);
+        let _runners = crate::service::double::LaunchedRunners;
+        let err = result
+            .expect_err("a bad threshold refuses the resume")
+            .to_string();
+
+        assert!(
+            err.contains("rotate_at_utilization"),
+            "names the key: {err}"
+        );
+        assert_eq!(
+            std::fs::read(&state_file).unwrap(),
+            before,
+            "nothing was written: {err}"
+        );
+        assert!(
+            crate::service::double::launched_units().is_empty(),
+            "nothing launched"
+        );
+    }
+
     /// The notify command a refusal test saves, and the different one its child's
     /// environment carries: a refused resume must leave the saved one in place.
     const SAVED_NOTIFY: &str = "old";
