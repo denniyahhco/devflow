@@ -293,6 +293,13 @@ pub struct State {
     /// R-2): a rate limit at any other stage waits at the stage's gate and
     /// leaves the fallback unused. One handoff sets [`Self::fallback_consumed`],
     /// after which a later rate limit waits at the gate too (D-05).
+    ///
+    /// Deprecated in Phase 55 (D-01): replaced by [`Self::fallback_agents`] and
+    /// [`Self::fallback_spent`]. Nothing reads it; it stays because removing a
+    /// `pub` field is a semver break.
+    #[deprecated(
+        note = "replaced by fallback_agents and fallback_spent (Phase 55, D-01); never read"
+    )]
     #[serde(default)]
     pub fallback_agent: Option<AgentKind>,
     /// Whether this run has already handed off to [`Self::fallback_agent`]
@@ -302,6 +309,11 @@ pub struct State {
     ///
     /// `false` means EITHER "the fallback has not been used" OR "the state was
     /// written by a binary predating this field" — both behave identically.
+    ///
+    /// Deprecated in Phase 55 (D-01) with [`Self::fallback_agent`].
+    #[deprecated(
+        note = "replaced by fallback_agents and fallback_spent (Phase 55, D-01); never read"
+    )]
     #[serde(default)]
     pub fallback_consumed: bool,
     /// The run's unused fallback rotation (FAIL-01, D-01): the agents a denial
@@ -588,6 +600,8 @@ pub struct AgentParseError(String);
 impl State {
     /// Create a new state for starting a phase at the [`Stage::Plan`] stage, the first stage
     /// a run launches.
+    // D-01: the deprecated scalar fallback fields still need a value in the literal.
+    #[allow(deprecated)]
     pub fn new(phase: PhaseId, agent: AgentKind, mode: Mode, project_root: PathBuf) -> Self {
         State {
             stage: Stage::Plan,
@@ -798,6 +812,7 @@ mod tests {
     /// file written before either field existed still loads, as "no fallback,
     /// unused".
     #[test]
+    #[allow(deprecated)] // D-01: pins the deprecated scalar fields' persisted keys
     fn fallback_fields_round_trip_and_tolerate_states_predating_them() {
         let mut state = State::new(
             PhaseId::new(1),
