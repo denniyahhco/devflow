@@ -852,15 +852,16 @@ about one either way. A torn final line outranks a quota denial parsed before
 it, because the torn line may be a later event that replaced the denial: the
 stage is never classified as rate-limited, so no failover and no rate-limit
 gate follow. At an idle timeout it is recorded as one, flagged torn, and stops at a
-gate, when the torn line reached the capture before the monitor's idle check.
-Known residual (backlog 999.207): the capture keeps whole lines only, so a
-partial line the agent was writing when it was killed reaches the capture only
-at end of output, after that check. If the capture held a complete quota denial
-at the check, the monitor logs the stage as rate-limited (resumable), writes no
-idle-timeout record and kills the agent; the verdict then reads the torn line
-and the gate shows an indeterminate failure (`stream capture ends in an
-unparseable line`), not an idle timeout. The outcome is still a gate, with no
-failover and no rate-limit gate.
+gate, in either order the torn line can arrive. A partial line the agent was
+writing when it was killed reaches the capture only at end of output, after the
+monitor's idle check: when the check saw a complete quota denial, the monitor
+first logs the stage as rate-limited and writes no idle-timeout record, then,
+once the capture is final, finds it torn, logs that the denial suppression is
+withdrawn, and writes the torn-flagged record (#255). A partial line that never
+reaches end of output, because a process the agent started still holds its
+stdout, is appended to the capture with no newline when the runner takes the
+capture at the end of its bounded wait (the `stream_wait_bounded` event's
+`pending_bytes_appended`), so it too reads as torn, not rate-limited (#302).
 
 The failover events in `events.jsonl`:
 
