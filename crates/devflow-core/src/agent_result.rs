@@ -5851,6 +5851,217 @@ mod tests {
             .replace(r#""status":"allowed""#, &format!(r#""status":"{status}""#))
     }
 
+    /// Why `candidate` does not carry the live `rate_limit_event` field set of
+    /// `live` (D-14): the `rate_limit_info` keys, the `unifiedWindows` window
+    /// names, and each window's keys must match. The error names every missing
+    /// and extra key.
+    fn rate_limit_field_set_mismatch(live: &str, candidate: &str) -> Result<(), String> {
+        fn keys(value: Option<&serde_json::Value>) -> Vec<String> {
+            value
+                .and_then(serde_json::Value::as_object)
+                .map(|object| object.keys().cloned().collect())
+                .unwrap_or_default()
+        }
+        fn compare(scope: &str, live: &[String], candidate: &[String], wrong: &mut Vec<String>) {
+            let missing: Vec<&str> = live
+                .iter()
+                .filter(|key| !candidate.contains(key))
+                .map(String::as_str)
+                .collect();
+            let extra: Vec<&str> = candidate
+                .iter()
+                .filter(|key| !live.contains(key))
+                .map(String::as_str)
+                .collect();
+            if !missing.is_empty() {
+                wrong.push(format!("{scope} lacks {}", missing.join(", ")));
+            }
+            if !extra.is_empty() {
+                wrong.push(format!("{scope} adds {}", extra.join(", ")));
+            }
+        }
+        let live: serde_json::Value =
+            serde_json::from_str(live).map_err(|e| format!("live line: {e}"))?;
+        let candidate: serde_json::Value =
+            serde_json::from_str(candidate).map_err(|e| format!("candidate: {e}"))?;
+        let mut wrong = Vec::new();
+        let live_info = live.get("rate_limit_info");
+        let candidate_info = candidate.get("rate_limit_info");
+        compare(
+            "rate_limit_info",
+            &keys(live_info),
+            &keys(candidate_info),
+            &mut wrong,
+        );
+        let live_windows = live_info.and_then(|info| info.get("unifiedWindows"));
+        let candidate_windows = candidate_info.and_then(|info| info.get("unifiedWindows"));
+        let live_window_names = keys(live_windows);
+        compare(
+            "unifiedWindows",
+            &live_window_names,
+            &keys(candidate_windows),
+            &mut wrong,
+        );
+        for window in &live_window_names {
+            if let Some(candidate_window) = candidate_windows.and_then(|w| w.get(window)) {
+                compare(
+                    &format!("unifiedWindows.{window}"),
+                    &keys(live_windows.and_then(|w| w.get(window))),
+                    &keys(Some(candidate_window)),
+                    &mut wrong,
+                );
+            }
+        }
+        if wrong.is_empty() {
+            Ok(())
+        } else {
+            Err(wrong.join("; "))
+        }
+    }
+
+    /// D-14: a denial built from each committed live line keeps the live field
+    /// set and differs from it only in `rate_limit_info.status`, which becomes
+    /// `rejected`; nested `unifiedWindows.*.status` is left as captured. The
+    /// planted control: the old-shape fixture fails the same check, naming
+    /// what the live shape has and it lacks.
+    #[test]
+    fn denial_fixtures_carry_the_live_rate_limit_event_field_set() {
+        use crate::test_support::{
+            LIVE_RATE_LIMIT_EVENT_PHASE44, LIVE_RATE_LIMIT_EVENT_WINDOW_STATUS,
+            live_shape_denial_event,
+        };
+        let without_status = |line: &str| -> serde_json::Value {
+            let mut event: serde_json::Value = serde_json::from_str(line).unwrap();
+            event["rate_limit_info"]
+                .as_object_mut()
+                .expect("rate_limit_info is an object")
+                .shift_remove("status");
+            event
+        };
+        for live in [
+            LIVE_RATE_LIMIT_EVENT_PHASE44,
+            LIVE_RATE_LIMIT_EVENT_WINDOW_STATUS,
+        ] {
+            let denial = live_shape_denial_event(live, None);
+            assert!(!denial.contains('\n'), "a denial is one line: {denial}");
+            rate_limit_field_set_mismatch(live, &denial)
+                .unwrap_or_else(|e| panic!("the denial lost the live field set: {e}"));
+            let parsed: serde_json::Value = serde_json::from_str(&denial).unwrap();
+            assert_eq!(
+                parsed["rate_limit_info"]["status"], "rejected",
+                "the denial's status must be flipped to rejected: {denial}"
+            );
+            assert_eq!(
+                without_status(&denial),
+                without_status(live),
+                "only rate_limit_info.status may change (nested window status included)"
+            );
+
+            let with_reset = live_shape_denial_event(live, Some(42));
+            let parsed: serde_json::Value = serde_json::from_str(&with_reset).unwrap();
+            assert_eq!(parsed["rate_limit_info"]["resetsAt"], 42, "{with_reset}");
+            assert_eq!(parsed["rate_limit_info"]["status"], "rejected");
+        }
+
+        // The newer shape's windows keep their own captured status.
+        let windows: serde_json::Value = serde_json::from_str(&live_shape_denial_event(
+            LIVE_RATE_LIMIT_EVENT_WINDOW_STATUS,
+            None,
+        ))
+        .unwrap();
+        for window in ["five_hour", "seven_day"] {
+            assert_eq!(
+                windows["rate_limit_info"]["unifiedWindows"][window]["status"], "allowed",
+                "unifiedWindows.{window}.status must be left as captured"
+            );
+        }
+
+        // Planted control: the old shape fails the same check.
+        let control = rate_limit_field_set_mismatch(
+            LIVE_RATE_LIMIT_EVENT_PHASE44,
+            V3_RATE_LIMIT_EVENT_ALLOWED,
+        )
+        .expect_err("the old-shape fixture must fail the live field-set check");
+        assert!(
+            control.contains("utilization") && control.contains("unifiedWindows"),
+            "the control's failure must name utilization and unifiedWindows: {control}"
+        );
+    }
+
+    /// Why a committed live line is not exactly one `rate_limit_event` line
+    /// with the phase 44 line's top-level keys (`type`, `rate_limit_info`,
+    /// `uuid`, `session_id`). The error names each extra and missing key.
+    fn only_rate_limit_fields(content: &str) -> Result<(), String> {
+        const KEYS: [&str; 4] = ["type", "rate_limit_info", "uuid", "session_id"];
+        let line = content.strip_suffix('\n').unwrap_or(content);
+        if line.contains('\n') {
+            return Err("more than one line".to_owned());
+        }
+        let event: serde_json::Value =
+            serde_json::from_str(line).map_err(|e| format!("not JSON: {e}"))?;
+        let object = event.as_object().ok_or("not a JSON object")?;
+        if object.get("type").and_then(serde_json::Value::as_str) != Some("rate_limit_event") {
+            return Err("type is not rate_limit_event".to_owned());
+        }
+        let extra: Vec<&str> = object
+            .keys()
+            .map(String::as_str)
+            .filter(|key| !KEYS.contains(key))
+            .collect();
+        let missing: Vec<&str> = KEYS
+            .iter()
+            .copied()
+            .filter(|key| !object.contains_key(*key))
+            .collect();
+        let mut wrong = Vec::new();
+        if !extra.is_empty() {
+            wrong.push(format!("extra top-level keys: {}", extra.join(", ")));
+        }
+        if !missing.is_empty() {
+            wrong.push(format!("missing top-level keys: {}", missing.join(", ")));
+        }
+        if wrong.is_empty() {
+            Ok(())
+        } else {
+            Err(wrong.join("; "))
+        }
+    }
+
+    /// Operator condition on the D-14 second-fixture answer (55-RUN-NOTES.md):
+    /// the copied lines carry only rate-limit fields. Planted control: the
+    /// window-status line with a top-level `written_at` added fails, naming it.
+    #[test]
+    fn the_committed_live_lines_carry_only_rate_limit_fields() {
+        use crate::test_support::{
+            LIVE_RATE_LIMIT_EVENT_PHASE44, LIVE_RATE_LIMIT_EVENT_WINDOW_STATUS,
+        };
+        for (name, content) in [
+            (
+                "phase44-allowed-warning.jsonl",
+                LIVE_RATE_LIMIT_EVENT_PHASE44,
+            ),
+            (
+                "windows-with-status.jsonl",
+                LIVE_RATE_LIMIT_EVENT_WINDOW_STATUS,
+            ),
+        ] {
+            only_rate_limit_fields(content).unwrap_or_else(|e| panic!("{name}: {e}"));
+        }
+
+        let mut planted: serde_json::Value =
+            serde_json::from_str(LIVE_RATE_LIMIT_EVENT_WINDOW_STATUS).unwrap();
+        planted.as_object_mut().unwrap().insert(
+            "written_at".to_owned(),
+            serde_json::json!("2026-12-15T00:00:00Z"),
+        );
+        let control = only_rate_limit_fields(&serde_json::to_string(&planted).unwrap())
+            .expect_err("a line with a top-level written_at must fail the check");
+        assert!(
+            control.contains("written_at"),
+            "the control's failure must name written_at: {control}"
+        );
+    }
+
     /// One real `result` envelope with its captured `is_error":false` flipped
     /// to `true`, every other field untouched. The assertion makes the
     /// substitution non-silent: if the fixture text ever changes, the test
@@ -5949,9 +6160,14 @@ mod tests {
         let result = parse_claude_event_result(&capture)
             .expect("a final-turn quota denial must produce a Layer-1 verdict");
         assert_eq!(result.status, AgentStatus::RateLimited);
+        let live: serde_json::Value =
+            serde_json::from_str(crate::test_support::LIVE_RATE_LIMIT_EVENT_PHASE44).unwrap();
+        let reset = live["rate_limit_info"]["resetsAt"]
+            .as_i64()
+            .expect("the live line carries an integer resetsAt");
         assert_eq!(
             result.reason.as_deref(),
-            Some("rate limited until 1785645600")
+            Some(format!("rate limited until {reset}").as_str())
         );
         assert_eq!(result.decided_by_layer, Some(1));
 
@@ -5970,12 +6186,14 @@ mod tests {
     /// not echo the status word as if it were a time.
     #[test]
     fn claude_stream_denial_without_resets_at_says_no_reset_time_was_given() {
-        let denial = v3_rate_limit_event("rejected");
-        assert!(
-            denial.contains(r#""resetsAt":1785645600,"#),
-            "fixture lost resetsAt"
-        );
-        let denial = denial.replace(r#""resetsAt":1785645600,"#, "");
+        let mut denial: serde_json::Value =
+            serde_json::from_str(&v3_rate_limit_event("rejected")).unwrap();
+        let info = denial["rate_limit_info"]
+            .as_object_mut()
+            .expect("rate_limit_info is an object");
+        assert!(info.contains_key("resetsAt"), "fixture lost resetsAt");
+        info.remove("resetsAt");
+        let denial = serde_json::to_string(&denial).unwrap();
         let capture = stream_capture_of(&[&denial, &v3_result_event(V3_RESULT_TURN1, NO_MARKER)]);
 
         let result = parse_claude_event_result(&capture).expect("a quota denial is a verdict");

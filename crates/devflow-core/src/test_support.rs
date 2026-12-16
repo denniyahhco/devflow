@@ -939,6 +939,49 @@ pub fn jev_answer(model: &str, accept: f64, choice: &str, probabilities: &[(&str
     .to_string()
 }
 
+/// A live Claude `rate_limit_event`, committed byte for byte (D-14).
+///
+/// Source: line 11 of
+/// `.planning/milestones/v2.8.0-phases/44-codex-end-to-end-verification/44-evidence/dogfood-run-01-define-stdout.jsonl`,
+/// copied with `sed -n 11p` on 2026-12-15. Its `rate_limit_info.status` is
+/// `allowed_warning`, it carries `utilization` and `unifiedWindows`, and its
+/// top-level keys are `type`, `rate_limit_info`, `uuid` and `session_id`.
+/// `.planning/` is absent on `develop`, so tests read this copy, never the
+/// source.
+///
+/// Do not edit the fixture to make a test pass: it is the evidence of the live
+/// shape, and a test that disagrees with it is the thing to fix.
+pub const LIVE_RATE_LIMIT_EVENT_PHASE44: &str =
+    include_str!("../tests/fixtures/rate-limit-events/phase44-allowed-warning.jsonl");
+
+/// A newer live Claude `rate_limit_event` whose `unifiedWindows` entries carry
+/// their own `status`, committed byte for byte (D-14, operator answer Q7).
+///
+/// Source: line 21 of the main checkout's `.devflow/phase-53.2-stdout`
+/// (gitignored, so local only), copied with `sed -n 21p` on 2026-12-15. Its
+/// top-level keys are the phase 44 line's: `type`, `rate_limit_info`, `uuid`
+/// and `session_id` (no `written_at`). Its `rate_limit_info.status` is
+/// `allowed`, and it also carries the `overageStatus: "rejected"` trap.
+///
+/// Do not edit the fixture to make a test pass.
+pub const LIVE_RATE_LIMIT_EVENT_WINDOW_STATUS: &str =
+    include_str!("../tests/fixtures/rate-limit-events/windows-with-status.jsonl");
+
+/// A quota denial in the live event shape: `live` (one of the committed live
+/// lines above) with only `rate_limit_info.status` set to `rejected`, and
+/// `rate_limit_info.resetsAt` set when `resets_at` is `Some`.
+///
+/// Every denial fixture is synthetic in its status: no real `rejected` event
+/// exists in the local captures, so the shape of a real one is unverified.
+/// Nested `unifiedWindows.*.status` fields are left as captured.
+///
+/// # Panics
+/// When `live` is not a JSON object with a `rate_limit_info` object.
+pub fn live_shape_denial_event(live: &str, resets_at: Option<i64>) -> String {
+    let _ = resets_at;
+    live.trim_end_matches('\n').to_owned()
+}
+
 // ## Why there is no in-process absent-`git` harness in THIS crate
 //
 // 35-01 planned one empty-`PATH` guard per crate, so that criterion 6's tests
