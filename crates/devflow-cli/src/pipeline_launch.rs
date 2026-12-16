@@ -2441,6 +2441,36 @@ fn resume_handoff_refused(requested: AgentKind, stage: Stage, refusal: HandoffRe
     })
 }
 
+/// A refused `devflow resume --agent <requested>` handoff at `stage`, the stage the
+/// resume launches, turned into its error (D-17, #287, review WR-03). When the
+/// refusal is a health check that timed out, it first records one
+/// `agent_health_check_timed_out` (`during: resume`) in the run's log, with the keys
+/// the `--fallback-agent` refusal writes; any other refusal records nothing. It is the
+/// one place a refused `resume --agent` handoff becomes an error, so both refusal
+/// branches record the timeout alike. It writes no stdout
+/// (`resume_writes_no_stdout_line_before_its_follow`).
+fn refuse_resume_handoff(
+    project_root: &Path,
+    phase: PhaseId,
+    requested: AgentKind,
+    stage: Stage,
+    refusal: HandoffRefusal,
+) -> CliError {
+    if agents::health_check_timed_out(refusal.reason()) {
+        events::emit(
+            project_root,
+            phase,
+            "agent_health_check_timed_out",
+            serde_json::json!({
+                "stage": stage.to_string(),
+                "agent": requested.to_string(),
+                "during": "resume",
+            }),
+        );
+    }
+    resume_handoff_refused(requested, stage, refusal)
+}
+
 /// Walk the fallback rotation for a rate-limited stage (SUPV-02, FAIL-01, D-07).
 ///
 /// Reached only from the explicit `RateLimited` arm of `advance_with`, when
@@ -3341,7 +3371,13 @@ fn resume_loaded(
         let refusal = handoff_refusal(project_root, &judged, requested, &mut report);
         write_handoff_report(&report, refusal.is_some());
         if let Some(refusal) = refusal {
-            return Err(resume_handoff_refused(requested, judged.stage, refusal));
+            return Err(refuse_resume_handoff(
+                project_root,
+                phase,
+                requested,
+                judged.stage,
+                refusal,
+            ));
         }
     }
     // #299: set once a handoff commit carried the re-arm, so the final commit below
