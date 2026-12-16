@@ -3,6 +3,18 @@ phase: 55
 review: 55-REVIEW.md
 titles: json
 findings:
+  - id: WR-05
+    severity: warning
+    disposition: open
+    title: "After an advancing `resume --agent` is refused at the handoff's own check, the next plain resume launches the advanced stage without routing on utilization and reports the old stop"
+  - id: IN-07
+    severity: info
+    disposition: open
+    title: "The loop-back resume never clears `until_halt_target = Some(Code)`, so the predicate depends on every future halt writer overwriting it"
+  - id: IN-08
+    severity: info
+    disposition: open
+    title: "The `agent_handoff` row's `utilization` wording misdescribes the loop-back resume and makes \"whose reading\" ambiguous"
   - id: WR-01
     severity: warning
     disposition: open
@@ -43,25 +55,28 @@ findings:
     severity: info
     disposition: open
     title: "`write_hanging_stub` hard-codes `/usr/bin/sleep`"
-open: 10
-total: 10
-recorded: 2026-12-16T15:13:54.629Z
+open: 13
+total: 13
+recorded: 2026-12-16T22:21:25.053Z
 ---
 
 # Phase 55: Code Review Disposition
 
 | Finding | Severity | Disposition | Source |
 |---------|----------|-------------|--------|
-| WR-01 | warning | open | - |
-| WR-02 | warning | open | - |
-| WR-03 | warning | open | - |
-| WR-04 | warning | open | - |
-| IN-01 | info | open | - |
-| IN-02 | info | open | - |
-| IN-03 | info | open | - |
-| IN-04 | info | open | - |
-| IN-05 | info | open | - |
-| IN-06 | info | open | - |
+| WR-05 | warning | open | - |
+| IN-07 | info | open | - |
+| IN-08 | info | open | - |
+| WR-01 | warning | open | - (not in the current review) |
+| WR-02 | warning | open | - (not in the current review) |
+| WR-03 | warning | open | - (not in the current review) |
+| WR-04 | warning | open | - (not in the current review) |
+| IN-01 | info | open | - (not in the current review) |
+| IN-02 | info | open | - (not in the current review) |
+| IN-03 | info | open | - (not in the current review) |
+| IN-04 | info | open | - (not in the current review) |
+| IN-05 | info | open | - (not in the current review) |
+| IN-06 | info | open | - (not in the current review) |
 
 Dispositions: `open` (recorded, not yet triaged), `fixed`, `skipped`, `deferred`.
 Set `deferred` by hand and put the reason in the Source cell; both are preserved. A `|` in the reason is kept as prose and escaped on the next run.
