@@ -80,7 +80,7 @@ Requirement-level map, filled in by validate-phase on 2026-12-16 from the tests 
 | D-17 / #287 (B2, 55-14) | A hung `resume --agent <other>` target writes one `agent_health_check_timed_out` (`during: resume`) at the pre-check and at the handoff check; an unhealthy target writes none; OPERATIONS.md names the case | unit | `pipeline_launch::tests::resume_agent_with_a_hung_target_emits_the_timeout_event`, `pipeline_launch::tests::a_resume_agent_target_hung_at_its_handoff_check_emits_the_timeout_event`, `pipeline_launch::tests::an_unhealthy_resume_agent_target_emits_no_timeout_event`, `devflow-core --lib`: `doc_check::operations_md_documents_the_fallback_agent_and_its_events` | ✅ | ✅ green |
 | D-19 (#434) | Unused launch guard removed on a pushed agent-hooks branch with a PR | process | 55-13 Task 1 gates: denniyahh/agent-hooks PR #24 open at `58f3528`, `test` check passed; #434 comment posted. Merge, `chezmoi apply` and closing #434 are operator steps | n/a | ✅ green |
 
-Targets: `pipeline_launch`, `pipeline_outcomes`, `pipeline_gate`, `commands`, `preflight` and `tests::` (main.rs) run under `-p devflow --bin devflow`; `agent_result`, `monitor`, `prompt`, `config` and `agents::*` under `-p devflow-core --lib`; `failover_e2e` and `fallback_agent_config` are `-p devflow --test <file>`. Each is run as `cargo nextest run -p <pkg> <target> --no-tests=fail -E 'test(=<path>)'`. Run 2026-12-16 by validate-phase: devflow-core lib 28/28, devflow bin 22/22, failover_e2e 5/5, fallback_agent_config 2/2. Re-audit 2026-12-16 at 6ed3b29 (after 55-14): the 10 B1/B2 tests one named command each, 1 passed each; whole targets `-p devflow-core --lib` 1519/1519, `-p devflow --bin devflow` 1185/1185 (3 ignored, none in this map), `failover_e2e` + `fallback_agent_config` 32/32 (2 ignored harness entries).
+Targets: `pipeline_launch`, `pipeline_outcomes`, `pipeline_gate`, `commands`, `preflight` and `tests::` (main.rs) run under `-p devflow --bin devflow`; `agent_result`, `monitor`, `prompt`, `config` and `agents::*` under `-p devflow-core --lib`; `failover_e2e` and `fallback_agent_config` are `-p devflow --test <file>`. Each is run as `cargo nextest run -p <pkg> <target> --no-tests=fail -E 'test(=<path>)'`. Run 2026-12-16 by validate-phase: devflow-core lib 28/28, devflow bin 22/22, failover_e2e 5/5, fallback_agent_config 2/2. Re-audit 2026-12-16 at 6ed3b29 (after 55-14): the 10 B1/B2 tests one named command each, 1 passed each; whole targets `-p devflow-core --lib` 1519/1519, `-p devflow --bin devflow` 1185/1185 (3 ignored, none in this map), `failover_e2e` + `fallback_agent_config` 32/32 (2 ignored harness entries). Re-audit 2026-12-16 at 91221a5 (DevFlow Validate stage; no `crates/` change since 6ed3b29): `-p devflow-core --lib` 1519/1519, `failover_e2e` + `fallback_agent_config` 32/32, `-p devflow --bin devflow` 1184/1185 with every test in this map green. The one red, `pipeline_outcomes::tests::the_approve_path_takes_the_route_approve_route_names` (Phase 52 test, not in this map), hit `GateClosedAfterPublish` under whole-target load and passed 2/2 alone; filed as #579, outside Phase 55's requirements. Review WR-05 waits on the operator in 55-UAT.md test 1; it is a scope decision, not a missing test.
 
 **#433 is measured at the diff review, not in Code** (55-REVIEWS.md item 13, operator 2026-12-15). The one timed
 cargo-mutants run on the phase diff (D-19) belongs to the diff review after Code, run in a Linux container (the
@@ -130,7 +130,7 @@ Verification (`55-VERIFICATION.md`, b2970dc, 13/15) found two implementation gap
 - [x] Feedback latency < 60s
 - [x] `nyquist_compliant: true` set in frontmatter (B1, B2 closed by 55-14)
 
-**Approval:** approved 2026-12-16 (validate-phase, no gaps found). Re-audit 2026-12-16 after verification: PARTIAL, 2 rows blocked on implementation (B1, B2). Re-audit 2026-12-16 after 55-14: compliant, 0 gaps
+**Approval:** approved 2026-12-16 (validate-phase, no gaps found). Re-audit 2026-12-16 after verification: PARTIAL, 2 rows blocked on implementation (B1, B2). Re-audit 2026-12-16 after 55-14: compliant, 0 gaps. Re-audit 2026-12-16 at 91221a5: compliant, 0 gaps
 
 ## Validation Audit 2026-12-16
 
@@ -155,4 +155,12 @@ Verification (`55-VERIFICATION.md`, b2970dc, 13/15) found two implementation gap
 |---|---|
 | Gaps found | 0 |
 | Resolved | 2 |
+| Escalated | 0 |
+
+## Validation Audit 2026-12-16
+
+| Metric | Count |
+|---|---|
+| Gaps found | 0 |
+| Resolved | 0 |
 | Escalated | 0 |
