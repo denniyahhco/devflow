@@ -661,6 +661,73 @@ pub(crate) fn is_codex_event_stream(events: &[serde_json::Value]) -> bool {
     })
 }
 
+/// The starts of the Codex CLI's own quota-denial messages, matched against a
+/// final `turn.failed`'s `error.message` by [`codex_quota_retry`] (D-07b).
+///
+/// The usage-limit sentence appears with both apostrophes: the CLI renders
+/// U+2019, and the straight form is kept so a re-encoded capture still
+/// matches. The 429 is matched only inside codex's own retry-exhausted error
+/// (`exceeded retry limit, last status: 429 Too Many Requests`); a bare
+/// `Too Many Requests` is not a prefix, because no Codex render of it alone
+/// is known.
+const CODEX_QUOTA_PREFIXES: &[&str] = &[
+    "You\u{2019}ve hit your usage limit",
+    "You've hit your usage limit",
+    "Your workspace is out of credits",
+    "Quota exceeded. Check your plan and billing details.",
+    "exceeded retry limit, last status: 429",
+];
+
+/// The retry text for a Codex quota denial, or `None` when `message` is not
+/// one (D-07b).
+///
+/// `message` is a final top-level `turn.failed`'s `error.message`, a field the
+/// Codex CLI sets; the caller never passes agent-authored `item.*` text or an
+/// earlier `error` event (T-30-12, T-55-06). A match is a PREFIX match after
+/// leading whitespace, so a sentence that only quotes a quota phrase
+/// mid-message stays an ordinary failure.
+///
+/// The retry text is whatever follows a case-insensitive `try again at `, up
+/// to the end of that line, trimmed of trailing `.`, `,` and `;`. It is used
+/// only when non-empty (the same guard [`detect_codex_rate_limit`] applies);
+/// otherwise the text is `usage limit`. A Codex reset is a local time with no
+/// zone (`3:36 PM`, `Mar 20th, 2027 3:36 PM`), so
+/// `reset_time::parse_reset_time` reads nothing from it and the gate carries
+/// no `not_before`: nothing is guessed.
+///
+/// Assumption (RESEARCH A1): the five message strings were found in the
+/// installed `codex-cli 0.177.4` binary (planner scan, 2026-12-15), but the
+/// JSONL envelope they travel in (an `error` event, then `turn.failed` with
+/// `error.message`) and the exact retry-limit render (`429 Too Many
+/// Requests`, from the HTTP status type's `Display`) were not observed live.
+fn codex_quota_retry(message: &str) -> Option<String> {
+    const TRY_AGAIN_AT: &str = "try again at ";
+    let message = message.trim_start();
+    if !CODEX_QUOTA_PREFIXES
+        .iter()
+        .any(|prefix| message.starts_with(prefix))
+    {
+        return None;
+    }
+    // `to_ascii_lowercase` changes only ASCII bytes, so an index into the
+    // lowered copy is a valid byte offset into `message`.
+    let retry = message
+        .to_ascii_lowercase()
+        .find(TRY_AGAIN_AT)
+        .map(|idx| {
+            message[idx + TRY_AGAIN_AT.len()..]
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .trim_end_matches(['.', ',', ';'])
+                .trim()
+        })
+        .filter(|retry| !retry.is_empty())
+        .unwrap_or("usage limit");
+    Some(retry.to_string())
+}
+
 /// Parse a Codex `--json` JSONL event stream (one JSON object per line) and
 /// look at the LAST terminal event (`turn.completed` / `turn.failed`).
 ///
@@ -670,7 +737,8 @@ pub(crate) fn is_codex_event_stream(events: &[serde_json::Value]) -> bool {
 /// `None`, so the Claude envelope/marker paths handle it instead.
 ///
 /// `turn.failed` is decisive: returns `AgentStatus::Failed` with `reason`
-/// from `error.message`. A final `turn.completed` with no `DEVFLOW_RESULT`
+/// from `error.message`, or `AgentStatus::RateLimited` when that message is
+/// one of the CLI's quota denials ([`codex_quota_retry`], D-07b). A final `turn.completed` with no `DEVFLOW_RESULT`
 /// marker returns `None` (defers to Layer 2) rather than an unconditional
 /// Success — a marker-less turn must not silently advance a stage (this is
 /// the composition fix that keeps a marker-less Validate run from
@@ -738,6 +806,14 @@ pub(crate) fn parse_codex_event_result(stdout: &str) -> Option<AgentResult> {
             .and_then(serde_json::Value::as_str)
             .map(str::to_string)
             .unwrap_or_else(|| "codex turn failed".to_string());
+
+        // D-07b: a quota denial the CLI reports in this field is a rate
+        // limit, so a rotation can leave Codex. Only this field on the final
+        // top-level terminal event is read (each event is one whole JSONL
+        // line): never `item.*` text, never the earlier `error` event.
+        if let Some(retry) = codex_quota_retry(&reason) {
+            return Some(rate_limited_result(retry));
+        }
 
         // The failure direction is safe, but keep whatever the agent did
         // self-report (commits/summary/verdict/exit_code) so the gate context
