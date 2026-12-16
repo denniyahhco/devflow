@@ -5834,21 +5834,27 @@ mod tests {
     /// `rate_limit_info.status` and nothing else, by direct `.get()`.
     const V3_RATE_LIMIT_EVENT_ALLOWED: &str = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","resetsAt":1785645600,"rateLimitType":"five_hour","overageStatus":"rejected","overageDisabledReason":"out_of_credits","isUsingOverage":false},"uuid":"e73e6774-a79d-4cdf-90bd-53a695f44f5a","session_id":"559fef4d-2053-459e-b7a7-f3200c3b3790"}"#;
 
-    /// A `rate_limit_event` with the given `rate_limit_info.status`, built by
-    /// substituting one field of the real archived event above.
+    /// A `rate_limit_event` in the live shape (D-14) with the given
+    /// `rate_limit_info.status`: the committed phase 44 line
+    /// ([`crate::test_support::LIVE_RATE_LIMIT_EVENT_PHASE44`]) with that one
+    /// field set through `serde_json::Value`, never a string replace, so a
+    /// nested `unifiedWindows.*.status` is never touched.
     ///
-    /// **SYNTHETIC for every status except `allowed`.** No archived capture
-    /// contains a blocked stream — the denial fixtures below are constructed,
-    /// not observed, and are labelled as such at each use. Every other field
-    /// (including `resetsAt`, which supplies the retry hint) is exactly as
-    /// captured.
+    /// **SYNTHETIC in its status.** No local capture contains a real
+    /// `rejected` event, so the denial fixtures below are the live shape with
+    /// a constructed status, labelled as such at each use; the shape of a real
+    /// denial is unverified. Every other field (including `resetsAt`, which
+    /// supplies the retry hint) is exactly as captured.
     fn v3_rate_limit_event(status: &str) -> String {
-        assert!(
-            V3_RATE_LIMIT_EVENT_ALLOWED.contains(r#""status":"allowed""#),
-            "fixture lost its status field"
-        );
-        V3_RATE_LIMIT_EVENT_ALLOWED
-            .replace(r#""status":"allowed""#, &format!(r#""status":"{status}""#))
+        let mut event: serde_json::Value =
+            serde_json::from_str(crate::test_support::LIVE_RATE_LIMIT_EVENT_PHASE44)
+                .expect("the live fixture is JSON");
+        let info = event["rate_limit_info"]
+            .as_object_mut()
+            .expect("the live fixture carries rate_limit_info");
+        assert!(info.contains_key("status"), "fixture lost its status field");
+        info.insert("status".to_owned(), serde_json::json!(status));
+        serde_json::to_string(&event).expect("a JSON value serializes")
     }
 
     /// Why `candidate` does not carry the live `rate_limit_event` field set of
