@@ -5693,9 +5693,10 @@ mod tests {
     }
 
     /// #342 (operator OQ1): auto mode's pause at the loop-back to Code leaves the stage
-    /// at Code with the fix pass kept and no halt target. Its resume, after the run's
-    /// lock holders are gone, relaunches Code with that fix, never Validate, and archives
-    /// the halted capture as Validate's.
+    /// at Code with the fix pass kept, and the halt records Code, the stage it already
+    /// entered, as its target. Its resume, after the run's lock holders are gone,
+    /// advances nowhere: it relaunches Code with that fix, never Validate, records no
+    /// `transition`, and archives the halted capture as Validate's.
     #[test]
     fn resume_after_a_loop_back_pause_relaunches_code_with_its_fix() {
         const NAME: &str =
@@ -5723,7 +5724,7 @@ mod tests {
         state.code_fix_report = Some(report.clone());
         state.stopped = true;
         state.stop_reason = Some(crate::pipeline_gate::pause_halt_reason(Stage::Validate));
-        state.until_halt_target = None;
+        state.until_halt_target = Some(Stage::Code);
         workflow::save_state(&state).unwrap();
         std::fs::write(agent_result::stdout_path(root, phase), "validate output\n").unwrap();
         std::fs::write(agent_result::exit_code_path(root, phase), "0\n").unwrap();
@@ -7670,6 +7671,335 @@ mod tests {
         );
         assert!(reloaded.reviews_pass);
         assert_eq!(reloaded.fallback_agents, vec![AgentKind::Codex]);
+    }
+
+    // ---- FAIL-02 at resume: a resume across a pause at a loop-back to Code (D-08) ----
+
+    /// A Supervise run of `phase` on claude at `stage` in a fresh repo at `root`, with
+    /// `rotation` saved unused, a pause pending, `rotate_at_utilization = 0.9` and the
+    /// finished stage's capture reading `utilization`. Its delivery canary is recorded
+    /// `Confirmed`. Returns the saved state.
+    fn a_run_with_a_pause_pending_at(
+        root: &Path,
+        phase: PhaseId,
+        stage: Stage,
+        rotation: &[AgentKind],
+        utilization: f64,
+    ) -> State {
+        init_repo(root);
+        let mut state = State::new(
+            phase,
+            AgentKind::Claude,
+            Mode::Supervise,
+            root.to_path_buf(),
+        );
+        state.verification_baseline_captured = true;
+        state.stage = stage;
+        state.fallback_agents = rotation.to_vec();
+        state.canary = Some(canary::CanaryOutcome::Confirmed);
+        state.pause_requested = true;
+        workflow::save_state(&state).unwrap();
+        std::fs::create_dir_all(agent_result::exit_code_path(root, phase).parent().unwrap())
+            .unwrap();
+        std::fs::write(agent_result::exit_code_path(root, phase), "0\n").unwrap();
+        write_rotate_at_utilization(root, "0.9");
+        write_utilization_capture(root, phase, utilization);
+        state
+    }
+
+    /// The re-verify report the loop-back pause fixtures carry.
+    fn stale_reverify_report() -> prompt::ReverifyReport {
+        prompt::ReverifyReport {
+            status: "stale".to_string(),
+            route: "execute-phase".to_string(),
+            next_action: None,
+        }
+    }
+
+    /// A gate answer's re-verify loop-back to Code from `completed`, halted by the
+    /// pending pause through the real writer ([`crate::pipeline_gate::loop_back_to_code`]),
+    /// on [`a_run_with_a_pause_pending_at`]. The premise: the run is stopped at Code
+    /// after `completed`, with Code as its halt target and the fix pass kept.
+    fn halt_at_a_loop_back_pause(
+        root: &Path,
+        phase: PhaseId,
+        completed: Stage,
+        rotation: &[AgentKind],
+        utilization: f64,
+    ) {
+        let mut state =
+            a_run_with_a_pause_pending_at(root, phase, completed, rotation, utilization);
+        let halted = crate::pipeline_gate::loop_back_to_code(
+            root,
+            &mut state,
+            prompt::FixType::StaleReverify,
+            None,
+            Some(stale_reverify_report()),
+            crate::pipeline_gate::LoopBackReason::GateResponse,
+            false,
+        );
+        assert!(matches!(halted, Ok(None)), "the pause halts the loop-back");
+        let halted = workflow::load_state(root, phase).unwrap();
+        assert_eq!(halted.stage, Stage::Code, "the loop-back moved to Code");
+        assert!(halted.stopped, "the pause stopped the run");
+        assert_eq!(
+            crate::pipeline_gate::paused_after(&halted),
+            Some(completed),
+            "the halt names the stage that completed"
+        );
+        assert_eq!(
+            halted.until_halt_target,
+            Some(Stage::Code),
+            "the loop-back halt records Code as its target"
+        );
+        assert_eq!(halted.code_fix, Some(prompt::FixType::StaleReverify));
+        assert_eq!(halted.code_fix_report, Some(stale_reverify_report()));
+    }
+
+    /// Assert a resume after a loop-back pause routed Code from claude to codex on the
+    /// 0.95 reading: one `agent_handoff` with reason `utilization`, no `transition`, the
+    /// fix pass kept, and the runner's first step launching Code on codex with it.
+    fn assert_loop_back_resume_routed(root: &Path, phase: PhaseId) {
+        let handoffs = events_named(root, "agent_handoff");
+        assert_eq!(handoffs.len(), 1, "{handoffs:?}");
+        assert_eq!(handoffs[0]["reason"], "utilization", "{}", handoffs[0]);
+        assert_eq!(handoffs[0]["stage"], "code", "{}", handoffs[0]);
+        assert_eq!(handoffs[0]["from_agent"], "claude", "{}", handoffs[0]);
+        assert_eq!(handoffs[0]["to_agent"], "codex", "{}", handoffs[0]);
+        assert_eq!(handoffs[0]["utilization"], 0.95, "{}", handoffs[0]);
+        assert_eq!(handoffs[0]["threshold"], 0.9, "{}", handoffs[0]);
+        let transitions = events_named(root, "transition");
+        assert!(
+            transitions.is_empty(),
+            "the loop-back resume advances nowhere: {transitions:?}"
+        );
+        let reloaded = workflow::load_state(root, phase).unwrap();
+        assert_eq!(
+            (reloaded.stage, reloaded.agent),
+            (Stage::Code, AgentKind::Codex)
+        );
+        assert!(!reloaded.stopped);
+        assert_eq!(reloaded.fallback_spent, vec![AgentKind::Claude]);
+        assert!(reloaded.fallback_agents.is_empty());
+        assert_eq!(reloaded.code_fix, Some(prompt::FixType::StaleReverify));
+        assert_eq!(reloaded.code_fix_report, Some(stale_reverify_report()));
+        assert_eq!(
+            reloaded.handoff_note,
+            Some(HandoffNote::new(
+                AgentKind::Claude,
+                prompt::HandoffCause::Utilization
+            )),
+            "the handoff note survives the final commit"
+        );
+        let (launched, probe) = first_step_after_resume(root, phase);
+        assert_eq!(probe, vec![(Stage::Code, AgentKind::Codex)]);
+        assert_eq!(launched.code_fix, Some(prompt::FixType::StaleReverify));
+    }
+
+    /// The one `capture_archived` event's `(stage, to_stage)`.
+    fn the_archived_capture(root: &Path) -> (serde_json::Value, serde_json::Value) {
+        let archived = events_named(root, "capture_archived");
+        let [archived] = archived.as_slice() else {
+            panic!("resume archived one capture: {archived:?}");
+        };
+        (archived["stage"].clone(), archived["to_stage"].clone())
+    }
+
+    /// FAIL-02 (D-08, D-09, review WR-01): a pause at the loop-back from Validate to
+    /// Code, then `resume` without `--agent`: the relaunched Code fix pass is a new
+    /// pass, a boundary, so it routes on the finished Validate capture's 0.95 against
+    /// 0.9, as the same loop-back without a pause does. Code launches on codex with the
+    /// fix kept, no `transition` is recorded, and the capture is archived as Validate's.
+    #[test]
+    fn a_resume_after_a_loop_back_pause_routes_code_on_utilization() {
+        const NAME: &str = "pipeline_launch::tests::\
+                            a_resume_after_a_loop_back_pause_routes_code_on_utilization";
+        if parent_of_a_claude_and_codex_child(NAME, &[]) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(6144);
+        halt_at_a_loop_back_pause(root, phase, Stage::Validate, &[AgentKind::Codex], 0.95);
+
+        let result = resume(root, phase, None);
+        let _runners = crate::service::double::LaunchedRunners;
+        result.unwrap();
+
+        assert_loop_back_resume_routed(root, phase);
+        assert_eq!(
+            the_archived_capture(root),
+            (serde_json::json!("validate"), serde_json::json!("code"))
+        );
+    }
+
+    /// FAIL-02 (D-08, operator decision 2026-12-16): the same for a gate answer's
+    /// re-verify loop-back at a Code gate, which a pause halts after Code completed:
+    /// the resume routes Code to codex and archives the capture as Code's.
+    #[test]
+    fn a_resume_after_a_code_gate_loop_back_pause_routes_code_on_utilization() {
+        const NAME: &str = "pipeline_launch::tests::\
+                            a_resume_after_a_code_gate_loop_back_pause_routes_code_on_utilization";
+        if parent_of_a_claude_and_codex_child(NAME, &[]) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(6148);
+        halt_at_a_loop_back_pause(root, phase, Stage::Code, &[AgentKind::Codex], 0.95);
+
+        let result = resume(root, phase, None);
+        let _runners = crate::service::double::LaunchedRunners;
+        result.unwrap();
+
+        assert_loop_back_resume_routed(root, phase);
+        assert_eq!(
+            the_archived_capture(root),
+            (serde_json::json!("code"), serde_json::json!("code"))
+        );
+    }
+
+    /// Control (D-09): at 0.89 against 0.9 the loop-back resume relaunches Code on
+    /// claude with the fix pass, and the rotation stays unused.
+    #[test]
+    fn a_loop_back_pause_resume_below_the_threshold_stays() {
+        const NAME: &str =
+            "pipeline_launch::tests::a_loop_back_pause_resume_below_the_threshold_stays";
+        if parent_of_a_claude_and_codex_child(NAME, &[]) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(6145);
+        halt_at_a_loop_back_pause(root, phase, Stage::Validate, &[AgentKind::Codex], 0.89);
+
+        let result = resume(root, phase, None);
+        let _runners = crate::service::double::LaunchedRunners;
+        result.unwrap();
+
+        assert!(
+            events_named(root, "agent_handoff").is_empty(),
+            "below the threshold the run stays"
+        );
+        let reloaded = workflow::load_state(root, phase).unwrap();
+        assert_eq!(
+            (reloaded.stage, reloaded.agent),
+            (Stage::Code, AgentKind::Claude)
+        );
+        assert_eq!(reloaded.fallback_agents, vec![AgentKind::Codex]);
+        assert!(reloaded.fallback_spent.is_empty());
+        assert_eq!(reloaded.code_fix, Some(prompt::FixType::StaleReverify));
+    }
+
+    /// Control (D-08 never mid-stage; 55-11 review round 1 item 6): a pause that halted
+    /// before a same-stage relaunch of Code (`pause_before_relaunch`), written over the
+    /// Code target a resumed loop-back pause leaves in the state, resumes without
+    /// routing, whatever the capture reads.
+    #[test]
+    fn a_same_stage_pause_resume_never_routes_on_utilization() {
+        const NAME: &str =
+            "pipeline_launch::tests::a_same_stage_pause_resume_never_routes_on_utilization";
+        if parent_of_a_claude_and_codex_child(NAME, &[]) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(6146);
+        let mut state =
+            a_run_with_a_pause_pending_at(root, phase, Stage::Code, &[AgentKind::Codex], 0.95);
+        workflow::update_state(root, phase, |s| {
+            s.until_halt_target = Some(Stage::Code);
+            Ok::<_, CliError>(())
+        })
+        .unwrap();
+        let halted =
+            crate::pipeline_gate::pause_before_relaunch(root, &mut state, Stage::Code).unwrap();
+        assert!(halted, "the pending pause halts before the relaunch");
+        let premise = workflow::load_state(root, phase).unwrap();
+        assert_eq!(premise.stage, Stage::Code);
+        assert_eq!(
+            crate::pipeline_gate::paused_after(&premise),
+            Some(Stage::Code)
+        );
+        assert_eq!(
+            premise.until_halt_target, None,
+            "the same-stage halt records no target"
+        );
+
+        let result = resume(root, phase, None);
+        let _runners = crate::service::double::LaunchedRunners;
+        result.unwrap();
+
+        assert!(
+            events_named(root, "agent_handoff").is_empty(),
+            "a same-stage resume does not route"
+        );
+        let reloaded = workflow::load_state(root, phase).unwrap();
+        assert_eq!(
+            (reloaded.stage, reloaded.agent),
+            (Stage::Code, AgentKind::Claude)
+        );
+        assert_eq!(reloaded.fallback_agents, vec![AgentKind::Codex]);
+    }
+
+    /// Operator Q2 (2026-12-15) at the loop-back resume: over the threshold with rotation
+    /// `[codex, pi]` and neither on the PATH, the resume is refused before any write,
+    /// naming the exhausted rotation, the reading, the threshold and `devflow resume
+    /// --phase N --agent claude`. Each member is refused once at Code, nothing is handed
+    /// off or advanced, the state file is unchanged and nothing is launched.
+    #[test]
+    fn a_loop_back_pause_resume_with_every_member_refused_changes_nothing() {
+        const NAME: &str = "pipeline_launch::tests::\
+                            a_loop_back_pause_resume_with_every_member_refused_changes_nothing";
+        enter_agent_free_child!(NAME, "claude");
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(6147);
+        halt_at_a_loop_back_pause(
+            root,
+            phase,
+            Stage::Validate,
+            &[AgentKind::Codex, AgentKind::Pi],
+            0.95,
+        );
+        let state_file = workflow::state_path(root, phase);
+        let before = std::fs::read(&state_file).unwrap();
+
+        let result = resume(root, phase, None);
+        let _runners = crate::service::double::LaunchedRunners;
+        let err = result
+            .expect_err("a loop-back resume with every member refused is refused")
+            .to_string();
+
+        for part in [
+            "the fallback rotation is exhausted (spent: none; refused: codex, pi)".to_string(),
+            "0.95".to_string(),
+            "0.90".to_string(),
+            format!("devflow resume --phase {phase} --agent claude"),
+        ] {
+            assert!(err.contains(&part), "`{part}` is not in: {err}");
+        }
+        let refused = events_named(root, "agent_handoff_refused");
+        let targets: Vec<&serde_json::Value> =
+            refused.iter().map(|event| &event["to_agent"]).collect();
+        assert_eq!(targets, ["codex", "pi"], "{refused:?}");
+        for event in &refused {
+            assert_eq!(event["stage"], "code", "{event}");
+        }
+        assert!(events_named(root, "agent_handoff").is_empty(), "no handoff");
+        assert!(
+            events_named(root, "transition").is_empty(),
+            "nothing advanced"
+        );
+        assert_eq!(
+            std::fs::read(&state_file).unwrap(),
+            before,
+            "a refused resume changes nothing: {err}"
+        );
+        assert!(
+            crate::service::double::launched_units().is_empty(),
+            "nothing launched"
+        );
     }
 
     /// A `pi` stub whose `pi auth check` answers ready on its first call and not ready
@@ -13206,7 +13536,7 @@ mod tests {
                 Some("fix the gap"),
                 true,
                 Some("paused after validate completed (devflow pause)"),
-                None,
+                Some(Stage::Code),
                 false,
             ),
             "the paused run's state"

@@ -3790,7 +3790,11 @@ mod tests {
             after.stop_reason.as_deref(),
             Some("paused after validate completed (devflow pause)")
         );
-        assert_eq!(after.until_halt_target, None, "resume relaunches Code");
+        assert_eq!(
+            after.until_halt_target,
+            Some(Stage::Code),
+            "the loop-back halt names Code, the stage it entered"
+        );
         assert!(!after.pause_requested, "the halt clears the request");
         assert_eq!(paused_after(&after), Some(Stage::Validate));
         let names = event_names(root);
