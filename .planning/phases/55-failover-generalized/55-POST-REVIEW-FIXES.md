@@ -156,10 +156,14 @@ Save the failing output before fixing. Line numbers are at 6611128.
    55`, reinstalling the binary. Also due at the next pause (session-start hooks): `/gsd-extract-learnings 55`,
    the MemPalace curator, and the harness retro for Phase 55.
 
-## Round-11 follow-up batch (approved 2026-12-17, NOT STARTED: paused for a reboot)
+## Round-11 follow-up batch (approved 2026-12-17, DONE 2026-12-17)
 
-**Resume here.** The earlier batch above is done through 52b0e60. The operator approved fixing five of the six
-round-11 findings by hand on `feature/phase-55`, and filing the sixth as #591. Nothing below is written yet.
+**Done.** All five fixes are in 45e77b1. Re-review round 12 (codex, agy, pi, recorded on 45e77b1) found one
+regression in it, fixed in 7e3b0bb; the other findings are #592 to #597. 7e3b0bb itself has had no external
+review. What is left is the operator's: see "Still not approved" below. The text that follows is the plan as approved.
+
+The earlier batch above is done through 52b0e60. The operator approved fixing five of the six
+round-11 findings by hand on `feature/phase-55`, and filing the sixth as #591. 
 The findings' full text is in `.planning/reviews/2026-12-17-phase-55-fixes/round11-review-codex.md` and
 `round11-review-agy.md`.
 

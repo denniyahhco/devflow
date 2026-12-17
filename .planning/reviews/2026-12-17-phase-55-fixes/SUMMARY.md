@@ -1,6 +1,6 @@
 # External re-review of the Phase 55 post-review fixes
 
-Delta under review: `6611128..52b0e60` on `feature/phase-55` (the fixes approved in
+Delta under review: `6611128..45e77b1` on `feature/phase-55` (the fixes approved in
 `55-POST-REVIEW-FIXES.md`). Lens: challenge. Each round ran on a `git archive` snapshot of the
 commit it names; the prompt and every lane's output are kept here as `roundN-*`.
 
@@ -18,7 +18,8 @@ commit it names; the prompt and every lane's output are kept here as `roundN-*`.
 | 8 | ..4acd44c | codex, agy | pi: SKIPPED (DeepSeek peak hours) | findings: a set-aside timer answer still credited; test and doc gaps | 2049c39 |
 | 9 | ..2049c39 | codex, agy | pi: SKIPPED (DeepSeek peak hours) | **regression in the round-8 fix**: the set-aside check matched any quarantine for the gate | 7b6061a |
 | 10 | ..7b6061a | codex, agy | pi: SKIPPED (DeepSeek peak hours) | no production regression; test-guard and doc gaps | 52b0e60 |
-| 11 | ..52b0e60 | codex, agy | pi: SKIPPED (DeepSeek peak hours) | no regression in its fix delta; new findings on the wider delta, not fixed (below) | open |
+| 11 | ..52b0e60 | codex, agy | pi: SKIPPED (DeepSeek peak hours) | no regression in its fix delta; new findings on the wider delta | 45e77b1 (five of six; the sixth is #591) |
+| 12 | ..45e77b1 | codex, agy, pi | | **regression** (all three lanes): the line-by-line denial scan of 45e77b1 had no line limit, so a huge line aborted the process where the old read returned an error | 7e3b0bb (not re-reviewed) |
 
 A first round-8 run is void: the round-7 fix commit was refused by a hook (its message named the
 skipped lane's provider), HEAD stayed at d455b35, and both lanes reported an empty fix diff. Its output
@@ -33,10 +34,32 @@ check under root was run in the pinned container (uid 0): green on the fix, red 
 moved after the read (`container-r7-*.txt`, `container-r10-green.txt`). `scripts/check.sh all` passed
 before each commit; last at 52b0e60: 3545 tests passed, 58 skipped.
 
-## Open after round 11 (not fixed)
+Rounds 11 and 12: `red-rereview11.txt` holds the failing runs from before the round-11 fixes and the scan's
+mutations, `red-rereview12.txt` the line limit's mutations. The root-only guard ran in the pinned container as
+uid 0 (`container-r12-*.txt`): under a private 0700 `TMPDIR` it failed before the fix and passes after; as a
+root without `CAP_DAC_OVERRIDE` and `CAP_FOWNER` it leaves one temporary tree behind when `Drop` does not hand
+ownership back, and none with the fix. `scripts/check.sh all` passed before 45e77b1 and before 7e3b0bb: 3548
+tests passed, 58 skipped.
 
-Operator decision, 2026-12-17: finding 1 is deferred to #591. Findings 2-6 are approved to fix and not started;
-see "Round-11 follow-up batch" in `55-POST-REVIEW-FIXES.md`.
+## Round 12 findings
+
+The stop rule (operator, 2026-12-17) allows fixing only regressions caused by 45e77b1. 7e3b0bb fixes the scan's
+missing line limit and drops the 1 TiB sparse-file test 45e77b1 added, which needed a filesystem that allows one.
+Filed, each checked against the source first:
+
+| Issue | Finding | Lane | Checked by |
+|---|---|---|---|
+| #592 | a stray raw Codex `turn.failed` in a Claude stream turns a success into `RateLimited` (from 0bb0110) | agy | throwaway test |
+| #593 | a torn Codex `turn.completed` followed by a complete item event still reads as a denial | codex | throwaway test |
+| #594 | an unreadable final capture withdraws a seen denial | pi | source; the missing-file answer by throwaway test |
+| #595 | gate answers are still cut at a long phase id or with spent agents | codex, pi | computed lengths |
+| #596 | an empty regular file at the archive name reads as a saved denial; rollover's name loop follows symlinks | codex, pi, agy | throwaway test; the symlink half by source only |
+| #597 | unattended guide and `.gitignore` not updated | pi, agy | source |
+
+Not filed: pi's finding that Codex denials are never archived. The archive is defined for `rate_limit_event` (D-13)
+and OPERATIONS.md says so. agy's capability-set case for the root guard is a residual named below.
+
+## Round 11 findings (closed: 2-6 fixed in 45e77b1, 1 filed as #591)
 
 From codex on the wider delta. Neither was reproduced here.
 1. **Infra failure counted twice on a utilization hop whose relaunch fails.** `settle_relaunch_error` →

@@ -94,4 +94,7 @@ SUMMARY.md lists each round with its fix commit. Not fixed:
 - Residuals named in SUMMARY.md, among them #585.
 
 **Operator decision on the round-11 findings (2026-12-17):** the infra double count is deferred to #591. The other
-five are approved to fix and not started; see "Round-11 follow-up batch" in `55-POST-REVIEW-FIXES.md`.
+five are approved to fix; see "Round-11 follow-up batch" in `55-POST-REVIEW-FIXES.md`.
+
+**Outcome (2026-12-17):** the five are fixed in 45e77b1. Round 12 found one regression in that commit, fixed in
+7e3b0bb, and the findings filed as #592 to #597.

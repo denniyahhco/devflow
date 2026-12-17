@@ -194,3 +194,12 @@ Hand-run per `55-POST-REVIEW-FIXES.md` (exception recorded in `55-RUN-NOTES.md`)
   round 11").
 - **Semver.** No `pub` item of `devflow-core` changed (only `pub(crate)` items were added), so
   semver-checks was not required.
+
+### Round-11 batch (45e77b1, 7e3b0bb)
+
+- **Gate.** `scripts/check.sh all` passed before each commit: 3548 tests passed, 58 skipped.
+- **Red checks.** The denial scan, the archive-name check and the gate display test each failed before the fix. The
+  scan and its line limit also fail under mutation. The root-only guard was run red and green in the pinned container.
+- **External re-review.** Round 12 is recorded on 45e77b1 (codex, agy, pi). It found one regression, fixed in
+  7e3b0bb. 7e3b0bb has had no external review. Other findings: #592 to #597.
+- **Semver.** No `pub` item changed.

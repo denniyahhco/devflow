@@ -156,3 +156,7 @@ the operator approved fixing nearly every finding before close-out (plan: `55-PO
   handoffs, and a fix changes the runner's recovery path. After the batch's one re-review round, only regressions it
   causes are fixed; other findings are filed. Work paused for a reboot before the batch started; resume from
   "Round-11 follow-up batch" in `55-POST-REVIEW-FIXES.md`.
+
+- **Round-11 batch done (2026-12-17).** Five fixes in 45e77b1, by hand under the same exception. Re-review round 12
+  (codex, Antigravity, pi) found one regression, fixed in 7e3b0bb. Under the stop rule the rest is filed: #592 to
+  #597. #592 comes from an earlier fix in this phase (0bb0110), so it is new with Phase 55.
