@@ -911,7 +911,8 @@ denial has been captured yet.
 (`<key>` is the event's `uuid`, or a hash of the line). Capture pruning does
 not reach that directory, so the first real denial of each capture survives as
 evidence. `allowed_warning` is excluded because Claude emits it on every turn
-past 75% utilization. Reading the same capture again writes no second file.
+past 75% utilization. The stage end reading the same capture again writes no
+second file.
 The archive is written when the stage ends, once its capture is final; a
 capture still open to a reader left running past the bounded close is not
 archived then. The next launch, before it rolls the capture into history,
@@ -925,8 +926,9 @@ tracing event, shown only when `RUST_LOG` names a filter. A capture whose
 denial is already kept carries a `.denial-archived` marker beside it until it
 rolls over, so a rollover retried after it failed archives that denial once
 when that marker was written. A runner that dies between writing an archive and
-its marker, or a marker write that fails, can still leave a second, numbered
-copy.
+its marker, or a marker write that fails, can still leave a second copy: the
+rollover's `unstaged` file beside the stage end's, or a numbered one when the
+`unstaged` name is already taken.
 
 Only top-level events decide a rate limit: a subagent's rate-limit event or
 `result` in the capture does not. A stage that went silent with no quota

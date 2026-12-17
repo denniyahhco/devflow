@@ -9149,7 +9149,12 @@ mod tests {
         // Root reads a mode-000 file: on Linux, a root run (CI, the container gate) reads
         // as nobody until the guard drops, so the half always runs there (re-review 7).
         #[cfg(target_os = "linux")]
-        let _unprivileged = FsuidNobody::engage(&[root, capture.parent().unwrap(), &capture]);
+        // Only a root that reads the mode-000 file needs the guard.
+        let _unprivileged = if std::fs::read(&capture).is_ok() {
+            FsuidNobody::engage(&[root, capture.parent().unwrap(), &capture])
+        } else {
+            None
+        };
         let unreadable = std::fs::read(&capture).is_err();
         #[cfg(target_os = "linux")]
         {
@@ -9191,22 +9196,32 @@ mod tests {
             if unsafe { libc::geteuid() } != 0 {
                 return None;
             }
-            for path in owned {
+            // Probe before touching the tree (re-review 10): setfsuid reports the previous
+            // fsuid, not failure, so set it, read it back with an invalid id (which changes
+            // nothing), and restore it. A root without CAP_SETUID skips here.
+            // SAFETY: setfsuid changes only this test thread's filesystem uid, and it is
+            // restored to 0 before this block ends.
+            let took = unsafe {
+                libc::setfsuid(NOBODY);
+                let now = libc::setfsuid(u32::MAX);
+                libc::setfsuid(0);
+                now == NOBODY as libc::c_int
+            };
+            if !took {
+                return None;
+            }
+            for (done, path) in owned.iter().enumerate() {
                 // Root without CAP_CHOWN, or in a namespace with no nobody, cannot hand
-                // the tree over (re-review 8): no guard, and the caller skips.
+                // the tree over: give back what was handed, and the caller skips.
                 if std::os::unix::fs::chown(path, Some(NOBODY), Some(NOBODY)).is_err() {
+                    for handed in &owned[..done] {
+                        let _ = std::os::unix::fs::chown(handed, Some(0), Some(0));
+                    }
                     return None;
                 }
             }
-            // SAFETY: setfsuid changes only this test thread's filesystem uid; `Drop`
-            // restores it to 0, on a panic too.
+            // SAFETY: as above; `Drop` restores it to 0, on a panic too.
             unsafe { libc::setfsuid(NOBODY) };
-            // setfsuid reports the previous fsuid, not failure: read the current one back
-            // (an invalid id changes nothing), so a root without CAP_SETUID skips too.
-            // SAFETY: as above; u32::MAX is never a valid fsuid, so this only reads.
-            if unsafe { libc::setfsuid(u32::MAX) } != NOBODY as libc::c_int {
-                return None;
-            }
             Some(Self)
         }
     }
