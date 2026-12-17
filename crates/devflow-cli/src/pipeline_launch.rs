@@ -2452,6 +2452,7 @@ fn resume_handoff_refused(requested: AgentKind, stage: Stage, refusal: HandoffRe
 fn refuse_resume_handoff(
     project_root: &Path,
     phase: PhaseId,
+    from: AgentKind,
     requested: AgentKind,
     stage: Stage,
     refusal: HandoffRefusal,
@@ -2468,6 +2469,19 @@ fn refuse_resume_handoff(
             }),
         );
     }
+    // #581 (D-07): an operator's refused handoff is never silent either. After the
+    // timeout event, the order OPERATIONS.md gives (#584 item 14).
+    events::emit(
+        project_root,
+        phase,
+        "agent_handoff_refused",
+        serde_json::json!({
+            "stage": stage.to_string(),
+            "from_agent": from.to_string(),
+            "to_agent": requested.to_string(),
+            "reason": refusal.reason(),
+        }),
+    );
     resume_handoff_refused(requested, stage, refusal)
 }
 
@@ -2612,17 +2626,8 @@ pub(crate) fn walk_rotation(
         match hand_off_agent(project_root, state, to, reason, extras.clone(), report)? {
             HandoffOutcome::HandedOff { from } => return Ok(RotationWalk::HandedOff { from, to }),
             HandoffOutcome::Refused(refusal) => {
-                events::emit(
-                    project_root,
-                    phase,
-                    "agent_handoff_refused",
-                    serde_json::json!({
-                        "stage": stage.to_string(),
-                        "from_agent": state.agent.to_string(),
-                        "to_agent": to.to_string(),
-                        "reason": refusal.reason(),
-                    }),
-                );
+                // #584 item 14: the timeout first, "followed by its
+                // agent_handoff_refused", as OPERATIONS.md documents.
                 if agents::health_check_timed_out(refusal.reason()) {
                     events::emit(
                         project_root,
@@ -2635,6 +2640,17 @@ pub(crate) fn walk_rotation(
                         }),
                     );
                 }
+                events::emit(
+                    project_root,
+                    phase,
+                    "agent_handoff_refused",
+                    serde_json::json!({
+                        "stage": stage.to_string(),
+                        "from_agent": state.agent.to_string(),
+                        "to_agent": to.to_string(),
+                        "reason": refusal.reason(),
+                    }),
+                );
                 refused.push(to);
             }
         }
@@ -3377,21 +3393,10 @@ fn resume_loaded(
     } else {
         HandoffReason::ResumeAgent
     };
+    // #569: an `--agent <other>` target is checked once, inside `hand_off_agent`, right
+    // before the one commit that writes the switch and any advance (below). No write
+    // happens before it, so a refusal leaves the state byte-identical.
     let handoff_to = agent.filter(|requested| *requested != state.agent);
-    if let Some(requested) = handoff_to {
-        let mut report = Vec::new();
-        let refusal = handoff_refusal(project_root, &judged, requested, &mut report);
-        write_handoff_report(&report, refusal.is_some());
-        if let Some(refusal) = refusal {
-            return Err(refuse_resume_handoff(
-                project_root,
-                phase,
-                requested,
-                judged.stage,
-                refusal,
-            ));
-        }
-    }
     // #299: set once a handoff commit carried the re-arm, so the final commit below
     // writes it only when no handoff did, and can never put back a member a handoff
     // commit just removed.
@@ -3483,7 +3488,9 @@ fn resume_loaded(
                 }
             }
         }
-    } else if let Some((from, to)) = advance {
+    } else if handoff_to.is_none()
+        && let Some((from, to)) = advance
+    {
         commit_resume_advance(project_root, &mut state, from, to)?;
     }
     if let Some(requested) = handoff_to {
@@ -3498,6 +3505,9 @@ fn resume_loaded(
             handoff_reason,
             HandoffExtras {
                 rearm: rearm.clone(),
+                // #569: the advance rides the switch's commit, as the utilization
+                // path's does, so a refusal advances nothing.
+                advance,
                 ..HandoffExtras::default()
             },
             &mut report,
@@ -3517,14 +3527,15 @@ fn resume_loaded(
                     }
                 }
             }
-            // On an advancing resume the advance and its `transition` were committed
-            // above and stay; `state.stage` is already the stage this resume launches.
+            // Refused before its commit: nothing was written, the advance included, so
+            // the refusal names the stage this resume would have launched.
             HandoffOutcome::Refused(refusal) => {
                 return Err(refuse_resume_handoff(
                     project_root,
                     phase,
+                    state.agent,
                     requested,
-                    state.stage,
+                    judged.stage,
                     refusal,
                 ));
             }
@@ -11546,6 +11557,13 @@ mod tests {
         assert_eq!(timed_out[0]["agent"], "pi", "{}", timed_out[0]);
         assert_eq!(timed_out[0]["stage"], "code", "{}", timed_out[0]);
         assert_eq!(timed_out[0]["during"], "handoff", "{}", timed_out[0]);
+        // #584 item 14: the timeout is "followed by its agent_handoff_refused".
+        let timed_out_at = first_event_at(root, "agent_health_check_timed_out");
+        let refused_at = first_event_at(root, "agent_handoff_refused");
+        assert!(
+            timed_out_at.is_some() && timed_out_at < refused_at,
+            "the timeout precedes the refusal: {timed_out_at:?} {refused_at:?}"
+        );
     }
 
     /// The Claude stream `init` event (`V3_INIT_EVENT` in `agent_result.rs`), whose
@@ -11739,16 +11757,89 @@ mod tests {
         );
     }
 
-    /// D-17 (#287, review WR-03), the second `--agent` check: pi answers its pre-check
-    /// ready and hangs at the check inside `hand_off_agent`. The resume is refused,
-    /// names the timeout and emits exactly one `agent_health_check_timed_out`
-    /// (`during: resume`); a stopped Code run's resume does not advance, so nothing is
-    /// handed off, no `transition` is recorded and the state file is as it was. The
-    /// parent half counts the two checks.
+    /// D-17 (#287), #581, #584 item 14: `resume --agent pi` with a pi whose health check
+    /// hangs is checked once (#569), refused, and leaves `agent_health_check_timed_out`
+    /// (`during: resume`) followed by `agent_handoff_refused` naming the stage, both
+    /// agents and the timeout. The parent half counts one check.
     #[test]
-    fn a_resume_agent_target_hung_at_its_handoff_check_emits_the_timeout_event() {
+    fn a_refused_resume_agent_records_the_timeout_then_the_refusal() {
         const NAME: &str = "pipeline_launch::tests::\
-                            a_resume_agent_target_hung_at_its_handoff_check_emits_the_timeout_event";
+                            a_refused_resume_agent_records_the_timeout_then_the_refusal";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            let path_dir = agent_free_dir_with_agent_stub("claude");
+            devflow_core::test_support::write_executable(
+                &path_dir.path().join("pi"),
+                PI_READY_ONCE_THEN_HUNG_STUB,
+            );
+            // The first call answers ready, so seed it: every check this test makes hangs.
+            std::fs::write(path_dir.path().join("pi-auth-calls"), "seed\n").unwrap();
+            link_sleep(path_dir.path());
+            let output =
+                crate::test_support::run_hermetic_test_in_child(NAME, path_dir.path(), &[]);
+            devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
+            let calls =
+                std::fs::read_to_string(path_dir.path().join("pi-auth-calls")).unwrap_or_default();
+            assert_eq!(
+                calls.lines().count(),
+                2,
+                "the seed and one check: {calls:?}"
+            );
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(6142);
+        save_stopped_code_run(root, phase, &[], &[]);
+        let state_file = workflow::state_path(root, phase);
+        let before = std::fs::read(&state_file).unwrap();
+
+        let err = resume_with_fallback(root, phase, Some(AgentKind::Pi), vec![], false, false)
+            .expect_err("a hung --agent target is refused")
+            .to_string();
+
+        assert!(err.contains("handoff to pi refused"), "{err}");
+        assert!(err.contains(agents::HEALTH_CHECK_TIMED_OUT), "{err}");
+        let timed_out = events_named(root, "agent_health_check_timed_out");
+        assert_eq!(timed_out.len(), 1, "one timeout event: {timed_out:?}");
+        assert_eq!(timed_out[0]["during"], "resume", "{}", timed_out[0]);
+        let refused = events_named(root, "agent_handoff_refused");
+        assert_eq!(refused.len(), 1, "one refusal event: {refused:?}");
+        assert_eq!(refused[0]["stage"], "code", "{}", refused[0]);
+        assert_eq!(refused[0]["from_agent"], "claude", "{}", refused[0]);
+        assert_eq!(refused[0]["to_agent"], "pi", "{}", refused[0]);
+        assert!(
+            refused[0]["reason"]
+                .as_str()
+                .is_some_and(|reason| reason.starts_with(agents::HEALTH_CHECK_TIMED_OUT)),
+            "{}",
+            refused[0]
+        );
+        let timed_out_at = first_event_at(root, "agent_health_check_timed_out");
+        let refused_at = first_event_at(root, "agent_handoff_refused");
+        assert!(
+            timed_out_at < refused_at,
+            "the timeout precedes the refusal: {timed_out_at:?} {refused_at:?}"
+        );
+        assert!(
+            events_named(root, "agent_handoff").is_empty(),
+            "nothing handed off"
+        );
+        assert_eq!(
+            std::fs::read(&state_file).unwrap(),
+            before,
+            "the state is as it was"
+        );
+    }
+
+    /// #569: an advancing `resume --agent pi` (a run its `--until plan` cap halted)
+    /// checks pi once, inside the handoff's commit, which also writes the advance. pi
+    /// answers ready only on its first check and hangs after, so the old pre-check plus
+    /// the handoff's own check refused after the advance was committed. The parent half
+    /// counts one check.
+    #[test]
+    fn an_advancing_resume_agent_hands_off_and_advances_in_one_write() {
+        const NAME: &str = "pipeline_launch::tests::\
+                            an_advancing_resume_agent_hands_off_and_advances_in_one_write";
         if !devflow_core::test_support::in_child_test(NAME) {
             let path_dir = agent_free_dir_with_agent_stub("claude");
             devflow_core::test_support::write_executable(
@@ -11761,43 +11852,100 @@ mod tests {
             devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
             let calls =
                 std::fs::read_to_string(path_dir.path().join("pi-auth-calls")).unwrap_or_default();
-            assert_eq!(
-                calls.lines().count(),
-                2,
-                "the pre-check passed and the handoff's own check hung: {calls:?}"
-            );
+            assert_eq!(calls.lines().count(), 1, "pi was checked once: {calls:?}");
             return;
         }
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        let phase = PhaseId::new(6142);
-        save_stopped_code_run(root, phase, &[], &[]);
+        let phase = PhaseId::new(6190);
+        save_until_plan_halt_at(root, phase, &[], 0.1);
+        let snapshot = snapshot_after_handoff(root, phase);
+        let state = workflow::load_state(root, phase).unwrap();
+
+        let result = resume_loaded(
+            root,
+            phase,
+            state,
+            Some(AgentKind::Pi),
+            vec![],
+            false,
+            false,
+        );
+
+        result.expect("the resume hands Code to pi");
+        let between = snapshot
+            .borrow_mut()
+            .take()
+            .expect("the hook ran after the handoff");
+        assert_eq!(
+            between.stage,
+            Stage::Code,
+            "the advance is in the handoff's write"
+        );
+        assert_eq!(between.agent, AgentKind::Pi, "the handoff committed");
+        assert_eq!(
+            between.stop_until, None,
+            "the fired cap is spent in the same write"
+        );
+        let moved_at = first_event_at(root, "transition");
+        let handed_at = first_event_at(root, "agent_handoff");
+        assert!(
+            moved_at.is_some() && moved_at < handed_at,
+            "the transition precedes the handoff: {moved_at:?} {handed_at:?}"
+        );
+        assert!(
+            events_named(root, "agent_handoff_refused").is_empty(),
+            "control (#581): a healthy handoff records no refusal"
+        );
+    }
+
+    /// #569: an advancing `resume --agent pi` whose target is refused leaves the state
+    /// file byte-identical and records no `transition`: nothing was advanced.
+    #[test]
+    fn a_refused_advancing_resume_agent_changes_nothing() {
+        const NAME: &str =
+            "pipeline_launch::tests::a_refused_advancing_resume_agent_changes_nothing";
+        let path_dir = agent_free_dir_with_agent_stub("claude");
+        devflow_core::test_support::write_executable(
+            &path_dir.path().join("pi"),
+            PI_NOT_READY_STUB,
+        );
+        if parent_of_a_child_with(NAME, path_dir) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(6191);
+        save_until_plan_halt_at(root, phase, &[], 0.1);
         let state_file = workflow::state_path(root, phase);
         let before = std::fs::read(&state_file).unwrap();
+        let state = workflow::load_state(root, phase).unwrap();
 
-        let err = resume_with_fallback(root, phase, Some(AgentKind::Pi), vec![], false, false)
-            .expect_err("a target hung at the handoff's check is refused")
-            .to_string();
+        let err = resume_loaded(
+            root,
+            phase,
+            state,
+            Some(AgentKind::Pi),
+            vec![],
+            false,
+            false,
+        )
+        .expect_err("an unhealthy --agent target is refused")
+        .to_string();
 
         assert!(err.contains("handoff to pi refused"), "{err}");
-        assert!(err.contains(agents::HEALTH_CHECK_TIMED_OUT), "{err}");
-        let timed_out = events_named(root, "agent_health_check_timed_out");
-        assert_eq!(timed_out.len(), 1, "one timeout event: {timed_out:?}");
-        assert_eq!(timed_out[0]["agent"], "pi", "{}", timed_out[0]);
-        assert_eq!(timed_out[0]["stage"], "code", "{}", timed_out[0]);
-        assert_eq!(timed_out[0]["during"], "resume", "{}", timed_out[0]);
-        assert!(
-            events_named(root, "agent_handoff").is_empty(),
-            "a refused --agent resume hands nothing off"
-        );
-        assert!(
-            events_named(root, "transition").is_empty(),
-            "a stopped Code run's resume does not advance"
-        );
         assert_eq!(
             std::fs::read(&state_file).unwrap(),
             before,
-            "a refused resume leaves the state file as it was"
+            "the state is as it was"
+        );
+        assert!(
+            events_named(root, "transition").is_empty(),
+            "nothing advanced"
+        );
+        assert!(
+            events_named(root, "agent_handoff").is_empty(),
+            "nothing handed off"
         );
     }
 
