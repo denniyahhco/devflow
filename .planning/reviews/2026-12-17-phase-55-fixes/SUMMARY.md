@@ -33,7 +33,10 @@ check under root was run in the pinned container (uid 0): green on the fix, red 
 moved after the read (`container-r7-*.txt`, `container-r10-green.txt`). `scripts/check.sh all` passed
 before each commit; last at 52b0e60: 3545 tests passed, 58 skipped.
 
-## Open after round 11 (not fixed; with the operator)
+## Open after round 11 (not fixed)
+
+Operator decision, 2026-12-17: finding 1 is deferred to #591. Findings 2-6 are approved to fix and not started;
+see "Round-11 follow-up batch" in `55-POST-REVIEW-FIXES.md`.
 
 From codex on the wider delta. Neither was reproduced here.
 1. **Infra failure counted twice on a utilization hop whose relaunch fails.** `settle_relaunch_error` →

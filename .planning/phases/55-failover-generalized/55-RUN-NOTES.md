@@ -149,3 +149,10 @@ the operator approved fixing nearly every finding before close-out (plan: `55-PO
 - **Tooling note.** The DeepSeek peak-hours guard (`bash-command-guard.py`) also blocks a `git commit` whose
   message names the skipped lane's provider. One commit was refused for this reason, and the round reviewed
   against it was void and rerun. Rewording the message was enough to commit.
+
+- **Round-11 decision (operator, 2026-12-17).** Fix five of the six open findings in one more hand-made batch, under
+  the same dogfooding exception, including shorter utilization-gate wording so the #575 answers fit the display. File
+  the infra double count as #591 instead: it applies to any gate that times out inside an advance, not only to
+  handoffs, and a fix changes the runner's recovery path. After the batch's one re-review round, only regressions it
+  causes are fixed; other findings are filed. Work paused for a reboot before the batch started; resume from
+  "Round-11 follow-up batch" in `55-POST-REVIEW-FIXES.md`.

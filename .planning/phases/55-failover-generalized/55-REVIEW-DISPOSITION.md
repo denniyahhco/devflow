@@ -92,3 +92,6 @@ SUMMARY.md lists each round with its fix commit. Not fixed:
   capture; a directory at the archive name read as archived; a misplaced doc comment in `agents/opencode.rs`;
   root-only test fixture traps. These are with the operator.
 - Residuals named in SUMMARY.md, among them #585.
+
+**Operator decision on the round-11 findings (2026-12-17):** the infra double count is deferred to #591. The other
+five are approved to fix and not started; see "Round-11 follow-up batch" in `55-POST-REVIEW-FIXES.md`.

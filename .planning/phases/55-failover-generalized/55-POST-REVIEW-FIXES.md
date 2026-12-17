@@ -155,3 +155,38 @@ Save the failing output before fixing. Line numbers are at 6611128.
 8. **Stop and report to the operator.** Not approved yet: `scripts/close-phase.sh pr 55`, `devflow discard --phase
    55`, reinstalling the binary. Also due at the next pause (session-start hooks): `/gsd-extract-learnings 55`,
    the MemPalace curator, and the harness retro for Phase 55.
+
+## Round-11 follow-up batch (approved 2026-12-17, NOT STARTED: paused for a reboot)
+
+**Resume here.** The earlier batch above is done through 52b0e60. The operator approved fixing five of the six
+round-11 findings by hand on `feature/phase-55`, and filing the sixth as #591. Nothing below is written yet.
+The findings' full text is in `.planning/reviews/2026-12-17-phase-55-fixes/round11-review-codex.md` and
+`round11-review-agy.md`.
+
+1. **Rollover and stage-end archive read the whole capture** (`read_regular_capture`, `first_archivable_denial`,
+   agent_result.rs ~3700-3790). Read line by line and stop at the first archivable denial. Keep: regular files
+   only, the marker checked first, `modified_ms` from the same metadata, the raw line bytes and the key unchanged.
+   Test that reading stops at the first denial, plus a denial on the last line with no newline.
+2. **A directory at the stage-end archive's file name reads as already archived** (`path.try_exists()` in
+   `archive_first_denial_event`, ~3668). Accept only a regular file (no symlink follow). Otherwise return an error
+   and leave the capture unmarked, so rollover writes its `unstaged` copy. Control: an existing regular archive still
+   dedups and marks.
+3. **#575 answers cut from the display** (`handle_utilization_exhausted`, pipeline_outcomes.rs ~209). Shorten the
+   wording so both resume commands and approve, reject and abort fit in `GATE_CONTEXT_DISPLAY_CHARS` (450) with two
+   refused members (501 characters now, measured by codex). Commands stay first. The operator approved shorter
+   wording. Extend the test in pipeline_gate.rs ~4323 to assert all three answers in the bounded output. A much longer
+   agent list can still be cut.
+4. **Misplaced doc comment** (agents/opencode.rs ~362-394). Move `ProbeLeftLiveGroupMember` and its impls above the
+   `spawn_with_timeout` doc comment.
+5. **Root-only fixture traps** (`FsuidNobody`, agent_result.rs ~9189). After the switch to nobody, check that the
+   capture's parent is reachable and writable; if not, switch back, return ownership to 0:0 and return `None`. `Drop`
+   also returns ownership after `setfsuid(0)`. Run the test as uid 0 in the pinned container, with the default
+   `TMPDIR` and with a root-owned 0700 one.
+
+**Then:** a red check for each behaviour fix, `scripts/check.sh all`, one commit, one external re-review round on the
+new head, `record-external-review`, and the records (SUMMARY, 55-VERIFICATION, 55-REVIEW-DISPOSITION, 55-RUN-NOTES).
+
+**Stop rule (operator-approved):** after that round, fix only regressions this commit causes. File anything else.
+
+**Still not approved:** `scripts/close-phase.sh pr 55`, `devflow discard --phase 55`, reinstalling the binary. Still
+due at the next pause: `/gsd-extract-learnings 55`, the MemPalace curator, and the harness retro for Phase 55.
