@@ -524,11 +524,18 @@ mod tests {
             &[("PI_CODING_AGENT_DIR", stub_dir.path().as_os_str())],
         );
         crate::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
-        for kind in PROBED {
+        for kind in KINDS {
             // #584 item 15: a probed driver's stub must have run, or the bound
-            // above was never exercised for it.
-            let pid = hanging_stub_pid(stub_dir.path(), program(kind))
-                .unwrap_or_else(|| panic!("{kind:?}'s stub never ran: no probe was bounded"));
+            // above was never exercised for it. Any other driver whose stub ran
+            // is checked too, so a probe added later cannot leak its descendant
+            // (re-review 2).
+            let Some(pid) = hanging_stub_pid(stub_dir.path(), program(kind)) else {
+                assert!(
+                    !PROBED.contains(&kind),
+                    "{kind:?}'s stub never ran: no probe was bounded"
+                );
+                continue;
+            };
             // SIGKILL returning does not mean the target is gone yet (999.232).
             crate::test_support::wait_until(
                 std::time::Duration::from_secs(2),

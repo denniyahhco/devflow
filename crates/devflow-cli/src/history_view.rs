@@ -55,6 +55,9 @@ pub(crate) fn read_history(
 /// The group an event with no stage is printed under.
 const RUN_GROUP: &str = "run";
 
+/// The clause a rate-limit gate's context names its reset with.
+const RESET_CLAUSE: &str = "the limit resets at ";
+
 /// How many characters of a gate context's detail a gate line keeps.
 const DETAIL_CHARS: usize = 80;
 
@@ -390,7 +393,6 @@ fn gate_cause(event: &Value, tz: i64) -> String {
 /// when it falls on another day than the gate). With no reset named it is `usage
 /// limit` (#584 item 2): a utilization stop opens the same gate kind with no limit hit.
 fn rate_limit_cause(context: &str, fired: i64, tz: i64) -> String {
-    const RESET_CLAUSE: &str = "the limit resets at ";
     let reset = context.find(RESET_CLAUSE).and_then(|at| {
         let rest = &context[at + RESET_CLAUSE.len()..];
         let end = rest.find(" UTC")? + " UTC".len();
@@ -555,12 +557,26 @@ impl View<'_> {
         let resolved_with = |event: &Value, action: &str| {
             name(event) == "gate_resolved" && field(event, "action") == Some(action)
         };
-        if any(&|event| {
-            name(event) == "rate_limit_timer_fired"
-                || (resolved_with(event, "relaunch")
-                    && field(event, "gate_kind") == Some("rate_limit"))
-        }) {
+        // #584 item 2, re-review 2: a rate-limit-kind gate is a rate limit only when it
+        // named a reset (its timer, or the reset clause [`rate_limit_cause`] reads);
+        // otherwise, as for the utilization stop, a usage limit.
+        if any(&|event| name(event) == "rate_limit_timer_fired") {
             return format!("{stage}, relaunch after rate limit");
+        }
+        if any(&|event| {
+            resolved_with(event, "relaunch") && field(event, "gate_kind") == Some("rate_limit")
+        }) {
+            let reset_named = any(&|event| {
+                name(event) == "gate_fired"
+                    && field(event, "gate_kind") == Some("rate_limit")
+                    && field(event, "context").is_some_and(|context| context.contains(RESET_CLAUSE))
+            });
+            let cause = if reset_named {
+                "rate limit"
+            } else {
+                "usage limit"
+            };
+            return format!("{stage}, relaunch after {cause}");
         }
         let moved = any(&|event| name(event) == "transition");
         if stage_key == "plan"
@@ -1101,9 +1117,11 @@ mod tests {
         );
     }
 
-    /// #584 item 2 re-review: a rate_limit-kind gate whose context names no reset
-    /// (the utilization stop, where no limit was hit) reads as a usage limit, not as
-    /// a rate limit. The gate above, with a reset, still names the rate limit.
+    /// #584 item 2 re-reviews 1 and 2: a rate_limit-kind gate whose context names no
+    /// reset (the utilization stop, where no limit was hit) reads as a usage limit, not
+    /// as a rate limit, on its gate line and on the launch its approval relaunches. The
+    /// gates of `a_rate_limit_gate_fired_line_names_its_cause` and the launch-label
+    /// test, with a reset, still name the rate limit.
     #[test]
     fn a_rate_limit_kind_gate_without_a_reset_reads_as_a_usage_limit() {
         let gate_at = DAY + 3600;
@@ -1114,6 +1132,11 @@ mod tests {
                 "unexpected": true, "gate_kind": "rate_limit", "gate_id": "g8",
                 "context": "[never-silent] Utilization reached rotate_at_utilization (0.95 >= \
                     0.90) and every fallback member was refused."}),
+            serde_json::json!({"ts": gate_at + 600, "event": "gate_resolved",
+                "stage": "code", "gate_id": "g8", "gate_kind": "rate_limit",
+                "approved": true, "action": "relaunch", "responded_by": "denniyahh",
+                "route": "relaunch_now"}),
+            launched(gate_at + 600, "code"),
         ];
         let lines = render(&events, 0);
         let text = lines.join("\n");
@@ -1122,6 +1145,13 @@ mod tests {
             "{text}"
         );
         assert!(!text.contains("rate limited"), "{text}");
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.ends_with("  launched: Code, relaunch after usage limit")),
+            "{text}"
+        );
+        assert!(!text.contains("rate limit"), "{text}");
     }
 
     #[test]
@@ -1233,7 +1263,8 @@ mod tests {
             launched(DAY + 1800, "code"),
             serde_json::json!({"ts": gate_at, "event": "gate_fired", "stage": "code",
                 "unexpected": true, "gate_kind": "rate_limit", "gate_id": "g9",
-                "context": "stage code failed: rate limited"}),
+                "context": "stage code failed: rate limited; the limit resets at 2026-12-09 \
+                    03:20 UTC"}),
             serde_json::json!({"ts": gate_at + 600, "event": "gate_resolved",
                 "stage": "code", "gate_id": "g9", "gate_kind": "rate_limit",
                 "approved": true, "action": "relaunch", "responded_by": "denniyahh",

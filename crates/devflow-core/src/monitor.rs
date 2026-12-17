@@ -847,9 +847,11 @@ fn close_shared_capture(
             Err(TryLockError::WouldBlock) => None,
         };
         if let Some(mut slot) = slot {
+            // Set before the drain and its write (re-review 2), so a reader stops
+            // extending `pending` while this close flushes it.
+            closed.store(true, Ordering::Release);
             let pending_bytes_appended = append_pending_bytes(&mut slot, pending);
             *slot = None;
-            closed.store(true, Ordering::Release);
             return CaptureClose {
                 closed: true,
                 pending_bytes_appended,
@@ -1816,10 +1818,11 @@ fn stream_wait_test_hold(token: &crate::stop::StopToken) {
 fn spawn_stage_agent(
     spec: &StageSpec,
 ) -> Result<(std::process::Child, Option<std::fs::File>), MonitorError> {
-    let capture = std::fs::File::create(crate::agent_result::stdout_path(
-        &spec.project_root,
-        spec.phase,
-    ))?;
+    let capture_path = crate::agent_result::stdout_path(&spec.project_root, spec.phase);
+    // A marker left by an earlier capture at this path is not this one's (#584 item 9,
+    // re-review 2): the capture is created afresh below.
+    let _ = std::fs::remove_file(crate::agent_result::denial_archived_marker(&capture_path));
+    let capture = std::fs::File::create(&capture_path)?;
     let stderr = std::fs::File::create(crate::agent_result::stderr_path(
         &spec.project_root,
         spec.phase,
@@ -3659,6 +3662,46 @@ exit 0
             AgentOutcome::Completed(code) => code,
             AgentOutcome::Stopped => crate::stop::STOPPED_EXIT_CODE,
         }
+    }
+
+    /// #584 item 9, re-review 2: a stage that starts a fresh capture removes a
+    /// `.denial-archived` marker an earlier capture left at its path, so a later
+    /// rollover does not take that marker for this capture's. Control: the capture
+    /// file itself is created afresh.
+    #[test]
+    fn a_new_capture_drops_a_stale_denial_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(64);
+        std::fs::create_dir_all(root.join(".devflow")).unwrap();
+        let capture = crate::agent_result::stdout_path(root, phase);
+        std::fs::write(&capture, b"earlier capture\n").unwrap();
+        let marker = crate::agent_result::denial_archived_marker(&capture);
+        std::fs::write(&marker, b"").unwrap();
+        let mut spec = StageSpec::new(
+            root.to_path_buf(),
+            phase,
+            AgentKind::Claude,
+            "sh".to_string(),
+            StageIo::Stream {
+                prompt: "prompt".to_string(),
+                idle_timeout: Duration::from_secs(60),
+            },
+        );
+        spec.stage = Some(Stage::Code);
+        spec.args = vec![
+            "-c".to_string(),
+            format!("IFS= read -r _turn; printf '%s\\n' '{INIT_LINE}'; exit 0"),
+        ];
+        let token = crate::stop::StopToken::for_run();
+        run_stage(spec, &token).expect("the monitor supervises the stub");
+        assert!(!marker.exists(), "the earlier capture's marker is gone");
+        assert!(
+            !std::fs::read_to_string(&capture)
+                .unwrap()
+                .contains("earlier capture"),
+            "control: the capture was created afresh"
+        );
     }
 
     /// D-13 call site: after a stream stage, the capture's first denial event

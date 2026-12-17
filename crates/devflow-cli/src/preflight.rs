@@ -1055,16 +1055,6 @@ pub(crate) enum RotationSource {
     Config,
 }
 
-/// The launch-time checks on a fallback rotation (FAIL-01, D-02), shared by `start`
-/// and `resume`. `state` is the run as it would launch: its `agent` is the agent the
-/// rotation follows.
-///
-/// Before any per-member check, it refuses a member listed twice (naming it) and a
-/// member equal to the run's own agent: a rotation is walked once in order, so a
-/// repeat could never be used and the run's agent is never in its own rotation. Then
-/// each member, in order, gets [`validate_fallback_agent`] (`source` the flag) or
-/// [`validate_fallback_agent_from_config`] (`source` the config key). Reads nothing
-/// from disk and writes nothing, so a refusal leaves the run as it was.
 /// The refusal of a rotation that names a member twice, for its `source`. Checked
 /// by [`validate_fallback_rotation`], and by `start` on `devflow.toml`'s list
 /// before it skips the run's own agent, so that skip cannot hide a duplicate
@@ -1090,6 +1080,16 @@ pub(crate) fn refuse_listed_twice(
     Ok(())
 }
 
+/// The launch-time checks on a fallback rotation (FAIL-01, D-02), shared by `start`
+/// and `resume`. `state` is the run as it would launch: its `agent` is the agent the
+/// rotation follows.
+///
+/// Before any per-member check, it refuses a member listed twice (naming it) and a
+/// member equal to the run's own agent: a rotation is walked once in order, so a
+/// repeat could never be used and the run's agent is never in its own rotation. Then
+/// each member, in order, gets [`validate_fallback_agent`] (`source` the flag) or
+/// [`validate_fallback_agent_from_config`] (`source` the config key). Reads nothing
+/// from disk and writes nothing, so a refusal leaves the run as it was.
 pub(crate) fn validate_fallback_rotation(
     state: &State,
     members: &[AgentKind],
