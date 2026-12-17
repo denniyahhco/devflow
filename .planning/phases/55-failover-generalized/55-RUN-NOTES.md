@@ -140,3 +140,12 @@ the operator approved fixing nearly every finding before close-out (plan: `55-PO
 - **Issues.** Tracking: #584. Fixed in the batch under their own issues: #569, #581, #582, #583, #574, #575; #580 closed
   as a duplicate of #569. Deferred: #585 (close/reader interleaving, item 7), #586 (Layer 0 before denial, item 12),
   #587 (unverified Codex denial prefixes).
+
+- **Re-review loop (2026-12-17).** 11 external re-review rounds, codex and Antigravity in every round, pi in
+  rounds 2-6 (skipped for DeepSeek peak hours in rounds 1 and 7-11). Each confirmed finding on the fix delta was
+  fixed with a red check, and the gate passed before every commit. The loop stopped after round 11, which found no
+  regression in its fix delta and raised findings on the wider delta, left with the operator. Recorded on
+  52b0e60.
+- **Tooling note.** The DeepSeek peak-hours guard (`bash-command-guard.py`) also blocks a `git commit` whose
+  message names the skipped lane's provider. One commit was refused for this reason, and the round reviewed
+  against it was void and rerun. Rewording the message was enough to commit.

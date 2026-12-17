@@ -1,0 +1,273 @@
+    Blocking waiting for file lock on build directory
+   Compiling devflow v4.0.0-alpha.4 (/var/home/denniyahh/Github/devflow/.worktrees/phase-55/crates/devflow-cli)
+   Compiling devflow-core v4.0.0-alpha.4 (/var/home/denniyahh/Github/devflow/.worktrees/phase-55/crates/devflow-core)
+warning: unused variable: `on_refused`
+    --> crates/devflow-cli/src/preflight.rs:1507:5
+     |
+1507 |     on_refused: &dyn Fn(&str),
+     |     ^^^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_on_refused`
+     |
+     = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused variable: `agent`
+    --> crates/devflow-cli/src/pipeline_launch.rs:3085:26
+     |
+3085 |             && let Some((agent, outcome)) = prior_canary
+     |                          ^^^^^ help: if this is intentional, prefix it with an underscore: `_agent`
+
+warning: `devflow` (bin "devflow" test) generated 2 warnings (run `cargo fix --bin "devflow" -p devflow --tests` to apply 2 suggestions)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 33.15s
+────────────
+ Nextest run ID c477ee1c-be41-4e70-8a94-60ac89ff65ee with nextest profile: default
+    Starting 7 tests across 1 binary (1198 tests skipped)
+        FAIL [   0.014s] (1/7) devflow::bin/devflow history_view::tests::a_rate_limit_kind_gate_without_a_reset_reads_as_a_usage_limit
+  stdout ───
+
+    running 1 test
+    test history_view::tests::a_rate_limit_kind_gate_without_a_reset_reads_as_a_usage_limit ... FAILED
+
+    failures:
+
+    failures:
+        history_view::tests::a_rate_limit_kind_gate_without_a_reset_reads_as_a_usage_limit
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1204 filtered out; finished in 0.00s
+
+  stderr ───
+
+    thread 'history_view::tests::a_rate_limit_kind_gate_without_a_reset_reads_as_a_usage_limit' (3421200) panicked at crates/devflow-cli/src/history_view.rs:1120:9:
+    phase 7 — started Dec 9 00:00 · last event Dec 9 01:00 (1 h 0 m)
+
+    Plan — 1 launch, 59 m
+      00:00  launched: Plan
+
+    Code
+      01:00  gate: rate limited (not answered)
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+        FAIL [   0.016s] (2/7) devflow::bin/devflow commands::tests::status_renders_a_rate_limit_countdown_at_read_time
+  stdout ───
+
+    running 1 test
+    test commands::tests::status_renders_a_rate_limit_countdown_at_read_time ... FAILED
+
+    failures:
+
+    failures:
+        commands::tests::status_renders_a_rate_limit_countdown_at_read_time
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1204 filtered out; finished in 0.00s
+
+  stderr ───
+
+    thread 'commands::tests::status_renders_a_rate_limit_countdown_at_read_time' (3421202) panicked at crates/devflow-cli/src/commands.rs:26558:9:
+    the banner leads with the cause: ==================== PENDING GATE ====================
+    !!!: rate limited — waiting for you: phase 5505 code (0s ago)
+      Answers — approve: relaunches the code stage now on the same agent, into the same limit until it resets; reject with a note: relaunches the code stage with the note; abort: ends the run. rate limited with no usable fallback; once this waiting runner has ended, `devflow resume --phase 5505` relaunches the stage; the limit reset 2026-11-19 16:34 UTC, 8 h 29 m ago. Cause: rate limited until 1795106040
+      no automatic relaunch will come: this run's one automatic relaunch is spent; `devflow gate approve 5505 --stage code` relaunches the stage
+      debris: nothing waits on this gate, so an answer would reach no run; remove it with `devflow discard --phase 5505`
+    ======================================================
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+        FAIL [   0.024s] (3/7) devflow::bin/devflow pipeline_launch::tests::a_failed_same_agent_resume_launch_keeps_the_canary_refusal
+  stdout ───
+
+    running 1 test
+    test pipeline_launch::tests::a_failed_same_agent_resume_launch_keeps_the_canary_refusal ... FAILED
+
+    failures:
+
+    failures:
+        pipeline_launch::tests::a_failed_same_agent_resume_launch_keeps_the_canary_refusal
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1204 filtered out; finished in 0.01s
+
+  stderr ───
+
+    thread 'pipeline_launch::tests::a_failed_same_agent_resume_launch_keeps_the_canary_refusal' (3421219) panicked at crates/devflow-cli/src/pipeline_launch.rs:10728:9:
+    assertion `left == right` failed: claude's canary does not carry over to codex
+      left: Some(Absent)
+     right: None
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+        FAIL [   0.028s] (4/7) devflow::bin/devflow pipeline_launch::tests::a_preflight_refusal_after_a_hop_names_the_handoff_before_the_abort
+  stdout ───
+
+    running 1 test
+    test pipeline_launch::tests::a_preflight_refusal_after_a_hop_names_the_handoff_before_the_abort ... FAILED
+
+    failures:
+
+    failures:
+      
+
+... [4485 characters truncated] ...
+
+it is skipped for this run
+    not checked by the dry run: base currency (`develop` against its remote), phase reachability (phase 5151 on `develop`), and the CONTEXT.md/PLAN.md checks on `develop`; a real start runs them after these checks
+    dry run — phase 5151 | agent codex | mode supervise
+
+    stage pipeline:
+      plan /gsd-plan-phase 5151
+      code /gsd-execute-phase 5151
+      validate /gsd-validate-phase 5151 [GATE]
+    FAILED
+
+    failures:
+
+    failures:
+        commands::tests::a_config_member_equal_to_the_run_agent_is_skipped_with_a_note
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1204 filtered out; finished in 0.12s
+
+
+    --- stderr ---
+    warning: GSD writes derived files that git does not ignore here; add these lines to .gitignore:
+      .planning/state.json
+      .planning/milestone.lock
+      .gsd/
+    warning: GSD writes derived files that git does not ignore here; add these lines to .gitignore:
+      .planning/state.json
+      .planning/milestone.lock
+      .gsd/
+
+    thread 'commands::tests::a_config_member_equal_to_the_run_agent_is_skipped_with_a_note' (3421212) panicked at crates/devflow-cli/src/commands.rs:21448:9:
+    a duplicate own-agent member is refused: Ok(None)
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+        FAIL [   1.113s] (7/7) devflow::bin/devflow pipeline_gate::tests::a_failed_relaunch_after_a_utilization_handoff_names_the_handoff
+  stdout ───
+
+    running 1 test
+    test pipeline_gate::tests::a_failed_relaunch_after_a_utilization_handoff_names_the_handoff ... FAILED
+
+    failures:
+
+    failures:
+        pipeline_gate::tests::a_failed_relaunch_after_a_utilization_handoff_names_the_handoff
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1204 filtered out; finished in 1.10s
+
+  stderr ───
+
+    thread 'pipeline_gate::tests::a_failed_relaunch_after_a_utilization_handoff_names_the_handoff' (3421205) panicked at crates/devflow-core/src/test_support.rs:242:5:
+    child test process must exit 0; status ExitStatus(unix_wait_status(25856))
+    --- child stdout ---
+
+    running 1 test
+    test pipeline_gate::tests::a_failed_relaunch_after_a_utilization_handoff_names_the_handoff ... unattended-launch prerequisites — phase 6192, stage code, mode supervise:
+      [DOES NOT HOLD] GSD config can hold the chain flag — no `.planning/config.json` under the launch root — nowhere for the chain flag to live
+      [COULD NOT BE DETERMINED] no plan declares a human-only checkpoint — the phase has no plan files yet, but Code expects them
+    unattended-launch prerequisites — phase 6192, stage code, mode supervise:
+      [DOES NOT HOLD] GSD config can hold the chain flag — no `.planning/config.json` under the launch root — nowhere for the chain flag to live
+      [COULD NOT BE DETERMINED] no plan declares a human-only checkpoint — the phase has no plan files yet, but Code expects them
+    FAILED
+
+    failures:
+
+    ---- pipeline_gate::tests::a_failed_relaunch_after_a_utilization_handoff_names_the_handoff stdout ----
+    gate written: .devflow/gates/6192-code.json — awaiting response
+
+    thread 'pipeline_gate::tests::a_failed_relaunch_after_a_utilization_handoff_names_the_handoff' (3421221) panicked at crates/devflow-cli/src/pipeline_gate.rs:4040:17:
+    assertion `left == right` failed: the hop's refused relaunch is named while the gate waits: []
+      left: 0
+     right: 1
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+    failures:
+        pipeline_gate::tests::a_failed_relaunch_after_a_utilization_handoff_names_the_handoff
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1204 filtered out; finished in 1.08s
+
+
+    --- child stderr ---
+
+    --- end child output ---
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+────────────
+     Summary [   1.115s] 7 tests run: 0 passed, 7 failed, 1198 skipped
+        FAIL [   0.014s] (1/7) devflow::bin/devflow history_view::tests::a_rate_limit_kind_gate_without_a_reset_reads_as_a_usage_limit
+        FAIL [   0.016s] (2/7) devflow::bin/devflow commands::tests::status_renders_a_rate_limit_countdown_at_read_time
+        FAIL [   0.024s] (3/7) devflow::bin/devflow pipeline_launch::tests::a_failed_same_agent_resume_launch_keeps_the_canary_refusal
+        FAIL [   0.028s] (4/7) devflow::bin/devflow pipeline_launch::tests::a_preflight_refusal_after_a_hop_names_the_handoff_before_the_abort
+        FAIL [   0.014s] (5/7) devflow::bin/devflow pipeline_launch::tests::a_relaunch_passes_through_what_the_runner_settles_itself
+        FAIL [   0.142s] (6/7) devflow::bin/devflow commands::tests::a_config_member_equal_to_the_run_agent_is_skipped_with_a_note
+        FAIL [   1.113s] (7/7) devflow::bin/devflow pipeline_gate::tests::a_failed_relaunch_after_a_utilization_handoff_names_the_handoff
+error: test run failed
+[exit 100]
+=====
+   Compiling devflow-core v4.0.0-alpha.4 (/var/home/denniyahh/Github/devflow/.worktrees/phase-55/crates/devflow-core)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 10.44s
+────────────
+ Nextest run ID 2ee41f03-523e-4fe6-907e-5ed3db21e6e3 with nextest profile: default
+    Starting 3 tests across 1 binary (1525 tests skipped)
+        FAIL [   0.010s] (1/3) devflow-core monitor::tests::unterminated_bytes_after_the_close_are_discarded
+  stdout ───
+
+    running 1 test
+    test monitor::tests::unterminated_bytes_after_the_close_are_discarded ... FAILED
+
+    failures:
+
+    failures:
+        monitor::tests::unterminated_bytes_after_the_close_are_discarded
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1527 filtered out; finished in 0.00s
+
+  stderr ───
+
+    thread 'monitor::tests::unterminated_bytes_after_the_close_are_discarded' (3422305) panicked at crates/devflow-core/src/monitor.rs:7117:9:
+    [34, 114, 97, 116, 101, 95, 108, 105, 109, 105, 116, 95, 101, 118, 101, 110, 116, 34]
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+        FAIL [   0.012s] (2/3) devflow-core agent_result::tests::identical_uuidless_denials_in_two_captures_are_both_archived
+  stdout ───
+
+    running 1 test
+    test agent_result::tests::identical_uuidless_denials_in_two_captures_are_both_archived ... FAILED
+
+    failures:
+
+    failures:
+        agent_result::tests::identical_uuidless_denials_in_two_captures_are_both_archived
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1527 filtered out; finished in 0.00s
+
+  stderr ───
+
+    thread 'agent_result::tests::identical_uuidless_denials_in_two_captures_are_both_archived' (3422303) panicked at crates/devflow-core/src/agent_result.rs:9016:9:
+    assertion `left == right` failed: ["/tmp/.tmpiJWnrn/.devflow/history/rate-limit-events/phase-85-code-3000-00b1420bdc4ba937.json", "/tmp/.tmpiJWnrn/.devflow/history/rate-limit-events/phase-85-unstaged-1797478597223-00b1420bdc4ba937.json", "/tmp/.tmpiJWnrn/.devflow/history/rate-limit-events/phase-85-unstaged-1797478597224-00b1420bdc4ba937.json", "/tmp/.tmpiJWnrn/.devflow/history/rate-limit-events/phase-85-unstaged-1797478597225-00b1420bdc4ba937.json"]
+      left: 4
+     right: 3
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+        FAIL [   2.566s] (3/3) devflow-core monitor::tests::a_codex_denial_torn_at_its_idle_kill_is_recorded
+  stdout ───
+
+    running 1 test
+    test monitor::tests::a_codex_denial_torn_at_its_idle_kill_is_recorded ... FAILED
+
+    failures:
+
+    failures:
+        monitor::tests::a_codex_denial_torn_at_its_idle_kill_is_recorded
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1527 filtered out; finished in 2.56s
+
+  stderr ───
+
+    thread 'monitor::tests::a_codex_denial_torn_at_its_idle_kill_is_recorded' (3422304) panicked at crates/devflow-core/src/monitor.rs:3899:76:
+    a torn capture after the suppression is recorded as an idle timeout: Os { code: 2, kind: NotFound, message: "No such file or directory" }
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+────────────
+     Summary [   2.570s] 3 tests run: 0 passed, 3 failed, 1525 skipped
+        FAIL [   0.010s] (1/3) devflow-core monitor::tests::unterminated_bytes_after_the_close_are_discarded
+        FAIL [   0.012s] (2/3) devflow-core agent_result::tests::identical_uuidless_denials_in_two_captures_are_both_archived
+        FAIL [   2.566s] (3/3) devflow-core monitor::tests::a_codex_denial_torn_at_its_idle_kill_is_recorded
+error: test run failed
+[exit 100]

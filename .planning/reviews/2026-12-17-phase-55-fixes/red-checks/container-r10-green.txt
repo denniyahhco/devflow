@@ -1,0 +1,19 @@
+==> worktree detected: gitdir component /var/home/denniyahh/Github/devflow/.git/worktrees/phase-55 is outside the mount; binding it through
+==> worktree detected: gitdir component /var/home/denniyahh/Github/devflow/.git is outside the mount; binding it through
+==> image:  mcr.microsoft.com/devcontainers/rust:2.0.13-1-bookworm
+==> target: exec
+==> cpus:   0,1
+==> cargo-nextest 0.9.152 already installed in /ctarget/tools/bin
+0
+info: syncing channel updates for 1.97.1-x86_64-unknown-linux-gnu
+info: latest update on 2026-07-16 for version 1.97.1 (8bab26f4f 2026-07-14)
+info: downloading 6 components
+[1m[92m   Compiling[0m devflow-core v4.0.0-alpha.4 (/workspace/crates/devflow-core)
+[1m[92m    Finished[0m `test` profile [unoptimized + debuginfo] target(s) in 7.66s
+────────────
+[32;1m Nextest run[0m ID [1m295dd194-1a10-4fe0-8568-675da195d9a0[0m with nextest profile: [1mdefault[0m
+[32;1m    Starting[0m [1m2[0m tests across [1m1[0m binary ([1m1532[0m tests [33;1mskipped[0m)
+[32;1m        PASS[0m [   0.007s] (1/2) [35;1mdevflow-core[0m [36magent_result::tests[0m[36m::[0m[34;1ma_capture_path_that_is_not_a_file_is_not_read[0m
+[32;1m        PASS[0m [   0.086s] (2/2) [35;1mdevflow-core[0m [36magent_result::tests[0m[36m::[0m[34;1ma_capture_symlink_is_not_followed[0m
+────────────
+[32;1m     Summary[0m [   0.088s] [1m2[0m tests run: [1m2[0m [32;1mpassed[0m, [1m1532[0m [33;1mskipped[0m

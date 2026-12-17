@@ -176,3 +176,21 @@ MemPalace capture: skipped. The verifier has no MemPalace MCP tools, and a headl
 
 _Verified: 2026-12-16T22:51:52Z_
 _Verifier: Claude (gsd-verifier)_
+
+
+## Post-review fixes: verification (2026-12-17)
+
+Hand-run per `55-POST-REVIEW-FIXES.md` (exception recorded in `55-RUN-NOTES.md`). Commits `661abde..52b0e60`.
+
+- **Gate.** `scripts/check.sh all` passed at each fix commit; at 52b0e60: 3545 tests passed, 58 skipped
+  (`cargo fmt --check`, clippy `-D warnings`, nextest `--retries 0`, doctests).
+- **Red checks.** Each behaviour fix has a named test that fails under a mutation of the fix. The outputs are in
+  `.planning/reviews/2026-12-17-phase-55-fixes/red-checks/`. The item-9 marker-first check was also run as root
+  in the pinned container: green on the fix, red with the check moved after the read.
+- **External re-review.** 11 rounds with the challenge lens, recorded on 52b0e60 (lanes codex, agy). The
+  summary is `.planning/reviews/2026-12-17-phase-55-fixes/SUMMARY.md`. Two rounds found a regression in an
+  earlier fix (rounds 5 and 9); both were fixed and re-reviewed. Round 11 found no regression in its fix
+  delta, and the findings it raised on the wider delta are open with the operator (SUMMARY "Open after
+  round 11").
+- **Semver.** No `pub` item of `devflow-core` changed (only `pub(crate)` items were added), so
+  semver-checks was not required.

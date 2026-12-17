@@ -1,0 +1,34 @@
+guard:         FAIL [   0.008s] (1/1) devflow-core agent_result::tests::a_capture_path_that_is_not_a_file_is_not_read |     thread 'agent_result::tests::a_capture_path_that_is_not_a_file_is_not_read' (798907) panicked at crates/devflow-core/src/agent_result.rs:9118:9: |     a directory is not read at rollover |         FAIL [   0.008s] (1/1) devflow-core agent_result::tests::a_capture_path_that_is_not_a_file_is_not_read
+order:         PASS [   0.007s] (1/1) devflow-core agent_result::tests::a_capture_path_that_is_not_a_file_is_not_read
+timer:         FAIL [   0.008s] (1/1) devflow::bin/devflow history_view::tests::a_failed_rate_limit_timer_labels_no_relaunch |     thread 'history_view::tests::a_failed_rate_limit_timer_labels_no_relaunch' (802086) panicked at crates/devflow-cli/src/history_view.rs:1207:9: |       00:00  launched: Plan, relaunch after rate limit |         FAIL [   0.008s] (1/1) devflow::bin/devflow history_view::tests::a_failed_rate_limit_timer_labels_no_relaunch
+order (re-run):
+    Blocking waiting for file lock on build directory
+   Compiling devflow-core v4.0.0-alpha.4 (/var/home/denniyahh/Github/devflow/.worktrees/phase-55/crates/devflow-core)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 11.18s
+────────────
+ Nextest run ID 575713ad-9303-492f-b551-d58f68f24e95 with nextest profile: default
+    Starting 1 test across 1 binary (1532 tests skipped)
+        FAIL [   0.007s] (1/1) devflow-core agent_result::tests::a_capture_path_that_is_not_a_file_is_not_read
+  stdout ───
+
+    running 1 test
+    test agent_result::tests::a_capture_path_that_is_not_a_file_is_not_read ... FAILED
+
+    failures:
+
+    failures:
+        agent_result::tests::a_capture_path_that_is_not_a_file_is_not_read
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1532 filtered out; finished in 0.00s
+
+  stderr ───
+
+    thread 'agent_result::tests::a_capture_path_that_is_not_a_file_is_not_read' (807522) panicked at crates/devflow-core/src/agent_result.rs:9154:9:
+    a marked capture is not read
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+────────────
+     Summary [   0.011s] 1 test run: 0 passed, 1 failed, 1532 skipped
+        FAIL [   0.007s] (1/1) devflow-core agent_result::tests::a_capture_path_that_is_not_a_file_is_not_read
+error: test run failed
+[exit 100]

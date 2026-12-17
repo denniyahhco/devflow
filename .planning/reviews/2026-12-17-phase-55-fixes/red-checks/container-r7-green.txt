@@ -1,0 +1,170 @@
+==> worktree detected: gitdir component /var/home/denniyahh/Github/devflow/.git/worktrees/phase-55 is outside the mount; binding it through
+==> worktree detected: gitdir component /var/home/denniyahh/Github/devflow/.git is outside the mount; binding it through
+==> image:  mcr.microsoft.com/devcontainers/rust:2.0.13-1-bookworm
+==> target: exec
+==> cpus:   0,1
+==> downloading https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.152/cargo-nextest-0.9.152-x86_64-unknown-linux-gnu.tar.gz
+==> checksum OK: cargo-nextest-0.9.152-x86_64-unknown-linux-gnu.tar.gz sha256 d039b43c3e0958441b6ad0a39c8884d018b3d2e8fb9928f209074b1100b5e17a
+==> installed cargo-nextest 0.9.152 into /ctarget/tools/bin
+0
+info: syncing channel updates for 1.97.1-x86_64-unknown-linux-gnu
+info: latest update on 2026-07-16 for version 1.97.1 (8bab26f4f 2026-07-14)
+info: downloading 6 components
+[1m[92m    Updating[0m crates.io index
+[1m[92m Downloading[0m crates ...
+[1m[92m  Downloaded[0m aho-corasick v1.1.4
+[1m[92m  Downloaded[0m bit-vec v0.10.2
+[1m[92m  Downloaded[0m bit-set v0.11.1
+[1m[92m  Downloaded[0m anstyle-query v1.1.5
+[1m[92m  Downloaded[0m clap_lex v1.1.0
+[1m[92m  Downloaded[0m equivalent v1.0.2
+[1m[92m  Downloaded[0m base64 v0.23.1
+[1m[92m  Downloaded[0m ureq-proto v0.7.1
+[1m[92m  Downloaded[0m bytes v1.12.1
+[1m[92m  Downloaded[0m clap v4.6.1
+[1m[92m  Downloaded[0m cpufeatures v0.3.1
+[1m[92m  Downloaded[0m cfg_aliases v0.2.2
+[1m[92m  Downloaded[0m errno v0.3.14
+[1m[92m  Downloaded[0m fastrand v2.4.1
+[1m[92m  Downloaded[0m getrandom v0.2.17
+[1m[92m  Downloaded[0m utf8-zero v0.8.1
+[1m[92m  Downloaded[0m fnv v1.0.7
+[1m[92m  Downloaded[0m utf8parse v0.2.2
+[1m[92m  Downloaded[0m clap_builder v4.6.0
+[1m[92m  Downloaded[0m autocfg v1.5.1
+[1m[92m  Downloaded[0m core_detect v1.0.0
+[1m[92m  Downloaded[0m clap_derive v4.6.1
+[1m[92m  Downloaded[0m wait-timeout v0.2.1
+[1m[92m  Downloaded[0m anstream v1.0.0
+[1m[92m  Downloaded[0m zeroize v1.9.2
+[1m[92m  Downloaded[0m find-msvc-tools v0.1.15
+[1m[92m  Downloaded[0m borsh-derive v1.8.1
+[1m[92m  Downloaded[0m getrandom v0.4.2
+[1m[92m  Downloaded[0m console v0.16.6
+[1m[92m  Downloaded[0m anstyle-parse v1.0.0
+[1m[92m  Downloaded[0m bitflags v2.13.0
+[1m[92m  Downloaded[0m zmij v1.0.21
+[1m[92m  Downloaded[0m hashbrown v0.17.1
+[1m[92m  Downloaded[0m regex-syntax v0.8.11
+[1m[92m  Downloaded[0m cfg-if v1.0.4
+[1m[92m  Downloaded[0m anstyle v1.0.14
+[1m[92m  Downloaded[0m quick-error v1.2.3
+[1m[92m  Downloaded[0m serde_json v1.0.157
+[1m[92m  Downloaded[0m strsim v0.11.1
+[1m[92m  Downloaded[0m colorchoice v1.0.5
+[1m[92m  Downloaded[0m is_terminal_polyfill v1.70.2
+[1m[92m  Downloaded[0m percent-encoding v2.3.2
+[1m[92m  Downloaded[0m lazy_static v1.5.0
+[1m[92m  Downloaded[0m itoa v1.0.18
+[1m[92m  Downloaded[0m webpki-roots v1.0.12
+[1m[92m  Downloaded[0m subtle v2.6.1
+[1m[92m  Downloaded[0m serde_spanned v1.1.1
+[1m[92m  Downloaded[0m proc-macro-crate v3.5.0
+[1m[92m  Downloaded[0m matchers v0.2.0
+[1m[92m  Downloaded[0m winnow v1.0.3
+[1m[92m  Downloaded[0m heck v0.5.0
+[1m[92m  Downloaded[0m tracing-serde v0.2.0
+[1m[92m  Downloaded[0m rand_xorshift v0.5.0
+[1m[92m  Downloaded[0m unarray v0.1.4
+[1m[92m  Downloaded[0m rand_core v0.10.1
+[1m[92m  Downloaded[0m foldhash v0.2.0
+[1m[92m  Downloaded[0m rusty-fork v0.3.1
+[1m[92m  Downloaded[0m shlex v2.0.1
+[1m[92m  Downloaded[0m untrusted v0.9.0
+[1m[92m  Downloaded[0m toml_datetime v1.1.1+spec-1.1.0
+[1m[92m  Downloaded[0m toml_writer v1.1.1+spec-1.1.0
+[1m[92m  Downloaded[0m nu-ansi-term v0.50.3
+[1m[92m  Downloaded[0m tracing-log v0.2.0
+[1m[92m  Downloaded[0m thread_local v1.1.9
+[1m[92m  Downloaded[0m toml_parser v1.1.2+spec-1.1.0
+[1m[92m  Downloaded[0m thiserror v2.0.18
+[1m[92m  Downloaded[0m smallvec v1.15.1
+[1m[92m  Downloaded[0m chacha20 v0.10.2
+[1m[92m  Downloaded[0m thiserror-impl v2.0.18
+[1m[92m  Downloaded[0m once_cell v1.21.4
+[1m[92m  Downloaded[0m quote v1.0.45
+[1m[92m  Downloaded[0m httparse v1.10.1
+[1m[92m  Downloaded[0m rustls-pki-types v1.16.0
+[1m[92m  Downloaded[0m log v0.4.32
+[1m[92m  Downloaded[0m serde_core v1.0.228
+[1m[92m  Downloaded[0m tempfile v3.27.0
+[1m[92m  Downloaded[0m similar v2.7.0
+[1m[92m  Downloaded[0m sharded-slab v0.1.7
+[1m[92m  Downloaded[0m num-traits v0.2.19
+[1m[92m  Downloaded[0m toml v1.1.2+spec-1.1.0
+[1m[92m  Downloaded[0m tracing-core v0.1.36
+[1m[92m  Downloaded[0m unicode-ident v1.0.24
+[1m[92m  Downloaded[0m pin-project-lite v0.2.19
+[1m[92m  Downloaded[0m tracing-attributes v0.1.31
+[1m[92m  Downloaded[0m proc-macro2 v1.0.106
+[1m[92m  Downloaded[0m serde_derive v1.0.228
+[1m[92m  Downloaded[0m toml_edit v0.25.13+spec-1.1.0
+[1m[92m  Downloaded[0m serde v1.0.228
+[1m[92m  Downloaded[0m borsh v1.8.1
+[1m[92m  Downloaded[0m rustls-webpki v0.103.17
+[1m[92m  Downloaded[0m memchr v2.8.1
+[1m[92m  Downloaded[0m rand v0.10.3
+[1m[92m  Downloaded[0m indexmap v2.14.0
+[1m[92m  Downloaded[0m http v1.5.0
+[1m[92m  Downloaded[0m cc v1.11.3
+[1m[92m  Downloaded[0m insta v1.48.0
+[1m[92m  Downloaded[0m ureq v3.5.2
+[1m[92m  Downloaded[0m proptest v1.12.0
+[1m[92m  Downloaded[0m tracing-subscriber v0.3.23
+[1m[92m  Downloaded[0m syn v2.0.117
+[1m[92m  Downloaded[0m syn v3.0.10
+[1m[92m  Downloaded[0m rustix v1.1.4
+[1m[92m  Downloaded[0m rustls v0.23.46
+[1m[92m  Downloaded[0m tracing v0.1.44
+[1m[92m  Downloaded[0m regex-automata v0.4.14
+[1m[92m  Downloaded[0m libc v0.2.186
+[1m[92m  Downloaded[0m ring v0.17.14
+[1m[92m  Downloaded[0m linux-raw-sys v0.12.1
+[1m[92m   Compiling[0m unicode-ident v1.0.24
+[1m[92m   Compiling[0m proc-macro2 v1.0.106
+[1m[92m   Compiling[0m quote v1.0.45
+[1m[92m   Compiling[0m serde_core v1.0.228
+[1m[92m   Compiling[0m libc v0.2.186
+[1m[92m   Compiling[0m syn v2.0.117
+[1m[92m   Compiling[0m once_cell v1.21.4
+[1m[92m   Compiling[0m rustix v1.1.4
+[1m[92m   Compiling[0m zmij v1.0.21
+[1m[92m   Compiling[0m getrandom v0.4.2
+[1m[92m   Compiling[0m linux-raw-sys v0.12.1
+[1m[92m   Compiling[0m equivalent v1.0.2
+[1m[92m   Compiling[0m hashbrown v0.17.1
+[1m[92m   Compiling[0m winnow v1.0.3
+[1m[92m   Compiling[0m serde v1.0.228
+[1m[92m   Compiling[0m cfg-if v1.0.4
+[1m[92m   Compiling[0m serde_json v1.0.157
+[1m[92m   Compiling[0m thiserror v2.0.18
+[1m[92m   Compiling[0m bitflags v2.13.0
+[1m[92m   Compiling[0m toml_parser v1.1.2+spec-1.1.0
+[1m[92m   Compiling[0m indexmap v2.14.0
+[1m[92m   Compiling[0m serde_derive v1.0.228
+[1m[92m   Compiling[0m thiserror-impl v2.0.18
+[1m[92m   Compiling[0m tracing-attributes v0.1.31
+[1m[92m   Compiling[0m tracing-core v0.1.36
+[1m[92m   Compiling[0m serde_spanned v1.1.1
+[1m[92m   Compiling[0m toml_datetime v1.1.1+spec-1.1.0
+[1m[92m   Compiling[0m memchr v2.8.1
+[1m[92m   Compiling[0m foldhash v0.2.0
+[1m[92m   Compiling[0m pin-project-lite v0.2.19
+[1m[92m   Compiling[0m itoa v1.0.18
+[1m[92m   Compiling[0m fastrand v2.4.1
+[1m[92m   Compiling[0m toml_writer v1.1.1+spec-1.1.0
+[1m[92m   Compiling[0m tempfile v3.27.0
+[1m[92m   Compiling[0m toml v1.1.2+spec-1.1.0
+[1m[92m   Compiling[0m tracing v0.1.44
+[1m[92m   Compiling[0m console v0.16.6
+[1m[92m   Compiling[0m similar v2.7.0
+[1m[92m   Compiling[0m insta v1.48.0
+[1m[92m   Compiling[0m devflow-core v4.0.0-alpha.4 (/workspace/crates/devflow-core)
+[1m[92m    Finished[0m `test` profile [unoptimized + debuginfo] target(s) in 48.68s
+────────────
+[32;1m Nextest run[0m ID [1me777fca3-61db-4f03-a696-6d0c0a584bf3[0m with nextest profile: [1mdefault[0m
+[32;1m    Starting[0m [1m2[0m tests across [1m1[0m binary ([1m1532[0m tests [33;1mskipped[0m)
+[32;1m        PASS[0m [   0.007s] (1/2) [35;1mdevflow-core[0m [36magent_result::tests[0m[36m::[0m[34;1ma_capture_path_that_is_not_a_file_is_not_read[0m
+[32;1m        PASS[0m [   0.037s] (2/2) [35;1mdevflow-core[0m [36magent_result::tests[0m[36m::[0m[34;1ma_capture_symlink_is_not_followed[0m
+────────────
+[32;1m     Summary[0m [   0.039s] [1m2[0m tests run: [1m2[0m [32;1mpassed[0m, [1m1532[0m [33;1mskipped[0m
