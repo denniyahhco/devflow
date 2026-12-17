@@ -1317,8 +1317,8 @@ pub(crate) fn status_less_phrase(step: &StatusLessStep, phase: PhaseId, stage: S
     match step {
         StatusLessStep::RetryStage => format!("retries the {stage} stage"),
         StatusLessStep::RelaunchNow => format!(
-            "relaunches the {stage} stage now on the same agent, into the same limit until it \
-             resets"
+            "{}, into the same limit until it resets",
+            relaunch_now_without_reset_phrase(stage)
         ),
         StatusLessStep::RelaunchWithNote(_) => {
             format!("relaunches the {stage} stage with the note")
@@ -1332,6 +1332,13 @@ pub(crate) fn status_less_phrase(step: &StatusLessStep, phase: PhaseId, stage: S
             format!("relaunches the {stage} stage with the failed check overridden")
         }
     }
+}
+
+/// The relaunch-now phrase for a rate-limit-kind gate that names no reset (#584 item 2,
+/// re-review 2): with no reset known, nothing says the relaunch meets the same limit,
+/// and the utilization stop hit none.
+pub(crate) fn relaunch_now_without_reset_phrase(stage: Stage) -> String {
+    format!("relaunches the {stage} stage now on the same agent")
 }
 
 /// The approve clause of every verification gate (U10): the rule, not a row.

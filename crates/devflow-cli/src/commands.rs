@@ -411,13 +411,15 @@ pub(crate) fn start(
         FallbackSource::FlagOrConfig(flags) => {
             let config_rotation =
                 config::fallback_agents(project_root).map_err(CliError::Message)?;
+            // A key that lists a member twice is broken whatever the flags say, and is
+            // refused before the skip below can hide the repeat (#584 item 5,
+            // re-reviews 1 and 2).
+            crate::preflight::refuse_listed_twice(&config_rotation, RotationSource::Config)?;
             if flags.is_empty() {
                 // #584 item 5 (operator amendment to D-02, 2026-12-16): a key member
                 // equal to the run's agent is skipped with a note, not refused, so a
                 // standing default can name the agent a run starts on. An explicit
-                // `--fallback-agent` naming it is still refused below. A duplicate is
-                // refused first, so the skip cannot hide one (re-review).
-                crate::preflight::refuse_listed_twice(&config_rotation, RotationSource::Config)?;
+                // `--fallback-agent` naming it is still refused below.
                 let (config_rotation, skipped) =
                     config_rotation_without_run_agent(config_rotation, state.agent);
                 let from_config = !config_rotation.is_empty();
@@ -5952,10 +5954,15 @@ fn answer_route_lines(
             | StatusLessStep::RelaunchWithNote(_) => on_agent.as_str(),
             StatusLessStep::RelaunchRefused { .. } | StatusLessStep::PreflightOverride => "",
         };
-        route_line(
-            step.name(),
-            &format!("{}{agent}", status_less_phrase(step, phase, stage)),
-        )
+        // #584 item 2, re-review 2: a rate-limit gate with no reset (the utilization
+        // stop among them) is not said to relaunch into a limit.
+        let phrase = match step {
+            StatusLessStep::RelaunchNow if gate.not_before.is_none() => {
+                crate::pipeline_outcomes::relaunch_now_without_reset_phrase(stage)
+            }
+            _ => status_less_phrase(step, phase, stage),
+        };
+        route_line(step.name(), &format!("{phrase}{agent}"))
     };
     let refused = |why: &str| format!("route: refused — {why}");
     match kind {
@@ -16093,6 +16100,47 @@ mod tests {
         }
     }
 
+    /// #584 item 2, re-review 2: approving a rate-limit gate with no reset (the
+    /// utilization stop opens one) does not say the relaunch runs into the same limit.
+    /// Control: the same gate with a reset (`not_before`) still says so.
+    #[test]
+    fn approving_a_rate_limit_gate_without_a_reset_names_no_limit() {
+        use devflow_core::gates::GateKind;
+        const LIMIT: &str = "into the same limit until it resets";
+        for reset in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let phase = PhaseId::new(6300 + u32::from(reset));
+            print_state(root, phase, None);
+            let registration = registered_gate_of(
+                root,
+                phase,
+                Stage::Code,
+                Some(GateKind::RateLimit),
+                "[never-silent] Utilization reached rotate_at_utilization (0.95 >= 0.90)",
+            );
+            if reset {
+                let path = Gates::gate_path(root, phase, Stage::Code);
+                let mut gate: serde_json::Value =
+                    serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+                gate["not_before"] = serde_json::json!(4_102_444_800_i64);
+                std::fs::write(&path, gate.to_string()).unwrap();
+            }
+            let printed = gate_respond_report(
+                root,
+                phase,
+                Some(Stage::Code),
+                GateAnswerKind::Approve,
+                None,
+                None,
+            )
+            .unwrap();
+            assert!(printed.contains("route: relaunch_now"), "{printed}");
+            assert_eq!(printed.contains(LIMIT), reset, "reset {reset}: {printed}");
+            registration.finish();
+        }
+    }
+
     /// D-45 rule 2, D-39: `gate approve` prints the route its answer runs. A
     /// verification approve reads GSD and HEAD now through `read_evidence`, prints
     /// the route `approve_route` gives (one row per table row: finish, Validate
@@ -21472,6 +21520,31 @@ mod tests {
             false,
         );
         assert!(other.is_err(), "antigravity is refused: {other:?}");
+        // Re-review 2: a duplicate in the key is refused when a flag is given too; the
+        // flags win the value, they do not excuse a broken key.
+        std::fs::write(
+            root.join("devflow.toml"),
+            "fallback_agents = [\"claude\", \"claude\"]\n",
+        )
+        .unwrap();
+        let with_flag = start(
+            root,
+            phase,
+            AgentKind::Codex,
+            Mode::Supervise,
+            false,
+            true,
+            None,
+            false,
+            FallbackSource::FlagOrConfig(vec![AgentKind::Claude]),
+            false,
+        );
+        assert!(
+            with_flag
+                .as_ref()
+                .is_err_and(|err| err.to_string().contains("lists claude twice")),
+            "a duplicated key is refused under a flag too: {with_flag:?}"
+        );
         std::fs::write(root.join("devflow.toml"), "fallback_agents = [\"codex\"]\n").unwrap();
 
         // Control: the flag naming the run's agent is still refused.

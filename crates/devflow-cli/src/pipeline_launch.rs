@@ -1602,8 +1602,12 @@ fn run_one_stage(
     }
     if let Err(err) = begin_runner_stage(&launch) {
         // #584 item 11: a stage a hop committed that the runner cannot begin is the
-        // handoff's relaunch failure, never an ordinary advance failure (D-07).
-        if let Some(relaunch) = launch.relaunch.as_ref() {
+        // handoff's relaunch failure, never an ordinary advance failure (D-07). A stop
+        // that landed after the check above is the runner's to settle first, as for
+        // any other failed begin (re-review 2).
+        if let Some(relaunch) = launch.relaunch.as_ref()
+            && !token.stop_requested()
+        {
             let stage = launch.state.stage;
             let (event, payload, reason) =
                 failed_start(stage, launch.state.agent, Some(relaunch), &err.to_string());
@@ -2612,10 +2616,10 @@ fn fail_over_on_rate_limit(
 /// (D-07, 51 D-04: never silent). Shared by the denial walk
 /// ([`fail_over_on_rate_limit`]) and the utilization boundaries (#583), so they cannot
 /// drift. A launch that resolves carries `relaunch`, so a start the runner cannot make
-/// names the handoff ([`failed_start`]). A launch error records
-/// `agent_handoff_relaunch_failed` and routes through [`handle_infra_outcome`]. A
-/// preflight that stopped the launch (its gate is already open) records
-/// `agent_handoff_relaunch_failed` too (#584 item 11) and launches nothing.
+/// names the handoff ([`failed_start`]). A preflight that refuses the new agent records
+/// `agent_handoff_relaunch_failed` with the check's reason before its gate opens or its
+/// ceiling aborts (#584 item 11); what its gate then does is the preflight's. Any other
+/// launch error goes through [`settle_relaunch_error`].
 pub(crate) fn relaunch_after_handoff(
     project_root: &Path,
     state: &mut State,
@@ -2628,9 +2632,11 @@ pub(crate) fn relaunch_after_handoff(
     // #584 item 11 (re-review): a preflight that refuses the relaunch records the
     // handoff's failure with the check's reason before it opens its gate or aborts
     // at its ceiling, so the event is on disk while the gate waits.
+    let refusal_recorded = std::cell::Cell::new(false);
     let refused = |reason: &str| {
         let (event, payload, _) = failed_start(stage, agent, Some(&relaunch), reason);
         events::emit(project_root, phase, event, payload);
+        refusal_recorded.set(true);
     };
     match launch_stage_with(state, None, archived_stage, &refused) {
         Ok(Some(mut launch)) => {
@@ -2638,18 +2644,39 @@ pub(crate) fn relaunch_after_handoff(
             Ok(Some(launch))
         }
         Ok(None) => Ok(None),
-        // Re-review: what the runner's settle order handles itself passes through
-        // untouched: a stop requested during the launch (a preflight gate wait it
-        // ended), an abort that could not be recorded, and an answer whose decision
-        // could not be read. None of them is an infra failure of the relaunch.
-        Err(err) if relaunch_error_route(&err) == RelaunchErrorRoute::PassThrough => Err(err),
-        Err(err) => {
-            let (event, payload, infra_reason) =
-                failed_start(stage, state.agent, Some(&relaunch), &err.to_string());
-            events::emit(project_root, phase, event, payload);
-            handle_infra_outcome(project_root, state, stage, Some(infra_reason))
-        }
+        Err(err) => settle_relaunch_error(
+            project_root,
+            state,
+            stage,
+            &relaunch,
+            err,
+            refusal_recorded.get(),
+        ),
     }
+}
+
+/// Where a launch error after a committed handoff goes (#584 item 11, re-reviews 1
+/// and 2). Passed through untouched, to the runner's settle order: an error after the
+/// preflight already recorded the hop's failure (`refusal_recorded`: its gate timing
+/// out or its answer unclaimable must not name the hop twice or count as the hop's
+/// infra failure), a stop requested during the launch, an abort that could not be
+/// recorded, and an answer whose decision could not be read. Any other error records
+/// `agent_handoff_relaunch_failed` and goes through [`handle_infra_outcome`].
+fn settle_relaunch_error(
+    project_root: &Path,
+    state: &mut State,
+    stage: Stage,
+    relaunch: &HandoffRelaunch,
+    err: CliError,
+    refusal_recorded: bool,
+) -> Result<Option<StageLaunch>, CliError> {
+    if refusal_recorded || relaunch_error_route(&err) == RelaunchErrorRoute::PassThrough {
+        return Err(err);
+    }
+    let (event, payload, infra_reason) =
+        failed_start(stage, state.agent, Some(relaunch), &err.to_string());
+    events::emit(project_root, state.phase, event, payload);
+    handle_infra_outcome(project_root, state, stage, Some(infra_reason))
 }
 
 /// Where [`relaunch_after_handoff`] sends a launch error.
@@ -18627,27 +18654,147 @@ mod tests {
         }
     }
 
-    /// Re-review of #584 item 11: a launch error the runner's settle order handles
-    /// itself (an abort that could not be recorded) passes through a hop's relaunch
-    /// untouched: no handoff event and no infra failure. Control: an ordinary launch
-    /// error after a hop is named and counted.
+    /// Re-reviews 1 and 2 of #584 item 11: a launch error after a hop that the runner
+    /// settles itself passes through untouched, on the run as saved: no handoff event
+    /// and no infra failure. That is an abort that could not be recorded, an answer
+    /// whose decision could not be read, an error after the preflight already recorded
+    /// the hop's refusal, and an ordinary error while a stop is requested. Control: the
+    /// same ordinary error, no stop and no refusal recorded, is named and counted (one
+    /// below the ceiling, so it aborts rather than waiting at a gate).
     #[test]
     fn a_relaunch_passes_through_what_the_runner_settles_itself() {
-        let unrecorded = CliError::AbortNotRecorded("abort record lost".to_string());
-        assert!(matches!(
-            relaunch_error_route(&unrecorded),
-            RelaunchErrorRoute::PassThrough
-        ));
-        let unreadable = CliError::GateDecisionUnreadable("decision unreadable".to_string());
-        assert!(matches!(
-            relaunch_error_route(&unreadable),
-            RelaunchErrorRoute::PassThrough
-        ));
-        let ordinary = CliError::Message("agent binary missing".to_string());
-        assert!(matches!(
-            relaunch_error_route(&ordinary),
-            RelaunchErrorRoute::Infra
-        ));
+        const NAME: &str =
+            "pipeline_launch::tests::a_relaunch_passes_through_what_the_runner_settles_itself";
+        enter_agent_free_child!(NAME, "claude");
+        let ordinary = || CliError::Message("agent binary missing".to_string());
+        let cases: [(&str, CliError, bool, bool); 5] = [
+            (
+                "an unrecorded abort",
+                CliError::AbortNotRecorded("abort record lost".to_string()),
+                false,
+                false,
+            ),
+            (
+                "an unreadable decision",
+                CliError::GateDecisionUnreadable("decision unreadable".to_string()),
+                false,
+                false,
+            ),
+            ("an error after a recorded refusal", ordinary(), true, false),
+            ("an error under a requested stop", ordinary(), false, true),
+            ("control: an ordinary error", ordinary(), false, false),
+        ];
+        for (what, err, refusal_recorded, stop) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let mut state = override_launch_state(root);
+            state.infra_failures = devflow_core::mode::MAX_INFRA_FAILURES - 1;
+            workflow::save_state(&state).unwrap();
+            let token = StopToken::for_run();
+            let _engaged = StopTokenGuard::engage_token(token.clone());
+            if stop {
+                token.request_stop(devflow_core::stop::StopSource::Socket);
+            }
+            let stage = state.stage;
+            let settled = settle_relaunch_error(
+                root,
+                &mut state,
+                stage,
+                &codex_to_claude_relaunch(),
+                err,
+                refusal_recorded,
+            );
+            let named = events_named(root, "agent_handoff_relaunch_failed").len();
+            if what.starts_with("control") {
+                assert_eq!(named, 1, "{what}: the hop's failure is named");
+                assert!(
+                    workflow::load_state(root, state.phase).is_err(),
+                    "{what}: counted, at the ceiling the run aborts"
+                );
+            } else {
+                assert!(settled.is_err(), "{what}: passed through: {settled:?}");
+                assert_eq!(named, 0, "{what}: no handoff event");
+                assert_eq!(
+                    workflow::load_state(root, state.phase)
+                        .unwrap()
+                        .infra_failures,
+                    devflow_core::mode::MAX_INFRA_FAILURES - 1,
+                    "{what}: no infra failure counted"
+                );
+            }
+        }
+    }
+
+    /// Re-review 2 of #584 item 11: a stop that lands after the runner's pre-launch
+    /// check, before a hop's stage fails to begin, is the runner's to settle: no handoff
+    /// event and no infra failure. Held at `after_stop_check` with the stop handshake.
+    /// Control: `a_hop_whose_stage_cannot_begin_names_the_handoff`, the same failure
+    /// with no stop.
+    #[test]
+    fn a_stop_before_a_hops_stage_fails_to_begin_is_left_to_the_runner() {
+        const NAME: &str = "pipeline_launch::tests::\
+                            a_stop_before_a_hops_stage_fails_to_begin_is_left_to_the_runner";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            let path_dir = agent_free_dir_with_agent_stub("claude");
+            let hold_dir = tempfile::tempdir().unwrap();
+            let hold = format!(
+                "after_stop_check:{}",
+                hold_dir.path().join("release").display()
+            );
+            let output = crate::test_support::run_hermetic_test_in_child(
+                NAME,
+                path_dir.path(),
+                &[("DEVFLOW_TEST_HOLD", std::ffi::OsStr::new(&hold))],
+            );
+            devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
+            return;
+        }
+        let release = std::env::var("DEVFLOW_TEST_HOLD")
+            .ok()
+            .and_then(|hold| hold.split_once(':').map(|(_, path)| PathBuf::from(path)))
+            .expect("the parent sets the hold");
+        let phase = PhaseId::new(54);
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut state = override_launch_state(root);
+        workflow::save_state(&state).unwrap();
+        let mut launch =
+            prepare_stage_launch(&mut state, "stage prompt".to_string(), None).unwrap();
+        launch.relaunch = Some(codex_to_claude_relaunch());
+        let token = StopToken::for_run();
+        let _engaged = StopTokenGuard::engage_token(token.clone());
+        // The hold fires only before a stage after the runner's first.
+        RUNNER_STAGES_BEGUN.with(|begun| begun.set(1));
+        let stopper = {
+            let token = token.clone();
+            std::thread::spawn(move || {
+                let held = PathBuf::from(format!("{}.held", release.display()));
+                let deadline = std::time::Instant::now() + Duration::from_secs(30);
+                while !held.exists() && std::time::Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                token.request_stop(devflow_core::stop::StopSource::Socket);
+                std::fs::write(&release, "stop").unwrap();
+            })
+        };
+        BEGIN_FAILS.set(true);
+        let ran = run_one_stage(root, phase, launch, &token);
+        BEGIN_FAILS.set(false);
+        stopper.join().unwrap();
+        assert!(token.stop_requested(), "the stop landed in the window");
+        assert!(
+            matches!(ran, Ok(Err(_))),
+            "the runner's ordinary advance failure: {ran:?}"
+        );
+        assert!(
+            events_named(root, "agent_handoff_relaunch_failed").is_empty(),
+            "a stopped run's failed begin names no handoff"
+        );
+        assert_eq!(
+            workflow::load_state(root, phase).unwrap().infra_failures,
+            0,
+            "no infra failure counted"
+        );
     }
 
     /// #584 item 11: `failed_start` names a utilization hop as one, not as a rate limit.

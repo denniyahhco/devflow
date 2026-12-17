@@ -701,7 +701,7 @@ pass on that commit.
 | Gate kind | Approve | Reject with a note | Abort |
 |---|---|---|---|
 | `stage_failure` | retries the stage | relaunches the stage with the note | ends the run |
-| `rate_limit` | relaunches the stage now on the same agent, into the same limit until it resets | relaunches the stage with the note | ends the run |
+| `rate_limit` | relaunches the stage now on the same agent, into the same limit until it resets; for a gate that names no reset (`not_before` unset, the utilization stop among them), relaunches it now on the same agent | relaunches the stage with the note | ends the run |
 | `stage_failure` on a run whose recorded delivery canary refuses its agent | stops the run; the way on is `devflow resume --phase N --agent <other>` | the same, and the note is kept for that resume | ends the run |
 | `preflight` | relaunches the stage with the failed check overridden | not offered: refused | ends the run |
 | `question` (answered with `devflow gate answer <phase> --gate-id <id> (--option <id> \| --text <answer>)`) | refused, naming `gate answer` | refused, naming `gate answer` | ends the run |
@@ -807,7 +807,8 @@ A rate-limited stage gets one of two answers.
   `pi`) that passes the handoff's preflight. `devflow gate approve N`
   relaunches the stage
   now, on the same agent, into the same limit until it resets
-  (`relaunch_now`); `devflow gate reject N
+  (`relaunch_now`; with no reset known, the print says only that it relaunches
+  now on the same agent); `devflow gate reject N
   --note <text>` relaunches it with the note in the stage's prompt
   (`relaunch_with_note`; an empty note is refused); `devflow gate abort N` ends
   the run. The run's recorded delivery canary does not change these answers.
@@ -914,8 +915,11 @@ past 75% utilization. Reading the same capture again writes no second file.
 The archive is written when the stage ends, once its capture is final; a
 capture still open to a reader left running past the bounded close is not
 archived then. The next launch, before it rolls the capture into history,
-archives a denial not yet kept as `phase-NN-unstaged-<capture modified ms>-<key>.json`,
-so a runner that crashed or left the capture open loses no denial.
+archives a denial not yet kept as `phase-NN-unstaged-<capture modified ms>-<key>.json`
+(with `-2`, `-3`, … after the milliseconds when that name is taken), so a
+runner that crashed or left the capture open loses no denial. A capture whose
+denial is already kept carries a `.denial-archived` marker beside it until it
+rolls over, so a rollover retried after a failure archives nothing twice.
 
 Only top-level events decide a rate limit: a subagent's rate-limit event or
 `result` in the capture does not. A stage that went silent with no quota
@@ -952,11 +956,11 @@ The failover events in `events.jsonl`:
 |---|---|---|
 | `agent_handoff` | The run changed agent | `stage`, `from_agent`, `to_agent`, `reason` (`rate_limited` for a failover after a quota denial, `utilization` when the finished stage's reading reached `rotate_at_utilization` at a stage boundary, a loop-back to Code, or a resume without `--agent` that advances or relaunches Code after a pause at a loop-back to Code, `resume --agent` for `devflow resume --agent`), `tree_dirty` (the tree handed over had uncommitted changes), `commit_count` (commits on the phase branch); each of those two is `null` when it could not be measured. A `utilization` handoff also carries `utilization` (the reading) and `threshold` |
 | `agent_handoff_refused` | A rotation member was refused at the handoff; the walk goes on to the next member, and the rate-limit gate (or the plain utilization gate) follows when none is left. Also written when `devflow resume --agent <other>` is refused (`from_agent` is the run's agent), after any `agent_health_check_timed_out` | `stage`, `from_agent`, `to_agent`, `reason` |
-| `agent_health_check_timed_out` | An agent's health check did not finish within its 5 s bound and was killed; the check counts as a refusal | `stage`, `agent`, `during` (`handoff` for a rotation member at a handoff, followed by its `agent_handoff_refused`; `preflight` for the run's agent before a stage launch, which then takes the preflight refusal path; `resume` for an agent `devflow resume` checks before it hands off, a `--fallback-agent` member or the agent `devflow resume --agent <other>` hands to, followed by that resume's `agent_handoff_refused`; the resume is refused and the run left as it was, a resume that would advance to the next stage included: the `--agent` target is checked once, in the commit that would write the advance) |
+| `agent_health_check_timed_out` | An agent's health check did not finish within its 5 s bound and was killed; the check counts as a refusal | `stage`, `agent`, `during` (`handoff` for a rotation member at a handoff, followed by its `agent_handoff_refused`; `preflight` for the run's agent before a stage launch, which then takes the preflight refusal path; `resume` for an agent `devflow resume` checks before it hands off: a `--fallback-agent` member, or the agent `devflow resume --agent <other>` hands to, which is followed by that resume's `agent_handoff_refused`; the resume is refused and the run left as it was, a resume that would advance to the next stage included: the `--agent` target is checked once, in the commit that would write the advance) |
 | `canary_cleared_by_resume` | `devflow resume --agent <same>` cleared the delivery canary refusal recorded for the run's agent, so the relaunch runs the canary once more | `stage`, `agent` |
 | `utilization_check_skipped` | A stage boundary could not read `rotate_at_utilization`, so it did not route on utilization; the run goes on | `stage`, `reason` |
 | `rate_limit_timer_fired` | The rate-limit gate's reset plus margin passed with the gate unanswered, and the supervisor's timer tried its one answer | `stage`, `gate_id`, `outcome` (`answered`; `operator_answered_first`, when an operator's answer was taken instead and the automatic relaunch stays unused; `failed`, when the write failed, the automatic relaunch is spent and the gate waits for an operator) |
-| `agent_handoff_relaunch_failed` | The handoff happened (after a denial or a utilization hop), but the stage could not be relaunched under the new agent: the launch failed, the runner could not begin the stage, or its preflight refused the new agent. A preflight refusal is recorded before the preflight gate opens or the preflight retry ceiling aborts, so it is on disk while that gate waits, and approving the gate still launches the stage. A stop requested during the relaunch, an abort that could not be recorded, or an answer whose decision could not be read is left to the runner, with no event | `stage`, `from_agent`, `to_agent`, `reason` (the launch error, or the failing preflight check) |
+| `agent_handoff_relaunch_failed` | The handoff happened (after a denial or a utilization hop), but the stage could not be relaunched under the new agent: the launch failed, the runner could not begin the stage, or its preflight refused the new agent. A preflight refusal is recorded once, before the preflight gate opens or the preflight retry ceiling aborts, so it is on disk while that gate waits, and approving the gate still launches the stage; what that gate then does (a timeout, an abort) is the preflight's and records no second event. A launch error while a stop is requested, an abort that could not be recorded, or an answer whose decision could not be read is left to the runner, with no event and no infra failure counted; so is a stage that cannot begin once a stop has landed | `stage`, `from_agent`, `to_agent`, `reason` (the launch error, or the failing preflight check) |
 | `gate_relaunch_refused` | A retry or loop-back answer to a stage's failure gate was not relaunched, because the delivery canary recorded for the run refuses its agent; the run is marked stopped | `stage`, `agent`, `reason` (the recorded refusal) |
 
 `agent_handoff_relaunch_failed` for a launch error is followed by the stage's

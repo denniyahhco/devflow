@@ -3679,7 +3679,7 @@ pub(crate) fn archive_first_denial_event(
 /// The marker beside a capture that says its first denial is archived (#584 item 9,
 /// re-review): rollover then skips it. Exact per capture, where a key match is not:
 /// two captures with byte-identical uuid-less denials share a key.
-fn denial_archived_marker(capture: &Path) -> PathBuf {
+pub(crate) fn denial_archived_marker(capture: &Path) -> PathBuf {
     let mut marker = capture.as_os_str().to_owned();
     marker.push(".denial-archived");
     PathBuf::from(marker)
@@ -3767,7 +3767,11 @@ fn archive_denial_before_rollover(
         copy += 1;
         name = format!("{prefix}unstaged-{modified_ms}-{copy}{suffix}");
     }
-    write_denial_archive(project_root, &name, line).map(Some)
+    let archived = write_denial_archive(project_root, &name, line)?;
+    // A rollover that fails after this keeps the capture in place; the marker keeps
+    // its retry from archiving the same denial again (re-review 2).
+    mark_capture_denial_archived(capture);
+    Ok(Some(archived))
 }
 
 /// A top-level `rate_limit_event` whose `rate_limit_info.status` is a string
@@ -3875,13 +3879,12 @@ fn archive_phase_files_with_stamp(
             "could not archive the capture's first rate-limit denial event before rollover: {err}"
         );
     }
-    // The marker belongs to the capture rolled over here; the next capture starts
-    // unmarked.
-    let _ = std::fs::remove_file(denial_archived_marker(&stdout_src));
     let exit_src = exit_code_path(project_root, phase);
     let stdout_exists = stdout_src.exists();
     let exit_exists = exit_src.exists();
     if !stdout_exists && !exit_exists {
+        // No capture, so any marker left is stale.
+        let _ = std::fs::remove_file(denial_archived_marker(&stdout_src));
         return Ok(None); // Nothing to archive — first launch.
     }
 
@@ -3968,6 +3971,10 @@ fn archive_phase_files_with_stamp(
     }
 
     let _ = std::fs::remove_dir(&staging_dir);
+    // The marker belongs to the capture just rolled over; the next capture starts
+    // unmarked. Only now: a failed rollover leaves the capture, and its marker, in
+    // place for the retry (re-review 2).
+    let _ = std::fs::remove_file(denial_archived_marker(&stdout_src));
 
     prune_history(&history_dir, retain);
     Ok(Some(stamp.to_string()))
@@ -9025,6 +9032,53 @@ mod tests {
         assert!(
             !denial_archived_marker(&capture).exists(),
             "the marker rolls over too"
+        );
+    }
+
+    /// #584 item 9, re-review 2: a rollover that fails after archiving the capture's
+    /// denial, retried once the failure is gone, archives that denial once, not twice.
+    /// The history directory is a regular file for the first attempt. Control: the
+    /// retry rolls the capture over and leaves no marker.
+    #[test]
+    fn a_retried_failed_rollover_archives_the_denial_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(86);
+        write_capture_lines(
+            root,
+            phase,
+            &[V3_INIT_EVENT.to_string(), rate_limit_line("rejected", None)],
+        );
+        let history = history_dir(root, phase);
+        std::fs::create_dir_all(history.parent().unwrap()).unwrap();
+        std::fs::write(&history, b"in the way").unwrap();
+        assert!(
+            archive_phase_files(root, root, phase, 5).is_err(),
+            "the rollover fails while its history directory is a file"
+        );
+        assert_eq!(
+            archived_denials(root).len(),
+            1,
+            "{:?}",
+            archived_denials(root)
+        );
+
+        std::fs::remove_file(&history).unwrap();
+        archive_phase_files(root, root, phase, 5).unwrap();
+        assert_eq!(
+            archived_denials(root).len(),
+            1,
+            "the retry adds no second copy: {:?}",
+            archived_denials(root)
+        );
+        let capture = stdout_path(root, phase);
+        assert!(
+            !capture.exists(),
+            "control: the retry rolled the capture over"
+        );
+        assert!(
+            !denial_archived_marker(&capture).exists(),
+            "control: no marker left"
         );
     }
 

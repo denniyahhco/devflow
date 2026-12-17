@@ -599,8 +599,9 @@ pub const OLD_FALLBACK_KEY_REFUSAL: &str = "devflow.toml: rename `fallback_agent
 /// `devflow.toml: <error>`; a file that still carries the old `fallback_agent`
 /// key is refused with [`OLD_FALLBACK_KEY_REFUSAL`]; a value that is not a
 /// list of agent names is refused naming `fallback_agents`. Duplicates and a
-/// member equal to the run's agent are not checked here: they need the run's
-/// agent, and the CLI's rotation validation refuses them.
+/// member equal to the run's agent are not checked here: `start` refuses a
+/// duplicate, whatever the flags say, and skips a member equal to the run's
+/// agent with a note.
 pub fn fallback_agents(project_root: &Path) -> Result<Vec<AgentKind>, String> {
     fallback_agents_to(project_root, &mut std::io::stderr())
 }
