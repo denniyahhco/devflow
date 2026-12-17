@@ -187,12 +187,12 @@ pub(crate) fn handle_exhausted_rotation_outcome(
 /// gate opens, so approving the gate (which launches with the gate's stage as the
 /// archived stage) finds nothing to archive under the new stage's label (review round 1
 /// item 8). The context leads with its own line, since no limit was hit (operator
-/// decision 2026-12-16, 55-11): the reading reached the threshold and every member was
-/// refused. It then names the exhausted rotation, the reading, the threshold and every
-/// resume command with an explicit `--agent`, also for claude, since a resume without
-/// one would route on the same reading. The rate-limit way-on sentence is not used: this
-/// context leads with the two resume commands, then its own answer list (#575), so a
-/// display cut keeps the commands. The answer dispatches as any rate-limit gate's does.
+/// decision 2026-12-16, 55-11): the reading and the threshold, and that every member was
+/// refused. It then names the exhausted rotation (IN-05: the reading is not repeated),
+/// and the two resume commands, each with an explicit `--agent`, also for claude, since
+/// a resume without one would route on the same reading. Its own answer list comes after
+/// the commands (#575), in place of the rate-limit way-on sentence, which would come
+/// before them. The answer dispatches as any rate-limit gate's does.
 pub(crate) fn handle_utilization_exhausted(
     project_root: &Path,
     state: &mut State,

@@ -1917,8 +1917,9 @@ pub(crate) fn launch_cache_dir() -> Result<PathBuf, CliError> {
         })
 }
 
-/// The rate-limit handoff a [`StageLaunch`] relaunches the stage after (SUPV-02), so a
-/// runner that cannot start it names the handoff ([`failed_start`]).
+/// The handoff a [`StageLaunch`] relaunches the stage after (SUPV-02): a denial or a
+/// utilization hop (#583), so a runner that cannot start it names the handoff
+/// ([`failed_start`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct HandoffRelaunch {
     /// The agent that hit the rate limit.
@@ -1960,8 +1961,8 @@ pub(crate) struct StageLaunch {
     pub(crate) archived_stage: Option<Stage>,
     /// The supervision shape.
     pub(crate) launch: StageShape,
-    /// The rate-limit handoff this launch relaunches the stage after, set only by
-    /// [`fail_over_on_rate_limit`].
+    /// The handoff this launch relaunches the stage after (a denial or a utilization
+    /// hop), set by [`relaunch_after_handoff`].
     pub(crate) relaunch: Option<HandoffRelaunch>,
     /// The `override_id`s whose override section this launch's prompt carries
     /// (D-17), recorded as delivered once the agent ran.

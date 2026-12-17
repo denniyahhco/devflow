@@ -566,27 +566,30 @@ impl View<'_> {
         // #584 item 2, re-reviews 2 and 3: a rate-limit-kind gate is a rate limit only
         // when it named a reset (its timer, or the reset clause [`rate_limit_cause`]
         // reads); otherwise, as for the utilization stop, a usage limit.
-        if any(&|event| name(event) == "rate_limit_timer_fired") {
-            return format!("{stage}, relaunch after rate limit");
-        }
+        // The last resolution in the window is the one this launch follows (re-review 5).
         if let Some(resolved) = between.iter().rfind(|event| {
             resolved_with(event, "relaunch") && field(event, "gate_kind") == Some("rate_limit")
         }) {
-            // The gate this answer resolved, by its id; its own context says whether it
-            // named a reset, read as [`rate_limit_cause`] reads it (re-review 3).
+            // The gate this answer resolved, by its id: a rate limit when its timer fired or
+            // its own context named a reset, read as [`rate_limit_cause`] reads it.
             let gate_id = field(resolved, "gate_id");
+            let same_gate = |event: &Value| gate_id.is_some() && field(event, "gate_id") == gate_id;
+            let timer_fired =
+                any(&|event| name(event) == "rate_limit_timer_fired" && same_gate(event));
             let reset_named = self.events[..index].iter().any(|event| {
                 name(event) == "gate_fired"
-                    && gate_id.is_some()
-                    && field(event, "gate_id") == gate_id
+                    && same_gate(event)
                     && field(event, "context").and_then(named_reset).is_some()
             });
-            let cause = if reset_named {
+            let cause = if timer_fired || reset_named {
                 "rate limit"
             } else {
                 "usage limit"
             };
             return format!("{stage}, relaunch after {cause}");
+        }
+        if any(&|event| name(event) == "rate_limit_timer_fired") {
+            return format!("{stage}, relaunch after rate limit");
         }
         let moved = any(&|event| name(event) == "transition");
         if stage_key == "plan"
@@ -1144,6 +1147,14 @@ mod tests {
             serde_json::json!({"ts": DAY + 20, "event": "gate_fired", "stage": "plan",
                 "unexpected": true, "gate_kind": "rate_limit", "gate_id": "g7",
                 "context": "rate limited; the limit resets at 2026-12-09 03:20 UTC"}),
+            // Re-review 5: g7 was answered too, earlier; the launch follows the last
+            // resolution (g8's), and g7's timer is not g8's.
+            serde_json::json!({"ts": DAY + 30, "event": "rate_limit_timer_fired",
+                "stage": "plan", "gate_id": "g7", "outcome": "failed"}),
+            serde_json::json!({"ts": DAY + 40, "event": "gate_resolved",
+                "stage": "plan", "gate_id": "g7", "gate_kind": "rate_limit",
+                "approved": true, "action": "relaunch", "responded_by": "denniyahh",
+                "route": "relaunch_now"}),
             serde_json::json!({"ts": gate_at, "event": "gate_fired", "stage": "code",
                 "unexpected": true, "gate_kind": "rate_limit", "gate_id": "g8",
                 "context": "[never-silent] Utilization reached rotate_at_utilization (0.95 >= \
@@ -1283,8 +1294,12 @@ mod tests {
             launched(DAY + 1800, "code"),
             serde_json::json!({"ts": gate_at, "event": "gate_fired", "stage": "code",
                 "unexpected": true, "gate_kind": "rate_limit", "gate_id": "g9",
-                "context": "stage code failed: rate limited; the limit resets at 2026-12-09 \
-                    03:20 UTC"}),
+                "context": "[never-silent] Answers — approve: relaunches the code stage now on \
+                    the same agent, into the same limit until it resets; abort: ends the run. \
+                    stage code failed: rate limited with no usable fallback; once this waiting \
+                    runner has ended, `devflow resume --phase 51` relaunches the stage; the \
+                    limit resets at 2026-12-09 03:20 UTC. Cause: rate limited until \
+                    1797481200"}),
             serde_json::json!({"ts": gate_at + 600, "event": "gate_resolved",
                 "stage": "code", "gate_id": "g9", "gate_kind": "rate_limit",
                 "approved": true, "action": "relaunch", "responded_by": "denniyahh",

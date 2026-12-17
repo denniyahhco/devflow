@@ -4425,8 +4425,12 @@ mod tests {
             .as_ref()
             .expect("the launch carries the hop");
         assert_eq!(
-            (relaunch.from, relaunch.to),
-            (AgentKind::Claude, AgentKind::Codex),
+            (relaunch.from, relaunch.to, relaunch.reason),
+            (
+                AgentKind::Claude,
+                AgentKind::Codex,
+                crate::pipeline_launch::HandoffReason::Utilization
+            ),
             "{relaunch:?}"
         );
         let codex_prompt = format!(
