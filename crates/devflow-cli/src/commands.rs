@@ -3274,34 +3274,28 @@ fn runner_note(pid: Option<u32>) -> String {
     )
 }
 
-/// The verb that continues a stopped or crashed run: `resume --agent <other>` while
-/// its recorded delivery canary refuses the agent, as `resume` judges it
-/// ([`recorded_canary_refusal`](crate::pipeline_launch::recorded_canary_refusal)), since
-/// a plain `resume` is refused then. A handoff clears that canary, and so does `resume
-/// --agent <same>`, which runs the canary once more (D-16); [`resume_way_on`] names both.
-pub(crate) fn resume_verb(state: &State) -> String {
-    let phase = state.phase;
-    if crate::pipeline_launch::recorded_canary_refusal(state).is_some() {
-        format!("devflow resume --phase {phase} --agent <other>")
-    } else {
-        format!("devflow resume --phase {phase}")
-    }
+/// The way on `status`, `wait` and `pause` name for a stopped or crashed run, each
+/// command in backticks: the plain `resume`, or, while its recorded delivery canary
+/// refuses the agent (as `resume` judges it,
+/// [`recorded_canary_refusal`](crate::pipeline_launch::recorded_canary_refusal)), both
+/// ways out (operator decision 2026-12-16, 55-10; #574 for `wait` and `pause`):
+/// `resume --agent <same>`, which runs the canary once more, and `resume --agent
+/// <other>`, which hands off.
+pub(crate) fn resume_way_on(state: &State) -> String {
+    resume_way_on_with(state, "")
 }
 
-/// The way on `status` names for a stopped or crashed run, each command in backticks:
-/// the plain `resume`, or, while its recorded delivery canary refuses the agent, both
-/// ways out (operator decision 2026-12-16, 55-10): `resume --agent <same>`, which runs
-/// the canary once more, and `resume --agent <other>`, which hands off.
-pub(crate) fn resume_way_on(state: &State) -> String {
+/// [`resume_way_on`] with `flags` (for example ` --reviews`) after each command.
+pub(crate) fn resume_way_on_with(state: &State, flags: &str) -> String {
     let phase = state.phase;
     if crate::pipeline_launch::recorded_canary_refusal(state).is_some() {
         format!(
-            "`devflow resume --phase {phase} --agent {agent}` (runs the delivery canary \
-             again) or `devflow resume --phase {phase} --agent <other>` (hands off)",
+            "`devflow resume --phase {phase} --agent {agent}{flags}` (runs the delivery canary \
+             again) or `devflow resume --phase {phase} --agent <other>{flags}` (hands off)",
             agent = state.agent,
         )
     } else {
-        format!("`devflow resume --phase {phase}`")
+        format!("`devflow resume --phase {phase}{flags}`")
     }
 }
 
