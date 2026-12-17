@@ -588,7 +588,12 @@ impl View<'_> {
             };
             return format!("{stage}, relaunch after {cause}");
         }
-        if any(&|event| name(event) == "rate_limit_timer_fired") {
+        // A timer that answered its gate (or an older event with no outcome); one that
+        // failed, or found the operator first, relaunched nothing (re-review 6).
+        if any(&|event| {
+            name(event) == "rate_limit_timer_fired"
+                && field(event, "outcome").is_none_or(|outcome| outcome == "answered")
+        }) {
             return format!("{stage}, relaunch after rate limit");
         }
         let moved = any(&|event| name(event) == "transition");
@@ -1183,6 +1188,26 @@ mod tests {
             lines.iter().any(|line| line.contains("gate: rate limited")),
             "control: the earlier gate with a reset is a rate limit:\n{text}"
         );
+    }
+
+    /// Re-review 6: a rate-limit timer that failed relaunched nothing, so the next
+    /// launch (a fresh start after an abort) is not labelled as its relaunch. Control:
+    /// `a_rate_limit_gate_fired_line_names_its_cause`, where the timer answered.
+    #[test]
+    fn a_failed_rate_limit_timer_labels_no_relaunch() {
+        let events = vec![
+            started(DAY),
+            launched(DAY + 10, "plan"),
+            serde_json::json!({"ts": DAY + 20, "event": "gate_fired", "stage": "plan",
+                "unexpected": true, "gate_kind": "rate_limit", "gate_id": "g5",
+                "context": "rate limited; the limit resets at 2026-12-09 03:20 UTC"}),
+            serde_json::json!({"ts": DAY + 30, "event": "rate_limit_timer_fired",
+                "stage": "plan", "gate_id": "g5", "outcome": "failed"}),
+            launched(DAY + 40, "plan"),
+        ];
+        let lines = render(&events, 0);
+        let text = lines.join("\n");
+        assert!(!text.contains("relaunch after rate limit"), "{text}");
     }
 
     #[test]

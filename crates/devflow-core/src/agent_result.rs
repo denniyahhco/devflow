@@ -3653,10 +3653,8 @@ pub(crate) fn archive_first_denial_event(
     capture: &Path,
     capture_started_ms: u64,
 ) -> std::io::Result<Option<PathBuf>> {
-    let bytes = match std::fs::read(capture) {
-        Ok(bytes) => bytes,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(err),
+    let Some((bytes, _)) = read_regular_capture(capture)? else {
+        return Ok(None);
     };
     let Some((line, key)) = first_archivable_denial(&bytes) else {
         return Ok(None);
@@ -3743,19 +3741,15 @@ fn archive_denial_before_rollover(
     if denial_archived_marker(capture).try_exists()? {
         return Ok(None);
     }
-    match std::fs::symlink_metadata(capture) {
-        Ok(meta) if meta.is_file() => {}
-        Ok(_) => return Ok(None),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(err),
-    }
-    let bytes = std::fs::read(capture)?;
+    let Some((bytes, meta)) = read_regular_capture(capture)? else {
+        return Ok(None);
+    };
     let Some((line, key)) = first_archivable_denial(&bytes) else {
         return Ok(None);
     };
     let prefix = format!("phase-{}-", phase.padded());
     let suffix = format!("-{key}.json");
-    let modified_ms = std::fs::metadata(capture)?
+    let modified_ms = meta
         .modified()
         .ok()
         .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
@@ -3776,6 +3770,19 @@ fn archive_denial_before_rollover(
     // its retry from archiving the same denial again (re-review 2).
     mark_capture_denial_archived(capture);
     Ok(Some(archived))
+}
+
+/// The bytes and metadata of `capture` when it is a regular file; `None` when it is
+/// absent or anything else (a directory, a symlink, a FIFO), so an archive read never
+/// follows a link out of `.devflow/` or waits on a pipe (#584 item 9, re-reviews 5
+/// and 6). A path swapped between the check and the read is not guarded against.
+fn read_regular_capture(capture: &Path) -> std::io::Result<Option<(Vec<u8>, std::fs::Metadata)>> {
+    match std::fs::symlink_metadata(capture) {
+        Ok(meta) if meta.is_file() => Ok(Some((std::fs::read(capture)?, meta))),
+        Ok(_) => Ok(None),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
 }
 
 /// A top-level `rate_limit_event` whose `rate_limit_info.status` is a string
@@ -9084,6 +9091,77 @@ mod tests {
             !denial_archived_marker(&capture).exists(),
             "control: no marker left"
         );
+    }
+
+    /// #584 item 9, re-review 6: neither archive reads a capture path that is not a
+    /// regular file, and the rollover checks its marker before reading at all. A
+    /// directory at the capture path, which a read would fail on: with a marker, and
+    /// alone, the rollover archive returns nothing; so does the stage-end archive.
+    /// Control: the other rollover tests archive a regular capture.
+    #[test]
+    fn a_capture_path_that_is_not_a_file_is_not_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(87);
+        let capture = stdout_path(root, phase);
+        std::fs::create_dir_all(capture.join("occupied")).unwrap();
+        let marker = denial_archived_marker(&capture);
+        std::fs::write(&marker, b"").unwrap();
+        assert!(
+            matches!(
+                archive_denial_before_rollover(root, phase, &capture),
+                Ok(None)
+            ),
+            "a marked capture is not read"
+        );
+        std::fs::remove_file(&marker).unwrap();
+        assert!(
+            matches!(
+                archive_denial_before_rollover(root, phase, &capture),
+                Ok(None)
+            ),
+            "a directory is not read at rollover"
+        );
+        assert!(
+            matches!(
+                archive_first_denial_event(root, phase, Some(Stage::Code), &capture, 1),
+                Ok(None)
+            ),
+            "a directory is not read at the stage end"
+        );
+        assert!(
+            archived_denials(root).is_empty(),
+            "{:?}",
+            archived_denials(root)
+        );
+        // The marker is checked before any read: a marked regular file that cannot be
+        // read is skipped, not an error. Control: unmarked, the read fails.
+        std::fs::remove_dir_all(&capture).unwrap();
+        write_capture_lines(
+            root,
+            phase,
+            &[V3_INIT_EVENT.to_string(), rate_limit_line("rejected", None)],
+        );
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&capture, std::fs::Permissions::from_mode(0o000)).unwrap();
+        }
+        // Root reads a mode-000 file, so this half runs only where the read fails.
+        if std::fs::read(&capture).is_err() {
+            std::fs::write(&marker, b"").unwrap();
+            assert!(
+                matches!(
+                    archive_denial_before_rollover(root, phase, &capture),
+                    Ok(None)
+                ),
+                "a marked capture is not read"
+            );
+            std::fs::remove_file(&marker).unwrap();
+            assert!(
+                archive_denial_before_rollover(root, phase, &capture).is_err(),
+                "control: unmarked, the unreadable capture is read and fails"
+            );
+        }
     }
 
     /// IN-03: a denial archive whose rename fails leaves no temporary file behind.
