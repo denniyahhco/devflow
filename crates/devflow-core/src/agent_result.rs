@@ -640,9 +640,9 @@ fn is_codex_stream_event(event: &serde_json::Value) -> bool {
 
 /// Whether a capture is Codex's alone: it holds a Codex stream event
 /// ([`is_codex_stream_event`]) and no other agent's stream marker anywhere
-/// ([`is_claude_event_stream`], [`is_antigravity_event_stream`],
+/// ([`is_claude_typed_event`], [`is_antigravity_event_stream`],
 /// [`is_opencode_event_stream`]) (#592). Claude's marker is any `system`, `user` or
-/// `assistant` event ([`is_claude_typed_event`]), not only `system/init`, so a
+/// `assistant` event, not only `system/init`, so a
 /// Claude capture cut off before its init, with only `system/hook_started` lines,
 /// is still Claude's (round 15). A capture can carry another agent's raw
 /// lines (a hook, a nested CLI sharing stdout), and order proves nothing: a live
