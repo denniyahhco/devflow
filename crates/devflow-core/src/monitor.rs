@@ -879,19 +879,47 @@ fn append_pending_bytes(slot: &mut Option<std::fs::File>, pending: &PendingLine)
     true
 }
 
+/// Publish `chunk`, bytes of a line that has not ended yet, into `pending` for the
+/// bounded close, holding the capture and then `pending` (the lock order). Once
+/// the close has taken the capture (`None`), the bytes are discarded instead
+/// (#584 item 6): nothing reads `pending` after the close, so a detached reader
+/// that kept extending it would grow it for as long as an escaped process
+/// writes, as ARCHITECTURE.md says it does not.
+fn publish_unterminated_bytes(capture: &SharedCapture, pending: &PendingLine, chunk: &[u8]) {
+    let slot = capture.lock().unwrap_or_else(PoisonError::into_inner);
+    if slot.is_none() {
+        return;
+    }
+    pending
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .extend_from_slice(chunk);
+}
+
+/// Whether a stream stage's capture is final once its threads were waited for
+/// (#584 item 8): every thread joined (`None`), or the bounded close took the
+/// capture. A capture the close could not take may still grow, so nothing is
+/// judged or archived from it.
+fn stream_capture_is_final(report: Option<&UnjoinedStreamThreads>) -> bool {
+    report.is_none_or(|report| report.capture_closed)
+}
+
 /// Wait at most [`READER_DRAIN_WAIT`] for a stream stage's threads, and when
 /// one is still running at the bound, log it and record a
 /// `stream_wait_bounded` event (`stage`, `waited_ms`, `unfinished`,
 /// `capture_closed`, `pending_bytes_appended`): the event is the run's
-/// on-disk record of the bound (WR-03, FAIL-04).
+/// on-disk record of the bound (WR-03, FAIL-04). Returns whether the capture
+/// is final ([`stream_capture_is_final`]).
 fn finish_stream_threads(
     threads: StreamThreads,
     project_root: &Path,
     phase: PhaseId,
     stage: Option<Stage>,
-) {
-    let Some(report) = threads.join_within(READER_DRAIN_WAIT) else {
-        return;
+) -> bool {
+    let joined = threads.join_within(READER_DRAIN_WAIT);
+    let is_final = stream_capture_is_final(joined.as_ref());
+    let Some(report) = joined else {
+        return is_final;
     };
     warn!(
         "stream threads {:?} still running {:?} after the agent exited: a process the agent \
@@ -911,6 +939,7 @@ fn finish_stream_threads(
             "pending_bytes_appended": report.pending_bytes_appended,
         }),
     );
+    is_final
 }
 
 /// One thing [`drive_stream_io`]'s loop hears about.
@@ -1175,10 +1204,7 @@ fn drive_stream_io(
             let Some(newline) = chunk.iter().position(|b| *b == b'\n') else {
                 // No line ended in this read: publish its bytes and read on.
                 let read = chunk.len();
-                reader_pending
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .extend_from_slice(chunk);
+                publish_unterminated_bytes(&reader_capture, &reader_pending, chunk);
                 reader_buf.consume(read);
                 continue;
             };
@@ -1686,21 +1712,32 @@ pub fn run_stage(
         // stream threads are waited for. Compiled out of release builds.
         #[cfg(any(test, feature = "test-support"))]
         stream_wait_test_hold(token);
-        finish_stream_threads(threads, &spec.project_root, spec.phase, spec.stage);
+        let capture_final =
+            finish_stream_threads(threads, &spec.project_root, spec.phase, spec.stage);
+        if !capture_final {
+            warn!(
+                "the capture stayed open to a detached reader, so the idle suppression is not \
+                 judged again and its first denial is left to the next launch's rollover"
+            );
+        }
         // The capture is final here, including bytes the bounded close
         // appended (FAIL-04 order 2), so a suppression is judged again on it.
-        if let Some(suppressed) = suppressed {
+        // A capture still open is not (#584 item 8): judging or archiving it
+        // would read a file a detached reader may still append to.
+        if capture_final && let Some(suppressed) = suppressed {
             withdraw_denial_suppression_if_torn(&spec.project_root, spec.phase, &suppressed);
         }
         // Keep the capture's first denial event where capture pruning cannot
         // reach it (D-13). Evidence only: a failure never fails the stage.
-        if let Err(err) = crate::agent_result::archive_first_denial_event(
-            &spec.project_root,
-            spec.phase,
-            spec.stage,
-            &stdout_file,
-            capture_started_ms,
-        ) {
+        if capture_final
+            && let Err(err) = crate::agent_result::archive_first_denial_event(
+                &spec.project_root,
+                spec.phase,
+                spec.stage,
+                &stdout_file,
+                capture_started_ms,
+            )
+        {
             warn!("could not archive the capture's first rate-limit denial event: {err}");
         }
     }
@@ -6981,6 +7018,45 @@ exit 0
             "the bounded close records that it appended nothing: {events:?}"
         );
         drop(held);
+    }
+
+    /// #584 item 6: once the bounded close has taken the capture, the reader's
+    /// unterminated bytes are discarded, not kept in `pending`. Control: before
+    /// the close they are published.
+    #[test]
+    fn unterminated_bytes_after_the_close_are_discarded() {
+        let dir = tempfile::tempdir().unwrap();
+        let capture: SharedCapture = Arc::new(Mutex::new(Some(
+            std::fs::File::create(dir.path().join("capture")).unwrap(),
+        )));
+        let pending: PendingLine = Arc::new(Mutex::new(Vec::new()));
+
+        publish_unterminated_bytes(&capture, &pending, b"{\"type\":");
+        assert_eq!(*pending.lock().unwrap(), b"{\"type\":".to_vec(), "control");
+
+        let close = close_shared_capture(&capture, &pending, Duration::from_millis(300));
+        assert!(close.closed);
+        publish_unterminated_bytes(&capture, &pending, b"\"rate_limit_event\"");
+        assert!(
+            pending.lock().unwrap().is_empty(),
+            "{:?}",
+            pending.lock().unwrap()
+        );
+    }
+
+    /// #584 item 8: a capture is final when every stream thread joined or the
+    /// bounded close took it; one the close could not take is not.
+    #[test]
+    fn only_a_joined_or_closed_capture_is_final() {
+        let report = |capture_closed| UnjoinedStreamThreads {
+            unfinished: vec!["reader"],
+            waited: Duration::from_millis(1),
+            capture_closed,
+            pending_bytes_appended: false,
+        };
+        assert!(stream_capture_is_final(None));
+        assert!(stream_capture_is_final(Some(&report(true))));
+        assert!(!stream_capture_is_final(Some(&report(false))));
     }
 
     /// Control for the bounded close (review round 1 item 9): a capture lock
