@@ -3500,11 +3500,14 @@ fn resume_loaded(
         _ => None,
     };
     if let Some((advance, utilization, threshold, members)) = utilization_route {
-        // Review round 1 item 7: no separate advance commit and no pre-check. Each member
-        // is checked once, inside `hand_off_agent`, right before the one commit that
-        // writes any advance, the re-arm, the switch and the spend together. With no
-        // advance (the loop-back resume) it judges and commits at Code, keeps the fix
-        // pass and records no `transition`.
+        // Review round 1 item 7: no separate advance commit. The hop checks each member
+        // inside `hand_off_agent`, right before the one commit that writes any advance,
+        // the re-arm, the switch and the spend together. With no advance (the loop-back
+        // resume) it judges and commits at Code, keeps the fix pass and records no
+        // `transition`. A `--fallback-agent` member was also checked above, when the list
+        // was armed (`refuse_fallback_for_resume`, as on `start`): that check refuses the
+        // resume, this one passes the member over, and neither writes, so a member whose
+        // answer changes between them leaves nothing half-done (#584 item 10).
         let mut report = Vec::new();
         let walked = walk_rotation(
             project_root,
@@ -8211,6 +8214,57 @@ mod tests {
         assert_eq!(
             events_named(root, "agent_handoff")[0]["reason"],
             "utilization"
+        );
+    }
+
+    /// #584 item 10: a re-arming resume that routes on utilization checks a
+    /// `--fallback-agent` member twice: once arming the list (as on `start`), once at
+    /// the hop. pi answers ready only to the first, so the hop passes it over and the
+    /// resume is refused with nothing written. The parent half counts the two checks.
+    #[test]
+    fn a_rearmed_member_is_checked_at_arming_and_at_the_hop() {
+        const NAME: &str =
+            "pipeline_launch::tests::a_rearmed_member_is_checked_at_arming_and_at_the_hop";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            let path_dir = agent_free_dir_with_agent_stub("claude");
+            devflow_core::test_support::write_executable(
+                &path_dir.path().join("pi"),
+                PI_READY_ONCE_STUB,
+            );
+            let output =
+                crate::test_support::run_hermetic_test_in_child(NAME, path_dir.path(), &[]);
+            devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
+            let calls =
+                std::fs::read_to_string(path_dir.path().join("pi-auth-calls")).unwrap_or_default();
+            assert_eq!(calls.lines().count(), 2, "arming and hop checks: {calls:?}");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(6194);
+        save_until_plan_halt_at(root, phase, &[], 0.95);
+        let state_file = workflow::state_path(root, phase);
+        let before = std::fs::read(&state_file).unwrap();
+        let state = workflow::load_state(root, phase).unwrap();
+
+        let err = resume_loaded(root, phase, state, None, vec![AgentKind::Pi], false, false)
+            .expect_err("the hop refuses pi")
+            .to_string();
+
+        assert!(err.contains("nothing was changed"), "{err}");
+        assert_eq!(
+            std::fs::read(&state_file).unwrap(),
+            before,
+            "nothing was written"
+        );
+        assert!(
+            events_named(root, "transition").is_empty(),
+            "nothing advanced"
+        );
+        assert_eq!(
+            events_named(root, "agent_handoff_refused").len(),
+            1,
+            "pi was passed over"
         );
     }
 
