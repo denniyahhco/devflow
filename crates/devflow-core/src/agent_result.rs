@@ -9201,6 +9201,12 @@ mod tests {
             // SAFETY: setfsuid changes only this test thread's filesystem uid; `Drop`
             // restores it to 0, on a panic too.
             unsafe { libc::setfsuid(NOBODY) };
+            // setfsuid reports the previous fsuid, not failure: read the current one back
+            // (an invalid id changes nothing), so a root without CAP_SETUID skips too.
+            // SAFETY: as above; u32::MAX is never a valid fsuid, so this only reads.
+            if unsafe { libc::setfsuid(u32::MAX) } != NOBODY as libc::c_int {
+                return None;
+            }
             Some(Self)
         }
     }

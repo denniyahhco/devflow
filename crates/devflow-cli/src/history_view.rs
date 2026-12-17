@@ -597,7 +597,7 @@ impl View<'_> {
         }
         // A timer that answered its gate (or an older event with no outcome); one that
         // failed, or found the operator first, relaunched nothing (re-review 6).
-        if any(&|event| timer_answered(event) && !self.answer_set_aside(field(event, "gate_id"))) {
+        if any(&|event| timer_answered(event) && !self.answer_set_aside(event)) {
             return format!("{stage}, relaunch after rate limit");
         }
         let moved = any(&|event| name(event) == "transition");
@@ -626,13 +626,25 @@ impl View<'_> {
         stage
     }
 
-    /// Whether a stop set aside the answer to `gate` before the waiter claimed it
-    /// (`gate_answer_quarantined`).
-    fn answer_set_aside(&self, gate: Option<&str>) -> bool {
-        gate.is_some_and(|gate| {
-            self.events.iter().any(|event| {
-                name(event) == "gate_answer_quarantined" && field(event, "gate_id") == Some(gate)
-            })
+    /// Whether a stop set the answer `timer` wrote aside before the waiter claimed it:
+    /// a `gate_answer_quarantined` for the same gate, after `timer`, for a closed gate
+    /// (re-reviews 8 and 9). A quarantine for another reason, or before the timer's
+    /// answer, is another publication's.
+    fn answer_set_aside(&self, timer: &Value) -> bool {
+        let Some(gate) = field(timer, "gate_id") else {
+            return false;
+        };
+        let Some(at) = self
+            .events
+            .iter()
+            .position(|event| std::ptr::eq(*event, timer))
+        else {
+            return false;
+        };
+        self.events[at + 1..].iter().any(|event| {
+            name(event) == "gate_answer_quarantined"
+                && field(event, "gate_id") == Some(gate)
+                && field(event, "reason") == Some("gate_closed")
         })
     }
 
@@ -641,8 +653,7 @@ impl View<'_> {
         let gate = self.gate_id(index)?;
         // Re-review 8: an answer a stop set aside before the waiter claimed it relaunched
         // nothing, so the timer that wrote it neither ended the wait nor answered.
-        let set_aside = self.answer_set_aside(Some(gate));
-        let timer = |event: &Value| timer_answered(event) && !set_aside;
+        let timer = |event: &Value| timer_answered(event) && !self.answer_set_aside(event);
         let resolving = |event: &&Value| {
             field(event, "gate_id") == Some(gate)
                 && (matches!(
@@ -1239,7 +1250,7 @@ mod tests {
                 launched(DAY + 10, "plan"),
                 fired.clone(),
                 timer(outcome),
-                launched(DAY + 40, "plan"),
+                launched(DAY + 80, "plan"),
             ];
             let text = render(&events, 0).join("\n");
             assert_eq!(
@@ -1285,7 +1296,7 @@ mod tests {
                 "context": "rate limited; the limit resets at 2026-12-09 03:20 UTC"}),
             timer(Some("answered")),
             serde_json::json!({"ts": DAY + 70, "event": "gate_answer_quarantined",
-                "stage": "plan", "gate_id": "g5", "reason": "stopped"}),
+                "stage": "plan", "gate_id": "g5", "reason": "gate_closed"}),
             launched(DAY + 400, "plan"),
         ];
         let text = render(&events, 0).join("\n");
@@ -1295,6 +1306,36 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("(not answered)"), "{text}");
+
+        // Controls, each excluded by one guard alone: a closed-gate set-aside before the
+        // timer answered (another publication's), and an unparsable file quarantined
+        // after it (not the timer's answer). The timer's relaunch stands in both.
+        for (quarantine_ts, reason) in [(DAY + 30, "gate_closed"), (DAY + 70, "unparsable")] {
+            let quarantine = serde_json::json!({"ts": quarantine_ts,
+                "event": "gate_answer_quarantined", "stage": "plan", "gate_id": "g5",
+                "reason": reason});
+            let mut events = vec![
+                started(DAY),
+                launched(DAY + 10, "plan"),
+                serde_json::json!({"ts": DAY + 20, "event": "gate_fired",
+                    "stage": "plan", "unexpected": true, "gate_kind": "rate_limit",
+                    "gate_id": "g5",
+                    "context": "rate limited; the limit resets at 2026-12-09 03:20 UTC"}),
+                timer(Some("answered")),
+                launched(DAY + 80, "plan"),
+            ];
+            let at = if quarantine_ts < DAY + 60 { 3 } else { 4 };
+            events.insert(at, quarantine);
+            let text = render(&events, 0).join("\n");
+            assert!(
+                text.contains("launched: Plan, relaunch after rate limit"),
+                "{reason}: {text}"
+            );
+            assert!(
+                text.contains("relaunched by the rate-limit timer"),
+                "{reason}: {text}"
+            );
+        }
     }
 
     #[test]
