@@ -773,7 +773,9 @@ fn live_stop(
 fn gate_outcome(stop: StopKind, phase: PhaseId, stage: Stage, gate: &PendingGate) -> WaitOutcome {
     let what = match stop {
         StopKind::StageFailureGate => format!("its {stage} stage failed and waits at its gate"),
-        StopKind::RateLimitGate => format!("rate-limited in {stage}, waiting at its gate"),
+        // Item 2 (operator, 2026-12-16): a utilization stop shares this gate kind, so the
+        // word fits both it and a denial.
+        StopKind::RateLimitGate => format!("waiting at its {stage} usage-limit gate"),
         StopKind::UnknownGate => {
             format!("waiting at its {stage} gate, whose kind could not be read")
         }
@@ -3480,6 +3482,30 @@ mod tests {
         assert!(
             line.contains("`devflow resume --phase 7`") && !line.contains("<other>"),
             "control: {line}"
+        );
+    }
+    /// Item 2 (operator, 2026-12-16): a rate-limit-kind gate also holds a utilization
+    /// stop, so `wait` words it as a usage-limit gate, never "rate-limited"; the exit
+    /// code is unchanged.
+    #[test]
+    fn a_rate_limit_kind_gate_reads_as_a_usage_limit_gate() {
+        let gate = PendingGate::Read {
+            stage: Stage::Code,
+            kind: Some(GateKind::RateLimit),
+            gate_id: "g1".to_string(),
+        };
+        let outcome = gate_outcome(StopKind::RateLimitGate, PhaseId::new(7), Stage::Code, &gate);
+        assert!(
+            outcome
+                .line
+                .contains("waiting at its code usage-limit gate"),
+            "{}",
+            outcome.line
+        );
+        assert!(!outcome.line.contains("rate-limited"), "{}", outcome.line);
+        assert_eq!(
+            outcome.code,
+            StopKind::RateLimitGate.outcome(String::new()).code
         );
     }
 }

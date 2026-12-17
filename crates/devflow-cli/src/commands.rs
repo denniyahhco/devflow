@@ -4518,7 +4518,7 @@ fn pending_gate_word(gate: &PendingGate) -> &'static str {
         PendingGate::Read {
             kind: Some(GateKind::RateLimit),
             ..
-        } => "rate limited",
+        } => "usage limit",
         PendingGate::Read {
             kind: Some(GateKind::StageFailure),
             ..
@@ -26786,5 +26786,16 @@ mod tests {
                 .any(|line| line.trim() == format!("approve: {approve}")),
             "{brief:#?}"
         );
+    }
+    /// Item 2 (operator, 2026-12-16): `status` words a rate-limit-kind gate, which also
+    /// holds a utilization stop, as a usage limit, never "rate limited".
+    #[test]
+    fn a_rate_limit_kind_gate_reads_as_a_usage_limit_in_status() {
+        let gate = PendingGate::Read {
+            stage: Stage::Code,
+            kind: Some(GateKind::RateLimit),
+            gate_id: "g1".to_string(),
+        };
+        assert_eq!(pending_gate_word(&gate), "usage limit");
     }
 }
