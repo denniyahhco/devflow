@@ -875,8 +875,10 @@ refused.`, then names the exhausted rotation, `devflow resume --phase N --agent
 <other>`, then every answer it accepts: approve continues the stage on the same
 agent, reject with a note relaunches it with the note, abort ends the run (#575).
 `devflow wait` and `devflow status` word it, like any `rate_limit` gate, as a
-usage-limit gate (`waiting at its <stage> usage-limit gate`, `usage limit`), not
-as a rate limit, since no limit was hit; `wait` still exits 1. At a resume, which cannot open that gate in the foreground, the
+usage-limit gate (`waiting at its <stage> usage-limit gate`, `usage limit`, and
+`usage limit — waiting for you` on the status banner), not as a rate limit, since
+no limit was hit; `devflow history` names a `rate_limit` gate whose context gives
+no reset time as `usage limit`. `wait` still exits 1. At a resume, which cannot open that gate in the foreground, the
 same case refuses the resume before it writes anything, with the same facts. A
 `rotate_at_utilization` a stage boundary cannot read skips the check with a
 warning and a `utilization_check_skipped` event, and the run goes on; `start`
@@ -927,9 +929,9 @@ final line, or one after a quota denial), the clause starts with
 timeout. After the torn-line segment the clause names the idle budget class in
 force and its budget, as in `idle timeout (extended budget 1800s)`; the
 reason's body adds the silence and the open item that set the budget, or
-`nothing open`, and `devflow gate show` prints all of it. For a Claude capture the torn line may have been a quota denial; the
-classifier reads only Claude's denials, so for other agents it says nothing
-about one either way. A torn final line outranks a quota denial parsed before
+`nothing open`, and `devflow gate show` prints all of it. For a Claude or Codex capture the torn line may have been a quota denial; the
+classifier reads only Claude's and Codex's denials, so for other agents it says
+nothing about one either way. A torn final line outranks a quota denial parsed before
 it, because the torn line may be a later event that replaced the denial: the
 stage is never classified as rate-limited, so no failover and no rate-limit
 gate follow. At an idle timeout it is recorded as one, flagged torn, and stops at a
@@ -954,12 +956,13 @@ The failover events in `events.jsonl`:
 | `canary_cleared_by_resume` | `devflow resume --agent <same>` cleared the delivery canary refusal recorded for the run's agent, so the relaunch runs the canary once more | `stage`, `agent` |
 | `utilization_check_skipped` | A stage boundary could not read `rotate_at_utilization`, so it did not route on utilization; the run goes on | `stage`, `reason` |
 | `rate_limit_timer_fired` | The rate-limit gate's reset plus margin passed with the gate unanswered, and the supervisor's timer tried its one answer | `stage`, `gate_id`, `outcome` (`answered`; `operator_answered_first`, when an operator's answer was taken instead and the automatic relaunch stays unused; `failed`, when the write failed, the automatic relaunch is spent and the gate waits for an operator) |
-| `agent_handoff_relaunch_failed` | The handoff happened (after a denial or a utilization hop), but the stage could not be relaunched under the new agent: the launch failed, the runner could not begin the stage, or its preflight stopped the launch at the preflight gate | `stage`, `from_agent`, `to_agent`, `reason` (the launch error) |
+| `agent_handoff_relaunch_failed` | The handoff happened (after a denial or a utilization hop), but the stage could not be relaunched under the new agent: the launch failed, the runner could not begin the stage, or its preflight refused the new agent. A preflight refusal is recorded before the preflight gate opens or the preflight retry ceiling aborts, so it is on disk while that gate waits, and approving the gate still launches the stage. A stop requested during the relaunch, an abort that could not be recorded, or an answer whose decision could not be read is left to the runner, with no event | `stage`, `from_agent`, `to_agent`, `reason` (the launch error, or the failing preflight check) |
 | `gate_relaunch_refused` | A retry or loop-back answer to a stage's failure gate was not relaunched, because the delivery canary recorded for the run refuses its agent; the run is marked stopped | `stage`, `agent`, `reason` (the recorded refusal) |
 
-`agent_handoff_relaunch_failed` is followed by the stage's never-silent
-failure gate (`gate_fired`), or by an abort when the run is at the infra
-ceiling. When the new agent's delivery canary refused, a plain resume would
+`agent_handoff_relaunch_failed` for a launch error is followed by the stage's
+never-silent failure gate (`gate_fired`), or by an abort when the run is at the
+infra ceiling; for a preflight refusal it is followed by the preflight gate, or
+by `preflight_retry_ceiling_reached` and the abort. When the new agent's delivery canary refused, a plain resume would
 only fail again: the refusal stays recorded for the run and refuses every later
 launch under that agent. And after a shutdown that could not be confirmed, a
 successor may still be running. The gate names the cause as

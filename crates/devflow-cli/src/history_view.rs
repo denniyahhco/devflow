@@ -387,7 +387,8 @@ fn gate_cause(event: &Value, tz: i64) -> String {
 }
 
 /// `rate limited`, with the reset its context names at the local clock (and date,
-/// when it falls on another day than the gate).
+/// when it falls on another day than the gate). With no reset named it is `usage
+/// limit` (#584 item 2): a utilization stop opens the same gate kind with no limit hit.
 fn rate_limit_cause(context: &str, fired: i64, tz: i64) -> String {
     const RESET_CLAUSE: &str = "the limit resets at ";
     let reset = context.find(RESET_CLAUSE).and_then(|at| {
@@ -404,7 +405,7 @@ fn rate_limit_cause(context: &str, fired: i64, tz: i64) -> String {
             local_date(reset, tz),
             local_clock(reset, tz)
         ),
-        None => "rate limited".to_string(),
+        None => "usage limit".to_string(),
     }
 }
 
@@ -1098,6 +1099,29 @@ mod tests {
             "the header comes first:\n{}",
             lines.join("\n")
         );
+    }
+
+    /// #584 item 2 re-review: a rate_limit-kind gate whose context names no reset
+    /// (the utilization stop, where no limit was hit) reads as a usage limit, not as
+    /// a rate limit. The gate above, with a reset, still names the rate limit.
+    #[test]
+    fn a_rate_limit_kind_gate_without_a_reset_reads_as_a_usage_limit() {
+        let gate_at = DAY + 3600;
+        let events = vec![
+            started(DAY),
+            launched(DAY + 10, "plan"),
+            serde_json::json!({"ts": gate_at, "event": "gate_fired", "stage": "code",
+                "unexpected": true, "gate_kind": "rate_limit", "gate_id": "g8",
+                "context": "[never-silent] Utilization reached rotate_at_utilization (0.95 >= \
+                    0.90) and every fallback member was refused."}),
+        ];
+        let lines = render(&events, 0);
+        let text = lines.join("\n");
+        assert!(
+            lines.iter().any(|line| line.contains("gate: usage limit")),
+            "{text}"
+        );
+        assert!(!text.contains("rate limited"), "{text}");
     }
 
     #[test]

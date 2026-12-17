@@ -3998,47 +3998,65 @@ mod tests {
         );
     }
 
-    /// #583: a utilization handoff whose relaunch does not happen records
-    /// `agent_handoff_relaunch_failed` naming the hop, as a rate-limit hop does: the
-    /// boundary relaunches through `relaunch_after_handoff`. Control: the same stopped
-    /// launch with no handoff (0.89 < 0.9) records none.
+    /// #583, #584 item 11: a utilization handoff whose relaunch the preflight refuses
+    /// records `agent_handoff_relaunch_failed` naming the hop and the check's reason,
+    /// on disk while the preflight gate still waits; approving that gate still
+    /// launches. Control: the same refusal with no handoff (0.89 < 0.9) records none.
     #[test]
     fn a_failed_relaunch_after_a_utilization_handoff_names_the_handoff() {
         const NAME: &str = "pipeline_gate::tests::\
                             a_failed_relaunch_after_a_utilization_handoff_names_the_handoff";
-        enter_path_isolated_child!(NAME, waiting_codex_dir());
+        // Claude too, so the control's launch on claude reaches its preflight.
+        let path_dir = waiting_codex_dir();
+        crate::test_support::add_agent_stub(path_dir.path(), "claude");
+        enter_path_isolated_child!(NAME, path_dir);
+        crate::preflight::PREFLIGHT_REFUSES.store(true, std::sync::atomic::Ordering::SeqCst);
         for (number, utilization, hop) in [(6192, 0.95, true), (6193, 0.89, false)] {
             let dir = tempfile::tempdir().unwrap();
             let root = dir.path();
             let phase = PhaseId::new(number);
-            let mut state = a_finished_plan(root, phase, AgentKind::Claude, &[AgentKind::Codex]);
+            let state = a_finished_plan(root, phase, AgentKind::Claude, &[AgentKind::Codex]);
             write_rotate_at_utilization(root, "0.9");
             write_utilization_capture(root, phase, utilization);
-            // The launch ends as a stopped preflight does: a relaunch that did not
-            // happen, with no stage-failure gate to wait on (entering Code resets the
-            // infra counter, so a launch error would open one).
-            crate::pipeline_launch::LAUNCH_STOPS.set(true);
-            let launched = transition(root, &mut state, Stage::Code);
-            crate::pipeline_launch::LAUNCH_STOPS.set(false);
-            assert!(
-                matches!(launched, Ok(None)),
-                "nothing launched: {launched:?}"
-            );
 
-            let failed = events_named(root, "agent_handoff_relaunch_failed");
+            let (failed_while_waiting, launched) = std::thread::scope(|scope| {
+                let worker = scope.spawn(move || {
+                    let mut state = state;
+                    transition(root, &mut state, Stage::Code)
+                });
+                wait_for_open_gate(root, phase, Stage::Code);
+                let failed = events_named(root, "agent_handoff_relaunch_failed");
+                answer_open_gate(root, phase, Stage::Code, &approval()).unwrap();
+                (failed, worker.join().unwrap())
+            });
+            assert!(
+                launched.as_ref().is_ok_and(Option::is_some),
+                "the approved preflight gate launches: {:?}",
+                launched
+                    .as_ref()
+                    .map(|launch| launch.as_ref().map(|l| l.state.agent))
+            );
             if hop {
                 assert_eq!(
-                    failed.len(),
+                    failed_while_waiting.len(),
                     1,
-                    "the hop's failed relaunch is named: {failed:?}"
+                    "the hop's refused relaunch is named while the gate waits: \
+                     {failed_while_waiting:?}"
                 );
-                assert_eq!(failed[0]["from_agent"], "claude", "{}", failed[0]);
-                assert_eq!(failed[0]["to_agent"], "codex", "{}", failed[0]);
-                assert_eq!(failed[0]["stage"], "code", "{}", failed[0]);
+                let failed = &failed_while_waiting[0];
+                assert_eq!(failed["from_agent"], "claude", "{failed}");
+                assert_eq!(failed["to_agent"], "codex", "{failed}");
+                assert_eq!(failed["stage"], "code", "{failed}");
+                assert!(
+                    failed["reason"]
+                        .as_str()
+                        .is_some_and(|reason| reason.contains("the preflight refused")),
+                    "{failed}"
+                );
             } else {
                 assert!(
-                    failed.is_empty(),
-                    "control: no handoff, no handoff event: {failed:?}"
+                    failed_while_waiting.is_empty(),
+                    "control: no handoff, no handoff event: {failed_while_waiting:?}"
                 );
             }
         }

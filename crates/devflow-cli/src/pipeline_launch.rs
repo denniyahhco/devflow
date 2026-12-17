@@ -27,7 +27,7 @@ use crate::pipeline_outcomes::{
 };
 use crate::preflight::{
     PreflightOutcome, RotationRefusal, RotationSource, agent_program, ensure_agent_binary,
-    print_rotation_notice_to, run_preflight, validate_fallback_rotation, worktree_writable_roots,
+    print_rotation_notice_to, validate_fallback_rotation, worktree_writable_roots,
 };
 use crate::wait::StopKind;
 use devflow_core::config::capture_retention;
@@ -2030,12 +2030,6 @@ thread_local! {
     /// unit test's launch seam, where no agent binary is on `PATH`.
     pub(crate) static LAUNCH_PROBE: std::cell::RefCell<Option<Vec<(Stage, AgentKind)>>> =
         const { std::cell::RefCell::new(None) };
-    /// Set on a thread to make every [`launch_stage`] on it fail after the probe
-    /// recorded it: a launch that fails after a committed handoff (#583).
-    pub(crate) static LAUNCH_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// Set on a thread to make every [`launch_stage`] on it end as a stopped preflight
-    /// does, launching nothing (#584 item 11).
-    pub(crate) static LAUNCH_STOPS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Set on a thread to make [`begin_runner_stage`] fail (#584 item 11).
     pub(crate) static BEGIN_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -2055,22 +2049,24 @@ pub(crate) fn launch_stage(
     prompt_override: Option<String>,
     archived_stage: Option<Stage>,
 ) -> Result<Option<StageLaunch>, CliError> {
+    launch_stage_with(state, prompt_override, archived_stage, &|_| {})
+}
+
+/// [`launch_stage`], calling `on_refused` with the failing check's reason when the
+/// preflight refuses the launch, before its gate opens or its ceiling aborts
+/// ([`crate::preflight::run_preflight_with`]).
+pub(crate) fn launch_stage_with(
+    state: &mut State,
+    prompt_override: Option<String>,
+    archived_stage: Option<Stage>,
+    on_refused: &dyn Fn(&str),
+) -> Result<Option<StageLaunch>, CliError> {
     #[cfg(test)]
     LAUNCH_PROBE.with_borrow_mut(|probe| {
         if let Some(launches) = probe {
             launches.push((state.stage, state.agent));
         }
     });
-    #[cfg(test)]
-    if LAUNCH_FAILS.get() {
-        return Err(CliError::Message(
-            "test fault: the launch failed".to_string(),
-        ));
-    }
-    #[cfg(test)]
-    if LAUNCH_STOPS.get() {
-        return Ok(None);
-    }
     let driver = agents::driver_for(state.agent);
     let prompt = prompt_override
         .clone()
@@ -2091,7 +2087,8 @@ pub(crate) fn launch_stage(
     // CR-01 (17-08 gap closure): the preflight launches nothing itself, so the
     // agent is resolved exactly once, here, whichever way the preflight ended.
     let project_root = state.project_root.clone();
-    let outcome = run_preflight(&project_root, state, driver.as_ref())?;
+    let outcome =
+        crate::preflight::run_preflight_with(&project_root, state, driver.as_ref(), on_refused)?;
     launch_after_preflight(state, outcome, prompt_override, archived_stage)
 }
 
@@ -2627,27 +2624,55 @@ pub(crate) fn relaunch_after_handoff(
 ) -> Result<Option<StageLaunch>, CliError> {
     let phase = state.phase;
     let stage = state.stage;
-    match launch_stage(state, None, archived_stage) {
+    let agent = state.agent;
+    // #584 item 11 (re-review): a preflight that refuses the relaunch records the
+    // handoff's failure with the check's reason before it opens its gate or aborts
+    // at its ceiling, so the event is on disk while the gate waits.
+    let refused = |reason: &str| {
+        let (event, payload, _) = failed_start(stage, agent, Some(&relaunch), reason);
+        events::emit(project_root, phase, event, payload);
+    };
+    match launch_stage_with(state, None, archived_stage, &refused) {
         Ok(Some(mut launch)) => {
             launch.relaunch = Some(relaunch);
             Ok(Some(launch))
         }
-        Ok(None) => {
-            let (event, payload, _) = failed_start(
-                stage,
-                state.agent,
-                Some(&relaunch),
-                "the preflight stopped the relaunch at its gate",
-            );
-            events::emit(project_root, phase, event, payload);
-            Ok(None)
-        }
+        Ok(None) => Ok(None),
+        // Re-review: what the runner's settle order handles itself passes through
+        // untouched: a stop requested during the launch (a preflight gate wait it
+        // ended), an abort that could not be recorded, and an answer whose decision
+        // could not be read. None of them is an infra failure of the relaunch.
+        Err(err) if relaunch_error_route(&err) == RelaunchErrorRoute::PassThrough => Err(err),
         Err(err) => {
             let (event, payload, infra_reason) =
                 failed_start(stage, state.agent, Some(&relaunch), &err.to_string());
             events::emit(project_root, phase, event, payload);
             handle_infra_outcome(project_root, state, stage, Some(infra_reason))
         }
+    }
+}
+
+/// Where [`relaunch_after_handoff`] sends a launch error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RelaunchErrorRoute {
+    /// Back to the runner, whose settle order handles it: a stop requested during the
+    /// launch (a preflight gate wait it ended), an abort that could not be recorded, an
+    /// answer whose decision could not be read. None is an infra failure of the hop.
+    PassThrough,
+    /// The handoff's own failure: named and counted as an infra failure.
+    Infra,
+}
+
+/// The route of `err` out of a relaunch after a handoff (#584 item 11, re-review).
+fn relaunch_error_route(err: &CliError) -> RelaunchErrorRoute {
+    let settled_by_runner = matches!(
+        err,
+        CliError::AbortNotRecorded(_) | CliError::GateDecisionUnreadable(_)
+    ) || with_stop_token(StopToken::stop_requested).unwrap_or(false);
+    if settled_by_runner {
+        RelaunchErrorRoute::PassThrough
+    } else {
+        RelaunchErrorRoute::Infra
     }
 }
 
@@ -2928,8 +2953,14 @@ pub(crate) fn resume_with_fallback(
     let archived_stage = resume_advance(&reserved.state, reviews)
         .map(|(from, _)| from)
         .or_else(|| crate::pipeline_gate::paused_after(&reserved.state));
-    // #584 item 3: the canary outcome before resume's commit, put back if the launch fails.
-    let prior_canary = reserved.state.canary.clone();
+    // #584 item 3: the canary outcome before resume's commit, put back if the launch fails,
+    // with the agent it belongs to: a resume that handed the run to another agent cleared
+    // it for that agent, and the old agent's outcome never carries over (D-04).
+    let prior_canary = reserved
+        .state
+        .canary
+        .clone()
+        .map(|outcome| (reserved.state.agent, outcome));
     let mut state = resume_loaded(
         project_root,
         phase,
@@ -3029,7 +3060,7 @@ fn re_mark_stopped_after_failed_launch(
     why: &str,
     reviews: bool,
     written: Option<&serde_json::Value>,
-    prior_canary: Option<&canary::CanaryOutcome>,
+    prior_canary: Option<&(AgentKind, canary::CanaryOutcome)>,
 ) -> CliError {
     let err = CliError::Message(format!("resume: phase {phase} was not launched: {why}"));
     let failure = devflow_core::gates::render_gate_context(why, LAUNCH_FAILURE_CHARS);
@@ -3049,8 +3080,12 @@ fn re_mark_stopped_after_failed_launch(
         // its commit so the relaunch would run the canary again. No launch ran it, so
         // the refusal is put back and a later plain `resume` is still refused. Only
         // over resume's own write: a runner that ran wrote its own canary outcome.
-        if untouched && s.canary.is_none() {
-            s.canary = prior_canary.cloned();
+        if untouched
+            && s.canary.is_none()
+            && let Some((agent, outcome)) = prior_canary
+            && *agent == s.agent
+        {
+            s.canary = Some(outcome.clone());
         }
         if reviews && untouched {
             s.stop_reason = Some(crate::pipeline_gate::until_halt_reason(Stage::Plan));
@@ -10634,7 +10669,7 @@ mod tests {
             "no unit",
             false,
             written.as_ref(),
-            Some(&refused),
+            Some(&(AgentKind::Claude, refused.clone())),
         );
 
         let on_disk = workflow::load_state(root, phase).unwrap();
@@ -10666,12 +10701,34 @@ mod tests {
             "no unit",
             false,
             written.as_ref(),
-            Some(&refused),
+            Some(&(AgentKind::Claude, refused.clone())),
         );
         let on_disk = workflow::load_state(root, phase).unwrap();
         assert_eq!(
             on_disk.canary, None,
             "a runner's state keeps its own canary"
+        );
+
+        // Re-review control: resume handed the run to codex (the handoff cleared the
+        // canary for codex), so claude's outcome is never put on codex's state (D-04).
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5451);
+        let mut state = State::new(phase, AgentKind::Codex, Mode::Supervise, root.into());
+        workflow::save_state(&state).unwrap();
+        let written = serde_json::to_value(&state).ok();
+        re_mark_stopped_after_failed_launch(
+            &mut state,
+            phase,
+            "no unit",
+            false,
+            written.as_ref(),
+            Some(&(AgentKind::Claude, refused.clone())),
+        );
+        let on_disk = workflow::load_state(root, phase).unwrap();
+        assert_eq!(
+            on_disk.canary, None,
+            "claude's canary does not carry over to codex"
         );
     }
 
@@ -15136,7 +15193,8 @@ mod tests {
     const DEFAULT_RENDER_OUTSIDE: &str = "a default intent is built outside default_stage_prompt";
     const DEFAULT_RENDER_INNER_BYPASS: &str =
         "launch_stage_inner does not call default_stage_prompt";
-    const DEFAULT_RENDER_OUTER_BYPASS: &str = "launch_stage does not call default_stage_prompt";
+    const DEFAULT_RENDER_OUTER_BYPASS: &str =
+        "launch_stage_with does not call default_stage_prompt";
 
     /// The fn named on a top-level line holding `fn <name>(` or `fn <name><`.
     fn top_level_fn_name(line: &str) -> Option<&str> {
@@ -15171,7 +15229,7 @@ mod tests {
     /// `mod tests {` line with comment lines and trailing comments stripped: the
     /// default stage intent is built exactly once, inside `default_stage_prompt`,
     /// and both `launch_stage_inner` (whose prompt the agent receives) and
-    /// `launch_stage` (which resolves the program from it) call that fn.
+    /// `launch_stage_with` (which resolves the program from it) call that fn.
     fn default_render_violations(source: &str) -> Vec<String> {
         let lines = non_test_code_lines(source);
         let owners = enclosing_top_level_fns(&lines);
@@ -15193,7 +15251,9 @@ mod tests {
         }
         for (caller, violation) in [
             ("launch_stage_inner", DEFAULT_RENDER_INNER_BYPASS),
-            ("launch_stage", DEFAULT_RENDER_OUTER_BYPASS),
+            // `launch_stage` delegates to `launch_stage_with`, which resolves the
+            // program (#584 item 11 re-review).
+            ("launch_stage_with", DEFAULT_RENDER_OUTER_BYPASS),
         ] {
             let calls = lines.iter().zip(&owners).any(|(line, owner)| {
                 *owner == Some(caller) && code_part(line).contains("default_stage_prompt(")
@@ -15216,7 +15276,7 @@ mod tests {
         let caller = |header: &str, body: &str| format!("{header}\n{body}}}\n");
         let calls = "    let prompt = default_stage_prompt(state, driver.as_ref());\n";
         let inner = caller("pub(crate) fn launch_stage_inner(", calls);
-        let outer = caller("pub(crate) fn launch_stage(", calls);
+        let outer = caller("pub(crate) fn launch_stage_with(", calls);
         let strings = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<Vec<_>>();
 
         assert_eq!(
@@ -15247,7 +15307,7 @@ mod tests {
             default_render_violations(&format!(
                 "{default_fn}{inner}{}",
                 caller(
-                    "pub(crate) fn launch_stage(",
+                    "pub(crate) fn launch_stage_with(",
                     "    let x = 1; // default_stage_prompt(\n"
                 )
             )),
@@ -18505,32 +18565,106 @@ mod tests {
         }
     }
 
-    /// #584 item 11: a preflight that stops the relaunch after a hop (its own gate
-    /// is open) records `agent_handoff_relaunch_failed` and launches nothing.
+    /// #584 item 11, re-review: a preflight that refuses the relaunch after a hop
+    /// records `agent_handoff_relaunch_failed` with the failing check's reason before
+    /// it aborts at its retry ceiling (or opens its gate), so the event never follows
+    /// the abort. Driven through the real `run_preflight`: this root has no
+    /// `.planning/config.json`, which the generic checks refuse. Control: the same
+    /// refusal with no hop records no handoff event.
     #[test]
-    fn a_preflight_stop_after_a_hop_names_the_handoff() {
-        const NAME: &str = "pipeline_launch::tests::a_preflight_stop_after_a_hop_names_the_handoff";
+    fn a_preflight_refusal_after_a_hop_names_the_handoff_before_the_abort() {
+        const NAME: &str = "pipeline_launch::tests::\
+                            a_preflight_refusal_after_a_hop_names_the_handoff_before_the_abort";
         enter_agent_free_child!(NAME, "claude");
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        let mut state = override_launch_state(root);
-        workflow::save_state(&state).unwrap();
-        LAUNCH_STOPS.set(true);
-        let relaunched = relaunch_after_handoff(root, &mut state, None, codex_to_claude_relaunch());
-        LAUNCH_STOPS.set(false);
-        assert!(
-            matches!(relaunched, Ok(None)),
-            "nothing is launched: {relaunched:?}"
-        );
-        let failed = events_named(root, "agent_handoff_relaunch_failed");
-        assert_eq!(failed.len(), 1, "{failed:?}");
-        assert!(
-            failed[0]["reason"]
-                .as_str()
-                .is_some_and(|reason| reason.contains("preflight stopped")),
-            "{}",
-            failed[0]
-        );
+        for hop in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let mut state = override_launch_state(root);
+            let _ = std::fs::remove_file(root.join(".planning").join("config.json"));
+            state.preflight_retries = devflow_core::mode::MAX_PREFLIGHT_RETRIES;
+            workflow::save_state(&state).unwrap();
+            let launched = if hop {
+                relaunch_after_handoff(root, &mut state, None, codex_to_claude_relaunch())
+            } else {
+                launch_stage(&mut state, None, None)
+            };
+            assert!(
+                matches!(launched, Ok(None)),
+                "nothing is launched: {launched:?}"
+            );
+            let names: Vec<String> =
+                std::fs::read_to_string(devflow_core::events::events_path(root))
+                    .unwrap_or_default()
+                    .lines()
+                    .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                    .filter_map(|event| event["event"].as_str().map(str::to_string))
+                    .collect();
+            let failed_at = names
+                .iter()
+                .position(|name| name == "agent_handoff_relaunch_failed");
+            let ceiling_at = names
+                .iter()
+                .position(|name| name == "preflight_retry_ceiling_reached");
+            assert!(ceiling_at.is_some(), "the ceiling aborted: {names:?}");
+            if hop {
+                assert!(
+                    failed_at.is_some() && failed_at < ceiling_at,
+                    "the handoff's failure precedes the abort: {names:?}"
+                );
+                let failed = events_named(root, "agent_handoff_relaunch_failed");
+                let reason = failed[0]["reason"].as_str().unwrap_or_default().to_string();
+                assert!(
+                    reason.contains("config.json"),
+                    "the check's own reason: {reason}"
+                );
+                assert!(!reason.contains("preflight stopped"), "{reason}");
+            } else {
+                assert_eq!(
+                    failed_at, None,
+                    "control: no hop, no handoff event: {names:?}"
+                );
+            }
+        }
+    }
+
+    /// Re-review of #584 item 11: a launch error the runner's settle order handles
+    /// itself (an abort that could not be recorded) passes through a hop's relaunch
+    /// untouched: no handoff event and no infra failure. Control: an ordinary launch
+    /// error after a hop is named and counted.
+    #[test]
+    fn a_relaunch_passes_through_what_the_runner_settles_itself() {
+        let unrecorded = CliError::AbortNotRecorded("abort record lost".to_string());
+        assert!(matches!(
+            relaunch_error_route(&unrecorded),
+            RelaunchErrorRoute::PassThrough
+        ));
+        let unreadable = CliError::GateDecisionUnreadable("decision unreadable".to_string());
+        assert!(matches!(
+            relaunch_error_route(&unreadable),
+            RelaunchErrorRoute::PassThrough
+        ));
+        let ordinary = CliError::Message("agent binary missing".to_string());
+        assert!(matches!(
+            relaunch_error_route(&ordinary),
+            RelaunchErrorRoute::Infra
+        ));
+    }
+
+    /// #584 item 11: `failed_start` names a utilization hop as one, not as a rate limit.
+    #[test]
+    fn a_failed_start_after_a_utilization_hop_says_so() {
+        let relaunch = HandoffRelaunch {
+            from: AgentKind::Claude,
+            to: AgentKind::Codex,
+            rate_limit: None,
+            reason: HandoffReason::Utilization,
+        };
+        let (event, payload, reason) =
+            failed_start(Stage::Code, AgentKind::Codex, Some(&relaunch), "no binary");
+        assert_eq!(event, "agent_handoff_relaunch_failed");
+        assert!(reason.contains("after a utilization handoff"), "{reason}");
+        assert!(!reason.contains("rate limit"), "{reason}");
+        assert_eq!(payload["from_agent"], "claude", "{payload}");
     }
 
     /// The fns whose bodies write nothing to stdout before resume's follow (D-04).
