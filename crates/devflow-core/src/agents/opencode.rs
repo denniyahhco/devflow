@@ -377,6 +377,20 @@ fn collect_probe_pipe(
 ///
 /// Every driver's `health` probe runs through here (#287), so a hung probe
 /// returns `ErrorKind::TimedOut` instead of parking the caller.
+/// A probe whose leader exited while a process of its group still ran (#584
+/// item 13). The group is killed; the probe is refused as not ready, never read
+/// as a timeout, because it finished within its bound.
+#[derive(Debug)]
+pub(super) struct ProbeLeftLiveGroupMember;
+
+impl std::fmt::Display for ProbeLeftLiveGroupMember {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the probe exited and left a process of its group running")
+    }
+}
+
+impl std::error::Error for ProbeLeftLiveGroupMember {}
+
 pub(super) fn spawn_with_timeout(
     cmd: &mut std::process::Command,
     timeout: std::time::Duration,
@@ -422,10 +436,9 @@ pub(super) fn spawn_with_timeout(
                 });
                 let status = child.wait()?;
                 if had_live_group_member {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::TimedOut,
-                        "probe parent exited with a live process-group descendant",
-                    ));
+                    // #584 item 13: the probe finished; it was not slow, so this is
+                    // not a timeout, and the health check reports it as not ready.
+                    return Err(std::io::Error::other(ProbeLeftLiveGroupMember));
                 }
                 let stdout = collect_probe_pipe(stdout_receiver, deadline, "stdout")?;
                 let stderr = collect_probe_pipe(stderr_receiver, deadline, "stderr")?;
@@ -1406,7 +1419,13 @@ mod tests {
         let start = std::time::Instant::now();
         let err = spawn_with_timeout(&mut cmd, std::time::Duration::from_millis(200))
             .expect_err("a silent same-group descendant must make the probe fail closed");
-        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        // #584 item 13: the leader finished, so this is not a timeout.
+        assert_ne!(err.kind(), std::io::ErrorKind::TimedOut, "{err}");
+        assert!(
+            err.get_ref()
+                .is_some_and(|inner| inner.is::<ProbeLeftLiveGroupMember>()),
+            "{err}"
+        );
         let pid = hanging_stub_child_pid(&stub_dir);
         assert_probe_descendant_reaped(
             pid,
@@ -1428,6 +1447,16 @@ mod tests {
         let start = std::time::Instant::now();
         let err = spawn_with_timeout(&mut cmd, std::time::Duration::from_millis(200))
             .expect_err("a pipe-holding descendant must keep the probe from succeeding");
+        // #584 item 13: on Linux x86_64 the exited leader is seen with its child
+        // still alive, which is not a timeout; elsewhere the held pipes run the
+        // probe into its deadline.
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        assert!(
+            err.get_ref()
+                .is_some_and(|inner| inner.is::<ProbeLeftLiveGroupMember>()),
+            "{err}"
+        );
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
         assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
         let pid = hanging_stub_child_pid(&stub_dir);
         assert_probe_descendant_reaped(
