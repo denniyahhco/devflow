@@ -406,6 +406,13 @@ fn rate_limit_cause(context: &str, fired: i64, tz: i64) -> String {
     }
 }
 
+/// A `rate_limit_timer_fired` that answered its gate, or an older one with no outcome;
+/// one that failed, or found the operator first, relaunched nothing (re-review 7).
+fn timer_answered(event: &Value) -> bool {
+    name(event) == "rate_limit_timer_fired"
+        && field(event, "outcome").is_none_or(|outcome| outcome == "answered")
+}
+
 /// The reset a rate-limit gate's context names after [`RESET_CLAUSE`], as a UTC time.
 /// Read only from the text DevFlow wrote before ` Cause: `, so a cause that quotes
 /// the clause names no reset (re-review 4).
@@ -590,10 +597,7 @@ impl View<'_> {
         }
         // A timer that answered its gate (or an older event with no outcome); one that
         // failed, or found the operator first, relaunched nothing (re-review 6).
-        if any(&|event| {
-            name(event) == "rate_limit_timer_fired"
-                && field(event, "outcome").is_none_or(|outcome| outcome == "answered")
-        }) {
+        if any(&|event| timer_answered(event)) {
             return format!("{stage}, relaunch after rate limit");
         }
         let moved = any(&|event| name(event) == "transition");
@@ -627,25 +631,26 @@ impl View<'_> {
         let gate = self.gate_id(index)?;
         let resolving = |event: &&Value| {
             field(event, "gate_id") == Some(gate)
-                && matches!(
+                && (matches!(
                     name(event),
                     "gate_resolved"
-                        | "rate_limit_timer_fired"
                         | "gate_claimed_answer_removed"
                         | events::QUESTION_ANSWERED
                         | events::QUESTION_CLOSED
                         | "gate_reaped"
                         | "gate_timeout"
-                )
+                ) || timer_answered(event))
         };
         let later = &self.events[index + 1..];
         let first = later.iter().copied().find(resolving)?;
         let resolved = later
             .iter()
             .find(|event| name(event) == "gate_resolved" && field(event, "gate_id") == Some(gate));
+        // Re-review 7: a timer that failed, or found the operator first, neither ended
+        // the wait nor answered the gate.
         let by_timer = later.iter().any(|event| {
             field(event, "gate_id") == Some(gate)
-                && (name(event) == "rate_limit_timer_fired"
+                && (timer_answered(event)
                     || field(event, "responded_by") == Some("devflow-rate-limit-timer"))
         });
         Some(Resolution {
@@ -1190,24 +1195,70 @@ mod tests {
         );
     }
 
-    /// Re-review 6: a rate-limit timer that failed relaunched nothing, so the next
-    /// launch (a fresh start after an abort) is not labelled as its relaunch. Control:
-    /// `a_rate_limit_gate_fired_line_names_its_cause`, where the timer answered.
+    /// Re-reviews 6 and 7: a rate-limit timer relaunches the stage only when it
+    /// answered its gate (or, in an older log, named no outcome). One that failed, or
+    /// found the operator first, labels no relaunch and does not end the gate's wait,
+    /// and an operator's abort after it reads as the operator's. The answered and
+    /// outcome-less cases are the positive controls, with no `gate_resolved` in the
+    /// window, so the timer fallback alone labels them.
     #[test]
     fn a_failed_rate_limit_timer_labels_no_relaunch() {
+        let fired = serde_json::json!({"ts": DAY + 20, "event": "gate_fired",
+            "stage": "plan", "unexpected": true, "gate_kind": "rate_limit", "gate_id": "g5",
+            "context": "rate limited; the limit resets at 2026-12-09 03:20 UTC"});
+        let timer = |outcome: Option<&str>| {
+            let mut event = serde_json::json!({"ts": DAY + 30,
+                "event": "rate_limit_timer_fired", "stage": "plan", "gate_id": "g5"});
+            if let Some(outcome) = outcome {
+                event["outcome"] = serde_json::json!(outcome);
+            }
+            event
+        };
+        for (outcome, relaunched) in [
+            (Some("answered"), true),
+            (None, true),
+            (Some("failed"), false),
+            (Some("operator_answered_first"), false),
+        ] {
+            let events = vec![
+                started(DAY),
+                launched(DAY + 10, "plan"),
+                fired.clone(),
+                timer(outcome),
+                launched(DAY + 40, "plan"),
+            ];
+            let text = render(&events, 0).join("\n");
+            assert_eq!(
+                text.contains("launched: Plan, relaunch after rate limit"),
+                relaunched,
+                "{outcome:?}: {text}"
+            );
+            assert_eq!(
+                text.contains("relaunched by the rate-limit timer"),
+                relaunched,
+                "{outcome:?}: {text}"
+            );
+            if !relaunched {
+                assert!(text.contains("(not answered)"), "{outcome:?}: {text}");
+            }
+        }
+        // The operator aborted after the timer found them first: their answer, not the
+        // timer's.
         let events = vec![
             started(DAY),
             launched(DAY + 10, "plan"),
-            serde_json::json!({"ts": DAY + 20, "event": "gate_fired", "stage": "plan",
-                "unexpected": true, "gate_kind": "rate_limit", "gate_id": "g5",
-                "context": "rate limited; the limit resets at 2026-12-09 03:20 UTC"}),
-            serde_json::json!({"ts": DAY + 30, "event": "rate_limit_timer_fired",
-                "stage": "plan", "gate_id": "g5", "outcome": "failed"}),
-            launched(DAY + 40, "plan"),
+            fired,
+            timer(Some("operator_answered_first")),
+            serde_json::json!({"ts": DAY + 35, "event": "gate_resolved", "stage": "plan",
+                "gate_id": "g5", "gate_kind": "rate_limit", "approved": false,
+                "action": "abort", "responded_by": "denniyahh"}),
         ];
-        let lines = render(&events, 0);
-        let text = lines.join("\n");
-        assert!(!text.contains("relaunch after rate limit"), "{text}");
+        let text = render(&events, 0).join("\n");
+        assert!(
+            !text.contains("relaunched by the rate-limit timer"),
+            "{text}"
+        );
+        assert!(text.contains("abort"), "{text}");
     }
 
     #[test]

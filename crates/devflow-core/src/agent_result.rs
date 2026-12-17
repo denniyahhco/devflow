@@ -9146,8 +9146,14 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&capture, std::fs::Permissions::from_mode(0o000)).unwrap();
         }
-        // Root reads a mode-000 file, so this half runs only where the read fails.
-        if std::fs::read(&capture).is_err() {
+        // Root reads a mode-000 file: on Linux, a root run (CI, the container gate) reads
+        // as nobody until the guard drops, so the half always runs there (re-review 7).
+        #[cfg(target_os = "linux")]
+        let _unprivileged = FsuidNobody::engage(&[root, capture.parent().unwrap(), &capture]);
+        let unreadable = std::fs::read(&capture).is_err();
+        #[cfg(target_os = "linux")]
+        assert!(unreadable, "the mode-000 capture is unreadable");
+        if unreadable {
             std::fs::write(&marker, b"").unwrap();
             assert!(
                 matches!(
@@ -9162,6 +9168,82 @@ mod tests {
                 "control: unmarked, the unreadable capture is read and fails"
             );
         }
+    }
+
+    /// Root reads through any mode bits: as root on Linux, hand `owned` to nobody and
+    /// read as nobody on this thread until the guard drops; as anyone else, nothing.
+    #[cfg(target_os = "linux")]
+    struct FsuidNobody;
+
+    #[cfg(target_os = "linux")]
+    impl FsuidNobody {
+        fn engage(owned: &[&Path]) -> Option<Self> {
+            const NOBODY: u32 = 65534;
+            // SAFETY: geteuid has no preconditions and cannot fail.
+            if unsafe { libc::geteuid() } != 0 {
+                return None;
+            }
+            for path in owned {
+                std::os::unix::fs::chown(path, Some(NOBODY), Some(NOBODY)).unwrap();
+            }
+            // SAFETY: setfsuid changes only this test thread's filesystem uid; `Drop`
+            // restores it to 0, on a panic too.
+            unsafe { libc::setfsuid(NOBODY) };
+            Some(Self)
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Drop for FsuidNobody {
+        fn drop(&mut self) {
+            // SAFETY: restores the filesystem uid `engage` changed.
+            unsafe { libc::setfsuid(0) };
+        }
+    }
+
+    /// Re-review 7: a capture path that is a symlink to a regular file holding a
+    /// denial is not followed by either archive. Control: the target itself, passed as
+    /// the capture, archives the denial.
+    #[test]
+    fn a_capture_symlink_is_not_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(88);
+        let capture = stdout_path(root, phase);
+        write_capture_lines(
+            root,
+            phase,
+            &[V3_INIT_EVENT.to_string(), rate_limit_line("rejected", None)],
+        );
+        let target = root.join("outside-stdout");
+        std::fs::rename(&capture, &target).unwrap();
+        std::os::unix::fs::symlink(&target, &capture).unwrap();
+        assert!(
+            matches!(
+                archive_denial_before_rollover(root, phase, &capture),
+                Ok(None)
+            ),
+            "the rollover does not follow the link"
+        );
+        assert!(
+            matches!(
+                archive_first_denial_event(root, phase, Some(Stage::Code), &capture, 1),
+                Ok(None)
+            ),
+            "the stage end does not follow the link"
+        );
+        assert!(
+            archived_denials(root).is_empty(),
+            "{:?}",
+            archived_denials(root)
+        );
+        assert!(
+            matches!(
+                archive_first_denial_event(root, phase, Some(Stage::Code), &target, 1),
+                Ok(Some(_))
+            ),
+            "control: the regular target archives"
+        );
     }
 
     /// IN-03: a denial archive whose rename fails leaves no temporary file behind.
