@@ -3645,7 +3645,8 @@ const ARCHIVE_UUID_MAX_LEN: usize = 64;
 /// capture is absent, holds no such event, or was already archived.
 ///
 /// # Errors
-/// The capture could not be read, or the archive could not be written.
+/// The capture could not be read, the archive could not be written, or something other
+/// than a regular file is at its name; the capture is then left unmarked.
 pub(crate) fn archive_first_denial_event(
     project_root: &Path,
     phase: PhaseId,
@@ -3653,10 +3654,10 @@ pub(crate) fn archive_first_denial_event(
     capture: &Path,
     capture_started_ms: u64,
 ) -> std::io::Result<Option<PathBuf>> {
-    let Some((bytes, _)) = read_regular_capture(capture)? else {
+    let Some((capture_file, _)) = open_regular_capture(capture)? else {
         return Ok(None);
     };
-    let Some((line, key)) = first_archivable_denial(&bytes) else {
+    let Some((line, key)) = first_archivable_denial(capture_file)? else {
         return Ok(None);
     };
     let label = stage.map_or_else(|| "unstaged".to_owned(), |stage| stage.to_string());
@@ -3665,11 +3666,23 @@ pub(crate) fn archive_first_denial_event(
         phase.padded()
     );
     let path = rate_limit_events_dir(project_root).join(&name);
-    if path.try_exists()? {
-        mark_capture_denial_archived(capture);
-        return Ok(None);
+    // Only a regular file is this capture's archive. Anything else at its name holds no
+    // denial, so the capture stays unmarked and the rollover keeps its own copy.
+    match std::fs::symlink_metadata(&path) {
+        Ok(meta) if meta.is_file() => {
+            mark_capture_denial_archived(capture);
+            return Ok(None);
+        }
+        Ok(_) => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!("{} is not a regular file", path.display()),
+            ));
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
     }
-    let written = write_denial_archive(project_root, &name, line)?;
+    let written = write_denial_archive(project_root, &name, &line)?;
     mark_capture_denial_archived(capture);
     Ok(Some(written))
 }
@@ -3690,20 +3703,37 @@ fn mark_capture_denial_archived(capture: &Path) {
     }
 }
 
-/// The first archivable denial line of `bytes` ([`is_archivable_denial`]) and its
-/// archive key: the event's `uuid` when [`is_safe_archive_uuid`], else the FNV-1a
-/// hash of the line bytes (T-55-14).
-fn first_archivable_denial(bytes: &[u8]) -> Option<(&[u8], String)> {
-    let (line, event) = bytes.split(|byte| *byte == b'\n').find_map(|line| {
-        let event: serde_json::Value = serde_json::from_slice(line).ok()?;
-        is_archivable_denial(&event).then_some((line, event))
-    })?;
-    let key = event
-        .get("uuid")
-        .and_then(serde_json::Value::as_str)
-        .filter(|uuid| is_safe_archive_uuid(uuid))
-        .map_or_else(|| format!("{:016x}", fnv1a_64(line)), str::to_owned);
-    Some((line, key))
+/// The first archivable denial line of `capture` ([`is_archivable_denial`]), without its
+/// newline, and its archive key: the event's `uuid` when [`is_safe_archive_uuid`], else
+/// the FNV-1a hash of the line bytes (T-55-14). Reads one line at a time and stops at
+/// that denial, so a capture's size costs no memory (round 11).
+fn first_archivable_denial(
+    capture: impl std::io::Read,
+) -> std::io::Result<Option<(Vec<u8>, String)>> {
+    use std::io::BufRead;
+
+    let mut capture = std::io::BufReader::new(capture);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        if capture.read_until(b'\n', &mut line)? == 0 {
+            return Ok(None);
+        }
+        if line.last() == Some(&b'\n') {
+            line.pop();
+        }
+        let Ok(event) = serde_json::from_slice::<serde_json::Value>(&line) else {
+            continue;
+        };
+        if is_archivable_denial(&event) {
+            let key = event
+                .get("uuid")
+                .and_then(serde_json::Value::as_str)
+                .filter(|uuid| is_safe_archive_uuid(uuid))
+                .map_or_else(|| format!("{:016x}", fnv1a_64(&line)), str::to_owned);
+            return Ok(Some((line, key)));
+        }
+    }
 }
 
 /// Write `line` plus `\n` to [`rate_limit_events_dir`]` / name` through a
@@ -3741,10 +3771,10 @@ fn archive_denial_before_rollover(
     if denial_archived_marker(capture).try_exists()? {
         return Ok(None);
     }
-    let Some((bytes, meta)) = read_regular_capture(capture)? else {
+    let Some((capture_file, meta)) = open_regular_capture(capture)? else {
         return Ok(None);
     };
-    let Some((line, key)) = first_archivable_denial(&bytes) else {
+    let Some((line, key)) = first_archivable_denial(capture_file)? else {
         return Ok(None);
     };
     let prefix = format!("phase-{}-", phase.padded());
@@ -3765,20 +3795,22 @@ fn archive_denial_before_rollover(
         copy += 1;
         name = format!("{prefix}unstaged-{modified_ms}-{copy}{suffix}");
     }
-    let archived = write_denial_archive(project_root, &name, line)?;
+    let archived = write_denial_archive(project_root, &name, &line)?;
     // A rollover that fails after this keeps the capture in place; the marker keeps
     // its retry from archiving the same denial again (re-review 2).
     mark_capture_denial_archived(capture);
     Ok(Some(archived))
 }
 
-/// The bytes and metadata of `capture` when it is a regular file; `None` when it is
+/// `capture` opened for reading, and its metadata, when it is a regular file; `None` when it is
 /// absent or anything else (a directory, a symlink, a FIFO), so an archive read never
 /// follows a link out of `.devflow/` or waits on a pipe (#584 item 9, re-reviews 5
 /// and 6). A path swapped between the check and the read is not guarded against.
-fn read_regular_capture(capture: &Path) -> std::io::Result<Option<(Vec<u8>, std::fs::Metadata)>> {
+fn open_regular_capture(
+    capture: &Path,
+) -> std::io::Result<Option<(std::fs::File, std::fs::Metadata)>> {
     match std::fs::symlink_metadata(capture) {
-        Ok(meta) if meta.is_file() => Ok(Some((std::fs::read(capture)?, meta))),
+        Ok(meta) if meta.is_file() => Ok(Some((std::fs::File::open(capture)?, meta))),
         Ok(_) => Ok(None),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(err) => Err(err),
@@ -9151,7 +9183,10 @@ mod tests {
         #[cfg(target_os = "linux")]
         // Only a root that reads the mode-000 file needs the guard.
         let _unprivileged = if std::fs::read(&capture).is_ok() {
-            FsuidNobody::engage(&[root, capture.parent().unwrap(), &capture])
+            FsuidNobody::engage(
+                &[root, capture.parent().unwrap(), &capture],
+                capture.parent().unwrap(),
+            )
         } else {
             None
         };
@@ -9183,14 +9218,17 @@ mod tests {
     }
 
     /// Root reads through any mode bits: as root on Linux, hand `owned` to nobody and
-    /// read as nobody on this thread until the guard drops; as anyone else, or as a
-    /// root that cannot chown to nobody, nothing.
+    /// read as nobody on this thread until the guard drops, which hands `owned` back; as
+    /// anyone else, as a root that cannot chown to nobody, or where nobody cannot write
+    /// in `dir` (a private `TMPDIR` above it, round 11), nothing.
     #[cfg(target_os = "linux")]
-    struct FsuidNobody;
+    struct FsuidNobody {
+        owned: Vec<PathBuf>,
+    }
 
     #[cfg(target_os = "linux")]
     impl FsuidNobody {
-        fn engage(owned: &[&Path]) -> Option<Self> {
+        fn engage(owned: &[&Path], dir: &Path) -> Option<Self> {
             const NOBODY: u32 = 65534;
             // SAFETY: geteuid has no preconditions and cannot fail.
             if unsafe { libc::geteuid() } != 0 {
@@ -9210,19 +9248,20 @@ mod tests {
             if !took {
                 return None;
             }
-            for (done, path) in owned.iter().enumerate() {
+            // From here `Drop` undoes whatever was done, on an early return or a panic too.
+            let mut guard = Self { owned: Vec::new() };
+            for path in owned {
                 // Root without CAP_CHOWN, or in a namespace with no nobody, cannot hand
-                // the tree over: give back what was handed, and the caller skips.
-                if std::os::unix::fs::chown(path, Some(NOBODY), Some(NOBODY)).is_err() {
-                    for handed in &owned[..done] {
-                        let _ = std::os::unix::fs::chown(handed, Some(0), Some(0));
-                    }
-                    return None;
-                }
+                // the tree over: the caller skips.
+                std::os::unix::fs::chown(path, Some(NOBODY), Some(NOBODY)).ok()?;
+                guard.owned.push(path.to_path_buf());
             }
-            // SAFETY: as above; `Drop` restores it to 0, on a panic too.
+            // SAFETY: as above.
             unsafe { libc::setfsuid(NOBODY) };
-            Some(Self)
+            let probe = dir.join("nobody-can-write");
+            std::fs::write(&probe, b"").ok()?;
+            std::fs::remove_file(&probe).ok()?;
+            Some(guard)
         }
     }
 
@@ -9231,6 +9270,10 @@ mod tests {
         fn drop(&mut self) {
             // SAFETY: restores the filesystem uid `engage` changed.
             unsafe { libc::setfsuid(0) };
+            // Root needs the tree back to delete it without CAP_DAC_OVERRIDE (round 11).
+            for path in &self.owned {
+                let _ = std::os::unix::fs::chown(path, Some(0), Some(0));
+            }
         }
     }
 
@@ -9284,6 +9327,137 @@ mod tests {
             ),
             "control: the regular target archives at the stage end"
         );
+    }
+
+    /// Round 11: each archive stops reading at the first denial. The capture is a sparse
+    /// 1 TiB file with its denial on line one, which a whole-file read cannot hold.
+    /// Control: both archives hold that line alone.
+    #[test]
+    fn a_denial_at_the_start_of_a_huge_capture_is_archived() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(89);
+        let line = rate_limit_line("rejected", None);
+        write_capture_lines(root, phase, std::slice::from_ref(&line));
+        let capture = stdout_path(root, phase);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&capture)
+            .unwrap()
+            .set_len(1 << 40)
+            .unwrap();
+
+        let at_rollover = archive_denial_before_rollover(root, phase, &capture)
+            .expect("the rollover archive reads only up to the denial")
+            .expect("the rollover archives the denial");
+        let at_stage_end =
+            archive_first_denial_event(root, phase, Some(Stage::Code), &capture, 1000)
+                .expect("the stage-end archive reads only up to the denial")
+                .expect("the stage end archives the denial");
+        for archived in [at_rollover, at_stage_end] {
+            assert_eq!(
+                std::fs::read_to_string(archived).unwrap(),
+                format!("{line}\n")
+            );
+        }
+    }
+
+    /// Round 11: the scan stops at the first denial and reads nothing after it, and a
+    /// denial on a last line with no newline is found whole. Control: with no denial
+    /// before it, the failing read is reached and returned.
+    #[test]
+    fn the_denial_scan_stops_at_the_first_denial() {
+        use std::io::Read;
+
+        struct FailingRead;
+        impl Read for FailingRead {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("read past the denial"))
+            }
+        }
+        let denial = rate_limit_line("rejected", None);
+        let key = format!("{:016x}", fnv1a_64(denial.as_bytes()));
+        let expected = Some((denial.clone().into_bytes(), key));
+
+        let terminated = format!("{V3_INIT_EVENT}\n{denial}\n");
+        let found = first_archivable_denial(terminated.as_bytes().chain(FailingRead))
+            .expect("nothing after the first denial is read");
+        assert_eq!(found, expected);
+
+        let unterminated = format!("{V3_INIT_EVENT}\n{denial}");
+        let found = first_archivable_denial(unterminated.as_bytes()).unwrap();
+        assert_eq!(found, expected, "a last line with no newline");
+
+        let none = format!("{V3_INIT_EVENT}\n");
+        assert_eq!(first_archivable_denial(none.as_bytes()).unwrap(), None);
+        assert!(
+            first_archivable_denial(none.as_bytes().chain(FailingRead)).is_err(),
+            "control: the failing read is reached when no denial comes before it"
+        );
+    }
+
+    /// Round 11: something other than a regular file at the stage-end archive's name is
+    /// not a saved denial: the archive fails and leaves the capture unmarked, so the
+    /// rollover keeps the denial as `unstaged`. A directory, then a symlink to a regular
+    /// file. Control: a regular archive at that name dedups and marks the capture.
+    #[test]
+    fn an_occupied_archive_name_is_not_a_saved_denial() {
+        for symlink in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let phase = PhaseId::new(90);
+            let line = rate_limit_line("rejected", Some("ffffffff-0000-4000-8000-00000000000f"));
+            write_capture_lines(root, phase, std::slice::from_ref(&line));
+            let capture = stdout_path(root, phase);
+            let marker = denial_archived_marker(&capture);
+            let name = "phase-90-code-1000-ffffffff-0000-4000-8000-00000000000f.json";
+            let occupied = rate_limit_events_dir(root).join(name);
+            if symlink {
+                let target = root.join("elsewhere.json");
+                std::fs::write(&target, b"not the denial").unwrap();
+                std::fs::create_dir_all(rate_limit_events_dir(root)).unwrap();
+                std::os::unix::fs::symlink(&target, &occupied).unwrap();
+            } else {
+                std::fs::create_dir_all(&occupied).unwrap();
+            }
+
+            let archived =
+                archive_first_denial_event(root, phase, Some(Stage::Code), &capture, 1000);
+            assert!(archived.is_err(), "symlink {symlink}: {archived:?}");
+            assert!(
+                !marker.exists(),
+                "symlink {symlink}: the capture is left unmarked"
+            );
+
+            archive_phase_files(root, root, phase, 5).unwrap();
+            let kept: Vec<PathBuf> = archived_denials(root)
+                .into_iter()
+                .filter(|path| *path != occupied)
+                .collect();
+            let [only] = kept.as_slice() else {
+                panic!("symlink {symlink}: the rollover keeps one copy: {kept:?}");
+            };
+            let kept_name = only.file_name().unwrap().to_str().unwrap();
+            assert!(kept_name.starts_with("phase-90-unstaged-"), "{kept_name}");
+            assert_eq!(std::fs::read_to_string(only).unwrap(), format!("{line}\n"));
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(90);
+        write_capture_lines(root, phase, &[rate_limit_line("rejected", None)]);
+        let capture = stdout_path(root, phase);
+        let marker = denial_archived_marker(&capture);
+        archive_first_denial_event(root, phase, Some(Stage::Code), &capture, 1000)
+            .unwrap()
+            .expect("control: the first call archives");
+        std::fs::remove_file(&marker).unwrap();
+        assert_eq!(
+            archive_first_denial_event(root, phase, Some(Stage::Code), &capture, 1000).unwrap(),
+            None,
+            "control: a regular archive dedups"
+        );
+        assert!(marker.exists(), "control: and marks the capture");
     }
 
     /// IN-03: a denial archive whose rename fails leaves no temporary file behind.

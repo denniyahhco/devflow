@@ -188,8 +188,8 @@ pub(crate) fn handle_exhausted_rotation_outcome(
 /// archived stage) finds nothing to archive under the new stage's label (review round 1
 /// item 8). The context leads with its own line, since no limit was hit (operator
 /// decision 2026-12-16, 55-11): the reading and the threshold, and that every member was
-/// refused. It then names the exhausted rotation (IN-05: the reading is not repeated),
-/// and the two resume commands, each with an explicit `--agent`, also for claude, since
+/// refused. It then lists the spent and refused agents (IN-05: the reading is not
+/// repeated), and the two resume commands, each with an explicit `--agent`, also for claude, since
 /// a resume without one would route on the same reading. Its own answer list comes after
 /// the commands (#575), in place of the rate-limit way-on sentence, which would come
 /// before them. The answer dispatches as any rate-limit gate's does.
@@ -203,18 +203,18 @@ pub(crate) fn handle_utilization_exhausted(
 ) -> Result<Option<StageLaunch>, CliError> {
     crate::pipeline_launch::archive_prior_capture(state, Some(from))?;
     let (phase, stage, agent) = (state.phase, state.stage, state.agent);
-    let clause = rotation_exhausted_clause(&state.fallback_spent, refused);
-    // IN-05: the clause opens its own sentence and the reading is not repeated.
-    let clause = capitalize_first(&clause);
+    let (spent, refused) = (agent_list(&state.fallback_spent), agent_list(refused));
     // #575: the context names every answer the gate accepts, reject and abort included,
-    // after the two resume commands, so a display cut keeps the commands (IN-05).
+    // after the two resume commands, so a display cut keeps the commands (IN-05). It is
+    // worded to fit `GATE_CONTEXT_DISPLAY_CHARS` with two members refused (round 11); a
+    // much longer agent list can still push the last answers past the cut.
     let context = format!(
         "[never-silent] Utilization reached rotate_at_utilization ({utilization:.2} >= \
-         {threshold:.2}) and every fallback member was refused. {clause}. Nothing relaunches \
-         by itself; once this runner has ended, `devflow resume --phase {phase} --agent \
-         {agent}` continues on the same agent, or `devflow resume --phase {phase} --agent \
-         <other>` hands {stage} to another. Answers — approve: continues {stage} on \
-         {agent}; reject with a note: relaunches {stage} with the note; abort: ends the run."
+         {threshold:.2}) and every fallback member was refused. Spent: {spent}; refused: \
+         {refused}. Nothing relaunches by itself; once this runner has ended, `devflow resume \
+         --phase {phase} --agent {agent}` continues, or `devflow resume --phase {phase} \
+         --agent <other>` switches agent. Answers — approve: continues {stage} on {agent}; \
+         reject with a note: relaunches {stage} with the note; abort: ends the run."
     );
     let answer = run_gate(
         project_root,
@@ -224,14 +224,6 @@ pub(crate) fn handle_utilization_exhausted(
         &context,
     )?;
     dispatch_answer(project_root, state, stage, answer, false)
-}
-
-/// `text` with its first character upper-cased.
-fn capitalize_first(text: &str) -> String {
-    let mut chars = text.chars();
-    chars.next().map_or_else(String::new, |first| {
-        first.to_uppercase().chain(chars).collect()
-    })
 }
 
 /// How far past `now` a rate-limit reset must lie before the gate leads with

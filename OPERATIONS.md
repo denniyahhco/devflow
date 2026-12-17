@@ -871,7 +871,7 @@ agent. When the rotation has members and every one is refused, the run waits at
 a plain blocking gate in the stage it entered (`gate_kind: rate_limit`, no
 reset time, so no timer). Its context opens with `Utilization reached
 rotate_at_utilization (<reading> >= <threshold>) and every fallback member was
-refused.`, then names the exhausted rotation, `devflow resume --phase N --agent
+refused.`, then lists the spent and refused agents, `devflow resume --phase N --agent
 <agent>` for the agent the run is on and `devflow resume --phase N --agent
 <other>`, then every answer it accepts: approve continues the stage on the same
 agent, reject with a note relaunches it with the note, abort ends the run (#575).
