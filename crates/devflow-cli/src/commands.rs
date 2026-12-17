@@ -349,7 +349,6 @@ pub(crate) enum FallbackSource {
 const UNTIL_VALIDATE_NOTICE: &str = "note: --until validate halts nothing: Validate is the \
 last stage, so the run ends at its finish or at a gate, as it would without --until";
 
-#[allow(clippy::too_many_arguments)]
 /// `devflow.toml`'s rotation with the run's own agent taken out, and whether it was
 /// in it (#584 item 5, operator amendment to D-02): a run never falls back to itself,
 /// so a key member equal to `agent` is skipped, not refused.
@@ -374,6 +373,7 @@ fn skipped_config_member_note(agent: AgentKind) -> String {
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn start(
     project_root: &Path,
     phase: PhaseId,

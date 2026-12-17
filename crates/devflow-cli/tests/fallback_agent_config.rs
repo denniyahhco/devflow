@@ -426,11 +426,12 @@ fn refused_start(root: &Path, phase: PhaseId) -> Output {
     output
 }
 
-/// D-02 applied to the key: a key equal to `--agent` refuses `start` before
-/// any state is written, naming the agent in both roles, the key, the file,
-/// and how to override it.
+/// D-02 as amended for the key (operator, 2026-12-16, #584 item 5): a key member
+/// equal to `--agent` is skipped for the run with a note naming it, not refused.
+/// This repo has no `claude` binary on `PATH`, so `start` still stops later at
+/// the binary check; what matters is that it got past the rotation with the note.
 #[test]
-fn config_key_equal_to_the_agent_refuses_start_and_names_the_key() {
+fn config_key_equal_to_the_agent_is_skipped_with_a_note() {
     let repo = tempfile::tempdir().unwrap();
     let root = repo.path();
     let phase = PhaseId::new(5154);
@@ -441,24 +442,22 @@ fn config_key_equal_to_the_agent_refuses_start_and_names_the_key() {
     )
     .unwrap();
 
-    let refused = stderr(&refused_start(root, phase));
+    let stderr = stderr(&refused_start(root, phase));
 
     assert!(
-        refused.contains("devflow.toml's fallback_agents (claude)"),
-        "the refusal names the key, its file and its value\nstderr: {refused}"
+        stderr.contains(
+            "note: devflow.toml's fallback_agents names claude, the run's own agent; it is \
+             skipped for this run"
+        ),
+        "the skip is named\nstderr: {stderr}"
     );
     assert!(
-        refused.contains("own agent (claude)"),
-        "the refusal names claude as the run's agent\nstderr: {refused}"
+        !stderr.contains("own agent (claude)"),
+        "the key member is not refused\nstderr: {stderr}"
     );
     assert!(
-        refused.contains("--fallback-agent <other>")
-            && refused.contains("remove claude from fallback_agents in devflow.toml"),
-        "the refusal says how to override the key\nstderr: {refused}"
-    );
-    assert!(
-        !refused.contains("--fallback-agent claude"),
-        "config-key refusal must not cite --fallback-agent claude as the source\nstderr: {refused}"
+        stderr.contains("agent binary `claude` not found"),
+        "start went on to the binary check\nstderr: {stderr}"
     );
 }
 
