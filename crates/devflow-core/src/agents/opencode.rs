@@ -359,6 +359,20 @@ fn collect_probe_pipe(
     }
 }
 
+/// A probe whose leader exited while a process of its group still ran (#584
+/// item 13). The group is killed; the probe is refused as not ready, never read
+/// as a timeout, because it finished within its bound.
+#[derive(Debug)]
+pub(super) struct ProbeLeftLiveGroupMember;
+
+impl std::fmt::Display for ProbeLeftLiveGroupMember {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the probe exited and left a process of its group running")
+    }
+}
+
+impl std::error::Error for ProbeLeftLiveGroupMember {}
+
 /// Run `cmd` to completion, killing it if it does not exit within `timeout`
 /// (43-REVIEW.md WR-02). Without this, a blocked `opencode` subprocess
 /// (hung credential re-auth prompt, network stall) stalls `health()`/
@@ -377,20 +391,6 @@ fn collect_probe_pipe(
 ///
 /// Every driver's `health` probe runs through here (#287), so a hung probe
 /// returns `ErrorKind::TimedOut` instead of parking the caller.
-/// A probe whose leader exited while a process of its group still ran (#584
-/// item 13). The group is killed; the probe is refused as not ready, never read
-/// as a timeout, because it finished within its bound.
-#[derive(Debug)]
-pub(super) struct ProbeLeftLiveGroupMember;
-
-impl std::fmt::Display for ProbeLeftLiveGroupMember {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("the probe exited and left a process of its group running")
-    }
-}
-
-impl std::error::Error for ProbeLeftLiveGroupMember {}
-
 pub(super) fn spawn_with_timeout(
     cmd: &mut std::process::Command,
     timeout: std::time::Duration,
