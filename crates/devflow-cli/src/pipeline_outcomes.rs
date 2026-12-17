@@ -204,14 +204,17 @@ pub(crate) fn handle_utilization_exhausted(
     crate::pipeline_launch::archive_prior_capture(state, Some(from))?;
     let (phase, stage, agent) = (state.phase, state.stage, state.agent);
     let clause = rotation_exhausted_clause(&state.fallback_spent, refused);
+    // IN-05: the clause opens its own sentence and the reading is not repeated.
+    let clause = capitalize_first(&clause);
+    // #575: the context names every answer the gate accepts, reject and abort included,
+    // after the two resume commands, so a display cut keeps the commands (IN-05).
     let context = format!(
         "[never-silent] Utilization reached rotate_at_utilization ({utilization:.2} >= \
-         {threshold:.2}) and every fallback member was refused. {clause} after rate-limit \
-         utilization {utilization:.2} reached rotate_at_utilization {threshold:.2}; no reset \
-         time is known, so nothing relaunches by itself; approving this gate continues \
-         {stage} on {agent}; once this waiting runner has ended, `devflow resume --phase \
-         {phase} --agent {agent}` does the same, or `devflow resume --phase {phase} --agent \
-         <other>` hands the stage to another agent."
+         {threshold:.2}) and every fallback member was refused. {clause}. Nothing relaunches \
+         by itself; once this runner has ended, `devflow resume --phase {phase} --agent \
+         {agent}` continues on the same agent, or `devflow resume --phase {phase} --agent \
+         <other>` hands {stage} to another. Answers — approve: continues {stage} on \
+         {agent}; reject with a note: relaunches {stage} with the note; abort: ends the run."
     );
     let answer = run_gate(
         project_root,
@@ -221,6 +224,14 @@ pub(crate) fn handle_utilization_exhausted(
         &context,
     )?;
     dispatch_answer(project_root, state, stage, answer, false)
+}
+
+/// `text` with its first character upper-cased.
+fn capitalize_first(text: &str) -> String {
+    let mut chars = text.chars();
+    chars.next().map_or_else(String::new, |first| {
+        first.to_uppercase().chain(chars).collect()
+    })
 }
 
 /// How far past `now` a rate-limit reset must lie before the gate leads with

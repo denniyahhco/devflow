@@ -870,10 +870,13 @@ agent. When the rotation has members and every one is refused, the run waits at
 a plain blocking gate in the stage it entered (`gate_kind: rate_limit`, no
 reset time, so no timer). Its context opens with `Utilization reached
 rotate_at_utilization (<reading> >= <threshold>) and every fallback member was
-refused.`, then names the exhausted rotation, the reading, the threshold, and
-`devflow resume --phase N --agent <agent>` for the agent the run is on and
-`devflow resume --phase N --agent <other>`. Approving it continues the stage on
-the same agent. At a resume, which cannot open that gate in the foreground, the
+refused.`, then names the exhausted rotation, `devflow resume --phase N --agent
+<agent>` for the agent the run is on and `devflow resume --phase N --agent
+<other>`, then every answer it accepts: approve continues the stage on the same
+agent, reject with a note relaunches it with the note, abort ends the run (#575).
+`devflow wait` and `devflow status` word it, like any `rate_limit` gate, as a
+usage-limit gate (`waiting at its <stage> usage-limit gate`, `usage limit`), not
+as a rate limit, since no limit was hit; `wait` still exits 1. At a resume, which cannot open that gate in the foreground, the
 same case refuses the resume before it writes anything, with the same facts. A
 `rotate_at_utilization` a stage boundary cannot read skips the check with a
 warning and a `utilization_check_skipped` event, and the run goes on; `start`

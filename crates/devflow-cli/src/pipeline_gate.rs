@@ -4222,15 +4222,36 @@ mod tests {
             gate.context
         );
         for part in [
-            "the fallback rotation is exhausted (spent: none; refused: codex, pi)".to_string(),
+            // IN-05: the clause opens its own sentence.
+            ". The fallback rotation is exhausted (spent: none; refused: codex, pi).".to_string(),
             "0.95".to_string(),
             "0.90".to_string(),
             format!("devflow resume --phase {phase} --agent claude"),
+            // #575: every answer the gate accepts is named.
+            "approve: continues code on claude".to_string(),
+            "reject with a note: relaunches code with the note".to_string(),
+            "abort: ends the run".to_string(),
         ] {
             assert!(
                 gate.context.contains(&part),
                 "`{part}` is not in: {}",
                 gate.context
+            );
+        }
+        // IN-05: the reading is stated once.
+        assert_eq!(gate.context.matches("0.95").count(), 1, "{}", gate.context);
+        // IN-05: both resume commands fit in the display cut.
+        let shown = devflow_core::gates::render_gate_context(
+            &gate.context,
+            devflow_core::gates::GATE_CONTEXT_DISPLAY_CHARS,
+        );
+        for command in [
+            format!("`devflow resume --phase {phase} --agent claude`"),
+            format!("`devflow resume --phase {phase} --agent <other>`"),
+        ] {
+            assert!(
+                shown.contains(&command),
+                "`{command}` inside the cut: {shown}"
             );
         }
         assert_eq!(
