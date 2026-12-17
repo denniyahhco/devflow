@@ -292,12 +292,20 @@ fn rate_limit_gate_context_with(
     };
     let exhausted = !state.fallback_spent.is_empty() || !refused.is_empty();
     let lead = if far {
-        let other = other_agent_for_resume(state);
+        // #582: never a spent agent (it left on a denial or at its utilization and its
+        // reset is not tracked, D-06) nor a refused one: the placeholder, and a warning
+        // that a spent agent may still be limited.
+        let other = "<other>";
         let (opening, lists) = if exhausted {
+            let spent_warning = if state.fallback_spent.is_empty() {
+                ""
+            } else {
+                " (a spent agent may still be rate-limited)"
+            };
             (
                 ROTATION_EXHAUSTED,
                 format!(
-                    "; spent: {}; refused: {}",
+                    "; spent: {}{spent_warning}; refused: {}",
                     agent_list(&state.fallback_spent),
                     agent_list(refused)
                 ),
@@ -331,19 +339,6 @@ fn rate_limit_gate_context_with(
         None,
         &stage_failure_context(phase, stage, &lead, reason),
     )
-}
-
-/// The agent a far rate-limit gate names for `devflow resume --agent` (FAIL-01): the
-/// most recent agent the rotation left ([`State::fallback_spent`]) that differs from
-/// the run's agent, since a spent agent may be named again by `resume --agent` (D-02);
-/// otherwise the placeholder `<other>`.
-fn other_agent_for_resume(state: &State) -> String {
-    state
-        .fallback_spent
-        .iter()
-        .rev()
-        .find(|spent| **spent != state.agent)
-        .map_or_else(|| "<other>".to_string(), ToString::to_string)
 }
 
 /// The three-way outcome of a Validate stage evaluation (18e, D-18e).
@@ -7196,8 +7191,8 @@ mod tests {
         spent.fallback_spent = vec![AgentKind::Codex];
         let context = rate_limit_gate_context(&spent, phase, Stage::Code, far.clone(), Some(now));
         assert!(
-            context.contains(&to_codex) && !context.contains("<other>"),
-            "a spent fallback is named: {context}"
+            !context.contains(&to_codex) && context.contains(&other),
+            "#582: a spent fallback is not suggested: {context}"
         );
 
         let mut unused = claude();
@@ -7211,11 +7206,12 @@ mod tests {
         );
     }
 
-    /// FAIL-01 (D-02, D-04): a far rate-limit gate names the most recent agent the
-    /// rotation left that is not the run's agent: a run on pi that left claude, then
-    /// codex, names `--agent codex`. With nothing spent it names `<other>`.
+    /// #582: a far rate-limit gate never suggests an agent the rotation left (its
+    /// reset is not tracked, D-06, so it is likely still limited): a run on pi that left
+    /// claude, then codex, names `--agent <other>` and warns that a spent agent may
+    /// still be limited. Control: with nothing spent there is no warning.
     #[test]
-    fn the_far_gate_names_the_last_spent_agent() {
+    fn the_far_gate_never_suggests_a_spent_agent() {
         let phase = PhaseId::with_minor(999, 252);
         let now = 1_795_102_140;
         let far = Some("rate limited until 1795294800".to_string());
@@ -7228,16 +7224,27 @@ mod tests {
         state.fallback_spent = vec![AgentKind::Claude, AgentKind::Codex];
         let context = rate_limit_gate_context(&state, phase, Stage::Code, far.clone(), Some(now));
         assert!(
-            context.contains(&format!("`devflow resume --phase {phase} --agent codex`")),
-            "the last spent agent is named: {context}"
+            !context.contains(&format!("`devflow resume --phase {phase} --agent codex`")),
+            "the last spent agent is not suggested: {context}"
         );
-        assert!(!context.contains("<other>"), "{context}");
+        assert!(
+            context.contains(&format!("`devflow resume --phase {phase} --agent <other>`")),
+            "{context}"
+        );
+        assert!(
+            context.contains("(a spent agent may still be rate-limited)"),
+            "the spent list warns: {context}"
+        );
 
         state.fallback_spent.clear();
         let context = rate_limit_gate_context(&state, phase, Stage::Code, far, Some(now));
         assert!(
             context.contains(&format!("`devflow resume --phase {phase} --agent <other>`")),
             "nothing spent names the placeholder: {context}"
+        );
+        assert!(
+            !context.contains("may still be rate-limited"),
+            "control: nothing spent, no warning: {context}"
         );
     }
 
@@ -7297,7 +7304,8 @@ mod tests {
             context.contains(&format!(
                 "stage code failed: the fallback rotation is exhausted; for another agent now: \
                  `devflow stop --phase {phase}`, then `devflow resume --phase {phase} --agent \
-                 codex`; spent: claude, codex; refused: none; the limit resets at "
+                 <other>`; spent: claude, codex (a spent agent may still be rate-limited); \
+                 refused: none; the limit resets at "
             )),
             "far: {context}"
         );
@@ -7447,7 +7455,8 @@ mod tests {
         );
         for wanted in [
             format!("`devflow stop --phase {phase}`"),
-            format!("`devflow resume --phase {phase} --agent antigravity`"),
+            // #582: a spent agent is never suggested.
+            format!("`devflow resume --phase {phase} --agent <other>`"),
         ] {
             assert!(
                 shown.contains(&wanted),

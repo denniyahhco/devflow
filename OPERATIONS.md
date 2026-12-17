@@ -791,9 +791,10 @@ A rate-limited stage gets one of two answers.
   It is its own kind of gate (`gate_kind: rate_limit`). Its context leads with
   the routers' way-on sentence. When the denial named a reset more than 6 hours
   away, the first clause after it is the way to another agent: `devflow stop
-  --phase N`, then `devflow resume --phase N --agent <other>` (the agent the
-  run most recently left, in place of `<other>`, once it has spent one), then,
-  on an exhausted rotation, the spent and refused agents, then the reset as
+  --phase N`, then `devflow resume --phase N --agent <other>` (always the
+  placeholder: an agent the rotation left may still be limited, since its reset is
+  not tracked, #582), then, on an exhausted rotation, the spent agents, with a
+  warning that a spent agent may still be rate-limited, and the refused ones, then the reset as
   `the limit resets at <YYYY-MM-DD HH:MM> UTC, in <distance>`, then
   `devflow resume --phase N` for the same agent. The commands come before the
   lists on purpose, so a display cut keeps them (operator decision, plan 55-08). Within 6 hours, or with a reset already past, it is
