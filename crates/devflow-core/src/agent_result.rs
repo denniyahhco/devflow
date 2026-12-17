@@ -315,9 +315,14 @@ fn detect_codex_rate_limit(stdout: &str) -> Option<String> {
     let stdout: String = stdout
         .lines()
         .filter(|line| {
-            serde_json::from_str::<serde_json::Value>(strip_corruption_padding(line))
-                .map(|v| !v.is_object())
-                .unwrap_or(true)
+            let line = strip_corruption_padding(line);
+            match serde_json::from_str::<serde_json::Value>(line) {
+                Ok(value) => !value.is_object(),
+                // A line that starts like a JSON object but does not parse is a
+                // torn event line, not prose: its text is agent-authored payload
+                // cut short, never the CLI's own message (#584 torn JSON).
+                Err(_) => !line.trim_start().starts_with('{'),
+            }
         })
         .collect::<Vec<_>>()
         .join("\n");
@@ -2423,7 +2428,8 @@ pub fn capture_shows_rate_limit_denial(project_root: &Path, phase: PhaseId) -> b
 /// replaced it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CaptureDenial {
-    /// [`detect_claude_stream_rate_limit`] finds an explicit denial, and no
+    /// [`detect_claude_stream_rate_limit`] finds an explicit denial (or the
+    /// capture's final Codex `turn.failed` is a quota denial, #584), and no
     /// torn JSON line follows the last top-level `result` (or sits anywhere,
     /// when there is none).
     Denied,
@@ -2543,8 +2549,39 @@ fn classify_capture_denial(capture: &ParsedCapture) -> (CaptureDenial, Option<St
             (CaptureDenial::Torn, None)
         }
         Some(retry) => (CaptureDenial::Denied, Some(retry)),
-        None => (CaptureDenial::NotDenied, None),
+        // #584 item 4: Codex is the agent with an idle window, so the idle
+        // check must read its quota denial too, or the idle record outranks it.
+        None => match codex_final_quota_denial(&capture.events) {
+            Some(retry) => (CaptureDenial::Denied, Some(retry)),
+            None => (CaptureDenial::NotDenied, None),
+        },
     }
+}
+
+/// The retry text of a Codex quota denial carried by the capture's final
+/// terminal event, when that event is a `turn.failed` whose `error.message`
+/// [`codex_quota_retry`] accepts; `None` for a capture that is not a Codex
+/// event stream. The same field and the same terminal event
+/// [`parse_codex_event_result`] reads, so the idle check and the verdict agree.
+fn codex_final_quota_denial(events: &[serde_json::Value]) -> Option<String> {
+    if !is_codex_event_stream(events) {
+        return None;
+    }
+    let terminal = events.iter().rev().find(|v| {
+        matches!(
+            v.get("type").and_then(serde_json::Value::as_str),
+            Some("turn.completed") | Some("turn.failed")
+        )
+    })?;
+    if terminal.get("type").and_then(serde_json::Value::as_str) != Some("turn.failed") {
+        return None;
+    }
+    codex_quota_retry(
+        terminal
+            .get("error")
+            .and_then(|e| e.get("message"))
+            .and_then(serde_json::Value::as_str)?,
+    )
 }
 
 /// The torn-final-line segment of the idle-timeout reason's clause (D-16). It
@@ -5404,6 +5441,67 @@ mod tests {
         assert_eq!(
             result.as_ref().and_then(|r| r.reason.as_deref()),
             Some("rate limited until 3:36 PM")
+        );
+    }
+
+    /// #584 item 4: the idle check's denial answer reads a Codex quota denial, so
+    /// the monitor suppresses the idle-timeout record for Codex as it does for
+    /// Claude and the denial, not the idle timeout, decides the stage. Control: an
+    /// ordinary Codex `turn.failed` stays `NotDenied`.
+    #[test]
+    fn a_codex_quota_denial_reads_denied_for_the_idle_check() {
+        let phase = PhaseId::new(7);
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".devflow")).unwrap();
+        std::fs::write(
+            stdout_path(dir.path(), phase),
+            codex_quota_capture("You\u{2019}ve hit your usage limit. Try again at 3:36 PM."),
+        )
+        .unwrap();
+        assert_eq!(
+            capture_rate_limit_denial(dir.path(), phase),
+            CaptureDenial::Denied,
+            "a Codex quota denial is a denial for the idle check"
+        );
+
+        std::fs::write(
+            stdout_path(dir.path(), phase),
+            codex_quota_capture("sandbox denied write"),
+        )
+        .unwrap();
+        assert_eq!(
+            capture_rate_limit_denial(dir.path(), phase),
+            CaptureDenial::NotDenied,
+            "control: an ordinary Codex turn.failed is not a denial"
+        );
+    }
+
+    /// #584 torn JSON: a torn JSON event line is not prose, so the Codex
+    /// plain-text heuristic must not read rate-limit words in it. Before the fix a
+    /// torn `item.completed` quoting "try again at 17:00" was `RateLimited`.
+    /// Control: genuine plain-text output is still detected.
+    #[test]
+    fn a_torn_json_line_is_not_read_as_codex_prose() {
+        let torn =
+            "{\"type\":\"item.completed\",\"item\":{\"text\":\"docs say try again at 17:00 when";
+        assert_eq!(
+            detect_codex_rate_limit(torn),
+            None,
+            "a torn JSON line is not prose"
+        );
+        let phase = PhaseId::new(7);
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".devflow")).unwrap();
+        std::fs::write(stdout_path(dir.path(), phase), format!("{torn}\n")).unwrap();
+        let result = evaluate_layer1(dir.path(), phase);
+        assert_ne!(
+            result.as_ref().map(|r| r.status),
+            Some(AgentStatus::RateLimited),
+            "a torn JSON line is not a rate limit: {result:?}"
+        );
+        assert!(
+            detect_codex_rate_limit("Rate limit exceeded. Try again at 17:00.").is_some(),
+            "control: real plain-text rate-limit output is still detected"
         );
     }
 
