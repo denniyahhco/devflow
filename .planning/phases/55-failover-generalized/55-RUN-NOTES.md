@@ -123,3 +123,20 @@ answer), still in wave 7 after the twelve Code plans. Its tracer, the timed run,
 the long-run procedure and their threats and waivers are gone, and the "Expected at Code" note in the D-19 replan
 result above no longer applies. 55-VALIDATION.md's 55-13 rows cover #434 only and say #433 is measured at the diff
 review, not in Code; it still has no heading the launch guard reads. 55-01..55-12 are unchanged.
+
+## Post-review fixes (hand-run exception, 2026-12-16)
+
+After the external code review of `feature/phase-55` at 6611128 (`.planning/reviews/2026-12-17-phase-55-code/SUMMARY.md`),
+the operator approved fixing nearly every finding before close-out (plan: `55-POST-REVIEW-FIXES.md`).
+
+- **Dogfooding exception.** The fixes are made by hand in this worktree on `feature/phase-55`, not through DevFlow:
+  the run is finished (`.devflow/state-55.json` `finished: true`) and `devflow resume` refuses a finished phase. A
+  Phase 55.1 run was declined by the operator as a full plan and validate cycle for a review-fix batch.
+- **Operator amendment to D-02 (config key only).** A `fallback_agents` member in `devflow.toml` equal to the run's
+  agent is skipped with a printed note, not refused. An explicit `--fallback-agent` naming the run's agent is still
+  refused.
+- **Utilization gate wording.** The utilization-exhausted gate uses neutral usage-limit wording in `wait` and
+  `status`; exit code unchanged; no new `GateKind` variant (published `devflow-core` enum).
+- **Issues.** Tracking: #584. Fixed in the batch under their own issues: #569, #581, #582, #583, #574, #575; #580 closed
+  as a duplicate of #569. Deferred: #585 (close/reader interleaving, item 7), #586 (Layer 0 before denial, item 12),
+  #587 (unverified Codex denial prefixes).
