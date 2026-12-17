@@ -1601,6 +1601,21 @@ fn run_one_stage(
         test_hold("after_stop_check");
     }
     if let Err(err) = begin_runner_stage(&launch) {
+        // #584 item 11: a stage a hop committed that the runner cannot begin is the
+        // handoff's relaunch failure, never an ordinary advance failure (D-07).
+        if let Some(relaunch) = launch.relaunch.as_ref() {
+            let stage = launch.state.stage;
+            let (event, payload, reason) =
+                failed_start(stage, launch.state.agent, Some(relaunch), &err.to_string());
+            events::emit(project_root, phase, event, payload);
+            let mut state = workflow::load_state(project_root, phase)?;
+            return Ok(handle_infra_outcome(
+                project_root,
+                &mut state,
+                stage,
+                Some(reason),
+            ));
+        }
         return Ok(Err(err));
     }
     #[cfg(test)]
@@ -1716,8 +1731,15 @@ fn failed_start(
             from,
             to,
             rate_limit,
+            reason,
         }) => {
-            let rate_limit = rate_limit.as_deref().unwrap_or("no reason given");
+            let after = match reason {
+                HandoffReason::Utilization => "after a utilization handoff".to_string(),
+                _ => format!(
+                    "after the rate limit: {}",
+                    rate_limit.as_deref().unwrap_or("no reason given")
+                ),
+            };
             (
                 "agent_handoff_relaunch_failed",
                 serde_json::json!({
@@ -1727,8 +1749,7 @@ fn failed_start(
                     "reason": error,
                 }),
                 format!(
-                    "the handoff to {to} could not relaunch the {stage} stage: {error} \
-                     (after the rate limit: {rate_limit})"
+                    "the handoff to {to} could not relaunch the {stage} stage: {error} ({after})"
                 ),
             )
         }
@@ -1784,6 +1805,12 @@ pub(crate) fn runner_exit_code(state: Option<&State>) -> i32 {
 /// ([`archive_prior_capture`]), register the phase (best effort, as a supervised
 /// launch does), and emit `stage_launched` with this runner's pid.
 fn begin_runner_stage(launch: &StageLaunch) -> Result<(), CliError> {
+    #[cfg(test)]
+    if BEGIN_FAILS.get() {
+        return Err(CliError::Message(
+            "test fault: the stage could not begin".to_string(),
+        ));
+    }
     let state = &launch.state;
     archive_prior_capture(state, launch.archived_stage)?;
     let cache_dir = launch_cache_dir()?;
@@ -1893,6 +1920,8 @@ pub(crate) struct HandoffRelaunch {
     pub(crate) to: AgentKind,
     /// The rate-limit reason the handoff followed, when the outcome gave one.
     pub(crate) rate_limit: Option<String>,
+    /// Why the run was handed off: a denial or a utilization hop (#583).
+    pub(crate) reason: HandoffReason,
 }
 
 /// Give the phase back after a `start` that failed, or returned without launching: a
@@ -2001,6 +2030,14 @@ thread_local! {
     /// unit test's launch seam, where no agent binary is on `PATH`.
     pub(crate) static LAUNCH_PROBE: std::cell::RefCell<Option<Vec<(Stage, AgentKind)>>> =
         const { std::cell::RefCell::new(None) };
+    /// Set on a thread to make every [`launch_stage`] on it fail after the probe
+    /// recorded it: a launch that fails after a committed handoff (#583).
+    pub(crate) static LAUNCH_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Set on a thread to make every [`launch_stage`] on it end as a stopped preflight
+    /// does, launching nothing (#584 item 11).
+    pub(crate) static LAUNCH_STOPS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Set on a thread to make [`begin_runner_stage`] fail (#584 item 11).
+    pub(crate) static BEGIN_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Resolve the launch of `state.stage` and hand it back for the runner's loop to run
@@ -2024,6 +2061,16 @@ pub(crate) fn launch_stage(
             launches.push((state.stage, state.agent));
         }
     });
+    #[cfg(test)]
+    if LAUNCH_FAILS.get() {
+        return Err(CliError::Message(
+            "test fault: the launch failed".to_string(),
+        ));
+    }
+    #[cfg(test)]
+    if LAUNCH_STOPS.get() {
+        return Ok(None);
+    }
     let driver = agents::driver_for(state.agent);
     let prompt = prompt_override
         .clone()
@@ -2558,16 +2605,43 @@ fn fail_over_on_rate_limit(
         from,
         to,
         rate_limit: reason,
+        reason: HandoffReason::RateLimited,
     };
-    let relaunched = launch_stage(state, None, Some(stage));
-    match relaunched {
-        // Inside the runner the launch comes back here: it carries the
-        // handoff, so a start the runner cannot make names it (`failed_start`).
+    relaunch_after_handoff(project_root, state, Some(stage), relaunch)
+}
+
+/// Launch the stage a committed handoff gave the new agent, `state.stage`, archiving
+/// `archived_stage`'s capture, and make a launch that does not happen the handoff's
+/// (D-07, 51 D-04: never silent). Shared by the denial walk
+/// ([`fail_over_on_rate_limit`]) and the utilization boundaries (#583), so they cannot
+/// drift. A launch that resolves carries `relaunch`, so a start the runner cannot make
+/// names the handoff ([`failed_start`]). A launch error records
+/// `agent_handoff_relaunch_failed` and routes through [`handle_infra_outcome`]. A
+/// preflight that stopped the launch (its gate is already open) records
+/// `agent_handoff_relaunch_failed` too (#584 item 11) and launches nothing.
+pub(crate) fn relaunch_after_handoff(
+    project_root: &Path,
+    state: &mut State,
+    archived_stage: Option<Stage>,
+    relaunch: HandoffRelaunch,
+) -> Result<Option<StageLaunch>, CliError> {
+    let phase = state.phase;
+    let stage = state.stage;
+    match launch_stage(state, None, archived_stage) {
         Ok(Some(mut launch)) => {
             launch.relaunch = Some(relaunch);
             Ok(Some(launch))
         }
-        Ok(None) => Ok(None),
+        Ok(None) => {
+            let (event, payload, _) = failed_start(
+                stage,
+                state.agent,
+                Some(&relaunch),
+                "the preflight stopped the relaunch at its gate",
+            );
+            events::emit(project_root, phase, event, payload);
+            Ok(None)
+        }
         Err(err) => {
             let (event, payload, infra_reason) =
                 failed_start(stage, state.agent, Some(&relaunch), &err.to_string());
@@ -2689,8 +2763,9 @@ pub(crate) fn utilization_trigger(
 pub(crate) enum UtilizationRoute {
     /// Launch the next stage on the agent the run is on.
     Stay,
-    /// The run was handed to an unused member; launch the next stage on it.
-    HandedOff,
+    /// The run was handed from `from` to `to`, an unused member; launch the next
+    /// stage on it through [`relaunch_after_handoff`] (#583).
+    HandedOff { from: AgentKind, to: AgentKind },
     /// Members existed and every one was refused: the plain utilization gate
     /// ([`crate::pipeline_outcomes::handle_utilization_exhausted`]).
     AllRefused {
@@ -2748,7 +2823,7 @@ pub(crate) fn route_on_utilization(
         &mut std::io::stdout(),
     )?;
     Ok(match walked {
-        RotationWalk::HandedOff { .. } => UtilizationRoute::HandedOff,
+        RotationWalk::HandedOff { from, to } => UtilizationRoute::HandedOff { from, to },
         RotationWalk::AllRefused(refused) => UtilizationRoute::AllRefused {
             refused,
             utilization,
@@ -17677,6 +17752,7 @@ mod tests {
             from: AgentKind::Claude,
             to: AgentKind::Codex,
             rate_limit: Some("rate limited until 17:00".to_string()),
+            reason: HandoffReason::RateLimited,
         };
         let (event, payload, reason) = failed_start(
             Stage::Code,
@@ -18243,6 +18319,81 @@ mod tests {
         let pending = devflow_core::history::pending_overrides(root, phase, &run);
         assert_eq!(pending.len(), 1, "{pending:?}");
         assert_eq!(pending[0].question_id, "q1");
+    }
+
+    /// The relaunch facts of a codex -> claude hop, for the item 11 tests.
+    fn codex_to_claude_relaunch() -> HandoffRelaunch {
+        HandoffRelaunch {
+            from: AgentKind::Codex,
+            to: AgentKind::Claude,
+            rate_limit: Some("rate limited until 17:00".to_string()),
+            reason: HandoffReason::RateLimited,
+        }
+    }
+
+    /// #584 item 11: a hop's stage that the runner cannot begin (its capture archive or
+    /// registration fails) records `agent_handoff_relaunch_failed` and goes through the
+    /// infra route. Control: the same failure with no hop stays the runner's ordinary
+    /// advance failure, with no handoff event.
+    #[test]
+    fn a_hop_whose_stage_cannot_begin_names_the_handoff() {
+        const NAME: &str =
+            "pipeline_launch::tests::a_hop_whose_stage_cannot_begin_names_the_handoff";
+        enter_agent_free_child!(NAME, "claude");
+        let phase = PhaseId::new(54);
+        for hop in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let mut state = override_launch_state(root);
+            state.infra_failures = devflow_core::mode::MAX_INFRA_FAILURES - 1;
+            workflow::save_state(&state).unwrap();
+            let mut launch =
+                prepare_stage_launch(&mut state, "stage prompt".to_string(), None).unwrap();
+            if hop {
+                launch.relaunch = Some(codex_to_claude_relaunch());
+            }
+            BEGIN_FAILS.set(true);
+            let ran = run_one_stage(root, phase, launch, &StopToken::for_run());
+            BEGIN_FAILS.set(false);
+            let ran = ran.expect("the runner reports the failure");
+            let failed = events_named(root, "agent_handoff_relaunch_failed");
+            if hop {
+                assert_eq!(failed.len(), 1, "the hop's failure is named: {failed:?}");
+                assert_eq!(failed[0]["from_agent"], "codex", "{}", failed[0]);
+                assert_eq!(failed[0]["to_agent"], "claude", "{}", failed[0]);
+            } else {
+                assert!(failed.is_empty(), "control: no hop, no handoff event");
+                assert!(ran.is_err(), "control: the ordinary advance failure");
+            }
+        }
+    }
+
+    /// #584 item 11: a preflight that stops the relaunch after a hop (its own gate
+    /// is open) records `agent_handoff_relaunch_failed` and launches nothing.
+    #[test]
+    fn a_preflight_stop_after_a_hop_names_the_handoff() {
+        const NAME: &str = "pipeline_launch::tests::a_preflight_stop_after_a_hop_names_the_handoff";
+        enter_agent_free_child!(NAME, "claude");
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut state = override_launch_state(root);
+        workflow::save_state(&state).unwrap();
+        LAUNCH_STOPS.set(true);
+        let relaunched = relaunch_after_handoff(root, &mut state, None, codex_to_claude_relaunch());
+        LAUNCH_STOPS.set(false);
+        assert!(
+            matches!(relaunched, Ok(None)),
+            "nothing is launched: {relaunched:?}"
+        );
+        let failed = events_named(root, "agent_handoff_relaunch_failed");
+        assert_eq!(failed.len(), 1, "{failed:?}");
+        assert!(
+            failed[0]["reason"]
+                .as_str()
+                .is_some_and(|reason| reason.contains("preflight stopped")),
+            "{}",
+            failed[0]
+        );
     }
 
     /// The fns whose bodies write nothing to stdout before resume's follow (D-04).

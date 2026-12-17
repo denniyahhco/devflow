@@ -309,9 +309,17 @@ pub(crate) fn transition(
             // launch below renders it (D-10).
             let phase = state.phase;
             match route_on_utilization(project_root, state, phase, to)? {
-                UtilizationRoute::Stay | UtilizationRoute::HandedOff => {
-                    launch_stage(state, None, Some(from))
-                }
+                UtilizationRoute::Stay => launch_stage(state, None, Some(from)),
+                // #583: a relaunch that fails after the hop names the handoff.
+                UtilizationRoute::HandedOff {
+                    from: left,
+                    to: new,
+                } => crate::pipeline_launch::relaunch_after_handoff(
+                    project_root,
+                    state,
+                    Some(from),
+                    utilization_relaunch(left, new),
+                ),
                 UtilizationRoute::AllRefused {
                     refused,
                     utilization,
@@ -326,6 +334,19 @@ pub(crate) fn transition(
                 ),
             }
         }
+    }
+}
+
+/// The relaunch facts of a utilization hop from `from` to `to` (#583).
+fn utilization_relaunch(
+    from: devflow_core::state::AgentKind,
+    to: devflow_core::state::AgentKind,
+) -> crate::pipeline_launch::HandoffRelaunch {
+    crate::pipeline_launch::HandoffRelaunch {
+        from,
+        to,
+        rate_limit: None,
+        reason: crate::pipeline_launch::HandoffReason::Utilization,
     }
 }
 
@@ -598,7 +619,16 @@ pub(crate) fn loop_back_to_code(
     let phase = state.phase;
     match route_on_utilization(project_root, state, phase, Stage::Code)? {
         UtilizationRoute::Stay => launch_stage(state, Some(prompt), Some(from)),
-        UtilizationRoute::HandedOff => launch_stage(state, None, Some(from)),
+        // #583: a relaunch that fails after the hop names the handoff.
+        UtilizationRoute::HandedOff {
+            from: left,
+            to: new,
+        } => crate::pipeline_launch::relaunch_after_handoff(
+            project_root,
+            state,
+            Some(from),
+            utilization_relaunch(left, new),
+        ),
         UtilizationRoute::AllRefused {
             refused,
             utilization,
@@ -3966,6 +3996,52 @@ mod tests {
             "the Code prompt ends with the handoff block: {:?}",
             launch.args
         );
+    }
+
+    /// #583: a utilization handoff whose relaunch does not happen records
+    /// `agent_handoff_relaunch_failed` naming the hop, as a rate-limit hop does: the
+    /// boundary relaunches through `relaunch_after_handoff`. Control: the same stopped
+    /// launch with no handoff (0.89 < 0.9) records none.
+    #[test]
+    fn a_failed_relaunch_after_a_utilization_handoff_names_the_handoff() {
+        const NAME: &str = "pipeline_gate::tests::\
+                            a_failed_relaunch_after_a_utilization_handoff_names_the_handoff";
+        enter_path_isolated_child!(NAME, waiting_codex_dir());
+        for (number, utilization, hop) in [(6192, 0.95, true), (6193, 0.89, false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let phase = PhaseId::new(number);
+            let mut state = a_finished_plan(root, phase, AgentKind::Claude, &[AgentKind::Codex]);
+            write_rotate_at_utilization(root, "0.9");
+            write_utilization_capture(root, phase, utilization);
+            // The launch ends as a stopped preflight does: a relaunch that did not
+            // happen, with no stage-failure gate to wait on (entering Code resets the
+            // infra counter, so a launch error would open one).
+            crate::pipeline_launch::LAUNCH_STOPS.set(true);
+            let launched = transition(root, &mut state, Stage::Code);
+            crate::pipeline_launch::LAUNCH_STOPS.set(false);
+            assert!(
+                matches!(launched, Ok(None)),
+                "nothing launched: {launched:?}"
+            );
+
+            let failed = events_named(root, "agent_handoff_relaunch_failed");
+            if hop {
+                assert_eq!(
+                    failed.len(),
+                    1,
+                    "the hop's failed relaunch is named: {failed:?}"
+                );
+                assert_eq!(failed[0]["from_agent"], "claude", "{}", failed[0]);
+                assert_eq!(failed[0]["to_agent"], "codex", "{}", failed[0]);
+                assert_eq!(failed[0]["stage"], "code", "{}", failed[0]);
+            } else {
+                assert!(
+                    failed.is_empty(),
+                    "control: no handoff, no handoff event: {failed:?}"
+                );
+            }
+        }
     }
 
     /// FAIL-02 control (D-09): 0.89 is under 0.9, so Code stays on claude and no
