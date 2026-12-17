@@ -330,6 +330,12 @@ fn health_probe_error(command: &str, error: &std::io::Error) -> String {
             "{HEALTH_CHECK_TIMED_OUT}: `{command}` did not finish within {}s",
             opencode::PROBE_TIMEOUT.as_secs()
         )
+    } else if error
+        .get_ref()
+        .is_some_and(|inner| inner.is::<opencode::ProbeLeftLiveGroupMember>())
+    {
+        // #584 item 13: the probe ran; it is not ready, not slow.
+        format!("`{command}` exited and left a process of its group running")
     } else {
         format!("could not run `{command}`: {error}")
     }
@@ -374,7 +380,12 @@ fn write_hanging_stub(dir: &std::path::Path, program: &str, sleep_secs: u64) {
     crate::test_support::write_executable(&dir.join(program), &script);
     let sleep = dir.join("sleep");
     if !sleep.exists() {
-        std::os::unix::fs::symlink("/usr/bin/sleep", &sleep)
+        // IN-06: the first sleep the host has, as preflight.rs's hung-pi stub does.
+        let target = ["/usr/bin/sleep", "/bin/sleep"]
+            .into_iter()
+            .find(|path| std::path::Path::new(path).exists())
+            .expect("a sleep utility at /usr/bin/sleep or /bin/sleep");
+        std::os::unix::fs::symlink(target, &sleep)
             .expect("link the required sleep utility into the isolated PATH");
     }
 }
@@ -422,6 +433,18 @@ mod tests {
             "could not run `pi auth check`: No such file or directory"
         );
         assert!(!health_check_timed_out(&missing));
+
+        // #584 item 13: a probe that exited with a live group member ran, so it
+        // is neither a timeout nor a failure to run it.
+        let left = health_probe_error(
+            "opencode providers list",
+            &std::io::Error::other(opencode::ProbeLeftLiveGroupMember),
+        );
+        assert_eq!(
+            left,
+            "`opencode providers list` exited and left a process of its group running"
+        );
+        assert!(!health_check_timed_out(&left));
         assert!(!health_check_timed_out(
             "no provider credential resolves for provider `google`"
         ));
@@ -454,6 +477,9 @@ mod tests {
                 | AgentKind::Hermes => {}
             }
         }
+        // The drivers whose health runs their program as a bounded probe; the
+        // others check only that it is on `PATH`, so their stub never runs.
+        const PROBED: [AgentKind; 3] = [AgentKind::OpenCode, AgentKind::Pi, AgentKind::Hermes];
         // The program each driver launches: the expression the CLI's
         // `preflight::agent_program` wraps.
         let program = |kind: AgentKind| driver_for(kind).build_command(PhaseId::new(0), "", &[]).0;
@@ -468,13 +494,22 @@ mod tests {
                     PathBuf::from("/tmp"),
                 );
                 let started = std::time::Instant::now();
-                let _ = driver_for(kind).health(&state);
+                let health = driver_for(kind).health(&state);
                 assert!(
                     started.elapsed() < bound,
                     "{kind:?} health (`{}`) must return within {bound:?}, took {:?}",
                     program(kind),
                     started.elapsed()
                 );
+                // #584 item 15: a driver that probes its program reports the hung
+                // probe as a named timeout, so the bound is what ended it.
+                if PROBED.contains(&kind) {
+                    let error = health.expect_err("a hung probe is not healthy");
+                    assert!(
+                        health_check_timed_out(&error.to_string()),
+                        "{kind:?}: {error}"
+                    );
+                }
             }
             return;
         }
@@ -489,10 +524,11 @@ mod tests {
             &[("PI_CODING_AGENT_DIR", stub_dir.path().as_os_str())],
         );
         crate::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
-        for kind in KINDS {
-            let Some(pid) = hanging_stub_pid(stub_dir.path(), program(kind)) else {
-                continue;
-            };
+        for kind in PROBED {
+            // #584 item 15: a probed driver's stub must have run, or the bound
+            // above was never exercised for it.
+            let pid = hanging_stub_pid(stub_dir.path(), program(kind))
+                .unwrap_or_else(|| panic!("{kind:?}'s stub never ran: no probe was bounded"));
             // SIGKILL returning does not mean the target is gone yet (999.232).
             crate::test_support::wait_until(
                 std::time::Duration::from_secs(2),

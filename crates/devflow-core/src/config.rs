@@ -577,6 +577,11 @@ struct FallbackAgentsKey {
 /// single-value `fallback_agent` key (D-01, Phase 55). Unknown keys are
 /// otherwise ignored, so without this a configured fallback would be dropped
 /// silently.
+/// The refusal of a `devflow.toml` that carries both the old `fallback_agent` key
+/// and `fallback_agents` (IN-04): renaming the old key would duplicate the new one.
+const OLD_FALLBACK_KEY_WITH_NEW_REFUSAL: &str =
+    "devflow.toml: remove the old `fallback_agent` key; `fallback_agents` is already set";
+
 pub const OLD_FALLBACK_KEY_REFUSAL: &str = "devflow.toml: rename `fallback_agent` to `fallback_agents` (a list, for example fallback_agents = [\"codex\"])";
 
 /// Resolve the standing fallback rotation from `devflow.toml`'s
@@ -628,6 +633,10 @@ fn fallback_agents_to(
     let table = toml::from_str::<toml::Table>(&contents)
         .map_err(|error| format!("devflow.toml: {error}"))?;
     if table.contains_key("fallback_agent") {
+        // IN-04: with both keys, renaming the old one would duplicate the new one.
+        if table.contains_key("fallback_agents") {
+            return Err(OLD_FALLBACK_KEY_WITH_NEW_REFUSAL.to_string());
+        }
         return Err(OLD_FALLBACK_KEY_REFUSAL.to_string());
     }
     let key = toml::Value::Table(table)
@@ -2107,6 +2116,14 @@ mod tests {
             resolve(Some("fallback_agent = \"codex\"\n")),
             Err(OLD_FALLBACK_KEY_REFUSAL.to_string()),
             "the old single-value key is refused with the rename message"
+        );
+        // IN-04: with both keys, the refusal says to remove the old one, since a
+        // rename would duplicate the new one.
+        assert_eq!(
+            resolve(Some(
+                "fallback_agent = \"codex\"\nfallback_agents = [\"pi\"]\n"
+            )),
+            Err(OLD_FALLBACK_KEY_WITH_NEW_REFUSAL.to_string()),
         );
         assert!(
             !OLD_FALLBACK_KEY_REFUSAL.contains('\n'),

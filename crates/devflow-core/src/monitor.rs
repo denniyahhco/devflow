@@ -1725,7 +1725,7 @@ pub fn run_stage(
         // A capture still open is not (#584 item 8): judging or archiving it
         // would read a file a detached reader may still append to.
         if capture_final && let Some(suppressed) = suppressed {
-            withdraw_denial_suppression_if_torn(&spec.project_root, spec.phase, &suppressed);
+            withdraw_denial_suppression_unless_denied(&spec.project_root, spec.phase, &suppressed);
         }
         // Keep the capture's first denial event where capture pruning cannot
         // reach it (D-13). Evidence only: a failure never fails the stage.
@@ -2054,26 +2054,36 @@ struct SuppressedIdleTimeout {
 }
 
 /// Judge a suppressed idle timeout again on the final capture (D-12, #255).
-/// When the capture is now torn (a partial line reached it at EOF, or at the
-/// bounded close, after the idle check answered `Denied`), write the
-/// torn-flagged idle-timeout record the check would have written, so the
-/// monitor and the verdict agree on a torn idle timeout. The agent was
-/// already terminated at the suppression, so this kills nothing. A capture
-/// still `Denied` keeps the suppression: no record.
-fn withdraw_denial_suppression_if_torn(
+/// When the capture no longer reads `Denied`, write the idle-timeout record the
+/// check would have written, so the monitor and the verdict agree: torn-flagged
+/// when a partial line reached it at EOF or at the bounded close, and plain
+/// when it now reads `NotDenied` (IN-02: a later complete `allowed` event
+/// flushed at the kill). The agent was already terminated at the suppression,
+/// so this kills nothing. A capture still `Denied` keeps the suppression: no
+/// record.
+fn withdraw_denial_suppression_unless_denied(
     project_root: &Path,
     phase: PhaseId,
     suppressed: &SuppressedIdleTimeout,
 ) {
-    if crate::agent_result::capture_rate_limit_denial(project_root, phase) != CaptureDenial::Torn {
+    let answer = crate::agent_result::capture_rate_limit_denial(project_root, phase);
+    if answer == CaptureDenial::Denied {
         return;
     }
+    let torn = answer == CaptureDenial::Torn;
     let idle_secs = suppressed.kill.silence.as_secs();
-    warn!(
-        "idle timeout after {idle_secs}s: the quota denial suppression is withdrawn, because a \
-         torn JSON line followed the denial in the final capture; recording the timeout with \
-         capture_torn_final_line"
-    );
+    if torn {
+        warn!(
+            "idle timeout after {idle_secs}s: the quota denial suppression is withdrawn, because \
+             a torn JSON line followed the denial in the final capture; recording the timeout \
+             with capture_torn_final_line"
+        );
+    } else {
+        warn!(
+            "idle timeout after {idle_secs}s: the quota denial suppression is withdrawn, because \
+             the final capture no longer reads as a denial; recording the timeout"
+        );
+    }
     let (commits, enumeration_note) =
         enumerate_phase_commits(project_root, &suppressed.workdir, phase);
     if let Some(note) = enumeration_note {
@@ -2087,7 +2097,7 @@ fn withdraw_denial_suppression_if_torn(
         suppressed.child_pid,
         &commits,
         cause,
-        true,
+        torn,
     ) {
         warn!("idle timeout: could not persist the withdrawn suppression's verdict: {err}");
     }
@@ -6965,9 +6975,14 @@ exit 0
             root,
             &format!(
                 "printf '%s\\n' '{INIT_LINE}'\n\
-                 printf '%s\\n' '{REJECTED_DENIAL_LINE}'\n\
                  printf '%s\\n' '{REJECTED_DENIAL_LINE}'\n"
             ),
+        );
+        // #584 item 15: the denial is written once, so the verdict rests on the
+        // line under test and nothing else.
+        assert_eq!(
+            String::from_utf8_lossy(&final_capture(root)),
+            format!("{INIT_LINE}\n{REJECTED_DENIAL_LINE}\n")
         );
         assert_eq!(
             crate::agent_result::capture_rate_limit_denial(root, STAGE_PHASE),
@@ -7057,6 +7072,50 @@ exit 0
         assert!(stream_capture_is_final(None));
         assert!(stream_capture_is_final(Some(&report(true))));
         assert!(!stream_capture_is_final(Some(&report(false))));
+    }
+
+    /// IN-02: a suppressed idle timeout whose final capture reads `NotDenied` is
+    /// recorded, not torn-flagged. Control: a capture still `Denied` records none.
+    #[test]
+    fn a_suppression_whose_capture_is_no_longer_denied_is_recorded() {
+        let suppressed = |root: &Path| SuppressedIdleTimeout {
+            kill: IdleKill {
+                class: idle_budget::BudgetClass::SingleWindow,
+                budget: Duration::from_secs(120),
+                silence: Duration::from_secs(120),
+                item: None,
+                at: Duration::from_secs(130),
+            },
+            child_pid: 1,
+            workdir: root.to_path_buf(),
+        };
+        let record = |root: &Path| crate::agent_result::idle_timeout_path(root, STAGE_PHASE);
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let capture = crate::agent_result::stdout_path(root, STAGE_PHASE);
+        std::fs::create_dir_all(capture.parent().unwrap()).unwrap();
+        std::fs::write(&capture, format!("{INIT_LINE}\n")).unwrap();
+        withdraw_denial_suppression_unless_denied(root, STAGE_PHASE, &suppressed(root));
+        let written: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(record(root)).unwrap()).unwrap();
+        assert!(
+            written
+                .get("capture_torn_final_line")
+                .is_none_or(|torn| torn == false),
+            "{written}"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let capture = crate::agent_result::stdout_path(root, STAGE_PHASE);
+        std::fs::create_dir_all(capture.parent().unwrap()).unwrap();
+        std::fs::write(&capture, format!("{INIT_LINE}\n{REJECTED_DENIAL_LINE}\n")).unwrap();
+        withdraw_denial_suppression_unless_denied(root, STAGE_PHASE, &suppressed(root));
+        assert!(
+            !record(root).exists(),
+            "control: a denial keeps the suppression"
+        );
     }
 
     /// Control for the bounded close (review round 1 item 9): a capture lock
