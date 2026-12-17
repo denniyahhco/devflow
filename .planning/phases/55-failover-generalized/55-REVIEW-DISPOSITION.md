@@ -5,57 +5,57 @@ titles: json
 findings:
   - id: WR-05
     severity: warning
-    disposition: open
+    disposition: fixed
     title: "After an advancing `resume --agent` is refused at the handoff's own check, the next plain resume launches the advanced stage without routing on utilization and reports the old stop"
   - id: IN-07
     severity: info
-    disposition: open
+    disposition: fixed
     title: "The loop-back resume never clears `until_halt_target = Some(Code)`, so the predicate depends on every future halt writer overwriting it"
   - id: IN-08
     severity: info
-    disposition: open
+    disposition: fixed
     title: "The `agent_handoff` row's `utilization` wording misdescribes the loop-back resume and makes \"whose reading\" ambiguous"
   - id: WR-01
     severity: warning
-    disposition: open
+    disposition: fixed
     title: "A resume after a loop-back pause skips utilization routing (D-08 gap)"
   - id: WR-02
     severity: warning
-    disposition: open
+    disposition: fixed
     title: "The far rate-limit gate tells the operator to move to an agent the run left because of a quota denial"
   - id: WR-03
     severity: warning
-    disposition: open
+    disposition: fixed
     title: "A hung health check during `resume --agent <other>` records no `agent_health_check_timed_out` event"
   - id: WR-04
     severity: warning
-    disposition: open
+    disposition: fixed
     title: "A relaunch that fails after a utilization handoff is not reported as `agent_handoff_relaunch_failed`"
   - id: IN-01
     severity: info
-    disposition: open
+    disposition: fixed
     title: "`--agent <same>` prints \"changed nothing\" when it was used to skip utilization routing"
   - id: IN-02
     severity: info
-    disposition: open
+    disposition: fixed
     title: "A suppressed idle timeout whose final capture reads `NotDenied` writes no idle-timeout record"
   - id: IN-03
     severity: info
-    disposition: open
+    disposition: fixed
     title: "The denial archive does not use the crate's `.devflow` directory helper and can leave temp files behind"
   - id: IN-04
     severity: info
-    disposition: open
+    disposition: fixed
     title: "The old-key refusal says \"rename\" even when `fallback_agents` is already present"
   - id: IN-05
     severity: info
-    disposition: open
+    disposition: fixed
     title: "The utilization gate's context starts a sentence in lower case and repeats the reading"
   - id: IN-06
     severity: info
-    disposition: open
+    disposition: fixed
     title: "`write_hanging_stub` hard-codes `/usr/bin/sleep`"
-open: 13
+open: 0
 total: 13
 recorded: 2026-12-16T22:21:25.053Z
 ---
@@ -64,19 +64,19 @@ recorded: 2026-12-16T22:21:25.053Z
 
 | Finding | Severity | Disposition | Source |
 |---------|----------|-------------|--------|
-| WR-05 | warning | open | - |
-| IN-07 | info | open | - |
-| IN-08 | info | open | - |
-| WR-01 | warning | open | - (not in the current review) |
-| WR-02 | warning | open | - (not in the current review) |
-| WR-03 | warning | open | - (not in the current review) |
-| WR-04 | warning | open | - (not in the current review) |
-| IN-01 | info | open | - (not in the current review) |
-| IN-02 | info | open | - (not in the current review) |
-| IN-03 | info | open | - (not in the current review) |
-| IN-04 | info | open | - (not in the current review) |
-| IN-05 | info | open | - (not in the current review) |
-| IN-06 | info | open | - (not in the current review) |
+| WR-05 | warning | fixed | 91b4e52 (#569) |
+| IN-07 | info | fixed | 46a7393 |
+| IN-08 | info | fixed | 46a7393 |
+| WR-01 | warning | fixed | 55-14 (closed by its re-review; not in the current review) |
+| WR-02 | warning | fixed | a612a2d (#582) |
+| WR-03 | warning | fixed | 55-14 (closed by its re-review; not in the current review) |
+| WR-04 | warning | fixed | b5a191b (#583) |
+| IN-01 | info | fixed | 46a7393 |
+| IN-02 | info | fixed | c4bb3a2 |
+| IN-03 | info | fixed | ad660f0 |
+| IN-04 | info | fixed | c4bb3a2 |
+| IN-05 | info | fixed | bb84d34 (with #575) |
+| IN-06 | info | fixed | c4bb3a2 |
 
 Dispositions: `open` (recorded, not yet triaged), `fixed`, `skipped`, `deferred`.
 Set `deferred` by hand and put the reason in the Source cell; both are preserved. A `|` in the reason is kept as prose and escaped on the next run.
