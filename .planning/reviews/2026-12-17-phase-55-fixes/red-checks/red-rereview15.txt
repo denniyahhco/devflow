@@ -1,0 +1,5 @@
+Round 15 finding (Antigravity), red before the fix (8126044 Claude exclusion = system/init only):
+agent_result::tests::a_codex_turn_failed_counts_only_in_a_codex_capture:     assertion `left == right` failed: cut off before init |       left: Denied
+After the fix (any system/user/assistant event marks Claude): pass.
+scripts/check.sh all: Summary [ 500.552s] 3549 tests run: 3549 passed (1 slow), 58 skipped
+==> check.sh: all OK
