@@ -3,11 +3,13 @@
 # scripts/cut-pr-branch.sh carries finished work to develop.
 base_branch = "workspace/denniyahh"
 
-# Standing Code-stage rate-limit fallback (operator, 2026-11-20): pi, which runs
-# its own default model (litellm/deepseek-flash, from ~/.pi/agent/settings.json).
-# Suspended 2026-12-02 (operator) for the Phase 54.3 auto-mode run: --mode auto
-# refuses pi (#393). Restore once #393 lands.
-# fallback_agent = "pi"
+# Standing rate-limit fallback rotation (operator, 2026-12-16): codex on
+# gpt-6.2-sol at medium effort. DevFlow passes Codex no model or effort, so both
+# come from ~/.codex/config.toml (model = "gpt-6.2-sol",
+# model_reasoning_effort = "medium"). Replaces the pi fallback suspended on
+# 2026-12-02 for #393. The list key needs a build carrying Phase 55; earlier
+# builds read only the old single-value fallback_agent key.
+fallback_agents = ["codex"]
 
 # Auto-answer (Jev), Phase 54; renamed from [triage] in Phase 54.4. Turned on
 # by the operator 2026-11-30 (it was left off at first, D-09). Phases 53.1 and
