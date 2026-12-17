@@ -98,3 +98,7 @@ five are approved to fix; see "Round-11 follow-up batch" in `55-POST-REVIEW-FIXE
 
 **Outcome (2026-12-17):** the five are fixed in 45e77b1. Round 12 found one regression in that commit, fixed in
 7e3b0bb, and the findings filed as #592 to #597.
+
+**#592 (operator: "fix it", 2026-12-17):** fixed in c97f454, 5956ae2, 8126044 and 9366409 over re-review rounds
+13 to 16, each recorded on the commit it reviewed. Round 16 found no functional regression; its doc findings are
+fixed in the docs commit after 9366409. The wider mixed-capture problem is filed as #598.

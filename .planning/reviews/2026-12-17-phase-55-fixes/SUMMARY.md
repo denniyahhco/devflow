@@ -41,6 +41,28 @@ root without `CAP_DAC_OVERRIDE` and `CAP_FOWNER` it leaves one temporary tree be
 ownership back, and none with the fix. `scripts/check.sh all` passed before 45e77b1 and before 7e3b0bb: 3548
 tests passed, 58 skipped.
 
+## #592 fix and rounds 13-16 (operator: "fix it", 2026-12-17)
+
+The operator asked for #592 to be fixed. Each fix commit had a narrow re-review by codex, Antigravity and pi; all
+three lanes returned every round. Red checks are in `red-checks/red-592.txt` and `red-rereview13.txt` to
+`red-rereview15.txt`. `scripts/check.sh all` passed before each code commit (3549 passed, 58 skipped).
+
+| Round | Reviewed | Found | Fixed in |
+|---|---|---|---|
+| 13 | 7e3b0bb, c97f454 | #592 incomplete: an unmarked or result-less Claude stream fell through to the Codex parser (all three); the Claude-only guard hid a Codex denial when a stray `system/init` followed `thread.started` (codex, agy); Antigravity and OpenCode streams still exposed (agy); a CRLF line of exactly 1 MiB skipped (all three) | 5956ae2 |
+| 14 | 5956ae2 | the first-event rule was order-fragile: a live Claude stream opens with `system/hook_started` before `system/init`, so a hook's stray Codex line came first (agy, from archived captures; codex, pi); a lone CR at EOF passed the line limit (all three) | 8126044 |
+| 15 | 8126044 | a Claude capture cut off before `system/init` still read as Codex (agy); stale comments and docs (pi, agy). codex replayed 106 saved captures: no change | 9366409 |
+| 16 | 9366409 | no functional regression (codex and agy checked every archived Codex capture: no `system`/`user`/`assistant` events); docs overstated which foreign events count, stale rustdoc link (all three) | docs commit after 9366409 |
+
+Rule at the end: a capture is Codex's only when it holds a Codex event and no Claude `system`/`user`/`assistant`
+event, Antigravity `init` or OpenCode marker. The cost, accepted: a mixed Codex capture misses its Codex denial,
+in the verdict and the idle check alike.
+
+Filed rather than fixed: #598, reading captures by the launched agent. It covers the mixed-capture cases the lanes
+reported in rounds 14 and 16 (plain-text pi/hermes captures, a raw marker before a Codex quota line, a Claude
+`rate_limit_event` in a Codex capture, the prose fallback, including round 16's hook + quota + prose split).
+pi's round-16 note that the new test covers only the `system` arm of the Claude marker is left as a test gap.
+
 ## Round 12 findings
 
 The stop rule (operator, 2026-12-17) allows fixing only regressions caused by 45e77b1. 7e3b0bb fixes the scan's

@@ -192,5 +192,8 @@ new head, `record-external-review`, and the records (SUMMARY, 55-VERIFICATION, 5
 
 **Stop rule (operator-approved):** after that round, fix only regressions this commit causes. File anything else.
 
+**#592 (operator: "fix it", 2026-12-17):** done in c97f454, 5956ae2, 8126044, 9366409 and the docs commit after
+them; rounds 13 to 16 recorded. Follow-up: #598.
+
 **Still not approved:** `scripts/close-phase.sh pr 55`, `devflow discard --phase 55`, reinstalling the binary. Still
 due at the next pause: `/gsd-extract-learnings 55`, the MemPalace curator, and the harness retro for Phase 55.

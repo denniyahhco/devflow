@@ -901,10 +901,14 @@ and billing details.`, or `exceeded retry limit, last status: 429`) is
 rate-limited, not failed, so it takes the rotation or the rate-limit gate like
 a Claude denial. A Codex reset is a local time with no zone, so the gate
 records no `not_before` and arms no timer. Any other `turn.failed` is still an
-ordinary failure. A capture that also holds another agent's stream events (a
-hook or a nested CLI printing to the stage's stdout) is not read as Codex, so
-its quota denial is missed rather than a stray Codex line overturning another
-agent's stage (#592; #598 tracks reading captures by the launched agent).
+ordinary failure. A capture that also holds a Claude `system`, `user` or
+`assistant` event, an Antigravity `init` event, or an OpenCode `step_start`,
+`step_finish` or named `error` event (from a hook or a nested CLI printing to
+the stage's stdout) is not read as Codex at all: its quota denial, any other
+`turn.failed` and its result marker are left to the later checks, rather than
+a stray Codex line overturning another agent's stage. Other foreign events do
+not stop it being read as Codex (#592; #598 tracks reading captures by the
+launched agent).
 These strings come from the Codex CLI binary; no live Codex denial has been
 captured yet.
 

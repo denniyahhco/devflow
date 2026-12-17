@@ -203,3 +203,13 @@ Hand-run per `55-POST-REVIEW-FIXES.md` (exception recorded in `55-RUN-NOTES.md`)
 - **External re-review.** Round 12 is recorded on 45e77b1 (codex, agy, pi). It found one regression, fixed in
   7e3b0bb. 7e3b0bb has had no external review. Other findings: #592 to #597.
 - **Semver.** No `pub` item changed.
+
+### #592 fix (c97f454, 5956ae2, 8126044, 9366409)
+
+- **Gate.** `scripts/check.sh all` passed before each code commit: 3549 tests passed, 58 skipped.
+- **Red checks.** Each finding failed its test before the fix; each exclusion in `codex_owns_capture` and the CR
+  rule fail under mutation (`red-checks/red-592.txt`, `red-rereview13.txt` to `red-rereview15.txt`).
+- **External re-review.** Rounds 13 to 16 (codex, agy, pi) are recorded on the commits they reviewed: c97f454 (with
+  7e3b0bb), 5956ae2, 8126044 and 9366409. Round 16 found no functional regression; its doc findings are fixed in the docs commit.
+  The docs commit itself has had no external review. Follow-up: #598.
+- **Semver.** No `pub` item changed (`is_codex_event_stream` was `pub(crate)`).

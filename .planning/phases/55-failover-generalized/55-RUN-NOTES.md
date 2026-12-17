@@ -160,3 +160,8 @@ the operator approved fixing nearly every finding before close-out (plan: `55-PO
 - **Round-11 batch done (2026-12-17).** Five fixes in 45e77b1, by hand under the same exception. Re-review round 12
   (codex, Antigravity, pi) found one regression, fixed in 7e3b0bb. Under the stop rule the rest is filed: #592 to
   #597. #592 comes from an earlier fix in this phase (0bb0110), so it is new with Phase 55.
+
+- **#592 fixed (operator: "fix it", 2026-12-17).** By hand under the same exception. Four fix commits (c97f454,
+  5956ae2, 8126044, 9366409), each re-reviewed by codex, Antigravity and pi (rounds 13 to 16). Two of my fixes
+  regressed and the next round caught each. Classifying by line shape keeps opening new edges, so the general fix,
+  reading each capture by the launched agent, is filed as #598.
