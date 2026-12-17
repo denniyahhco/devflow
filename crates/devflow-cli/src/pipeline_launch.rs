@@ -1725,8 +1725,8 @@ fn recover_failed_advance(
 
 /// The event, its payload and the infra reason for a stage the runner could not start
 /// (W-2). With `relaunch` it is the handoff's `agent_handoff_relaunch_failed`, with the
-/// keys and reason text [`fail_over_on_rate_limit`] has always written, so the two paths
-/// cannot drift; without one it is `stage_launch_failed`.
+/// keys every handoff path writes and a reason naming the denial or the utilization hop
+/// (#583), so the paths cannot drift; without one it is `stage_launch_failed`.
 fn failed_start(
     stage: Stage,
     agent: AgentKind,
@@ -1922,11 +1922,12 @@ pub(crate) fn launch_cache_dir() -> Result<PathBuf, CliError> {
 /// ([`failed_start`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct HandoffRelaunch {
-    /// The agent that hit the rate limit.
+    /// The agent the handoff left.
     pub(crate) from: AgentKind,
     /// The fallback the stage was handed to.
     pub(crate) to: AgentKind,
-    /// The rate-limit reason the handoff followed, when the outcome gave one.
+    /// The denial's reason when the handoff followed one and the outcome gave it;
+    /// `None` for a utilization hop.
     pub(crate) rate_limit: Option<String>,
     /// Why the run was handed off: a denial or a utilization hop (#583).
     pub(crate) reason: HandoffReason,

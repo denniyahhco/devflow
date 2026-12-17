@@ -1745,6 +1745,12 @@ mod tests {
     /// fixed fragment of the line, why the site cannot go through `write_executable`).
     const KEPT_PERMISSION_SETTERS: &[(&str, &str, &str)] = &[
         (
+            "crates/devflow-core/src/agent_result.rs",
+            "(&capture, std::fs::Permissions::from_mode(0o000))",
+            "makes a capture unreadable so the rollover's marker-first check is observable; \
+             nothing is executed",
+        ),
+        (
             "crates/devflow-core/src/test_support.rs",
             "(path, std::fs::Permissions::from_mode(0o755))",
             "write_executable's own chmod: it runs after the writing shell exits, so this \

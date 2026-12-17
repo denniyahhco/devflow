@@ -892,12 +892,12 @@ fn append_pending_bytes(slot: &mut Option<std::fs::File>, pending: &PendingLine)
 
 /// Publish `chunk`, bytes of a line that has not ended yet, into `pending` for the
 /// bounded close. Once the close has taken the capture (`closed`), the bytes are
-/// discarded instead (#584 item 6): nothing reads `pending` after the close, so a
+/// discarded instead (#584 item 6): nothing reads `pending` after that close, so a
 /// detached reader that kept extending it would grow it for as long as an escaped
-/// process writes, as ARCHITECTURE.md says it does not. The flag, not the capture
-/// lock, so a reader flooded with unterminated bytes never contends with the
-/// close's `try_lock`; a chunk read as the close lands can still reach `pending`
-/// once, which bounds it.
+/// process writes. A close that gave up leaves the flag unset: the reader still owns
+/// that capture and writes whole lines to it, so a line that never ends is held
+/// (#585). The flag, not the capture lock, so a reader flooded with unterminated
+/// bytes never contends with the close's `try_lock`.
 fn publish_unterminated_bytes(closed: &AtomicBool, pending: &PendingLine, chunk: &[u8]) {
     if closed.load(Ordering::Acquire) {
         return;

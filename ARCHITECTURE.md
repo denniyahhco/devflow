@@ -338,8 +338,10 @@ For each stage the runner:
    `pending_bytes_appended`). A write
    still blocked after that keeps the capture file. It detaches the unfinished
    threads, records a `stream_wait_bounded` event, and signals nothing. The
-   detached reader keeps draining the pipe, discarding what it reads, until
-   the runner exits.
+   detached reader keeps draining the pipe until the runner exits: once the
+   close took the capture it discards what it reads; when a blocked write kept
+   the capture, it keeps writing whole lines to it, and a line that never ends
+   is held in memory (#585).
 3. Hands the exit back to the runner loop, which judges the stage and then
    opens a gate, launches the next stage in the same process, or ends the run.
    The phase is threaded in at launch, so a stage's identity never depends on
