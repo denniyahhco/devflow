@@ -570,9 +570,11 @@ impl Rig {
     }
 
     /// A `(code, line)` stop at a rate-limit gate in Code (D-03, Plan 03): exit 1 and
-    /// the gate line naming its approve command with a `--gate-id`.
+    /// the gate line naming its approve command with a `--gate-id`. The line says
+    /// usage-limit gate, since the same gate kind holds a utilization stop (#584 item
+    /// 2, operator decision 2026-12-16).
     fn assert_at_rate_limit_gate(&self, stop: (i32, String)) {
-        self.assert_at_code_gate(stop, "rate-limited in code, waiting at its gate");
+        self.assert_at_code_gate(stop, "waiting at its code usage-limit gate");
     }
 
     /// A `(code, line)` stop at Code's stage-failure gate (D-03): exit 1 and the gate
