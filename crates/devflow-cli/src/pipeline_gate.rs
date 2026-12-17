@@ -675,8 +675,13 @@ pub(crate) fn prepare_loop_back_to_code(
         // relaunch note itself; the prompt below is built with none, so the
         // prompt and the persisted state agree.
         s.relaunch_note = None;
-        // FAIL-03 (D-11): the handoff note is for the stage being left, Validate.
-        s.handoff_note = None;
+        // FAIL-03 (D-11): the handoff note is for the stage the handoff happened
+        // in. A Validate loop-back leaves it; a Code-gate loop-back (quick or
+        // verify-work) stays in Code, so the agent that inherited the work keeps it
+        // (#584 item 1).
+        if gate_stage != Stage::Code {
+            s.handoff_note = None;
+        }
         // #342 (operator OQ1): a pending pause halts here, at Code with the fix
         // kept. The halt records Code, the stage it already entered, as its target:
         // the resume advances nowhere and relaunches Code with the fix pass, and the
@@ -4599,6 +4604,41 @@ mod tests {
                 && prompt.contains(devflow_core::prompt::RELAUNCH_NOTE_INTRODUCTION),
             "control: the Code intent keeps the note:\n{prompt}"
         );
+    }
+
+    /// FAIL-03 (#584 item 1): a loop-back from the Code gate (a quick or verify-work
+    /// fix) stays in Code, the stage the handoff happened in, so the agent that
+    /// inherited the work keeps its handoff note. Control: the Validate loop-back in
+    /// [`entering_the_next_stage_clears_the_handoff_note`] still clears it.
+    #[test]
+    fn a_code_gate_loop_back_keeps_the_handoff_note() {
+        const NAME: &str = "pipeline_gate::tests::a_code_gate_loop_back_keeps_the_handoff_note";
+        enter_path_isolated_child!(NAME, waiting_codex_dir());
+
+        for (number, fix) in [(6090, FixType::Quick), (6091, FixType::VerifyWork)] {
+            let dir = tempfile::tempdir().unwrap();
+            let phase = PhaseId::new(number);
+            let mut state = noted_state(dir.path(), phase, Stage::Code);
+            state.handoff_note = seeded_handoff();
+            workflow::save_state(&state).unwrap();
+            prepare_loop_back_to_code(
+                dir.path(),
+                &mut state,
+                fix,
+                None,
+                None,
+                LoopBackReason::GateResponse,
+                false,
+            )
+            .unwrap();
+            let looped = workflow::load_state(dir.path(), phase).unwrap();
+            assert_eq!(looped.stage, Stage::Code);
+            assert_eq!(
+                looped.handoff_note,
+                seeded_handoff(),
+                "{fix:?}: a Code-gate loop-back keeps the handoff note"
+            );
+        }
     }
 
     /// The handoff note the rows below seed: Codex took the stage over from Claude.
