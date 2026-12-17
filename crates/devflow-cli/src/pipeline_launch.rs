@@ -2837,6 +2837,8 @@ pub(crate) fn resume_with_fallback(
     let archived_stage = resume_advance(&reserved.state, reviews)
         .map(|(from, _)| from)
         .or_else(|| crate::pipeline_gate::paused_after(&reserved.state));
+    // #584 item 3: the canary outcome before resume's commit, put back if the launch fails.
+    let prior_canary = reserved.state.canary.clone();
     let mut state = resume_loaded(
         project_root,
         phase,
@@ -2880,6 +2882,7 @@ pub(crate) fn resume_with_fallback(
             &why,
             reviews,
             written.as_ref(),
+            prior_canary.as_ref(),
         )),
         // 999.244: systemd-run was killed at its bound, so the manager may have accepted
         // the unit; the runner is read once under the holder, which it never takes.
@@ -2898,6 +2901,7 @@ pub(crate) fn resume_with_fallback(
                         &why,
                         reviews,
                         written.as_ref(),
+                        prior_canary.as_ref(),
                     ))
                 }
                 crate::commands::TimedOutLaunch::Unknown(reading) => Err(CliError::Message(
@@ -2934,6 +2938,7 @@ fn re_mark_stopped_after_failed_launch(
     why: &str,
     reviews: bool,
     written: Option<&serde_json::Value>,
+    prior_canary: Option<&canary::CanaryOutcome>,
 ) -> CliError {
     let err = CliError::Message(format!("resume: phase {phase} was not launched: {why}"));
     let failure = devflow_core::gates::render_gate_context(why, LAUNCH_FAILURE_CHARS);
@@ -2949,6 +2954,13 @@ fn re_mark_stopped_after_failed_launch(
         // 54.3 R3-M1: the failure is written with the stop it restores, so `wait` reads
         // a failed launch even when the restored reason is the Plan cap.
         s.launch_failure = Some(failure.clone());
+        // #584 item 3: `resume --agent <same>` cleared a recorded canary refusal in
+        // its commit so the relaunch would run the canary again. No launch ran it, so
+        // the refusal is put back and a later plain `resume` is still refused. Only
+        // over resume's own write: a runner that ran wrote its own canary outcome.
+        if untouched && s.canary.is_none() {
+            s.canary = prior_canary.cloned();
+        }
         if reviews && untouched {
             s.stop_reason = Some(crate::pipeline_gate::until_halt_reason(Stage::Plan));
             s.reviews_pass = false;
@@ -10309,6 +10321,7 @@ mod tests {
                 "no unit",
                 reviews,
                 written.as_ref(),
+                None,
             );
 
             let on_disk = workflow::load_state(root, phase).unwrap();
@@ -10362,7 +10375,14 @@ mod tests {
             Ok::<(), workflow::WorkflowError>(())
         })
         .unwrap();
-        re_mark_stopped_after_failed_launch(&mut state, phase, "no unit", false, written.as_ref());
+        re_mark_stopped_after_failed_launch(
+            &mut state,
+            phase,
+            "no unit",
+            false,
+            written.as_ref(),
+            None,
+        );
         let on_disk = workflow::load_state(root, phase).unwrap();
         assert_eq!(
             on_disk.stop_reason.as_deref(),
@@ -10373,6 +10393,69 @@ mod tests {
             "the runner's stop is kept as it is"
         );
         assert!(events_named(root, "resume_launch_failed").is_empty());
+    }
+
+    /// #584 item 3: `resume --agent <same>` clears a recorded canary refusal in its
+    /// commit; when the launch then fails before any runner ran, the refusal is put
+    /// back, so a later plain `resume` is still refused. Control: a state a runner
+    /// changed since resume's commit keeps its own canary (none here).
+    #[test]
+    fn a_failed_same_agent_resume_launch_keeps_the_canary_refusal() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5449);
+        let refused = canary::CanaryOutcome::Absent;
+        let mut state = State::new(phase, AgentKind::Claude, Mode::Supervise, root.into());
+        // As resume's commit left it: the refusal cleared, the run active.
+        state.canary = None;
+        workflow::save_state(&state).unwrap();
+        let written = serde_json::to_value(&state).ok();
+
+        re_mark_stopped_after_failed_launch(
+            &mut state,
+            phase,
+            "no unit",
+            false,
+            written.as_ref(),
+            Some(&refused),
+        );
+
+        let on_disk = workflow::load_state(root, phase).unwrap();
+        assert_eq!(
+            on_disk.canary,
+            Some(refused.clone()),
+            "the refusal is put back"
+        );
+        assert!(
+            refuse_recorded_canary_for_resume(&on_disk, None).is_err(),
+            "a later plain resume is still refused"
+        );
+
+        // Control: a runner wrote the state after resume's commit.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5450);
+        let mut state = State::new(phase, AgentKind::Claude, Mode::Supervise, root.into());
+        workflow::save_state(&state).unwrap();
+        let written = serde_json::to_value(&state).ok();
+        workflow::update_state(root, phase, |on_disk| {
+            on_disk.launch_id = Some("00000000000000f9".to_string());
+            Ok::<(), workflow::WorkflowError>(())
+        })
+        .unwrap();
+        re_mark_stopped_after_failed_launch(
+            &mut state,
+            phase,
+            "no unit",
+            false,
+            written.as_ref(),
+            Some(&refused),
+        );
+        let on_disk = workflow::load_state(root, phase).unwrap();
+        assert_eq!(
+            on_disk.canary, None,
+            "a runner's state keeps its own canary"
+        );
     }
 
     /// 54.3 R3-M1: a failed `resume --reviews` launch whose record is lost still leaves
@@ -10389,7 +10472,14 @@ mod tests {
         std::fs::create_dir_all(devflow_core::events::events_path(root)).unwrap();
         let written = serde_json::to_value(&state).ok();
 
-        re_mark_stopped_after_failed_launch(&mut state, phase, "no unit", true, written.as_ref());
+        re_mark_stopped_after_failed_launch(
+            &mut state,
+            phase,
+            "no unit",
+            true,
+            written.as_ref(),
+            None,
+        );
 
         let on_disk = workflow::load_state(root, phase).unwrap();
         assert!(
@@ -18287,6 +18377,7 @@ mod tests {
             "the unit did not start",
             false,
             None,
+            None,
         );
 
         let names: Vec<String> = std::fs::read_to_string(devflow_core::events::events_path(root))
@@ -18322,6 +18413,7 @@ mod tests {
             "the unit did not start",
             true,
             Some(&written),
+            None,
         );
 
         assert_eq!(
@@ -18359,6 +18451,7 @@ mod tests {
             phase,
             "the unit did not start",
             false,
+            None,
             None,
         );
         let took = started.elapsed();
