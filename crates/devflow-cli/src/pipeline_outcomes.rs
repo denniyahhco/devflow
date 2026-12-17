@@ -206,8 +206,9 @@ pub(crate) fn handle_utilization_exhausted(
     let (spent, refused) = (agent_list(&state.fallback_spent), agent_list(refused));
     // #575: the context names every answer the gate accepts, reject and abort included,
     // after the two resume commands, so a display cut keeps the commands (IN-05). It is
-    // worded to fit `GATE_CONTEXT_DISPLAY_CHARS` with two members refused (round 11); a
-    // much longer agent list can still push the last answers past the cut.
+    // worded to fit `GATE_CONTEXT_DISPLAY_CHARS` with two members refused at a short phase
+    // id (round 11); a longer phase id, stage or agent list can still push the last
+    // answers past the cut.
     let context = format!(
         "[never-silent] Utilization reached rotate_at_utilization ({utilization:.2} >= \
          {threshold:.2}) and every fallback member was refused. Spent: {spent}; refused: \
