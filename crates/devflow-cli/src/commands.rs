@@ -350,6 +350,30 @@ const UNTIL_VALIDATE_NOTICE: &str = "note: --until validate halts nothing: Valid
 last stage, so the run ends at its finish or at a gate, as it would without --until";
 
 #[allow(clippy::too_many_arguments)]
+/// `devflow.toml`'s rotation with the run's own agent taken out, and whether it was
+/// in it (#584 item 5, operator amendment to D-02): a run never falls back to itself,
+/// so a key member equal to `agent` is skipped, not refused.
+fn config_rotation_without_run_agent(
+    rotation: Vec<AgentKind>,
+    agent: AgentKind,
+) -> (Vec<AgentKind>, bool) {
+    let before = rotation.len();
+    let kept: Vec<AgentKind> = rotation
+        .into_iter()
+        .filter(|member| *member != agent)
+        .collect();
+    let skipped = kept.len() != before;
+    (kept, skipped)
+}
+
+/// The note `start` prints when it skips the run's own agent from the key.
+fn skipped_config_member_note(agent: AgentKind) -> String {
+    format!(
+        "note: devflow.toml's fallback_agents names {agent}, the run's own agent; it is \
+         skipped for this run"
+    )
+}
+
 pub(crate) fn start(
     project_root: &Path,
     phase: PhaseId,
@@ -388,6 +412,15 @@ pub(crate) fn start(
             let config_rotation =
                 config::fallback_agents(project_root).map_err(CliError::Message)?;
             if flags.is_empty() {
+                // #584 item 5 (operator amendment to D-02, 2026-12-16): a key member
+                // equal to the run's agent is skipped with a note, not refused, so a
+                // standing default can name the agent a run starts on. An explicit
+                // `--fallback-agent` naming it is still refused below.
+                let (config_rotation, skipped) =
+                    config_rotation_without_run_agent(config_rotation, state.agent);
+                if skipped {
+                    let _ = writeln!(out, "{}", skipped_config_member_note(state.agent));
+                }
                 let from_config = !config_rotation.is_empty();
                 (config_rotation, from_config)
             } else {
@@ -21338,6 +21371,99 @@ mod tests {
         assert!(
             workflow::load_state(root, phase).is_err(),
             "a dry run writes no run state"
+        );
+    }
+
+    /// #584 item 5 (operator amendment to D-02): a `fallback_agents` member equal to
+    /// the run's agent is skipped with a note, so `--agent codex` starts under
+    /// `fallback_agents = ["codex"]` with no rotation. Control: an explicit
+    /// `--fallback-agent codex --agent codex` is still refused.
+    #[test]
+    fn a_config_member_equal_to_the_run_agent_is_skipped_with_a_note() {
+        const NAME: &str =
+            "commands::tests::a_config_member_equal_to_the_run_agent_is_skipped_with_a_note";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            let path_dir = crate::test_support::go_waiting_agent_dir("codex");
+            let output = crate::test_support::run_hermetic_test_in_child(
+                NAME,
+                path_dir.path(),
+                &[("RUST_TEST_NOCAPTURE", std::ffi::OsStr::new("1"))],
+            );
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let context = format!("\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}");
+            assert!(output.status.success(), "the child failed{context}");
+            assert!(
+                stdout.contains("1 passed"),
+                "not exactly one test passed{context}"
+            );
+            assert!(
+                stdout.contains(&skipped_config_member_note(AgentKind::Codex)),
+                "the skip note is not on stdout{context}"
+            );
+            assert!(
+                !stdout.contains("fallback rotation after codex"),
+                "no rotation is set{context}"
+            );
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5151);
+        init_start_repo(root, phase);
+        std::fs::write(root.join("devflow.toml"), "fallback_agents = [\"codex\"]\n").unwrap();
+        start(
+            root,
+            phase,
+            AgentKind::Codex,
+            Mode::Supervise,
+            false,
+            true,
+            None,
+            false,
+            FallbackSource::FlagOrConfig(vec![]),
+            false,
+        )
+        .expect("the key's own-agent member is skipped, not refused");
+
+        // Control: the flag naming the run's agent is still refused.
+        let refused = start(
+            root,
+            phase,
+            AgentKind::Codex,
+            Mode::Supervise,
+            false,
+            true,
+            None,
+            false,
+            FallbackSource::FlagOrConfig(vec![AgentKind::Codex]),
+            false,
+        );
+        assert!(
+            refused
+                .as_ref()
+                .is_err_and(|err| err.to_string().contains("is the run's own agent")),
+            "an explicit --fallback-agent naming the run's agent is refused: {refused:?}"
+        );
+    }
+
+    /// #584 item 5: only the run's own agent leaves the key's rotation, in order.
+    #[test]
+    fn config_rotation_without_run_agent_drops_only_the_run_agent() {
+        assert_eq!(
+            config_rotation_without_run_agent(
+                vec![AgentKind::Codex, AgentKind::Pi],
+                AgentKind::Codex
+            ),
+            (vec![AgentKind::Pi], true)
+        );
+        assert_eq!(
+            config_rotation_without_run_agent(
+                vec![AgentKind::Codex, AgentKind::Pi],
+                AgentKind::Claude
+            ),
+            (vec![AgentKind::Codex, AgentKind::Pi], false),
+            "control: a rotation without the run's agent is unchanged"
         );
     }
 
