@@ -407,9 +407,12 @@ fn rate_limit_cause(context: &str, fired: i64, tz: i64) -> String {
 }
 
 /// The reset a rate-limit gate's context names after [`RESET_CLAUSE`], as a UTC time.
+/// Read only from the text DevFlow wrote before ` Cause: `, so a cause that quotes
+/// the clause names no reset (re-review 4).
 fn named_reset(context: &str) -> Option<i64> {
-    let at = context.find(RESET_CLAUSE)?;
-    let rest = &context[at + RESET_CLAUSE.len()..];
+    let generated = context.split(" Cause: ").next().unwrap_or(context);
+    let at = generated.find(RESET_CLAUSE)?;
+    let rest = &generated[at + RESET_CLAUSE.len()..];
     let end = rest.find(" UTC")? + " UTC".len();
     parse_utc(&rest[..end])
 }
@@ -566,7 +569,7 @@ impl View<'_> {
         if any(&|event| name(event) == "rate_limit_timer_fired") {
             return format!("{stage}, relaunch after rate limit");
         }
-        if let Some(resolved) = between.iter().find(|event| {
+        if let Some(resolved) = between.iter().rfind(|event| {
             resolved_with(event, "relaunch") && field(event, "gate_kind") == Some("rate_limit")
         }) {
             // The gate this answer resolved, by its id; its own context says whether it
@@ -1134,16 +1137,18 @@ mod tests {
         let gate_at = DAY + 3600;
         let events = vec![
             started(DAY),
-            // Re-review 3: an earlier gate that named a reset does not label a later
-            // gate's relaunch; the label reads the resolved gate by its id.
-            serde_json::json!({"ts": DAY + 5, "event": "gate_fired", "stage": "plan",
+            launched(DAY + 10, "plan"),
+            // Re-reviews 3 and 4: an earlier gate in the same window that named a reset
+            // does not label a later gate's relaunch; the label reads the resolved gate
+            // by its id.
+            serde_json::json!({"ts": DAY + 20, "event": "gate_fired", "stage": "plan",
                 "unexpected": true, "gate_kind": "rate_limit", "gate_id": "g7",
                 "context": "rate limited; the limit resets at 2026-12-09 03:20 UTC"}),
-            launched(DAY + 10, "plan"),
             serde_json::json!({"ts": gate_at, "event": "gate_fired", "stage": "code",
                 "unexpected": true, "gate_kind": "rate_limit", "gate_id": "g8",
                 "context": "[never-silent] Utilization reached rotate_at_utilization (0.95 >= \
-                    0.90) and every fallback member was refused."}),
+                    0.90) and every fallback member was refused. Cause: the agent said \
+                    the limit resets at 2026-12-09 03:20 UTC"}),
             serde_json::json!({"ts": gate_at + 600, "event": "gate_resolved",
                 "stage": "code", "gate_id": "g8", "gate_kind": "rate_limit",
                 "approved": true, "action": "relaunch", "responded_by": "denniyahh",
