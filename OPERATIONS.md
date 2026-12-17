@@ -923,9 +923,10 @@ be read or the archive cannot be written, the rollover goes on, and the
 capture is then pruned from history like any other. The warning it logs is a
 tracing event, shown only when `RUST_LOG` names a filter. A capture whose
 denial is already kept carries a `.denial-archived` marker beside it until it
-rolls over, so a rollover retried after it failed archives that denial once.
-A runner that dies between writing an archive and its marker can still leave a
-second, numbered copy.
+rolls over, so a rollover retried after it failed archives that denial once
+when that marker was written. A runner that dies between writing an archive and
+its marker, or a marker write that fails, can still leave a second, numbered
+copy.
 
 Only top-level events decide a rate limit: a subagent's rate-limit event or
 `result` in the capture does not. A stage that went silent with no quota
