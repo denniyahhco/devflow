@@ -3657,35 +3657,99 @@ pub(crate) fn archive_first_denial_event(
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(err),
     };
-    let Some((line, event)) = bytes.split(|byte| *byte == b'\n').find_map(|line| {
-        let event: serde_json::Value = serde_json::from_slice(line).ok()?;
-        is_archivable_denial(&event).then_some((line, event))
-    }) else {
+    let Some((line, key)) = first_archivable_denial(&bytes) else {
         return Ok(None);
     };
-
-    let key = event
-        .get("uuid")
-        .and_then(serde_json::Value::as_str)
-        .filter(|uuid| is_safe_archive_uuid(uuid))
-        .map_or_else(|| format!("{:016x}", fnv1a_64(line)), str::to_owned);
     let label = stage.map_or_else(|| "unstaged".to_owned(), |stage| stage.to_string());
     let name = format!(
         "phase-{}-{label}-{capture_started_ms}-{key}.json",
         phase.padded()
     );
-    let dir = rate_limit_events_dir(project_root);
-    let path = dir.join(&name);
+    let path = rate_limit_events_dir(project_root).join(&name);
     if path.try_exists()? {
         return Ok(None);
     }
-    std::fs::create_dir_all(&dir)?;
+    write_denial_archive(project_root, &name, line).map(Some)
+}
+
+/// The first archivable denial line of `bytes` ([`is_archivable_denial`]) and its
+/// archive key: the event's `uuid` when [`is_safe_archive_uuid`], else the FNV-1a
+/// hash of the line bytes (T-55-14).
+fn first_archivable_denial(bytes: &[u8]) -> Option<(&[u8], String)> {
+    let (line, event) = bytes.split(|byte| *byte == b'\n').find_map(|line| {
+        let event: serde_json::Value = serde_json::from_slice(line).ok()?;
+        is_archivable_denial(&event).then_some((line, event))
+    })?;
+    let key = event
+        .get("uuid")
+        .and_then(serde_json::Value::as_str)
+        .filter(|uuid| is_safe_archive_uuid(uuid))
+        .map_or_else(|| format!("{:016x}", fnv1a_64(line)), str::to_owned);
+    Some((line, key))
+}
+
+/// Write `line` plus `\n` to [`rate_limit_events_dir`]` / name` through a
+/// dot-prefixed temporary file renamed into place. The directory is made with
+/// [`crate::workflow::ensure_devflow_dir`], and the temporary file is removed when
+/// the write or the rename fails, so none is left behind (IN-03).
+fn write_denial_archive(project_root: &Path, name: &str, line: &[u8]) -> std::io::Result<PathBuf> {
+    let dir = rate_limit_events_dir(project_root);
+    crate::workflow::ensure_devflow_dir(&dir)?;
+    let path = dir.join(name);
     let temp = dir.join(format!(".{name}.tmp"));
     let mut content = line.to_vec();
     content.push(b'\n');
-    std::fs::write(&temp, content)?;
-    std::fs::rename(&temp, &path)?;
-    Ok(Some(path))
+    let written = std::fs::write(&temp, content).and_then(|()| std::fs::rename(&temp, &path));
+    if let Err(err) = written {
+        let _ = std::fs::remove_file(&temp);
+        return Err(err);
+    }
+    Ok(path)
+}
+
+/// Archive the first denial event of the phase's stage capture before it rolls over
+/// into history (D-13, #584 item 9): the runner archives it when the stage ends, but
+/// a runner that crashed first leaves it to the next launch's rollover, which
+/// [`prune_history`] would otherwise age out. Skipped when an archive of this phase
+/// already holds the same key (the stage-end archive of the same capture). Named
+/// `unstaged`, with the capture's modification time in place of its start.
+fn archive_denial_before_rollover(
+    project_root: &Path,
+    phase: PhaseId,
+    capture: &Path,
+) -> std::io::Result<Option<PathBuf>> {
+    let bytes = match std::fs::read(capture) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    let Some((line, key)) = first_archivable_denial(&bytes) else {
+        return Ok(None);
+    };
+    let prefix = format!("phase-{}-", phase.padded());
+    let suffix = format!("-{key}.json");
+    match std::fs::read_dir(rate_limit_events_dir(project_root)) {
+        Ok(entries) => {
+            for entry in entries {
+                let name = entry?.file_name();
+                let name = name.to_string_lossy();
+                if name.starts_with(&prefix) && name.ends_with(&suffix) {
+                    return Ok(None);
+                }
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+    let modified_ms = std::fs::metadata(capture)?
+        .modified()
+        .ok()
+        .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |since| {
+            u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+        });
+    let name = format!("{prefix}unstaged-{modified_ms}{suffix}");
+    write_denial_archive(project_root, &name, line).map(Some)
 }
 
 /// A top-level `rate_limit_event` whose `rate_limit_info.status` is a string
@@ -3786,6 +3850,13 @@ fn archive_phase_files_with_stamp(
     let _ = std::fs::remove_file(idle_timeout_path(project_root, phase));
 
     let stdout_src = stdout_path(project_root, phase);
+    // #584 item 9: the capture's first denial survives a crash before its stage ended.
+    // Evidence only: a failure never stops the rollover.
+    if let Err(err) = archive_denial_before_rollover(project_root, phase, &stdout_src) {
+        tracing::warn!(
+            "could not archive the capture's first rate-limit denial event before rollover: {err}"
+        );
+    }
     let exit_src = exit_code_path(project_root, phase);
     let stdout_exists = stdout_src.exists();
     let exit_exists = exit_src.exists();
@@ -8852,6 +8923,73 @@ mod tests {
         let mut files: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
         files.sort();
         files
+    }
+
+    /// #584 item 9: a capture whose stage never ended (the runner crashed before its
+    /// stage-end archive) still has its first denial archived when the next launch
+    /// rolls it into history, as `unstaged`. Control: a capture the stage end already
+    /// archived gets no second file at rollover.
+    #[test]
+    fn a_denial_left_by_a_crashed_stage_is_archived_at_rollover() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(82);
+        let line = rate_limit_line("rejected", Some("dddddddd-0000-4000-8000-00000000000d"));
+        write_capture_lines(root, phase, &[V3_INIT_EVENT.to_string(), line.clone()]);
+
+        archive_phase_files(root, root, phase, 5).unwrap();
+
+        let archived = archived_denials(root);
+        let [only] = archived.as_slice() else {
+            panic!("one archive at rollover: {archived:?}");
+        };
+        let name = only.file_name().unwrap().to_str().unwrap().to_owned();
+        assert!(
+            name.starts_with("phase-82-unstaged-")
+                && name.ends_with("-dddddddd-0000-4000-8000-00000000000d.json"),
+            "{name}"
+        );
+        assert_eq!(std::fs::read_to_string(only).unwrap(), format!("{line}\n"));
+
+        // Control: the stage end archived this capture, so rollover adds nothing.
+        let phase = PhaseId::new(83);
+        let line = rate_limit_line("rejected", Some("eeeeeeee-0000-4000-8000-00000000000e"));
+        write_capture_lines(root, phase, &[V3_INIT_EVENT.to_string(), line]);
+        let capture = stdout_path(root, phase);
+        archive_first_denial_event(root, phase, Some(Stage::Code), &capture, 1000)
+            .unwrap()
+            .expect("the stage end archives the denial");
+        archive_phase_files(root, root, phase, 5).unwrap();
+        assert_eq!(
+            archived_denials(root).len(),
+            2,
+            "{:?}",
+            archived_denials(root)
+        );
+    }
+
+    /// IN-03: a denial archive whose rename fails leaves no temporary file behind.
+    #[test]
+    fn a_failed_denial_archive_leaves_no_temporary_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let name = "phase-84-code-1000-ffff.json";
+        let blocker = rate_limit_events_dir(root).join(name);
+        std::fs::create_dir_all(blocker.join("occupied")).unwrap();
+
+        let written = write_denial_archive(root, name, b"{}");
+
+        assert!(
+            written.is_err(),
+            "renaming onto a non-empty directory fails"
+        );
+        let leftovers: Vec<String> = std::fs::read_dir(rate_limit_events_dir(root))
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
     }
 
     /// The first non-allowed top-level event of one capture is archived,

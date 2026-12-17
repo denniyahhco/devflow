@@ -909,6 +909,11 @@ denial has been captured yet.
 not reach that directory, so the first real denial of each capture survives as
 evidence. `allowed_warning` is excluded because Claude emits it on every turn
 past 75% utilization. Reading the same capture again writes no second file.
+The archive is written when the stage ends, once its capture is final; a
+capture still open to a reader left running past the bounded close is not
+archived then. The next launch, before it rolls the capture into history,
+archives a denial not yet kept as `phase-NN-unstaged-<capture modified ms>-<key>.json`,
+so a runner that crashed or left the capture open loses no denial.
 
 Only top-level events decide a rate limit: a subagent's rate-limit event or
 `result` in the capture does not. A stage that went silent with no quota
