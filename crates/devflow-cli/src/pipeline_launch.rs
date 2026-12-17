@@ -3485,6 +3485,18 @@ fn resume_loaded(
     // armed: the `--fallback-agent` list, else the saved one. No member other than the
     // run's agent continues on it below.
     let crosses_boundary = advance.is_some() || paused_at_a_loop_back_to_code(&state);
+    // IN-01: `--agent <same>` turns utilization routing off; say so when it would have
+    // routed, so the note does not claim the flag changed nothing.
+    let routing_skipped = same_agent
+        && crosses_boundary
+        && threshold.is_some_and(|threshold| {
+            utilization_trigger(project_root, &judged, phase, threshold).is_some()
+        })
+        && rearm
+            .as_ref()
+            .unwrap_or(&state.fallback_agents)
+            .iter()
+            .any(|member| *member != state.agent);
     let utilization_route = match (agent, crosses_boundary, threshold) {
         (None, true, Some(threshold)) => {
             utilization_trigger(project_root, &judged, phase, threshold).and_then(|utilization| {
@@ -3656,6 +3668,12 @@ fn resume_loaded(
         cleared_pause = s.pause_requested;
         s.pause_requested = false;
         if s.stopped {
+            // IN-07: the loop-back resume uses up the Code target its pause halt wrote, so
+            // a later same-stage halt at Code cannot inherit it. Read before the stop is
+            // cleared below: `paused_at_a_loop_back_to_code` reads the stop reason.
+            if paused_at_a_loop_back_to_code(s) {
+                s.until_halt_target = None;
+            }
             // D-04: a reviews resume reruns the halted Plan, so it does not pass the
             // `--until plan` boundary and keeps the cap; `until_halt_target` stays as the
             // halt wrote it, read only after a fired cap, whose halt rewrites it.
@@ -3704,7 +3722,10 @@ fn resume_loaded(
         );
     }
     if same_agent {
-        eprintln!("{}", same_agent_resume_note(state.agent, rerun_canary));
+        eprintln!(
+            "{}",
+            same_agent_resume_note(state.agent, rerun_canary, routing_skipped)
+        );
     }
     if cleared_pause {
         events::emit(
@@ -3870,11 +3891,16 @@ fn refuse_recorded_canary_for_resume(
 /// The stderr line a `resume --agent <agent>` naming the run's own agent prints (D-16):
 /// with `cleared`, that the resume cleared the delivery canary refusal recorded for it,
 /// so the relaunch runs the canary again; without, that the flag changed nothing.
-fn same_agent_resume_note(agent: AgentKind, cleared: bool) -> String {
+fn same_agent_resume_note(agent: AgentKind, cleared: bool, routing_skipped: bool) -> String {
     if cleared {
         format!(
             "resume: cleared the delivery canary refusal recorded for {agent}; the relaunch \
              runs the canary again"
+        )
+    } else if routing_skipped {
+        format!(
+            "resume: the run is already on {agent}; --agent {agent} kept it on {agent} past \
+             the utilization check"
         )
     } else {
         format!("resume: the run is already on {agent}; --agent {agent} changed nothing")
@@ -7911,6 +7937,10 @@ mod tests {
             (Stage::Code, AgentKind::Codex)
         );
         assert!(!reloaded.stopped);
+        assert_eq!(
+            reloaded.until_halt_target, None,
+            "IN-07: the loop-back resume uses up its Code target"
+        );
         assert_eq!(reloaded.fallback_spent, vec![AgentKind::Claude]);
         assert!(reloaded.fallback_agents.is_empty());
         assert_eq!(reloaded.code_fix, Some(prompt::FixType::StaleReverify));
@@ -8266,6 +8296,53 @@ mod tests {
             1,
             "pi was passed over"
         );
+    }
+
+    /// IN-01: `resume --agent claude` on a run whose next stage would have routed on
+    /// utilization (0.95 against 0.9, codex unused) says the flag kept the run on claude
+    /// past the utilization check, not that it changed nothing. Control: under the
+    /// threshold the note says nothing changed.
+    #[test]
+    fn a_same_agent_resume_past_a_utilization_check_says_so() {
+        const NAME: &str =
+            "pipeline_launch::tests::a_same_agent_resume_past_a_utilization_check_says_so";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            let path_dir = agent_free_dir_with_agent_stub("claude");
+            add_agent_stub(path_dir.path(), "codex");
+            let output = crate::test_support::run_hermetic_test_in_child(
+                NAME,
+                path_dir.path(),
+                &[("RUST_TEST_NOCAPTURE", std::ffi::OsStr::new("1"))],
+            );
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success(),
+                "the child failed\n{stdout}\n{stderr}"
+            );
+            let past = same_agent_resume_note(AgentKind::Claude, false, true);
+            let nothing = same_agent_resume_note(AgentKind::Claude, false, false);
+            assert_eq!(stderr.matches(&past).count(), 1, "{stderr}");
+            assert_eq!(stderr.matches(&nothing).count(), 1, "control: {stderr}");
+            return;
+        }
+        for (number, utilization) in [(6195, 0.95), (6196, 0.5)] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let phase = PhaseId::new(number);
+            save_until_plan_halt_at(root, phase, &[AgentKind::Codex], utilization);
+            let state = workflow::load_state(root, phase).unwrap();
+            resume_loaded(
+                root,
+                phase,
+                state,
+                Some(AgentKind::Claude),
+                vec![],
+                false,
+                false,
+            )
+            .expect("the resume stays on claude");
+        }
     }
 
     /// The rotation notice a resume that leaves codex on the run prints, for `members`.
@@ -13059,11 +13136,17 @@ mod tests {
     #[test]
     fn resume_with_the_same_agent_and_no_refusal_says_nothing_changed() {
         assert_eq!(
-            same_agent_resume_note(AgentKind::Claude, false),
+            same_agent_resume_note(AgentKind::Claude, false, false),
             "resume: the run is already on claude; --agent claude changed nothing"
         );
+        // IN-01: when the flag kept the run past a utilization check, it says so.
         assert_eq!(
-            same_agent_resume_note(AgentKind::Claude, true),
+            same_agent_resume_note(AgentKind::Claude, false, true),
+            "resume: the run is already on claude; --agent claude kept it on claude past the \
+             utilization check"
+        );
+        assert_eq!(
+            same_agent_resume_note(AgentKind::Claude, true, false),
             "resume: cleared the delivery canary refusal recorded for claude; the relaunch \
              runs the canary again"
         );
