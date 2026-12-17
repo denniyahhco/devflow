@@ -629,15 +629,36 @@ fn detect_claude_envelope_failure(stdout: &str) -> Option<AgentResult> {
 /// ([`AgentResult::declares_blocking_human_checkpoint`], D-13).
 const HUMAN_GATE_VALUE: &str = "blocking-human";
 
-/// Determine whether a set of parsed JSONL lines look like a Codex `--json`
-/// event stream (as opposed to a single-document Claude envelope or plain
-/// text) — i.e. at least one line is a `thread.started` or `turn.*` event.
-pub(crate) fn is_codex_event_stream(events: &[serde_json::Value]) -> bool {
-    events.iter().any(|v| {
-        v.get("type")
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(|t| t == "thread.started" || t.starts_with("turn."))
-    })
+/// One Codex `--json` stream event (as opposed to a single-document Claude
+/// envelope or plain text): a `thread.started` or `turn.*` event.
+fn is_codex_stream_event(event: &serde_json::Value) -> bool {
+    event
+        .get("type")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|t| t == "thread.started" || t.starts_with("turn."))
+}
+
+/// Whether Codex opened this capture: the first event of any agent's stream shape
+/// ([`is_claude_event_stream`], [`is_antigravity_event_stream`],
+/// [`is_opencode_event_stream`], [`is_codex_stream_event`]) is Codex's (#592).
+/// A capture can carry another agent's raw lines (a hook, a nested CLI sharing
+/// stdout), so a Codex `turn.failed` decides only a capture Codex opened, and a
+/// stray Claude `system/init` after Codex's `thread.started` does not take a
+/// Codex capture away from it.
+fn codex_owns_capture(events: &[serde_json::Value]) -> bool {
+    events
+        .iter()
+        .find_map(|v| {
+            if is_codex_stream_event(v) {
+                Some(true)
+            } else {
+                (is_claude_init_event(v)
+                    || is_antigravity_init_event(v)
+                    || is_opencode_stream_event(v))
+                .then_some(false)
+            }
+        })
+        .unwrap_or(false)
 }
 
 /// The starts of the Codex CLI's own quota-denial messages, matched against a
@@ -711,7 +732,7 @@ fn codex_quota_retry(message: &str) -> Option<String> {
 /// look at the LAST terminal event (`turn.completed` / `turn.failed`).
 ///
 /// Only decisive when the captured stdout is actually a Codex event stream
-/// (per [`is_codex_event_stream`]) — a single-document Claude envelope
+/// (per [`is_codex_stream_event`]) — a single-document Claude envelope
 /// (`type: "result"`, no `turn.*` lines) is not consumed here and returns
 /// `None`, so the Claude envelope/marker paths handle it instead.
 ///
@@ -732,7 +753,7 @@ pub(crate) fn parse_codex_event_result(stdout: &str) -> Option<AgentResult> {
     let capture = ParsedCapture::parse(stdout);
     let events = &capture.events;
 
-    if !is_codex_event_stream(events) {
+    if !codex_owns_capture(events) {
         return None;
     }
 
@@ -857,17 +878,21 @@ pub(crate) fn parse_codex_event_result(stdout: &str) -> Option<AgentResult> {
 /// `type:"turn.failed"`, not `type:"error"`; Claude's is `is_error: true`
 /// inside `type:"result"`), so T-43-07's collision concern still holds.
 pub(crate) fn is_opencode_event_stream(events: &[serde_json::Value]) -> bool {
-    events.iter().any(|v| {
-        let t = v.get("type").and_then(serde_json::Value::as_str);
-        if t.is_some_and(|t| t == "step_start" || t == "step_finish") {
-            return true;
-        }
-        t == Some("error")
-            && v.get("error")
-                .and_then(|e| e.get("name"))
-                .and_then(serde_json::Value::as_str)
-                .is_some()
-    })
+    events.iter().any(is_opencode_stream_event)
+}
+
+/// One event of the shape [`is_opencode_event_stream`] looks for.
+fn is_opencode_stream_event(event: &serde_json::Value) -> bool {
+    let t = event.get("type").and_then(serde_json::Value::as_str);
+    if t.is_some_and(|t| t == "step_start" || t == "step_finish") {
+        return true;
+    }
+    t == Some("error")
+        && event
+            .get("error")
+            .and_then(|e| e.get("name"))
+            .and_then(serde_json::Value::as_str)
+            .is_some()
 }
 
 /// Parse an OpenCode `--auto --format json` JSONL event stream (one JSON
@@ -1004,10 +1029,13 @@ pub(crate) fn parse_opencode_event_result(stdout: &str) -> Option<AgentResult> {
 /// `single_doc_envelope_not_consumed_by_claude_stream_parser` is the test that
 /// fails if this gate is widened.
 fn is_claude_event_stream(events: &[serde_json::Value]) -> bool {
-    events.iter().any(|v| {
-        v.get("type").and_then(serde_json::Value::as_str) == Some("system")
-            && v.get("subtype").and_then(serde_json::Value::as_str) == Some("init")
-    })
+    events.iter().any(is_claude_init_event)
+}
+
+/// The Claude `system/init` event [`is_claude_event_stream`] looks for.
+fn is_claude_init_event(event: &serde_json::Value) -> bool {
+    event.get("type").and_then(serde_json::Value::as_str) == Some("system")
+        && event.get("subtype").and_then(serde_json::Value::as_str) == Some("init")
 }
 
 /// The shape of one non-empty capture line after a parse attempt.
@@ -1768,15 +1796,18 @@ fn latest_earlier_stated_failure(events: &[serde_json::Value]) -> Option<AgentRe
 ///
 /// **Why this cannot collide with the other adapters' gates:** Claude's gate
 /// ([`is_claude_event_stream`]) is `type: "system"` + `subtype: "init"`,
-/// Codex's ([`is_codex_event_stream`]) is `type: "thread.started"` /
+/// Codex's ([`is_codex_stream_event`]) is `type: "thread.started"` /
 /// `turn.*`, and the single-document envelope is a bare `type: "result"`
 /// line. Antigravity events carry `event`, not `type`/`subtype` — the two key
 /// namespaces are disjoint, so an Antigravity capture can never satisfy a
 /// Claude or Codex gate and vice versa (41-CONTEXT D-03, round 3).
 fn is_antigravity_event_stream(events: &[serde_json::Value]) -> bool {
-    events
-        .iter()
-        .any(|v| v.get("event").and_then(serde_json::Value::as_str) == Some("init"))
+    events.iter().any(is_antigravity_init_event)
+}
+
+/// The Antigravity `event: "init"` event [`is_antigravity_event_stream`] looks for.
+fn is_antigravity_init_event(event: &serde_json::Value) -> bool {
+    event.get("event").and_then(serde_json::Value::as_str) == Some("init")
 }
 
 /// The LAST top-level `event: "result"` object in an Antigravity stream
@@ -2551,9 +2582,7 @@ fn classify_capture_denial(capture: &ParsedCapture) -> (CaptureDenial, Option<St
         Some(retry) => (CaptureDenial::Denied, Some(retry)),
         // #584 item 4: Codex is the agent with an idle window, so the idle
         // check must read its quota denial too, or the idle record outranks it.
-        // #592: only for a capture that is not a Claude stream; a raw Codex
-        // line inside one (a hook, a nested `codex --json`) is not the stage's.
-        None if is_claude_event_stream(&capture.events) => (CaptureDenial::NotDenied, None),
+        // #592: only in a capture Codex opened ([`codex_owns_capture`]).
         None => match codex_final_quota_denial(&capture.events) {
             Some(retry) => (CaptureDenial::Denied, Some(retry)),
             None => (CaptureDenial::NotDenied, None),
@@ -2563,11 +2592,11 @@ fn classify_capture_denial(capture: &ParsedCapture) -> (CaptureDenial, Option<St
 
 /// The retry text of a Codex quota denial carried by the capture's final
 /// terminal event, when that event is a `turn.failed` whose `error.message`
-/// [`codex_quota_retry`] accepts; `None` for a capture that is not a Codex
-/// event stream. The same field and the same terminal event
+/// [`codex_quota_retry`] accepts; `None` for a capture Codex did not open
+/// ([`codex_owns_capture`], #592). The same field and the same terminal event
 /// [`parse_codex_event_result`] reads, so the idle check and the verdict agree.
 fn codex_final_quota_denial(events: &[serde_json::Value]) -> Option<String> {
-    if !is_codex_event_stream(events) {
+    if !codex_owns_capture(events) {
         return None;
     }
     let terminal = events.iter().rev().find(|v| {
@@ -3725,15 +3754,19 @@ fn first_archivable_denial(
     let mut line = Vec::new();
     loop {
         line.clear();
-        // One byte over the limit, for the newline of a line exactly that long.
-        let limit = ARCHIVE_LINE_MAX_LEN as u64 + 1;
+        // Two bytes over the limit, for the CRLF of a line exactly that long (round 13).
+        let limit = ARCHIVE_LINE_MAX_LEN as u64 + 2;
         if capture.by_ref().take(limit).read_until(b'\n', &mut line)? == 0 {
             return Ok(None);
         }
-        if line.last() == Some(&b'\n') {
+        let terminated = line.last() == Some(&b'\n');
+        if terminated {
             line.pop();
-        } else if line.len() > ARCHIVE_LINE_MAX_LEN {
-            capture.skip_until(b'\n')?;
+        }
+        if line.len() - usize::from(line.last() == Some(&b'\r')) > ARCHIVE_LINE_MAX_LEN {
+            if !terminated {
+                capture.skip_until(b'\n')?;
+            }
             continue;
         }
         let Ok(event) = serde_json::from_slice::<serde_json::Value>(&line) else {
@@ -5632,48 +5665,77 @@ mod tests {
         );
     }
 
-    /// #592: a raw Codex `turn.failed` quota line inside a Claude stream is not
-    /// the stage's denial. The Claude stream's own final `result` decides it, so a
-    /// successful Claude stage stays `Success` and the idle check reads
-    /// `NotDenied`. Control: a plain Codex quota capture is still `Denied`.
+    /// #592: a Codex quota `turn.failed` counts only in a capture Codex opened. A raw
+    /// one inside a Claude stream does not overturn the stage, whether its final
+    /// `result` carries a success marker, carries none, or has not arrived; the
+    /// verdict and the idle check agree (D-16). The same holds inside an OpenCode
+    /// stream. Controls: a Codex quota capture is still a denial for both, also
+    /// when a stray Claude `system/init` line follows Codex's `thread.started`.
     #[test]
-    fn a_codex_turn_failed_inside_a_claude_stream_is_not_a_denial() {
+    fn a_codex_turn_failed_counts_only_in_a_codex_capture() {
         let stray = serde_json::json!({
             "type": "turn.failed",
             "error": {"message": "You've hit your usage limit. Try again at 3:36 PM."}
         })
         .to_string();
-        let capture = stream_capture_of(&[
+        let phase = PhaseId::new(7);
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".devflow")).unwrap();
+        let read = |capture: &str| {
+            std::fs::write(stdout_path(dir.path(), phase), capture).unwrap();
+            (
+                evaluate_layer1(dir.path(), phase).map(|r| r.status),
+                capture_rate_limit_denial(dir.path(), phase),
+            )
+        };
+
+        let marked = stream_capture_of(&[
             V3_RATE_LIMIT_EVENT_ALLOWED,
             &stray,
             &v3_result_event(V3_RESULT_TURN1, MARKER_SUCCESS),
         ]);
         assert_eq!(
-            parse_claude_event_result(&capture).map(|r| r.status),
-            Some(AgentStatus::Success),
+            read(&marked),
+            (Some(AgentStatus::Success), CaptureDenial::NotDenied),
             "a stray Codex line does not overturn the Claude stage's success"
         );
+        let unmarked = stream_capture_of(&[&stray, &v3_result_event(V3_RESULT_TURN1, NO_MARKER)]);
+        let no_result = stream_capture_of(&[&stray]);
+        for (capture, case) in [(unmarked, "an unmarked result"), (no_result, "no result")] {
+            let (verdict, denial) = read(&capture);
+            assert_ne!(verdict, Some(AgentStatus::RateLimited), "{case}");
+            assert_eq!(denial, CaptureDenial::NotDenied, "{case}");
+        }
 
-        let phase = PhaseId::new(7);
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(dir.path().join(".devflow")).unwrap();
-        std::fs::write(stdout_path(dir.path(), phase), &capture).unwrap();
+        let opencode = format!("{{\"type\":\"step_start\"}}\n{stray}\n");
         assert_eq!(
-            capture_rate_limit_denial(dir.path(), phase),
+            parse_codex_event_result(&opencode).map(|r| r.status),
+            None,
+            "an OpenCode stream"
+        );
+        assert_eq!(
+            read(&opencode).1,
             CaptureDenial::NotDenied,
-            "the idle check agrees with the verdict"
+            "an OpenCode stream"
         );
 
-        std::fs::write(
-            stdout_path(dir.path(), phase),
-            codex_quota_capture("You've hit your usage limit. Try again at 3:36 PM."),
-        )
-        .unwrap();
+        let antigravity = format!("{{\"event\":\"init\"}}\n{stray}\n");
         assert_eq!(
-            capture_rate_limit_denial(dir.path(), phase),
-            CaptureDenial::Denied,
-            "control: a Codex capture's quota denial is still a denial"
+            read(&antigravity).1,
+            CaptureDenial::NotDenied,
+            "an Antigravity stream"
         );
+
+        let quota = codex_quota_capture("You've hit your usage limit. Try again at 3:36 PM.");
+        let (first, rest) = quota.split_once('\n').unwrap();
+        let with_init = format!("{first}\n{V3_INIT_EVENT}\n{rest}");
+        for (capture, case) in [(quota.clone(), "plain"), (with_init, "stray init")] {
+            assert_eq!(
+                read(&capture),
+                (Some(AgentStatus::RateLimited), CaptureDenial::Denied),
+                "control: a Codex quota capture ({case}) is still a denial"
+            );
+        }
     }
 
     /// #584 torn JSON: a torn JSON event line is not prose, so the Codex
@@ -9429,6 +9491,16 @@ mod tests {
                 .expect("control: a line of exactly the limit is read");
             assert_eq!(found, longest.as_bytes());
         }
+        // Round 13: the limit leaves out a CRLF newline too.
+        let (found, _) = first_archivable_denial(format!("{longest}\r\n").as_bytes())
+            .unwrap()
+            .expect("a CRLF line of exactly the limit is read");
+        assert_eq!(found, format!("{longest}\r").as_bytes());
+        let after_crlf = format!("{overlong}\r\n{line}\n");
+        let (found, _) = first_archivable_denial(after_crlf.as_bytes())
+            .unwrap()
+            .expect("the denial after an overlong CRLF line is read");
+        assert_eq!(found, line.as_bytes());
     }
 
     /// Round 11: the scan returns the first of two denials and reads nothing after them,
