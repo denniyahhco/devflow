@@ -9152,7 +9152,14 @@ mod tests {
         let _unprivileged = FsuidNobody::engage(&[root, capture.parent().unwrap(), &capture]);
         let unreadable = std::fs::read(&capture).is_err();
         #[cfg(target_os = "linux")]
-        assert!(unreadable, "the mode-000 capture is unreadable");
+        {
+            // SAFETY: geteuid has no preconditions and cannot fail.
+            let root_unguarded = unsafe { libc::geteuid() } == 0 && _unprivileged.is_none();
+            assert!(
+                unreadable || root_unguarded,
+                "the mode-000 capture is unreadable"
+            );
+        }
         if unreadable {
             std::fs::write(&marker, b"").unwrap();
             assert!(
@@ -9171,7 +9178,8 @@ mod tests {
     }
 
     /// Root reads through any mode bits: as root on Linux, hand `owned` to nobody and
-    /// read as nobody on this thread until the guard drops; as anyone else, nothing.
+    /// read as nobody on this thread until the guard drops; as anyone else, or as a
+    /// root that cannot chown to nobody, nothing.
     #[cfg(target_os = "linux")]
     struct FsuidNobody;
 
@@ -9184,7 +9192,11 @@ mod tests {
                 return None;
             }
             for path in owned {
-                std::os::unix::fs::chown(path, Some(NOBODY), Some(NOBODY)).unwrap();
+                // Root without CAP_CHOWN, or in a namespace with no nobody, cannot hand
+                // the tree over (re-review 8): no guard, and the caller skips.
+                if std::os::unix::fs::chown(path, Some(NOBODY), Some(NOBODY)).is_err() {
+                    return None;
+                }
             }
             // SAFETY: setfsuid changes only this test thread's filesystem uid; `Drop`
             // restores it to 0, on a panic too.
@@ -9239,10 +9251,17 @@ mod tests {
         );
         assert!(
             matches!(
+                archive_denial_before_rollover(root, phase, &target),
+                Ok(Some(_))
+            ),
+            "control: the regular target archives at rollover"
+        );
+        assert!(
+            matches!(
                 archive_first_denial_event(root, phase, Some(Stage::Code), &target, 1),
                 Ok(Some(_))
             ),
-            "control: the regular target archives"
+            "control: the regular target archives at the stage end"
         );
     }
 

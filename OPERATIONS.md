@@ -917,10 +917,11 @@ capture still open to a reader left running past the bounded close is not
 archived then. The next launch, before it rolls the capture into history,
 archives a denial not yet kept as `phase-NN-unstaged-<capture modified ms>-<key>.json`
 (with `-2`, `-3`, … after the milliseconds when that name is taken), so a
-runner that crashed or left the capture open does not lose the denial to
-rollover. The archive is evidence, written best effort: when its write fails,
-the rollover logs a warning and goes on, and the capture is then pruned from
-history like any other. A capture whose
+denial left by a runner that crashed or left the capture open is kept when
+that archive is written. The archive is best effort: when the capture cannot
+be read or the archive cannot be written, the rollover goes on, and the
+capture is then pruned from history like any other. The warning it logs is a
+tracing event, shown only when `RUST_LOG` names a filter. A capture whose
 denial is already kept carries a `.denial-archived` marker beside it until it
 rolls over, so a rollover retried after it failed archives that denial once.
 A runner that dies between writing an archive and its marker can still leave a
