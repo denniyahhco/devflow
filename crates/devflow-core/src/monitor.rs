@@ -17,7 +17,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, TryLockError, mpsc};
 use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
@@ -736,6 +736,9 @@ struct StreamThreads {
     exit_watch: std::thread::JoinHandle<()>,
     capture: SharedCapture,
     pending: PendingLine,
+    /// Set by [`close_shared_capture`] once it has taken the capture, so the reader
+    /// discards what it reads from then on without taking the capture lock.
+    closed: Arc<AtomicBool>,
 }
 
 /// What [`StreamThreads::join_within`] left running at its bound.
@@ -788,6 +791,7 @@ impl StreamThreads {
             exit_watch,
             capture,
             pending,
+            closed,
         } = self;
         let mut unfinished = Vec::new();
         for (name, handle) in [
@@ -805,7 +809,7 @@ impl StreamThreads {
         if unfinished.is_empty() {
             return None;
         }
-        let close = close_shared_capture(&capture, &pending, wait);
+        let close = close_shared_capture(&capture, &pending, &closed, wait);
         Some(UnjoinedStreamThreads {
             unfinished,
             waited,
@@ -832,6 +836,7 @@ impl StreamThreads {
 fn close_shared_capture(
     capture: &SharedCapture,
     pending: &PendingLine,
+    closed: &AtomicBool,
     wait: Duration,
 ) -> CaptureClose {
     let started = std::time::Instant::now();
@@ -844,6 +849,7 @@ fn close_shared_capture(
         if let Some(mut slot) = slot {
             let pending_bytes_appended = append_pending_bytes(&mut slot, pending);
             *slot = None;
+            closed.store(true, Ordering::Release);
             return CaptureClose {
                 closed: true,
                 pending_bytes_appended,
@@ -880,14 +886,15 @@ fn append_pending_bytes(slot: &mut Option<std::fs::File>, pending: &PendingLine)
 }
 
 /// Publish `chunk`, bytes of a line that has not ended yet, into `pending` for the
-/// bounded close, holding the capture and then `pending` (the lock order). Once
-/// the close has taken the capture (`None`), the bytes are discarded instead
-/// (#584 item 6): nothing reads `pending` after the close, so a detached reader
-/// that kept extending it would grow it for as long as an escaped process
-/// writes, as ARCHITECTURE.md says it does not.
-fn publish_unterminated_bytes(capture: &SharedCapture, pending: &PendingLine, chunk: &[u8]) {
-    let slot = capture.lock().unwrap_or_else(PoisonError::into_inner);
-    if slot.is_none() {
+/// bounded close. Once the close has taken the capture (`closed`), the bytes are
+/// discarded instead (#584 item 6): nothing reads `pending` after the close, so a
+/// detached reader that kept extending it would grow it for as long as an escaped
+/// process writes, as ARCHITECTURE.md says it does not. The flag, not the capture
+/// lock, so a reader flooded with unterminated bytes never contends with the
+/// close's `try_lock`; a chunk read as the close lands can still reach `pending`
+/// once, which bounds it.
+fn publish_unterminated_bytes(closed: &AtomicBool, pending: &PendingLine, chunk: &[u8]) {
+    if closed.load(Ordering::Acquire) {
         return;
     }
     pending
@@ -1155,6 +1162,8 @@ fn drive_stream_io(
     let reader_tx = event_tx.clone();
     let reader_capture = Arc::clone(&capture);
     let reader_pending = Arc::clone(&pending);
+    let closed = Arc::new(AtomicBool::new(false));
+    let reader_closed = Arc::clone(&closed);
     // Lines the reader has read, counted before the tee and the send, so a
     // wake can tell a line still on its way from a real silence (review #9).
     let lines_read = Arc::new(AtomicU64::new(0));
@@ -1204,7 +1213,7 @@ fn drive_stream_io(
             let Some(newline) = chunk.iter().position(|b| *b == b'\n') else {
                 // No line ended in this read: publish its bytes and read on.
                 let read = chunk.len();
-                publish_unterminated_bytes(&reader_capture, &reader_pending, chunk);
+                publish_unterminated_bytes(&reader_closed, &reader_pending, chunk);
                 reader_buf.consume(read);
                 continue;
             };
@@ -1431,6 +1440,7 @@ fn drive_stream_io(
         exit_watch,
         capture,
         pending,
+        closed,
     })
 }
 
@@ -1618,8 +1628,9 @@ pub fn run_stage(
         crate::stop::end_group_while_running(token, pid);
     }
 
-    // A stream stage's idle timeout that was suppressed on a quota denial at
-    // the idle check, re-judged once the capture is final (FAIL-04 order 1).
+    // An idle timeout that was suppressed on a quota denial at the idle check
+    // (a stream stage's, or a capture-idle Codex stage's), re-judged once the
+    // capture is final (FAIL-04 order 1).
     let mut suppressed: Option<SuppressedIdleTimeout> = None;
     let threads = match (&spec.io, stream_capture) {
         (
@@ -1675,9 +1686,10 @@ pub fn run_stage(
                 &exit_rx,
                 || {},
                 |kill| {
-                    // The withdrawal below is the stream shape's only: this
-                    // shape has no reader holding back a partial line.
-                    let _suppressed =
+                    // #584 item 4 re-review: a Codex quota denial is suppressed
+                    // here too, so it is judged again below once the agent ends:
+                    // a line Codex writes as it is terminated can still tear it.
+                    suppressed =
                         fire_idle_timeout(&spec.project_root, spec.phase, &spec.workdir, pid, kill);
                 },
             );
@@ -1707,6 +1719,14 @@ pub fn run_stage(
         AgentOutcome::Stopped => crate::stop::STOPPED_EXIT_CODE,
     };
     std::fs::write(&exit_file, format!("{code}\n"))?;
+    // The capture-idle shape writes its capture through the agent's own
+    // descriptor, so it is final once the agent is reaped: a suppression is
+    // judged again on it as the stream shape's is below.
+    if matches!(spec.io, StageIo::CaptureIdle { .. })
+        && let Some(suppressed) = suppressed.take()
+    {
+        withdraw_denial_suppression_unless_denied(&spec.project_root, spec.phase, &suppressed);
+    }
     if let Some(threads) = threads {
         // Test-only (50-26): park here, after the exit file and before the
         // stream threads are waited for. Compiled out of release builds.
@@ -1992,8 +2012,8 @@ fn fire_idle_timeout(
     if torn {
         warn!(
             "idle timeout after {idle_secs}s: the capture has a torn JSON line with no parsed \
-             result after it, so if the agent is Claude a quota denial cannot be ruled out \
-             (only Claude's stream is classified for one); recording the timeout with \
+             result after it, so for a Claude or Codex capture a quota denial cannot be ruled \
+             out (only those two are classified for one); recording the timeout with \
              capture_torn_final_line"
         );
     }
@@ -3848,6 +3868,48 @@ exit 0
             "a capture-idle stage silent past its 1 s window was not recorded as an idle \
              timeout (exit code {code})"
         );
+    }
+
+    /// #584 item 4 re-review: a capture-idle Codex stage idle-killed on a quota
+    /// denial, which tears its capture as it is terminated, is recorded as a torn
+    /// idle timeout once it ends. Control: the same denial with no write at the
+    /// kill stays suppressed (no record), so the denial decides the stage.
+    #[test]
+    fn a_codex_denial_torn_at_its_idle_kill_is_recorded() {
+        let denial = serde_json::json!({
+            "type": "turn.failed",
+            "error": {"message": "You\u{2019}ve hit your usage limit. Try again at 3:36 PM."}
+        })
+        .to_string();
+        for (number, tear) in [(73, true), (74, false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let phase = PhaseId::new(number);
+            std::fs::create_dir_all(root.join(".devflow")).unwrap();
+            let on_term = if tear {
+                r#"on_term() { printf '%s' '{"type":"item.comp'; exit 143; }"#
+            } else {
+                "on_term() { exit 143; }"
+            };
+            let script = format!(
+                "{on_term}\ntrap on_term TERM\nprintf '%s\\n' '{denial}'\nsleep 5 &\nwait $!\n"
+            );
+            supervise_capture_idle_child(root, phase, Duration::from_secs(1), None, &script);
+            let record = crate::agent_result::idle_timeout_path(root, phase);
+            if tear {
+                let written: serde_json::Value =
+                    serde_json::from_str(&std::fs::read_to_string(&record).expect(
+                        "a torn capture after the suppression is recorded as an idle timeout",
+                    ))
+                    .unwrap();
+                assert_eq!(written["capture_torn_final_line"], true, "{written}");
+            } else {
+                assert!(
+                    !record.exists(),
+                    "control: a clean denial keeps the suppression"
+                );
+            }
+        }
     }
 
     /// Control for the test above: an agent that writes within its window is
@@ -7045,13 +7107,15 @@ exit 0
             std::fs::File::create(dir.path().join("capture")).unwrap(),
         )));
         let pending: PendingLine = Arc::new(Mutex::new(Vec::new()));
+        let closed = AtomicBool::new(false);
 
-        publish_unterminated_bytes(&capture, &pending, b"{\"type\":");
+        publish_unterminated_bytes(&closed, &pending, b"{\"type\":");
         assert_eq!(*pending.lock().unwrap(), b"{\"type\":".to_vec(), "control");
 
-        let close = close_shared_capture(&capture, &pending, Duration::from_millis(300));
+        let close = close_shared_capture(&capture, &pending, &closed, Duration::from_millis(300));
         assert!(close.closed);
-        publish_unterminated_bytes(&capture, &pending, b"\"rate_limit_event\"");
+        assert!(closed.load(Ordering::Acquire), "the close sets the flag");
+        publish_unterminated_bytes(&closed, &pending, b"\"rate_limit_event\"");
         assert!(
             pending.lock().unwrap().is_empty(),
             "{:?}",
@@ -7148,7 +7212,7 @@ exit 0
             .expect("the helper takes the capture lock");
 
         let started = Instant::now();
-        let close = close_shared_capture(&capture, &pending, wait);
+        let close = close_shared_capture(&capture, &pending, &AtomicBool::new(false), wait);
         let elapsed = started.elapsed();
         helper.join().expect("the helper thread");
 

@@ -2589,7 +2589,8 @@ fn codex_final_quota_denial(events: &[serde_json::Value]) -> Option<String> {
 /// the clause's FIRST segment, so the clause cap can never cut it.
 ///
 /// Agent-neutral on purpose: a torn line is flagged for any agent's capture,
-/// but only Claude's `rate_limit_event` is a denial the classifier can read, so
+/// but only Claude's `rate_limit_event` and Codex's quota `turn.failed` are
+/// denials the classifier can read (#584 item 4), so
 /// "a quota denial cannot be ruled out" would claim a gap that an Antigravity
 /// capture has whether or not its last line is torn.
 const TORN_FINAL_LINE_SEGMENT: &str = "torn JSON line with no parsed result after it";
@@ -3667,9 +3668,28 @@ pub(crate) fn archive_first_denial_event(
     );
     let path = rate_limit_events_dir(project_root).join(&name);
     if path.try_exists()? {
+        mark_capture_denial_archived(capture);
         return Ok(None);
     }
-    write_denial_archive(project_root, &name, line).map(Some)
+    let written = write_denial_archive(project_root, &name, line)?;
+    mark_capture_denial_archived(capture);
+    Ok(Some(written))
+}
+
+/// The marker beside a capture that says its first denial is archived (#584 item 9,
+/// re-review): rollover then skips it. Exact per capture, where a key match is not:
+/// two captures with byte-identical uuid-less denials share a key.
+fn denial_archived_marker(capture: &Path) -> PathBuf {
+    let mut marker = capture.as_os_str().to_owned();
+    marker.push(".denial-archived");
+    PathBuf::from(marker)
+}
+
+/// Write [`denial_archived_marker`] for `capture`; best effort, like the archive.
+fn mark_capture_denial_archived(capture: &Path) {
+    if let Err(err) = std::fs::write(denial_archived_marker(capture), b"") {
+        tracing::warn!("could not mark the capture's denial as archived: {err}");
+    }
 }
 
 /// The first archivable denial line of `bytes` ([`is_archivable_denial`]) and its
@@ -3710,9 +3730,9 @@ fn write_denial_archive(project_root: &Path, name: &str, line: &[u8]) -> std::io
 /// Archive the first denial event of the phase's stage capture before it rolls over
 /// into history (D-13, #584 item 9): the runner archives it when the stage ends, but
 /// a runner that crashed first leaves it to the next launch's rollover, which
-/// [`prune_history`] would otherwise age out. Skipped when an archive of this phase
-/// already holds the same key (the stage-end archive of the same capture). Named
-/// `unstaged`, with the capture's modification time in place of its start.
+/// [`prune_history`] would otherwise age out. Skipped when the stage end already
+/// archived this capture ([`denial_archived_marker`]). Named `unstaged`, with the
+/// capture's modification time in place of its start.
 fn archive_denial_before_rollover(
     project_root: &Path,
     phase: PhaseId,
@@ -3726,21 +3746,11 @@ fn archive_denial_before_rollover(
     let Some((line, key)) = first_archivable_denial(&bytes) else {
         return Ok(None);
     };
+    if denial_archived_marker(capture).try_exists()? {
+        return Ok(None);
+    }
     let prefix = format!("phase-{}-", phase.padded());
     let suffix = format!("-{key}.json");
-    match std::fs::read_dir(rate_limit_events_dir(project_root)) {
-        Ok(entries) => {
-            for entry in entries {
-                let name = entry?.file_name();
-                let name = name.to_string_lossy();
-                if name.starts_with(&prefix) && name.ends_with(&suffix) {
-                    return Ok(None);
-                }
-            }
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => return Err(err),
-    }
     let modified_ms = std::fs::metadata(capture)?
         .modified()
         .ok()
@@ -3748,7 +3758,15 @@ fn archive_denial_before_rollover(
         .map_or(0, |since| {
             u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
         });
-    let name = format!("{prefix}unstaged-{modified_ms}{suffix}");
+    // Two captures can share a modification millisecond and a key; a numbered name
+    // keeps both, where the rename would replace the first.
+    let dir = rate_limit_events_dir(project_root);
+    let mut name = format!("{prefix}unstaged-{modified_ms}{suffix}");
+    let mut copy = 1;
+    while dir.join(&name).try_exists()? {
+        copy += 1;
+        name = format!("{prefix}unstaged-{modified_ms}-{copy}{suffix}");
+    }
     write_denial_archive(project_root, &name, line).map(Some)
 }
 
@@ -3857,6 +3875,9 @@ fn archive_phase_files_with_stamp(
             "could not archive the capture's first rate-limit denial event before rollover: {err}"
         );
     }
+    // The marker belongs to the capture rolled over here; the next capture starts
+    // unmarked.
+    let _ = std::fs::remove_file(denial_archived_marker(&stdout_src));
     let exit_src = exit_code_path(project_root, phase);
     let stdout_exists = stdout_src.exists();
     let exit_exists = exit_src.exists();
@@ -8965,6 +8986,45 @@ mod tests {
             2,
             "{:?}",
             archived_denials(root)
+        );
+    }
+
+    /// #584 item 9 re-review: two successive captures with byte-identical uuid-less
+    /// denials (one key) each keep their denial at rollover; a key match across the
+    /// phase is not "this capture is archived". Control: the stage end's archive of
+    /// the second capture leaves rollover nothing to add.
+    #[test]
+    fn identical_uuidless_denials_in_two_captures_are_both_archived() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(85);
+        let line = rate_limit_line("rejected", None);
+        write_capture_lines(root, phase, &[V3_INIT_EVENT.to_string(), line.clone()]);
+        archive_phase_files(root, root, phase, 5).unwrap();
+        write_capture_lines(root, phase, &[V3_INIT_EVENT.to_string(), line.clone()]);
+        archive_phase_files(root, root, phase, 5).unwrap();
+        assert_eq!(
+            archived_denials(root).len(),
+            2,
+            "{:?}",
+            archived_denials(root)
+        );
+
+        write_capture_lines(root, phase, &[V3_INIT_EVENT.to_string(), line]);
+        let capture = stdout_path(root, phase);
+        archive_first_denial_event(root, phase, Some(Stage::Code), &capture, 3000)
+            .unwrap()
+            .expect("the stage end archives the third capture's denial");
+        archive_phase_files(root, root, phase, 5).unwrap();
+        assert_eq!(
+            archived_denials(root).len(),
+            3,
+            "{:?}",
+            archived_denials(root)
+        );
+        assert!(
+            !denial_archived_marker(&capture).exists(),
+            "the marker rolls over too"
         );
     }
 

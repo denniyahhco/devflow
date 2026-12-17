@@ -1065,15 +1065,14 @@ pub(crate) enum RotationSource {
 /// each member, in order, gets [`validate_fallback_agent`] (`source` the flag) or
 /// [`validate_fallback_agent_from_config`] (`source` the config key). Reads nothing
 /// from disk and writes nothing, so a refusal leaves the run as it was.
-pub(crate) fn validate_fallback_rotation(
-    state: &State,
+/// The refusal of a rotation that names a member twice, for its `source`. Checked
+/// by [`validate_fallback_rotation`], and by `start` on `devflow.toml`'s list
+/// before it skips the run's own agent, so that skip cannot hide a duplicate
+/// (#584 item 5, re-review).
+pub(crate) fn refuse_listed_twice(
     members: &[AgentKind],
     source: RotationSource,
 ) -> Result<(), RotationRefusal> {
-    let check = |member: AgentKind| match source {
-        RotationSource::Flag => validate_fallback_agent(state, member),
-        RotationSource::Config => validate_fallback_agent_from_config(state, member),
-    };
     for (index, &member) in members.iter().enumerate() {
         if members[..index].contains(&member) {
             return Err(RotationRefusal::from(CliError::Message(match source {
@@ -1088,6 +1087,19 @@ pub(crate) fn validate_fallback_rotation(
             })));
         }
     }
+    Ok(())
+}
+
+pub(crate) fn validate_fallback_rotation(
+    state: &State,
+    members: &[AgentKind],
+    source: RotationSource,
+) -> Result<(), RotationRefusal> {
+    let check = |member: AgentKind| match source {
+        RotationSource::Flag => validate_fallback_agent(state, member),
+        RotationSource::Config => validate_fallback_agent_from_config(state, member),
+    };
+    refuse_listed_twice(members, source)?;
     // The run's own agent: the per-member check reports it before any other check.
     if let Some(&own) = members.iter().find(|member| **member == state.agent) {
         return check(own);
@@ -1470,15 +1482,39 @@ pub(crate) enum PreflightOutcome {
 /// writing another gate, so reaching it aborts with a logged
 /// `preflight_retry_ceiling_reached` event instead of polling a second
 /// 7-day gate timeout nobody will ever answer (T-18-27, T-18-30).
+#[cfg(test)]
 pub(crate) fn run_preflight(
     project_root: &Path,
     state: &mut State,
     driver: &dyn agents::AgentDriver,
 ) -> Result<PreflightOutcome, CliError> {
+    run_preflight_with(project_root, state, driver, &|_| {})
+}
+
+/// Set in a test process to make every preflight's checks refuse, so a test can
+/// drive the real refusal path (its event, its gate) from any thread.
+#[cfg(test)]
+pub(crate) static PREFLIGHT_REFUSES: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// [`run_preflight`], calling `on_refused` with the failing check's reason once the
+/// checks refuse the launch, before the ceiling abort or the gate (#584 item 11:
+/// a relaunch after a handoff records its failure while the gate waits).
+pub(crate) fn run_preflight_with(
+    project_root: &Path,
+    state: &mut State,
+    driver: &dyn agents::AgentDriver,
+    on_refused: &dyn Fn(&str),
+) -> Result<PreflightOutcome, CliError> {
     let stage = state.stage;
-    if let Err(reason) =
-        generic_preflight_checks(project_root, state).and_then(|()| driver.health(state))
-    {
+    let checked = generic_preflight_checks(project_root, state).and_then(|()| driver.health(state));
+    #[cfg(test)]
+    let checked = if PREFLIGHT_REFUSES.load(std::sync::atomic::Ordering::SeqCst) {
+        Err("test fault: the preflight refused".to_string())
+    } else {
+        checked
+    };
+    if let Err(reason) = checked {
         // D-17 (#287): a health check that timed out is named by its own event before
         // the refusal path below, which it then takes like any failed check.
         if agents::health_check_timed_out(&reason) {
@@ -1493,6 +1529,7 @@ pub(crate) fn run_preflight(
                 }),
             );
         }
+        on_refused(&reason);
         // Check the ceiling BEFORE writing another gate — writing the gate
         // first would let the ceiling case open yet another gate nobody
         // will answer (T-18-27).

@@ -407,7 +407,7 @@ pub(crate) fn start(
     // key (or the old `fallback_agent` key) refuses `start` whatever the flags
     // say: the flags win the value, they do not excuse a broken config file
     // (stricter than `base_branch`, whose env override skips the file).
-    let (rotation, from_config) = match fallback {
+    let (rotation, from_config, skipped) = match fallback {
         FallbackSource::FlagOrConfig(flags) => {
             let config_rotation =
                 config::fallback_agents(project_root).map_err(CliError::Message)?;
@@ -415,16 +415,15 @@ pub(crate) fn start(
                 // #584 item 5 (operator amendment to D-02, 2026-12-16): a key member
                 // equal to the run's agent is skipped with a note, not refused, so a
                 // standing default can name the agent a run starts on. An explicit
-                // `--fallback-agent` naming it is still refused below.
+                // `--fallback-agent` naming it is still refused below. A duplicate is
+                // refused first, so the skip cannot hide one (re-review).
+                crate::preflight::refuse_listed_twice(&config_rotation, RotationSource::Config)?;
                 let (config_rotation, skipped) =
                     config_rotation_without_run_agent(config_rotation, state.agent);
-                if skipped {
-                    let _ = writeln!(out, "{}", skipped_config_member_note(state.agent));
-                }
                 let from_config = !config_rotation.is_empty();
-                (config_rotation, from_config)
+                (config_rotation, from_config, skipped)
             } else {
-                (flags, false)
+                (flags, false, false)
             }
         }
     };
@@ -440,6 +439,10 @@ pub(crate) fn start(
         RotationSource::Flag
     };
     validate_fallback_rotation(&state, &rotation, source)?;
+    // Said once the rotation is accepted, so a refused rotation prints no skip note.
+    if skipped {
+        let _ = writeln!(out, "{}", skipped_config_member_note(state.agent));
+    }
     if !rotation.is_empty() {
         print_rotation_notice_to(&mut *out, &rotation, state.agent);
     }
@@ -5161,7 +5164,9 @@ fn render_pending_gates(project_root: &Path, open: &[OpenGate], now: u64) -> Opt
             rate_limit_view::gate_rate_limit_lines(project_root, gate.phase, gate.stage, read_at);
         let (cause, relaunch) = match &rate_limit {
             Some(lines) => (
-                "rate limited \u{2014} waiting for you: ",
+                // #584 item 2 re-review: a rate_limit-kind gate also holds a
+                // utilization stop, where no limit was hit.
+                "usage limit \u{2014} waiting for you: ",
                 lines.iter().map(|line| format!("  {line}\n")).collect(),
             ),
             None => ("", String::new()),
@@ -21391,9 +21396,12 @@ mod tests {
                 stdout.contains("1 passed"),
                 "not exactly one test passed{context}"
             );
-            assert!(
-                stdout.contains(&skipped_config_member_note(AgentKind::Codex)),
-                "the skip note is not on stdout{context}"
+            assert_eq!(
+                stdout
+                    .matches(&skipped_config_member_note(AgentKind::Codex))
+                    .count(),
+                1,
+                "the skip note is on stdout once: never for a refused rotation{context}"
             );
             assert!(
                 !stdout.contains("fallback rotation after codex"),
@@ -21419,6 +21427,52 @@ mod tests {
             false,
         )
         .expect("the key's own-agent member is skipped, not refused");
+
+        // Re-review: the skip cannot hide a duplicate; it is refused naming the key.
+        std::fs::write(
+            root.join("devflow.toml"),
+            "fallback_agents = [\"codex\", \"codex\"]\n",
+        )
+        .unwrap();
+        let twice = start(
+            root,
+            phase,
+            AgentKind::Codex,
+            Mode::Supervise,
+            false,
+            true,
+            None,
+            false,
+            FallbackSource::FlagOrConfig(vec![]),
+            false,
+        );
+        assert!(
+            twice
+                .as_ref()
+                .is_err_and(|err| err.to_string().contains("lists codex twice")),
+            "a duplicate own-agent member is refused: {twice:?}"
+        );
+        // Re-review: a rotation refused for another member prints no skip note (the
+        // parent counts the note once, from the accepted start above).
+        std::fs::write(
+            root.join("devflow.toml"),
+            "fallback_agents = [\"codex\", \"antigravity\"]\n",
+        )
+        .unwrap();
+        let other = start(
+            root,
+            phase,
+            AgentKind::Codex,
+            Mode::Supervise,
+            false,
+            true,
+            None,
+            false,
+            FallbackSource::FlagOrConfig(vec![]),
+            false,
+        );
+        assert!(other.is_err(), "antigravity is refused: {other:?}");
+        std::fs::write(root.join("devflow.toml"), "fallback_agents = [\"codex\"]\n").unwrap();
 
         // Control: the flag naming the run's agent is still refused.
         let refused = start(
@@ -26503,7 +26557,7 @@ mod tests {
         assert!(!banner.contains("in 2 h 8 m"), "a stale distance: {banner}");
         let gate_line = banner.lines().nth(1).unwrap_or_default();
         assert!(
-            gate_line.contains(": rate limited \u{2014} waiting for you"),
+            gate_line.contains(": usage limit \u{2014} waiting for you"),
             "the banner leads with the cause: {banner}"
         );
         assert_eq!(banner.matches(&utc).count(), 1, "{banner}");
