@@ -858,9 +858,9 @@ fn close_shared_capture(
             };
         }
         if started.elapsed() >= wait {
-            // Re-review 4: nothing drains `pending` after a close that gave up either,
-            // so the detached reader stops extending it here too.
-            closed.store(true, Ordering::Release);
+            // Re-review 5: the flag stays unset. The reader still owns this capture, so
+            // it keeps writing whole lines (`pending` and the chunk that ends one);
+            // discarding the unterminated part here would write a line's tail alone.
             return CaptureClose {
                 closed: false,
                 pending_bytes_appended: false,
@@ -7329,11 +7329,11 @@ exit 0
         let flag = AtomicBool::new(false);
         let close = close_shared_capture(&capture, &pending, &flag, wait);
         let elapsed = started.elapsed();
-        // #584 item 6, re-review 4: a close that gave up still stops the reader
-        // extending `pending`, which nothing drains after it.
+        // #584 item 6, re-review 5: a close that gave up leaves the flag unset, so the
+        // reader, which still owns the capture, writes whole lines and never a tail.
         assert!(
-            flag.load(Ordering::Acquire),
-            "the flag is set on a timed-out close"
+            !flag.load(Ordering::Acquire),
+            "a timed-out close must not set the discard flag"
         );
         helper.join().expect("the helper thread");
 

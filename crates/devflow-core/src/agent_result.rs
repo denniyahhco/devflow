@@ -3738,17 +3738,21 @@ fn archive_denial_before_rollover(
     phase: PhaseId,
     capture: &Path,
 ) -> std::io::Result<Option<PathBuf>> {
-    let bytes = match std::fs::read(capture) {
-        Ok(bytes) => bytes,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(err),
-    };
-    let Some((line, key)) = first_archivable_denial(&bytes) else {
-        return Ok(None);
-    };
+    // Re-review 5: the marker first, and only a regular file is read, so a capture
+    // already kept, or a path that is not a file, costs no read on the launch path.
     if denial_archived_marker(capture).try_exists()? {
         return Ok(None);
     }
+    match std::fs::symlink_metadata(capture) {
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => return Ok(None),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    }
+    let bytes = std::fs::read(capture)?;
+    let Some((line, key)) = first_archivable_denial(&bytes) else {
+        return Ok(None);
+    };
     let prefix = format!("phase-{}-", phase.padded());
     let suffix = format!("-{key}.json");
     let modified_ms = std::fs::metadata(capture)?
