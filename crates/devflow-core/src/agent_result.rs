@@ -641,7 +641,10 @@ fn is_codex_stream_event(event: &serde_json::Value) -> bool {
 /// Whether a capture is Codex's alone: it holds a Codex stream event
 /// ([`is_codex_stream_event`]) and no other agent's stream marker anywhere
 /// ([`is_claude_event_stream`], [`is_antigravity_event_stream`],
-/// [`is_opencode_event_stream`]) (#592). A capture can carry another agent's raw
+/// [`is_opencode_event_stream`]) (#592). Claude's marker is any `system`, `user` or
+/// `assistant` event ([`is_claude_typed_event`]), not only `system/init`, so a
+/// Claude capture cut off before its init, with only `system/hook_started` lines,
+/// is still Claude's (round 15). A capture can carry another agent's raw
 /// lines (a hook, a nested CLI sharing stdout), and order proves nothing: a live
 /// Claude stream opens with `system/hook_started` lines before `system/init`, so a
 /// hook's stray line comes before init (round 14). A mixed capture is therefore
@@ -649,7 +652,7 @@ fn is_codex_stream_event(event: &serde_json::Value) -> bool {
 /// alike, rather than a stray Codex line discarding another agent's finished work.
 fn codex_owns_capture(events: &[serde_json::Value]) -> bool {
     events.iter().any(is_codex_stream_event)
-        && !is_claude_event_stream(events)
+        && !events.iter().any(is_claude_typed_event)
         && !is_antigravity_event_stream(events)
         && !is_opencode_event_stream(events)
 }
@@ -1025,6 +1028,15 @@ fn is_claude_event_stream(events: &[serde_json::Value]) -> bool {
     events.iter().any(is_claude_init_event)
 }
 
+/// A Claude-only event type: `system`, `user` or `assistant`. Real Codex captures
+/// never carry these types ([`classify`] rule 2).
+fn is_claude_typed_event(event: &serde_json::Value) -> bool {
+    matches!(
+        event.get("type").and_then(serde_json::Value::as_str),
+        Some("system" | "user" | "assistant")
+    )
+}
+
 /// The Claude `system/init` event [`is_claude_event_stream`] looks for.
 fn is_claude_init_event(event: &serde_json::Value) -> bool {
     event.get("type").and_then(serde_json::Value::as_str) == Some("system")
@@ -1215,12 +1227,7 @@ fn classify(capture: &ParsedCapture) -> CaptureKind {
         return CaptureKind::PlainText;
     }
 
-    if capture.events.iter().any(|v| {
-        matches!(
-            v.get("type").and_then(serde_json::Value::as_str),
-            Some("system" | "user" | "assistant")
-        )
-    }) {
+    if capture.events.iter().any(is_claude_typed_event) {
         return CaptureKind::ClaudeStream;
     }
     if capture.events.iter().any(|v| {
@@ -2575,7 +2582,7 @@ fn classify_capture_denial(capture: &ParsedCapture) -> (CaptureDenial, Option<St
         Some(retry) => (CaptureDenial::Denied, Some(retry)),
         // #584 item 4: Codex is the agent with an idle window, so the idle
         // check must read its quota denial too, or the idle record outranks it.
-        // #592: only in a capture Codex opened ([`codex_owns_capture`]).
+        // #592: only in a capture that is Codex's alone ([`codex_owns_capture`]).
         None => match codex_final_quota_denial(&capture.events) {
             Some(retry) => (CaptureDenial::Denied, Some(retry)),
             None => (CaptureDenial::NotDenied, None),
@@ -2585,7 +2592,7 @@ fn classify_capture_denial(capture: &ParsedCapture) -> (CaptureDenial, Option<St
 
 /// The retry text of a Codex quota denial carried by the capture's final
 /// terminal event, when that event is a `turn.failed` whose `error.message`
-/// [`codex_quota_retry`] accepts; `None` for a capture Codex did not open
+/// [`codex_quota_retry`] accepts; `None` for a capture that is not Codex's alone
 /// ([`codex_owns_capture`], #592). The same field and the same terminal event
 /// [`parse_codex_event_result`] reads, so the idle check and the verdict agree.
 fn codex_final_quota_denial(events: &[serde_json::Value]) -> Option<String> {
@@ -5732,6 +5739,20 @@ mod tests {
             read(&hook_first),
             (Some(AgentStatus::Success), CaptureDenial::NotDenied),
             "a stray Codex line before Claude's init"
+        );
+
+        // Round 15: a Claude capture cut off before its init (a hook that printed the
+        // stray line and stalled) holds only hook events, and is still Claude's.
+        let before_init = format!("{hook}\n{stray}\n");
+        assert_eq!(
+            read(&before_init).1,
+            CaptureDenial::NotDenied,
+            "cut off before init"
+        );
+        assert_ne!(
+            read(&before_init).0,
+            Some(AgentStatus::RateLimited),
+            "cut off before init"
         );
 
         let quota = codex_quota_capture("You've hit your usage limit. Try again at 3:36 PM.");
