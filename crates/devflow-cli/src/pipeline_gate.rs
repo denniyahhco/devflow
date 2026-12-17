@@ -4062,6 +4062,67 @@ mod tests {
         }
     }
 
+    /// #584 item 11, re-review 3: once a hop's refused preflight is approved, a launch
+    /// that then fails names the hop again with its own error, not the stale check (the
+    /// claude registration path is a non-empty directory, so its write fails). Control:
+    /// with nothing in the way the approved launch happens and only the preflight's
+    /// event is on record.
+    #[test]
+    fn a_launch_failing_after_an_approved_post_hop_preflight_names_the_hop() {
+        const NAME: &str = "pipeline_gate::tests::\
+                            a_launch_failing_after_an_approved_post_hop_preflight_names_the_hop";
+        let path_dir = waiting_codex_dir();
+        crate::test_support::add_agent_stub(path_dir.path(), "claude");
+        enter_path_isolated_child!(NAME, path_dir);
+        crate::preflight::PREFLIGHT_REFUSES.store(true, std::sync::atomic::Ordering::SeqCst);
+        for (number, blocked) in [(6194, true), (6195, false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let phase = PhaseId::new(number);
+            let mut state = State::new(phase, AgentKind::Claude, Mode::Supervise, root.into());
+            state.stage = Stage::Code;
+            state.canary = Some(devflow_core::canary::CanaryOutcome::Confirmed);
+            state.infra_failures = devflow_core::mode::MAX_INFRA_FAILURES - 1;
+            workflow::save_state(&state).unwrap();
+            if blocked {
+                let registration = crate::pipeline_launch::ask_registration_path(root, phase);
+                std::fs::create_dir_all(registration.join("occupied")).unwrap();
+            }
+            let relaunch = crate::pipeline_launch::HandoffRelaunch {
+                from: AgentKind::Codex,
+                to: AgentKind::Claude,
+                rate_limit: None,
+                reason: crate::pipeline_launch::HandoffReason::Utilization,
+            };
+            let launched = std::thread::scope(|scope| {
+                let worker = scope.spawn(move || {
+                    crate::pipeline_launch::relaunch_after_handoff(root, &mut state, None, relaunch)
+                });
+                wait_for_open_gate(root, phase, Stage::Code);
+                answer_open_gate(root, phase, Stage::Code, &approval()).unwrap();
+                worker.join().unwrap()
+            });
+            let failed = events_named(root, "agent_handoff_relaunch_failed");
+            if blocked {
+                assert_eq!(failed.len(), 2, "the refusal, then the launch: {failed:?}");
+                assert!(
+                    failed[1]["reason"]
+                        .as_str()
+                        .is_some_and(|reason| reason.contains("devflow_ask registration")),
+                    "the launch's own error: {}",
+                    failed[1]
+                );
+            } else {
+                assert!(
+                    launched.as_ref().is_ok_and(Option::is_some),
+                    "control: the approved launch happens: {:?}",
+                    launched.as_ref().map(Option::is_some)
+                );
+                assert_eq!(failed.len(), 1, "control: the refusal alone: {failed:?}");
+            }
+        }
+    }
+
     /// FAIL-02 control (D-09): 0.89 is under 0.9, so Code stays on claude and no
     /// `agent_handoff` is recorded. Claude's launch then fails on the codex-only PATH,
     /// after the probe recorded it.

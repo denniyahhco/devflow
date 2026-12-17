@@ -20,9 +20,9 @@ Each member needs a `devflow_ask` registration (`claude`, `codex` or `pi`;
 Antigravity has none and is refused) and may be listed once. A member equal to
 the run's `--agent` is skipped for that run, with a note naming it, so the list
 can name the agent a run starts on; a `--fallback-agent` equal to `--agent` is
-still refused. A list that names no agent, a value that is not a list, or a
-`devflow.toml` that does not parse, still refuses `devflow start` even when
-`--fallback-agent` is given. The old single-value `fallback_agent` key is no
+still refused. A list that names an unknown agent or one agent twice, a value
+that is not a list, or a `devflow.toml` that does not parse, still refuses
+`devflow start` even when `--fallback-agent` is given. The old single-value `fallback_agent` key is no
 longer read: a file that still has it is refused with a message naming the
 rename to `fallback_agents`, or the removal of the old key when
 `fallback_agents` is set too.

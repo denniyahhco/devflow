@@ -393,12 +393,7 @@ fn gate_cause(event: &Value, tz: i64) -> String {
 /// when it falls on another day than the gate). With no reset named it is `usage
 /// limit` (#584 item 2): a utilization stop opens the same gate kind with no limit hit.
 fn rate_limit_cause(context: &str, fired: i64, tz: i64) -> String {
-    let reset = context.find(RESET_CLAUSE).and_then(|at| {
-        let rest = &context[at + RESET_CLAUSE.len()..];
-        let end = rest.find(" UTC")? + " UTC".len();
-        parse_utc(&rest[..end])
-    });
-    match reset {
+    match named_reset(context) {
         Some(reset) if local_day(reset, tz) == local_day(fired, tz) => {
             format!("rate limited, resets {}", local_clock(reset, tz))
         }
@@ -409,6 +404,14 @@ fn rate_limit_cause(context: &str, fired: i64, tz: i64) -> String {
         ),
         None => "usage limit".to_string(),
     }
+}
+
+/// The reset a rate-limit gate's context names after [`RESET_CLAUSE`], as a UTC time.
+fn named_reset(context: &str) -> Option<i64> {
+    let at = context.find(RESET_CLAUSE)?;
+    let rest = &context[at + RESET_CLAUSE.len()..];
+    let end = rest.find(" UTC")? + " UTC".len();
+    parse_utc(&rest[..end])
 }
 
 /// How the plumbing footer names a hidden event: `canary` for a confirmed delivery
@@ -557,19 +560,23 @@ impl View<'_> {
         let resolved_with = |event: &Value, action: &str| {
             name(event) == "gate_resolved" && field(event, "action") == Some(action)
         };
-        // #584 item 2, re-review 2: a rate-limit-kind gate is a rate limit only when it
-        // named a reset (its timer, or the reset clause [`rate_limit_cause`] reads);
-        // otherwise, as for the utilization stop, a usage limit.
+        // #584 item 2, re-reviews 2 and 3: a rate-limit-kind gate is a rate limit only
+        // when it named a reset (its timer, or the reset clause [`rate_limit_cause`]
+        // reads); otherwise, as for the utilization stop, a usage limit.
         if any(&|event| name(event) == "rate_limit_timer_fired") {
             return format!("{stage}, relaunch after rate limit");
         }
-        if any(&|event| {
+        if let Some(resolved) = between.iter().find(|event| {
             resolved_with(event, "relaunch") && field(event, "gate_kind") == Some("rate_limit")
         }) {
-            let reset_named = any(&|event| {
+            // The gate this answer resolved, by its id; its own context says whether it
+            // named a reset, read as [`rate_limit_cause`] reads it (re-review 3).
+            let gate_id = field(resolved, "gate_id");
+            let reset_named = self.events[..index].iter().any(|event| {
                 name(event) == "gate_fired"
-                    && field(event, "gate_kind") == Some("rate_limit")
-                    && field(event, "context").is_some_and(|context| context.contains(RESET_CLAUSE))
+                    && gate_id.is_some()
+                    && field(event, "gate_id") == gate_id
+                    && field(event, "context").and_then(named_reset).is_some()
             });
             let cause = if reset_named {
                 "rate limit"
@@ -1127,6 +1134,11 @@ mod tests {
         let gate_at = DAY + 3600;
         let events = vec![
             started(DAY),
+            // Re-review 3: an earlier gate that named a reset does not label a later
+            // gate's relaunch; the label reads the resolved gate by its id.
+            serde_json::json!({"ts": DAY + 5, "event": "gate_fired", "stage": "plan",
+                "unexpected": true, "gate_kind": "rate_limit", "gate_id": "g7",
+                "context": "rate limited; the limit resets at 2026-12-09 03:20 UTC"}),
             launched(DAY + 10, "plan"),
             serde_json::json!({"ts": gate_at, "event": "gate_fired", "stage": "code",
                 "unexpected": true, "gate_kind": "rate_limit", "gate_id": "g8",
@@ -1144,14 +1156,17 @@ mod tests {
             lines.iter().any(|line| line.contains("gate: usage limit")),
             "{text}"
         );
-        assert!(!text.contains("rate limited"), "{text}");
         assert!(
             lines
                 .iter()
                 .any(|line| line.ends_with("  launched: Code, relaunch after usage limit")),
             "{text}"
         );
-        assert!(!text.contains("rate limit"), "{text}");
+        assert!(!text.contains("relaunch after rate limit"), "{text}");
+        assert!(
+            lines.iter().any(|line| line.contains("gate: rate limited")),
+            "control: the earlier gate with a reset is a rate limit:\n{text}"
+        );
     }
 
     #[test]

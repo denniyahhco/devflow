@@ -1666,6 +1666,9 @@ fn run_one_stage(
     }
     let outcome = match ran {
         Ok(outcome) => outcome,
+        // Re-review 3: a stop that landed before the agent could be spawned is the
+        // runner's to settle first, as for a stage that could not begin.
+        Err(err) if token.stop_requested() => return Ok(Err(err)),
         Err(err) => {
             let (event, payload, reason) =
                 failed_start(stage, agent, relaunch.as_ref(), &err.to_string());
@@ -2053,17 +2056,19 @@ pub(crate) fn launch_stage(
     prompt_override: Option<String>,
     archived_stage: Option<Stage>,
 ) -> Result<Option<StageLaunch>, CliError> {
-    launch_stage_with(state, prompt_override, archived_stage, &|_| {})
+    launch_stage_with(state, prompt_override, archived_stage, &|_| {}, &|| {})
 }
 
 /// [`launch_stage`], calling `on_refused` with the failing check's reason when the
 /// preflight refuses the launch, before its gate opens or its ceiling aborts
-/// ([`crate::preflight::run_preflight_with`]).
+/// ([`crate::preflight::run_preflight_with`]), and `on_settled` once the preflight has
+/// returned an outcome, so an error after it is known not to be the preflight's.
 pub(crate) fn launch_stage_with(
     state: &mut State,
     prompt_override: Option<String>,
     archived_stage: Option<Stage>,
     on_refused: &dyn Fn(&str),
+    on_settled: &dyn Fn(),
 ) -> Result<Option<StageLaunch>, CliError> {
     #[cfg(test)]
     LAUNCH_PROBE.with_borrow_mut(|probe| {
@@ -2093,6 +2098,7 @@ pub(crate) fn launch_stage_with(
     let project_root = state.project_root.clone();
     let outcome =
         crate::preflight::run_preflight_with(&project_root, state, driver.as_ref(), on_refused)?;
+    on_settled();
     launch_after_preflight(state, outcome, prompt_override, archived_stage)
 }
 
@@ -2638,7 +2644,10 @@ pub(crate) fn relaunch_after_handoff(
         events::emit(project_root, phase, event, payload);
         refusal_recorded.set(true);
     };
-    match launch_stage_with(state, None, archived_stage, &refused) {
+    // Re-review 3: once the preflight has an outcome (an approved gate among them), an
+    // error is the launch's own again and names the hop with its own reason.
+    let settled = || refusal_recorded.set(false);
+    match launch_stage_with(state, None, archived_stage, &refused, &settled) {
         Ok(Some(mut launch)) => {
             launch.relaunch = Some(relaunch);
             Ok(Some(launch))
@@ -2656,12 +2665,14 @@ pub(crate) fn relaunch_after_handoff(
 }
 
 /// Where a launch error after a committed handoff goes (#584 item 11, re-reviews 1
-/// and 2). Passed through untouched, to the runner's settle order: an error after the
-/// preflight already recorded the hop's failure (`refusal_recorded`: its gate timing
-/// out or its answer unclaimable must not name the hop twice or count as the hop's
-/// infra failure), a stop requested during the launch, an abort that could not be
-/// recorded, and an answer whose decision could not be read. Any other error records
-/// `agent_handoff_relaunch_failed` and goes through [`handle_infra_outcome`].
+/// to 3). Passed through untouched, to the runner's settle order, which handles it as
+/// it would with no hop: an error from a preflight that already recorded the hop's
+/// failure (`refusal_recorded`: its gate timing out or its answer unclaimable; the
+/// runner then records `runner_advance_failed` and counts an infra failure, as for any
+/// preflight gate, but the hop is not named twice), a stop requested during the launch,
+/// an abort that could not be recorded, and an answer whose decision could not be read.
+/// Any other error records `agent_handoff_relaunch_failed` and goes through
+/// [`handle_infra_outcome`].
 fn settle_relaunch_error(
     project_root: &Path,
     state: &mut State,
@@ -18654,13 +18665,15 @@ mod tests {
         }
     }
 
-    /// Re-reviews 1 and 2 of #584 item 11: a launch error after a hop that the runner
+    /// Re-reviews 1 to 3 of #584 item 11: a launch error after a hop that the runner
     /// settles itself passes through untouched, on the run as saved: no handoff event
-    /// and no infra failure. That is an abort that could not be recorded, an answer
-    /// whose decision could not be read, an error after the preflight already recorded
-    /// the hop's refusal, and an ordinary error while a stop is requested. Control: the
-    /// same ordinary error, no stop and no refusal recorded, is named and counted (one
-    /// below the ceiling, so it aborts rather than waiting at a gate).
+    /// and no infra failure charged here. That is an abort that could not be recorded,
+    /// an answer whose decision could not be read, an error after the preflight already
+    /// recorded the hop's refusal (the runner then settles it as any preflight gate
+    /// error, with no second hop event), and an ordinary error while a stop is
+    /// requested. Control: the same ordinary error, no stop and no refusal recorded, is
+    /// named and counted (one below the ceiling, so it aborts rather than waiting at a
+    /// gate).
     #[test]
     fn a_relaunch_passes_through_what_the_runner_settles_itself() {
         const NAME: &str =
@@ -18719,10 +18732,80 @@ mod tests {
                         .unwrap()
                         .infra_failures,
                     devflow_core::mode::MAX_INFRA_FAILURES - 1,
-                    "{what}: no infra failure counted"
+                    "{what}: no infra failure counted here"
                 );
             }
         }
+    }
+
+    /// Re-review 3 of #584 item 11: a stop that lands after the runner's pre-launch
+    /// check, before a hop's agent fails to spawn, is the runner's to settle: no handoff
+    /// event and no infra failure. The program does not exist, so the spawn fails.
+    /// Control: `a_stop_before_a_hops_stage_fails_to_begin_is_left_to_the_runner`'s
+    /// twin with no stop is the spawn failure `failed_start` names (its own tests).
+    #[test]
+    fn a_stop_before_a_hops_agent_fails_to_spawn_is_left_to_the_runner() {
+        const NAME: &str = "pipeline_launch::tests::\
+                            a_stop_before_a_hops_agent_fails_to_spawn_is_left_to_the_runner";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            let path_dir = agent_free_dir_with_agent_stub("claude");
+            let hold_dir = tempfile::tempdir().unwrap();
+            let hold = format!(
+                "after_stop_check:{}",
+                hold_dir.path().join("release").display()
+            );
+            let output = crate::test_support::run_hermetic_test_in_child(
+                NAME,
+                path_dir.path(),
+                &[("DEVFLOW_TEST_HOLD", std::ffi::OsStr::new(&hold))],
+            );
+            devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
+            return;
+        }
+        let release = std::env::var("DEVFLOW_TEST_HOLD")
+            .ok()
+            .and_then(|hold| hold.split_once(':').map(|(_, path)| PathBuf::from(path)))
+            .expect("the parent sets the hold");
+        let phase = PhaseId::new(54);
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut state = override_launch_state(root);
+        workflow::save_state(&state).unwrap();
+        let mut launch =
+            prepare_stage_launch(&mut state, "stage prompt".to_string(), None).unwrap();
+        launch.relaunch = Some(codex_to_claude_relaunch());
+        launch.program = root.join("no-such-agent").display().to_string();
+        let token = StopToken::for_run();
+        let _engaged = StopTokenGuard::engage_token(token.clone());
+        RUNNER_STAGES_BEGUN.with(|begun| begun.set(1));
+        let stopper = {
+            let token = token.clone();
+            std::thread::spawn(move || {
+                let held = PathBuf::from(format!("{}.held", release.display()));
+                let deadline = std::time::Instant::now() + Duration::from_secs(30);
+                while !held.exists() && std::time::Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                token.request_stop(devflow_core::stop::StopSource::Socket);
+                std::fs::write(&release, "stop").unwrap();
+            })
+        };
+        let ran = run_one_stage(root, phase, launch, &token);
+        stopper.join().unwrap();
+        assert!(token.stop_requested(), "the stop landed in the window");
+        assert!(
+            matches!(ran, Ok(Err(_))),
+            "the runner settles the spawn failure: {ran:?}"
+        );
+        assert!(
+            events_named(root, "agent_handoff_relaunch_failed").is_empty(),
+            "a stopped run's failed spawn names no handoff"
+        );
+        assert_eq!(
+            workflow::load_state(root, phase).unwrap().infra_failures,
+            0,
+            "no infra failure counted"
+        );
     }
 
     /// Re-review 2 of #584 item 11: a stop that lands after the runner's pre-launch
