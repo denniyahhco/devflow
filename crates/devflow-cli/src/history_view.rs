@@ -1308,11 +1308,16 @@ mod tests {
         assert!(text.contains("(not answered)"), "{text}");
 
         // Controls, each excluded by one guard alone: a closed-gate set-aside before the
-        // timer answered (another publication's), and an unparsable file quarantined
-        // after it (not the timer's answer). The timer's relaunch stands in both.
-        for (quarantine_ts, reason) in [(DAY + 30, "gate_closed"), (DAY + 70, "unparsable")] {
+        // timer answered (another publication's), an unparsable file quarantined after
+        // it (not the timer's answer), and another gate's set-aside. The timer's
+        // relaunch stands in all three.
+        for (quarantine_ts, gate, reason) in [
+            (DAY + 30, "g5", "gate_closed"),
+            (DAY + 70, "g5", "unparsable"),
+            (DAY + 70, "g6", "gate_closed"),
+        ] {
             let quarantine = serde_json::json!({"ts": quarantine_ts,
-                "event": "gate_answer_quarantined", "stage": "plan", "gate_id": "g5",
+                "event": "gate_answer_quarantined", "stage": "plan", "gate_id": gate,
                 "reason": reason});
             let mut events = vec![
                 started(DAY),
@@ -1329,11 +1334,11 @@ mod tests {
             let text = render(&events, 0).join("\n");
             assert!(
                 text.contains("launched: Plan, relaunch after rate limit"),
-                "{reason}: {text}"
+                "{gate} {reason}: {text}"
             );
             assert!(
                 text.contains("relaunched by the rate-limit timer"),
-                "{reason}: {text}"
+                "{gate} {reason}: {text}"
             );
         }
     }
