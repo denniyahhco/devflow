@@ -344,11 +344,12 @@ fn rate_limit_gate_context_with(
              `devflow resume --phase {phase}{agent}` relaunches the stage; {reset}. Cause: "
         )
     };
-    lead_with_way_on(
+    lead_with_way_on_for(
         GateKind::RateLimit,
         (phase, stage),
         None,
         &stage_failure_context(phase, stage, &lead, reason),
+        reset_at.is_some(),
     )
 }
 
@@ -1362,11 +1363,25 @@ const RENDERED_NOTE: &str = "the operator's note";
 /// gate under a refusing canary are the same route, so they share one clause.
 /// The kinds [`crate::gate_signoff::signoff_listed_for`] names also carry the
 /// sign-off answer's verify-work route (#484).
+#[cfg(test)]
 pub(crate) fn way_on_sentence(
     kind: GateKind,
     phase: PhaseId,
     stage: Stage,
     canary_refusal: Option<&str>,
+) -> String {
+    way_on_sentence_for(kind, phase, stage, canary_refusal, true)
+}
+
+/// [`way_on_sentence`], told whether the limit's reset is known: a rate-limit gate
+/// whose denial named none relaunches with no claim about a limit (#584 item 2,
+/// re-review 3), as `devflow gate approve` prints it.
+fn way_on_sentence_for(
+    kind: GateKind,
+    phase: PhaseId,
+    stage: Stage,
+    canary_refusal: Option<&str>,
+    reset_known: bool,
 ) -> String {
     let approve = match answer_family(Some(kind)) {
         AnswerFamily::Verification => Some(VERIFICATION_APPROVE_RULE.to_string()),
@@ -1378,6 +1393,9 @@ pub(crate) fn way_on_sentence(
             // A status-less approve reads no evidence (D-39): the closure is
             // never called for these families.
             match approve_route_by_kind(Some(kind), canary_refusal, unread_evidence) {
+                ApproveRoute::StatusLess(StatusLessStep::RelaunchNow) if !reset_known => {
+                    Some(relaunch_now_without_reset_phrase(stage))
+                }
                 ApproveRoute::StatusLess(step) => Some(status_less_phrase(&step, phase, stage)),
                 ApproveRoute::Verification { step, .. } => Some(step_phrase(&step).to_string()),
                 ApproveRoute::Refused(_) => None,
@@ -1437,8 +1455,19 @@ pub(crate) fn lead_with_way_on(
     canary_refusal: Option<&str>,
     cause: &str,
 ) -> String {
+    lead_with_way_on_for(kind, at, canary_refusal, cause, true)
+}
+
+/// [`lead_with_way_on`] with [`way_on_sentence_for`]'s `reset_known`.
+fn lead_with_way_on_for(
+    kind: GateKind,
+    at: (PhaseId, Stage),
+    canary_refusal: Option<&str>,
+    cause: &str,
+    reset_known: bool,
+) -> String {
     const MARKER: &str = "[never-silent] ";
-    let sentence = way_on_sentence(kind, at.0, at.1, canary_refusal);
+    let sentence = way_on_sentence_for(kind, at.0, at.1, canary_refusal, reset_known);
     let (lead, rest) = match cause.strip_prefix(MARKER) {
         Some(rest) => (format!("{MARKER}{sentence}"), rest),
         None => (sentence, cause),
@@ -7151,6 +7180,44 @@ mod tests {
             );
             assert_eq!(context.contains(&stop), far, "far/near routing: {context}");
         }
+    }
+
+    /// #584 item 2, re-review 3: a denial that named no reset opens a gate whose way-on
+    /// sentence says the approve relaunches now on the same agent, with no claim about a
+    /// limit, as `gate approve` prints it. Control: a denial with a reset still says
+    /// the relaunch runs into the same limit.
+    #[test]
+    fn a_rate_limit_gate_with_no_reset_names_no_limit_in_its_context() {
+        const LIMIT: &str = "into the same limit until it resets";
+        let phase = PhaseId::new(584);
+        let state = State::new(
+            phase,
+            AgentKind::Claude,
+            Mode::Supervise,
+            PathBuf::from("/nonexistent"),
+        );
+        let now = 1_795_102_140;
+        let none = rate_limit_gate_context(
+            &state,
+            phase,
+            Stage::Code,
+            Some("rate limited until 3:36 PM".to_string()),
+            Some(now),
+        );
+        assert!(none.contains("the denial carried no reset time"), "{none}");
+        assert!(!none.contains(LIMIT), "{none}");
+        assert!(
+            none.contains(&relaunch_now_without_reset_phrase(Stage::Code)),
+            "{none}"
+        );
+        let reset = rate_limit_gate_context(
+            &state,
+            phase,
+            Stage::Code,
+            Some(format!("rate limited until {}", now + 3600)),
+            Some(now),
+        );
+        assert!(reset.contains(LIMIT), "control: {reset}");
     }
 
     /// D-04: a reset two days out (the Phase 53 values) leads, right after the

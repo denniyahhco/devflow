@@ -1819,10 +1819,11 @@ fn spawn_stage_agent(
     spec: &StageSpec,
 ) -> Result<(std::process::Child, Option<std::fs::File>), MonitorError> {
     let capture_path = crate::agent_result::stdout_path(&spec.project_root, spec.phase);
-    // A marker left by an earlier capture at this path is not this one's (#584 item 9,
-    // re-review 2): the capture is created afresh below.
-    let _ = std::fs::remove_file(crate::agent_result::denial_archived_marker(&capture_path));
     let capture = std::fs::File::create(&capture_path)?;
+    // A marker left by an earlier capture at this path is not this one's (#584 item 9,
+    // re-reviews 2 and 3). Removed only once the capture is replaced, so a create that
+    // fails leaves the earlier capture and its marker together.
+    let _ = std::fs::remove_file(crate::agent_result::denial_archived_marker(&capture_path));
     let stderr = std::fs::File::create(crate::agent_result::stderr_path(
         &spec.project_root,
         spec.phase,
@@ -7163,6 +7164,41 @@ exit 0
             pending.lock().unwrap().is_empty(),
             "{:?}",
             pending.lock().unwrap()
+        );
+    }
+
+    /// #584 item 6, re-review 3: the close sets its flag before it drains `pending`, so
+    /// a reader stops extending it while the drain waits. Held: the test holds
+    /// `pending`'s lock, so the close blocks at its drain; the flag must already be set.
+    #[test]
+    fn the_close_sets_its_flag_before_it_drains_pending() {
+        let dir = tempfile::tempdir().unwrap();
+        let capture: SharedCapture = Arc::new(Mutex::new(Some(
+            std::fs::File::create(dir.path().join("capture")).unwrap(),
+        )));
+        let pending: PendingLine = Arc::new(Mutex::new(b"partial".to_vec()));
+        let closed = Arc::new(AtomicBool::new(false));
+        let held = pending.lock().unwrap();
+        let closer = {
+            let (capture, pending, closed) = (capture.clone(), pending.clone(), closed.clone());
+            std::thread::spawn(move || {
+                close_shared_capture(&capture, &pending, &closed, Duration::from_secs(5))
+            })
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !closed.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let set_while_draining = closed.load(Ordering::Acquire);
+        drop(held);
+        let close = closer.join().unwrap();
+        assert!(
+            set_while_draining,
+            "the flag was not set while the drain waited"
+        );
+        assert!(
+            close.closed && close.pending_bytes_appended,
+            "control: the close drained"
         );
     }
 
