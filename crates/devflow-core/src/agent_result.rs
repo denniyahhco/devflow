@@ -2551,6 +2551,9 @@ fn classify_capture_denial(capture: &ParsedCapture) -> (CaptureDenial, Option<St
         Some(retry) => (CaptureDenial::Denied, Some(retry)),
         // #584 item 4: Codex is the agent with an idle window, so the idle
         // check must read its quota denial too, or the idle record outranks it.
+        // #592: only for a capture that is not a Claude stream; a raw Codex
+        // line inside one (a hook, a nested `codex --json`) is not the stage's.
+        None if is_claude_event_stream(&capture.events) => (CaptureDenial::NotDenied, None),
         None => match codex_final_quota_denial(&capture.events) {
             Some(retry) => (CaptureDenial::Denied, Some(retry)),
             None => (CaptureDenial::NotDenied, None),
@@ -5626,6 +5629,50 @@ mod tests {
             capture_rate_limit_denial(dir.path(), phase),
             CaptureDenial::NotDenied,
             "control: an ordinary Codex turn.failed is not a denial"
+        );
+    }
+
+    /// #592: a raw Codex `turn.failed` quota line inside a Claude stream is not
+    /// the stage's denial. The Claude stream's own final `result` decides it, so a
+    /// successful Claude stage stays `Success` and the idle check reads
+    /// `NotDenied`. Control: a plain Codex quota capture is still `Denied`.
+    #[test]
+    fn a_codex_turn_failed_inside_a_claude_stream_is_not_a_denial() {
+        let stray = serde_json::json!({
+            "type": "turn.failed",
+            "error": {"message": "You've hit your usage limit. Try again at 3:36 PM."}
+        })
+        .to_string();
+        let capture = stream_capture_of(&[
+            V3_RATE_LIMIT_EVENT_ALLOWED,
+            &stray,
+            &v3_result_event(V3_RESULT_TURN1, MARKER_SUCCESS),
+        ]);
+        assert_eq!(
+            parse_claude_event_result(&capture).map(|r| r.status),
+            Some(AgentStatus::Success),
+            "a stray Codex line does not overturn the Claude stage's success"
+        );
+
+        let phase = PhaseId::new(7);
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".devflow")).unwrap();
+        std::fs::write(stdout_path(dir.path(), phase), &capture).unwrap();
+        assert_eq!(
+            capture_rate_limit_denial(dir.path(), phase),
+            CaptureDenial::NotDenied,
+            "the idle check agrees with the verdict"
+        );
+
+        std::fs::write(
+            stdout_path(dir.path(), phase),
+            codex_quota_capture("You've hit your usage limit. Try again at 3:36 PM."),
+        )
+        .unwrap();
+        assert_eq!(
+            capture_rate_limit_denial(dir.path(), phase),
+            CaptureDenial::Denied,
+            "control: a Codex capture's quota denial is still a denial"
         );
     }
 
