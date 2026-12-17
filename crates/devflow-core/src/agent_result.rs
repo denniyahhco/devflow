@@ -3624,6 +3624,11 @@ const RATE_LIMIT_ALLOWED_STATUSES: &[&str] = &["allowed", "allowed_warning"];
 /// The longest `uuid` used verbatim as an archive key.
 const ARCHIVE_UUID_MAX_LEN: usize = 64;
 
+/// The longest capture line, without its newline, the denial archive reads (round 12).
+/// A `rate_limit_event` is about 1 KiB; an agent's tool result can be any length, and
+/// growing a buffer for one aborts the process when the allocation fails.
+const ARCHIVE_LINE_MAX_LEN: usize = 1 << 20;
+
 /// Archive the first denial `rate_limit_event` of one stage capture, verbatim,
 /// where capture pruning cannot reach it (D-13, FAIL-05).
 ///
@@ -3706,21 +3711,27 @@ fn mark_capture_denial_archived(capture: &Path) {
 /// The first archivable denial line of `capture` ([`is_archivable_denial`]), without its
 /// newline, and its archive key: the event's `uuid` when [`is_safe_archive_uuid`], else
 /// the FNV-1a hash of the line bytes (T-55-14). Reads one line at a time and stops at
-/// that denial, so a capture's size costs no memory (round 11).
+/// that denial, so a capture's size costs no memory (round 11). A line longer than
+/// [`ARCHIVE_LINE_MAX_LEN`] is skipped without being held (round 12).
 fn first_archivable_denial(
     capture: impl std::io::Read,
 ) -> std::io::Result<Option<(Vec<u8>, String)>> {
-    use std::io::BufRead;
+    use std::io::{BufRead, Read};
 
     let mut capture = std::io::BufReader::new(capture);
     let mut line = Vec::new();
     loop {
         line.clear();
-        if capture.read_until(b'\n', &mut line)? == 0 {
+        // One byte over the limit, for the newline of a line exactly that long.
+        let limit = ARCHIVE_LINE_MAX_LEN as u64 + 1;
+        if capture.by_ref().take(limit).read_until(b'\n', &mut line)? == 0 {
             return Ok(None);
         }
         if line.last() == Some(&b'\n') {
             line.pop();
+        } else if line.len() > ARCHIVE_LINE_MAX_LEN {
+            capture.skip_until(b'\n')?;
+            continue;
         }
         let Ok(event) = serde_json::from_slice::<serde_json::Value>(&line) else {
             continue;
@@ -9329,41 +9340,52 @@ mod tests {
         );
     }
 
-    /// Round 11: each archive stops reading at the first denial. The capture is a sparse
-    /// 1 TiB file with its denial on line one, which a whole-file read cannot hold.
-    /// Control: both archives hold that line alone.
+    /// Round 12: a line over the length limit is skipped, not held, and both archives still
+    /// keep the denial after it. The same event padded to the limit is read: the control
+    /// for the limit itself.
     #[test]
-    fn a_denial_at_the_start_of_a_huge_capture_is_archived() {
+    fn an_overlong_capture_line_is_skipped_by_the_denial_archive() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let phase = PhaseId::new(89);
-        let line = rate_limit_line("rejected", None);
-        write_capture_lines(root, phase, std::slice::from_ref(&line));
+        let skipped = rate_limit_line("rejected", Some("aaaaaaaa-0000-4000-8000-000000000089"));
+        // Trailing spaces keep it the same JSON event at any length.
+        let padded = |len: usize| format!("{skipped}{}", " ".repeat(len - skipped.len()));
+        let overlong = padded(ARCHIVE_LINE_MAX_LEN + 1);
+        let line = rate_limit_line("rejected", Some("bbbbbbbb-0000-4000-8000-000000000089"));
+        write_capture_lines(root, phase, &[overlong.clone(), line.clone()]);
         let capture = stdout_path(root, phase);
-        std::fs::OpenOptions::new()
-            .write(true)
-            .open(&capture)
-            .unwrap()
-            .set_len(1 << 40)
-            .unwrap();
 
         let at_rollover = archive_denial_before_rollover(root, phase, &capture)
-            .expect("the rollover archive reads only up to the denial")
-            .expect("the rollover archives the denial");
+            .unwrap()
+            .expect("the rollover archives the denial after the overlong line");
         let at_stage_end =
             archive_first_denial_event(root, phase, Some(Stage::Code), &capture, 1000)
-                .expect("the stage-end archive reads only up to the denial")
-                .expect("the stage end archives the denial");
+                .unwrap()
+                .expect("the stage end archives the denial after the overlong line");
         for archived in [at_rollover, at_stage_end] {
             assert_eq!(
                 std::fs::read_to_string(archived).unwrap(),
                 format!("{line}\n")
             );
         }
+
+        assert_eq!(
+            first_archivable_denial(overlong.as_bytes()).unwrap(),
+            None,
+            "an overlong last line with no newline"
+        );
+        let longest = padded(ARCHIVE_LINE_MAX_LEN);
+        for capture in [longest.clone(), format!("{longest}\n")] {
+            let (found, _) = first_archivable_denial(capture.as_bytes())
+                .unwrap()
+                .expect("control: a line of exactly the limit is read");
+            assert_eq!(found, longest.as_bytes());
+        }
     }
 
-    /// Round 11: the scan stops at the first denial and reads nothing after it, and a
-    /// denial on a last line with no newline is found whole. Control: with no denial
+    /// Round 11: the scan returns the first of two denials and reads nothing after them,
+    /// and a denial on a last line with no newline is found whole. Control: with no denial
     /// before it, the failing read is reached and returned.
     #[test]
     fn the_denial_scan_stops_at_the_first_denial() {
@@ -9379,7 +9401,8 @@ mod tests {
         let key = format!("{:016x}", fnv1a_64(denial.as_bytes()));
         let expected = Some((denial.clone().into_bytes(), key));
 
-        let terminated = format!("{V3_INIT_EVENT}\n{denial}\n");
+        let later = rate_limit_line("rejected", Some("cccccccc-0000-4000-8000-00000000000c"));
+        let terminated = format!("{V3_INIT_EVENT}\n{denial}\n{later}\n");
         let found = first_archivable_denial(terminated.as_bytes().chain(FailingRead))
             .expect("nothing after the first denial is read");
         assert_eq!(found, expected);
