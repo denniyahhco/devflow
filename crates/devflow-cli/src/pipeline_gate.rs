@@ -4418,6 +4418,17 @@ mod tests {
         let launch = launch
             .expect("the loop-back launched")
             .expect("Code launched");
+        // #583 (re-review 4): the loop-back hop relaunches through the handoff's
+        // relaunch, so a start the runner cannot make names the hop.
+        let relaunch = launch
+            .relaunch
+            .as_ref()
+            .expect("the launch carries the hop");
+        assert_eq!(
+            (relaunch.from, relaunch.to),
+            (AgentKind::Claude, AgentKind::Codex),
+            "{relaunch:?}"
+        );
         let codex_prompt = format!(
             "{}\n\n{}",
             devflow_core::agents::driver_for(AgentKind::Codex).render_prompt(

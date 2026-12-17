@@ -858,6 +858,9 @@ fn close_shared_capture(
             };
         }
         if started.elapsed() >= wait {
+            // Re-review 4: nothing drains `pending` after a close that gave up either,
+            // so the detached reader stops extending it here too.
+            closed.store(true, Ordering::Release);
             return CaptureClose {
                 closed: false,
                 pending_bytes_appended: false,
@@ -3703,6 +3706,38 @@ exit 0
                 .contains("earlier capture"),
             "control: the capture was created afresh"
         );
+    }
+
+    /// #584 item 9, re-review 4: a capture that cannot be created leaves an earlier
+    /// capture's marker in place, so a later rollover does not archive that capture's
+    /// denial twice. The capture path is a directory, so the create fails.
+    #[test]
+    fn a_capture_create_that_fails_keeps_the_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(65);
+        let capture = crate::agent_result::stdout_path(root, phase);
+        std::fs::create_dir_all(capture.join("occupied")).unwrap();
+        let marker = crate::agent_result::denial_archived_marker(&capture);
+        std::fs::write(&marker, b"").unwrap();
+        let mut spec = StageSpec::new(
+            root.to_path_buf(),
+            phase,
+            AgentKind::Claude,
+            "sh".to_string(),
+            StageIo::Stream {
+                prompt: "prompt".to_string(),
+                idle_timeout: Duration::from_secs(60),
+            },
+        );
+        spec.stage = Some(Stage::Code);
+        spec.args = vec!["-c".to_string(), "exit 0".to_string()];
+        let token = crate::stop::StopToken::for_run();
+        assert!(
+            run_stage(spec, &token).is_err(),
+            "the capture cannot be created"
+        );
+        assert!(marker.exists(), "the earlier capture's marker stays");
     }
 
     /// D-13 call site: after a stream stage, the capture's first denial event
@@ -7291,8 +7326,15 @@ exit 0
             .expect("the helper takes the capture lock");
 
         let started = Instant::now();
-        let close = close_shared_capture(&capture, &pending, &AtomicBool::new(false), wait);
+        let flag = AtomicBool::new(false);
+        let close = close_shared_capture(&capture, &pending, &flag, wait);
         let elapsed = started.elapsed();
+        // #584 item 6, re-review 4: a close that gave up still stops the reader
+        // extending `pending`, which nothing drains after it.
+        assert!(
+            flag.load(Ordering::Acquire),
+            "the flag is set on a timed-out close"
+        );
         helper.join().expect("the helper thread");
 
         assert!(

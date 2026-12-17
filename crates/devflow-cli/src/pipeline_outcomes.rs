@@ -190,9 +190,9 @@ pub(crate) fn handle_exhausted_rotation_outcome(
 /// decision 2026-12-16, 55-11): the reading reached the threshold and every member was
 /// refused. It then names the exhausted rotation, the reading, the threshold and every
 /// resume command with an explicit `--agent`, also for claude, since a resume without
-/// one would route on the same reading. The rate-limit way-on sentence is not used: its
-/// approve clause says the relaunch runs into the same limit until it resets. The
-/// answer dispatches as any rate-limit gate's does.
+/// one would route on the same reading. The rate-limit way-on sentence is not used: this
+/// context leads with the two resume commands, then its own answer list (#575), so a
+/// display cut keeps the commands. The answer dispatches as any rate-limit gate's does.
 pub(crate) fn handle_utilization_exhausted(
     project_root: &Path,
     state: &mut State,
