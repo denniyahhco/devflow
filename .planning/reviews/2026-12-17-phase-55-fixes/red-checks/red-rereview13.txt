@@ -1,0 +1,43 @@
+Round 13 findings, red before the fix (c97f454 code + new tests):
+agent_result::tests::a_codex_turn_failed_counts_only_in_a_codex_capture:
+    thread 'agent_result::tests::a_codex_turn_failed_counts_only_in_a_codex_capture' (785480) panicked at crates/devflow-core/src/agent_result.rs:5673:13:
+    assertion `left != right` failed: an unmarked result
+      left: Some(RateLimited)
+     right: Some(RateLimited)
+     Summary [   0.013s] 1 test run: 0 passed, 1 failed, 1537 skipped
+agent_result::tests::an_overlong_capture_line_is_skipped_by_the_denial_archive:
+    thread 'agent_result::tests::an_overlong_capture_line_is_skipped_by_the_denial_archive' (785596) panicked at crates/devflow-core/src/agent_result.rs:9457:14:
+     Summary [   0.051s] 1 test run: 0 passed, 1 failed, 1537 skipped
+
+Mutations after the fix (each red):
+[
+ [
+  "parser gate back to any Codex event",
+  100,
+  "    thread 'agent_result::tests::a_codex_turn_failed_counts_only_in_a_codex_capture' (793300) panicked at crates/devflow-core/src/agent_result.rs:5712:13: |     assertion `left != right` failed: an unmarked result |       left: Some(RateLimited)"
+ ],
+ [
+  "c97f454 Claude-only guard",
+  100,
+  "    thread 'agent_result::tests::a_codex_turn_failed_counts_only_in_a_codex_capture' (795192) panicked at crates/devflow-core/src/agent_result.rs:5722:9: |     assertion `left == right` failed: an OpenCode stream |       left: Denied"
+ ],
+ [
+  "no ownership in quota fallback (pre-592)",
+  100,
+  "    thread 'agent_result::tests::a_codex_turn_failed_counts_only_in_a_codex_capture' (797256) panicked at crates/devflow-core/src/agent_result.rs:5703:9: |     assertion `left == right` failed: a stray Codex line does not overturn the Claude stage's success |       left: (Some(RateLimited), Denied)"
+ ],
+ [
+  "guard excludes Claude and OpenCode only by shape",
+  100,
+  "    thread 'agent_result::tests::a_codex_turn_failed_counts_only_in_a_codex_capture' (806422) panicked at crates/devflow-core/src/agent_result.rs:5735:13: |     assertion `left == right` failed: control: a Codex quota capture (stray init) is still a denial |       left: (Some(RateLimited), NotDenied"
+ ],
+ [
+  "no CR discount",
+  100,
+  "    thread 'agent_result::tests::an_overlong_capture_line_is_skipped_by_the_denial_archive' (814168) panicked at crates/devflow-core/src/agent_result.rs:9496:14:"
+ ]
+]
+Antigravity case under the c97f454-style shape guard:     assertion `left == right` failed: an Antigravity stream |       left: Denied
+Note: the CRLF fix is the CR discount in the length check; the limit +2 alone is not load-bearing (mutating it back to +1 stays green), it only lets the scan consume a CRLF line whole.
+
+scripts/check.sh all: 3549 passed, 58 skipped, all OK.
