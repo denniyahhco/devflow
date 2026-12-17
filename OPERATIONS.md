@@ -946,7 +946,7 @@ The failover events in `events.jsonl`:
 | `canary_cleared_by_resume` | `devflow resume --agent <same>` cleared the delivery canary refusal recorded for the run's agent, so the relaunch runs the canary once more | `stage`, `agent` |
 | `utilization_check_skipped` | A stage boundary could not read `rotate_at_utilization`, so it did not route on utilization; the run goes on | `stage`, `reason` |
 | `rate_limit_timer_fired` | The rate-limit gate's reset plus margin passed with the gate unanswered, and the supervisor's timer tried its one answer | `stage`, `gate_id`, `outcome` (`answered`; `operator_answered_first`, when an operator's answer was taken instead and the automatic relaunch stays unused; `failed`, when the write failed, the automatic relaunch is spent and the gate waits for an operator) |
-| `agent_handoff_relaunch_failed` | The handoff happened, but the stage could not be relaunched under the new agent | `stage`, `from_agent`, `to_agent`, `reason` (the launch error) |
+| `agent_handoff_relaunch_failed` | The handoff happened (after a denial or a utilization hop), but the stage could not be relaunched under the new agent: the launch failed, the runner could not begin the stage, or its preflight stopped the launch at the preflight gate | `stage`, `from_agent`, `to_agent`, `reason` (the launch error) |
 | `gate_relaunch_refused` | A retry or loop-back answer to a stage's failure gate was not relaunched, because the delivery canary recorded for the run refuses its agent; the run is marked stopped | `stage`, `agent`, `reason` (the recorded refusal) |
 
 `agent_handoff_relaunch_failed` is followed by the stage's never-silent
