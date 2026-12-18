@@ -1139,6 +1139,37 @@ synthetic denial (claude → codex, 2026-11-08) and no surviving raw capture of 
 - [x] 55-14-PLAN.md — gap closure: utilization routing after a loop-back pause (FAIL-02); timeout event at `resume --agent` (D-17, #287)
 **UI hint**: no
 
+### Phase 55.1: Review loop before a run finishes (INSERTED)
+
+**Goal:** Before a run finishes, DevFlow runs an external review of the phase's diff; findings that block go to a
+fix pass and Validate runs again, up to a round cap, and only a clean review (or the operator at the cap) lets the run
+finish. Nothing reopens a finished phase. Prioritised by the operator 2026-12-18, to be kept as simple as possible.
+Starting shape for discuss, not decided: one configured review command, run after Validate passes; its blocking
+findings go through the route the Validate gate's reject already uses (`/gsd-quick` with the findings, then Validate);
+no new verb. Open for discuss: who launches the reviewers, the round cap (Phase 55 took 16 rounds), what counts as
+clean, and recording the review note the merge guard on `develop` needs.
+**Requirements**: GitHub issue #289, its post-execute boundary only (the CONTEXT and PLAN reviews stay operator-run)
+**Depends on:** Phase 55
+**Plans:** 0 plans
+
+Plans:
+- [ ] TBD (run /gsd-plan-phase 55.1 to break down)
+
+### Phase 55.2: Auto-answer reach and calibration on evidence (INSERTED)
+
+**Goal:** Auto-answer (Jev) answers every question it can answer well, and DevFlow asks for a recalibration only on
+evidence that the calibration in force is not good. Today Jev answers nothing: the approved `escalate_all` proposal of
+2026-12-09 unset its thresholds and the 95% agreement rule has never qualified (#601). Prioritised by the operator
+2026-12-18.
+First step: read the 19 recorded disagreements between Jev and the operator, then the operator sets the agreement bar.
+**Requirements**: GitHub issues #601 (Jev has decided nothing since 2026-12-09; where Jev is and is not called), #570
+(recalibrate on evidence only; a proposal equal to what is in force needs no approval)
+**Depends on:** Phase 55.1
+**Plans:** 0 plans
+
+Plans:
+- [ ] TBD (run /gsd-plan-phase 55.2 to break down)
+
 ### Phase 56: devflow init and run chaining
 
 **Goal:** A new project can be bootstrapped for DevFlow with one command (base branch, `devflow.toml`, ignores, clean
@@ -1150,7 +1181,7 @@ phase keeps its name and directory.
 **Requirements**: GitHub issues #261 (devflow init + doctor), #423 part 1 only (typed stop kinds in `devflow wait`),
 #186 (`--base` override), #207 (base_branch validator vs the raw start point), #541 and #459 (Validate gate text at
 `gaps_found`, added 2026-12-18)
-**Depends on:** Phase 55
+**Depends on:** Phase 55.2
 **Plans:** 0 plans
 
 Plans:
@@ -1340,6 +1371,8 @@ exists to fix, only the (unused-by-HYGIENE-03) plans-total figure.
 | 54.6. Auto-answer correctness and close-out tooling | 26/26 | Complete    | 2026-12-08 |
 | 54.7. Unattended dead ends | 14/14 | Complete    | 2026-12-09 |
 | 54.8. Stop, state and recovery integrity | 51/51 | Complete    | 2026-12-13 |
+| 55.1. Review loop before a run finishes | 0/0 | Not started | - |
+| 55.2. Auto-answer reach and calibration on evidence | 0/0 | Not started | - |
 | 56. devflow init and run chaining | 0/0 | Not started | - |
 | 57. Multi-phase chaining | 0/0 | Not started | - |
 

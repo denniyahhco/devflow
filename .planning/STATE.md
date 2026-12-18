@@ -2,20 +2,20 @@
 gsd_state_version: "1.0"
 milestone: v4.0
 milestone_name: milestone (ACTIVE — Session Continuity)
-current_phase: 56
-current_phase_name: devflow init and run chaining
+current_phase: "55.1"
+current_phase_name: Review loop before a run finishes
 status: planning
-stopped_at: Phase 55 complete, ready to discuss Phase 56
-last_updated: "2026-12-18T19:54:52.020Z"
+stopped_at: Phase 55 complete; Phase 55.1 ready to discuss
+last_updated: "2026-12-18T20:31:57.277Z"
 last_activity: 2026-12-18
-last_activity_desc: backlog triage; Phase 56 narrowed, Phase 57 added
-state_head: 8045af52d3e9bf0761cbb0cef2cf2664a0ccc592
+last_activity_desc: Phases 55.1 (review loop) and 55.2 (auto-answer) inserted ahead of 56
+state_head: 1432064e6f9481aac3542cb91fe9a5afef88835b
 progress:
-  total_phases: 18
+  total_phases: 20
   completed_phases: 1
   total_plans: 287
   completed_plans: 287
-  percent: 6
+  percent: 5
 last_gate_trip: 54.8-43/1
 ---
 
@@ -179,10 +179,10 @@ change earns 2.0.
 
 ## Current Position
 
-Phase: 56 — devflow init and run chaining
+Phase: 55.1 — Review loop before a run finishes
 Plan: Not started
 Status: Ready to plan
-Last activity: 2026-12-18 — backlog triage; Phase 56 narrowed, Phase 57 added
+Last activity: 2026-12-18 — Phases 55.1 (review loop) and 55.2 (auto-answer) inserted ahead of 56
 ## Recently Shipped
 
 - **Phase 21 — Operator Legibility & Observability (Complete + Verified +
@@ -1790,7 +1790,7 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 ## Session
 
 **Last session:** 2026-12-16T23:40:00Z
-**Stopped at:** Phase 55 complete, ready to discuss Phase 56
+**Stopped at:** Phase 55 complete; Phase 55.1 ready to discuss
 **Resume file:** None
 
 ## Operator Next Steps
@@ -1837,3 +1837,5 @@ None pending in `.planning/todos/pending/` (the two phase-48 merge-back todos cl
 - Phase 55.1 inserted after Phase 55: Review fix round on a finished phase (#461, #450, #541, #459); operator 2026-12-18, ahead of Phase 56 (URGENT)
 - Phase 57 added: Multi-phase chaining (#423 part 2), split out of Phase 56 by the operator 2026-12-18; Phase 56 keeps #261, #186, #207 and #423 part 1
 - Phase 55.1 removed: operator 2026-12-18: review findings go to the next phase as issues, or back through the pending Validate gate when they would break develop; no reopen verb (#461 closed, not planned). #541 and #459 moved to Phase 56
+- Phase 55.1 inserted after Phase 55: Review loop before a run finishes (#289 post-execute); operator 2026-12-18, asap, as simple as possible (URGENT)
+- Phase 55.2 inserted after Phase 55: Auto-answer reach and calibration on evidence (#601, #570); operator 2026-12-18 (URGENT)
