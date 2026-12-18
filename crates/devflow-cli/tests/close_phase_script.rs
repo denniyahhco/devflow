@@ -22,6 +22,7 @@ const PHASE: &str = "7.1";
 const PHASE_BRANCH: &str = "feature/phase-7.1";
 const PR_BRANCH: &str = "feature/phase-7.1-pr";
 const VERIFICATION: &str = ".planning/phases/7.1-pause/7.1-VERIFICATION.md";
+const LEARNINGS: &str = ".planning/phases/7.1-pause/7.1-LEARNINGS.md";
 const ROADMAP: &str = ".planning/ROADMAP.md";
 const ROADMAP_TEXT: &str =
     "# Roadmap\n\n### Phase 7.1: Pause thing\n\n**Goal**: Do the thing\n\n### Phase 8: Other\n";
@@ -95,7 +96,9 @@ const FAKE_SLEEP: &str = "#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >> \"$FAKE_
 const FAKE_CUTTER: &str = r#"#!/usr/bin/env bash
 printf '%s|%s\n' "$PWD" "$*" >> "$FAKE_DIR/cutter.log"
 if [ -f "$FAKE_DIR/cutter-replay" ]; then
-    replayed="$(git commit-tree 'feature/phase-7.1^{tree}' -p 'feature/phase-7.1^' -m 'feat(7.1-01): phase work, replayed')"
+    tree='feature/phase-7.1^{tree}'
+    if [ -f "$FAKE_DIR/cutter-replay-tree" ]; then tree="$(cat "$FAKE_DIR/cutter-replay-tree")"; fi
+    replayed="$(git commit-tree "$tree" -p 'feature/phase-7.1^' -m 'feat(7.1-01): phase work, replayed')"
     git branch -f feature/phase-7.1-pr "$replayed"
 else
     git branch -f feature/phase-7.1-pr feature/phase-7.1
@@ -254,6 +257,7 @@ impl Fixture {
             format!("---\nstatus: {phase_status}\n---\n"),
         )
         .expect("write phase verification");
+        std::fs::write(worktree.join(LEARNINGS), "# Learnings\n").expect("write phase learnings");
         self.git_in(&worktree, &["add", "-A"]);
         self.git_in(
             &worktree,
@@ -772,11 +776,57 @@ fn pr_refuses_before_push_when_the_only_note_is_outside_the_pr_range() {
 }
 
 #[test]
-fn pr_refuses_before_push_when_the_note_is_on_a_phase_commit_the_cut_replayed() {
+fn pr_carries_the_review_note_to_a_code_identical_replay_and_pushes() {
     let fixture = Fixture::new("passed");
     fixture.ctl("cutter-replay", "");
+    let reviewed = fixture.git(&["rev-parse", PHASE_BRANCH]);
+    let out = fixture.run("pr");
+    assert_succeeded(&out);
+    let tip = fixture.git(&["rev-parse", PR_BRANCH]);
+    assert_ne!(tip, reviewed, "the fake cutter must replay under a new id");
+    fixture.git(&[
+        "fetch",
+        "-q",
+        "origin",
+        "+refs/notes/external-review:refs/notes/check-origin",
+    ]);
+    let note = fixture.git(&["notes", "--ref=check-origin", "show", &tip]);
+    assert!(
+        note.contains(&format!("carried-from: {reviewed}")) && note.contains("lanes: codex"),
+        "origin's note on the replay {tip}: {note:?}; {}",
+        describe(&out)
+    );
+    assert!(
+        !fixture.ctl_log("push-count").is_empty(),
+        "{}",
+        describe(&out)
+    );
+}
+
+#[test]
+fn pr_refuses_before_push_when_the_replay_of_the_reviewed_commit_differs() {
+    let fixture = Fixture::new("passed");
+    fixture.ctl("cutter-replay", "");
+    fixture.ctl("cutter-replay-tree", "feature/phase-7.1^^{tree}");
     let out = fixture.run("pr");
     assert_refused_before_push(&fixture, &out, "carries an external-review note on origin");
+}
+
+#[test]
+fn pr_refuses_before_the_cut_when_the_phase_has_no_committed_learnings() {
+    let fixture = Fixture::new("passed");
+    fixture.git_in(&fixture.worktree(), &["rm", "-q", LEARNINGS]);
+    fixture.git_in(
+        &fixture.worktree(),
+        &["commit", "-q", "-m", "docs(7.1): drop learnings"],
+    );
+    let out = fixture.run("pr");
+    assert_refused(&out, "7.1-LEARNINGS.md");
+    assert!(
+        fixture.ctl_log("cutter.log").is_empty(),
+        "the cutter must not run: {}",
+        describe(&out)
+    );
 }
 
 #[test]
@@ -925,6 +975,27 @@ fn finish_passes_when_the_installed_devflow_already_names_head() {
         describe(&out)
     );
     assert_eq!(fixture.log_lines("cargo.log"), 0);
+}
+
+#[test]
+fn finish_points_to_the_phase_close_skill_instead_of_listing_its_steps() {
+    let fixture = Fixture::new("passed");
+    fixture.record_merged_pr(PRIOR_HEAD, PRIOR_HEAD);
+    fixture.ctl("devflow-version", "@head-clean");
+    let out = fixture.run("finish");
+    assert_succeeded(&out);
+    let text = combined(&out);
+    assert!(text.contains("phase-close skill"), "{}", describe(&out));
+    assert!(
+        text.contains("devflow discard --phase 7.1"),
+        "{}",
+        describe(&out)
+    );
+    assert!(
+        !text.contains("/gsd-extract-learnings"),
+        "{}",
+        describe(&out)
+    );
 }
 
 #[test]

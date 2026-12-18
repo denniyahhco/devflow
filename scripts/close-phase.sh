@@ -5,7 +5,9 @@
 #
 # Usage:
 #   scripts/close-phase.sh pr <N> [--include <sha>]...
-#                                       cut, require a recorded external review,
+#                                       require committed learnings, cut, require a recorded
+#                                       external review (carrying the newest phase-commit note to
+#                                       its code-identical replay),
 #                                       push, open the PR, wait for checks (required
 #                                       and org-ruleset workflows such as merge-guard),
 #                                       print any Graphify review (optional) and the merge command.
@@ -141,6 +143,16 @@ verification_path() {
     printf '%s\n' "${matches[0]}"
 }
 
+# Close-out docs commit on the phase branch before the cut: a commit made after it
+# moves the source tip, so the next run cuts again and the review note on the replay is lost.
+require_learnings() {
+    local escaped="${PHASE//./\\.}"
+    grep -Eq "^\.planning/phases/0*${escaped}-[^/]+/0*${escaped}-LEARNINGS\.md$" \
+        < <(git ls-tree -r --name-only "$PHASE_BRANCH") ||
+        die "expected a committed $PHASE-LEARNINGS.md on $PHASE_BRANCH; run /gsd-extract-learnings $PHASE and commit it before the cut (see the phase-close skill)"
+    say "Learnings on $PHASE_BRANCH: committed"
+}
+
 verification_status() {
     git show "$PHASE_BRANCH:$1" | awk '
         /^---[[:space:]]*$/ { fences++; next }
@@ -154,6 +166,7 @@ preflight_pr() {
     status="$(verification_status "$path")"
     [ "$status" = passed ] || die "$path on $PHASE_BRANCH has status '${status:-<none>}', expected 'passed'"
     say "Verification on $PHASE_BRANCH: passed"
+    require_learnings
     if [ -z "$(git config core.hooksPath || true)" ]; then
         die "core.hooksPath is unset, so a push would skip the pre-push hook; set it to scripts/hooks first"
     fi
@@ -297,7 +310,31 @@ require_review_note() {
             return
         fi
     done
+    carry_review_note "$commits" && return
     die "no commit in $REMOTE/$BASE_BRANCH..$PR_BRANCH carries an external-review note on $REMOTE, so merge-guard would refuse the PR; $hint"
+}
+
+# The cut replays commits under new ids, so a note on a reviewed phase commit is left
+# behind. Carries the newest such note to the PR commit whose tree matches the reviewed
+# commit's outside .planning/ (the same code), and publishes it on $REMOTE. Returns 1
+# when no reviewed phase commit has a code-identical replay.
+carry_review_note() {
+    local pr_commits="$1" reviewed replay note
+    for reviewed in $(git rev-list "refs/remotes/$REMOTE/$BASE_BRANCH..$PHASE_BRANCH"); do
+        note="$(git notes --ref="$REMOTE_REVIEW_NOTES_REF" show "$reviewed" 2>/dev/null)" || continue
+        for replay in $pr_commits; do
+            git diff --quiet "$reviewed" "$replay" -- . ':(exclude).planning' 2>/dev/null || continue
+            git notes --ref="$REMOTE_REVIEW_NOTES_REF" add -f \
+                -m "$note" -m "carried-from: $reviewed (code-identical replay, by close-phase.sh)" "$replay" ||
+                die "could not write the carried review note on $replay"
+            git push --quiet --no-verify "$REMOTE" "$REMOTE_REVIEW_NOTES_REF:$REVIEW_NOTES_REF" ||
+                die "could not publish the carried review note to $REMOTE"
+            say "External review: carried from $reviewed to its code-identical replay $replay on $REMOTE"
+            return 0
+        done
+        return 1
+    done
+    return 1
 }
 
 push_pr_branch() {
@@ -537,12 +574,9 @@ run_finish() {
     push_workspace
     install_devflow
     echo
-    echo "Remaining steps, none run by this script:"
+    echo "Next: the remaining steps and their order are in the phase-close skill. This repo's commands for them:"
     echo "  devflow discard --phase $PHASE   (removes run state, the phase worktree with --force, and $PHASE_BRANCH; check the worktree for untracked work first)"
     echo "  git branch -d $PR_BRANCH"
-    echo "  /gsd-extract-learnings $PHASE"
-    echo "  harness retro: retro_metrics.py measure, report, record"
-    echo "  /gsd-mempalace-capture $PHASE"
 }
 
 # Sets INCLUDE_ARGS from pr's arguments after <N>: --include and a value, per --include.
