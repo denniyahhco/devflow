@@ -54,11 +54,12 @@ impl AgentDriver for HermesDriver {
     }
 
     fn health(&self, _state: &crate::state::State) -> Result<(), String> {
-        // Presence-only probe of the `hermes` binary.
-        let output = std::process::Command::new("hermes")
-            .arg("--version")
-            .output()
-            .map_err(|e| format!("could not run `hermes --version`: {e}"))?;
+        // Presence-only probe of the `hermes` binary, bounded (#287): a hung
+        // probe fails closed with a `HEALTH_CHECK_TIMED_OUT` error.
+        let mut cmd = std::process::Command::new("hermes");
+        cmd.arg("--version").stdin(std::process::Stdio::null());
+        let output = super::opencode::spawn_with_timeout(&mut cmd, super::opencode::PROBE_TIMEOUT)
+            .map_err(|e| super::health_probe_error("hermes --version", &e))?;
         if output.status.success() {
             Ok(())
         } else {
@@ -190,6 +191,96 @@ Available Toolsets:
   ✗ disabled delegation 👥 Task Delegation (can be enabled in config)
 ";
         assert!(!parse_hermes_tools_list_for_delegation(sample));
+    }
+
+    /// A `State` value for `health`, which ignores it (`_state`).
+    fn test_state() -> crate::state::State {
+        crate::state::State::new(
+            PhaseId::new(42),
+            crate::state::AgentKind::Hermes,
+            crate::mode::Mode::Auto,
+            PathBuf::from("/tmp"),
+        )
+    }
+
+    /// Writes a `hermes` stub that prints `stderr` to stderr and exits with
+    /// `exit_code`, into a fresh tempdir the child test puts alone on `PATH`.
+    fn stub_hermes_on_path(stderr: &str, exit_code: i32) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().expect("create stub dir");
+        let script = format!("#!/bin/sh\nprintf '%s' '{stderr}' >&2\nexit {exit_code}\n");
+        crate::test_support::write_executable(&dir.path().join("hermes"), &script);
+        dir
+    }
+
+    /// Control: a `hermes --version` that exits 0 passes `health`.
+    #[test]
+    fn health_accepts_a_working_hermes() {
+        const NAME: &str = "agents::hermes::tests::health_accepts_a_working_hermes";
+        if crate::test_support::in_child_test(NAME) {
+            HermesDriver
+                .health(&test_state())
+                .expect("a `hermes --version` that exits 0 must pass health");
+            return;
+        }
+        let stub_dir = stub_hermes_on_path("", 0);
+        let output = crate::test_support::run_test_in_child(NAME, stub_dir.path(), &[]);
+        crate::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
+    }
+
+    /// Control: a failing `hermes --version` fails `health` with its stderr,
+    /// and the error is not a timeout.
+    #[test]
+    fn health_rejects_a_failing_hermes() {
+        const NAME: &str = "agents::hermes::tests::health_rejects_a_failing_hermes";
+        if crate::test_support::in_child_test(NAME) {
+            let err = HermesDriver
+                .health(&test_state())
+                .expect_err("a failing `hermes --version` must fail health");
+            assert_eq!(err, "`hermes --version` failed: broken install");
+            assert!(!err.starts_with(crate::agents::HEALTH_CHECK_TIMED_OUT));
+            return;
+        }
+        let stub_dir = stub_hermes_on_path("broken install", 3);
+        let output = crate::test_support::run_test_in_child(NAME, stub_dir.path(), &[]);
+        crate::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
+    }
+
+    /// #287, D-17: a `hermes --version` that never finishes must fail closed
+    /// within the probe bound with the named timeout error, and its process
+    /// group must be gone afterwards. Before the bound, `health` waited on
+    /// the stub's 60 s `sleep` and then passed.
+    #[test]
+    fn health_fails_closed_on_a_hung_probe() {
+        const NAME: &str = "agents::hermes::tests::health_fails_closed_on_a_hung_probe";
+        if crate::test_support::in_child_test(NAME) {
+            let started = std::time::Instant::now();
+            let err = HermesDriver
+                .health(&test_state())
+                .expect_err("a hung `hermes --version` must fail closed, not hang");
+            assert!(
+                err.starts_with(crate::agents::HEALTH_CHECK_TIMED_OUT),
+                "a timed-out probe must carry the named timeout prefix (#287): {err}"
+            );
+            let bound = crate::agents::opencode::PROBE_TIMEOUT + std::time::Duration::from_secs(5);
+            assert!(
+                started.elapsed() < bound,
+                "health must return within {bound:?}, took {:?}",
+                started.elapsed()
+            );
+            return;
+        }
+        let stub_dir = tempfile::tempdir().expect("create stub dir");
+        crate::agents::write_hanging_stub(stub_dir.path(), "hermes", 60);
+        let output = crate::test_support::run_test_in_child(NAME, stub_dir.path(), &[]);
+        crate::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
+        let pid = crate::agents::hanging_stub_pid(stub_dir.path(), "hermes")
+            .expect("the hanging hermes stub ran and recorded its sleep pid");
+        // SIGKILL returning does not mean the target is gone yet (999.232).
+        crate::test_support::wait_until(
+            std::time::Duration::from_secs(2),
+            &format!("the timed-out hermes probe's sleep descendant {pid} to be gone"),
+            || !crate::agent::agent_running(pid),
+        );
     }
 
     #[test]

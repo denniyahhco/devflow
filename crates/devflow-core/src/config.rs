@@ -514,6 +514,14 @@ struct FallbackAgentKey {
 /// generic `devflow.toml: <error>` [`base_branch`] uses, since the file may
 /// have no `fallback_agent` key at all; only a parseable file whose
 /// `fallback_agent` value names no agent gets the key-specific refusal.
+///
+/// Deprecated in Phase 55 (D-01): replaced by [`fallback_agents`], and
+/// `devflow start` refuses a file that still carries the old key
+/// ([`OLD_FALLBACK_KEY_REFUSAL`]). Kept because removing a `pub` item is a
+/// semver break.
+#[deprecated(
+    note = "replaced by fallback_agents (Phase 55, D-01); devflow start refuses the old key"
+)]
 pub fn fallback_agent(project_root: &Path) -> Result<Option<AgentKind>, String> {
     fallback_agent_to(project_root, &mut std::io::stderr())
 }
@@ -550,6 +558,161 @@ fn fallback_agent_to(
         .map_err(|error| refusal(&error))?;
     key.fallback_agent
         .map(|value| value.parse::<AgentKind>().map_err(|error| refusal(&error)))
+        .transpose()
+}
+
+/// The one key [`fallback_agents`] reads from `devflow.toml`.
+///
+/// Crate-private and separate from [`DevflowConfig`] for the reason
+/// [`FallbackAgentKey`] records: a new public field there is a breaking
+/// change. Each member is read as a string and parsed with `AgentKind`'s
+/// `FromStr`, the parser `--fallback-agent` uses.
+#[derive(serde::Deserialize)]
+struct FallbackAgentsKey {
+    #[serde(default)]
+    fallback_agents: Option<Vec<String>>,
+}
+
+/// The one-line refusal for a `devflow.toml` that still carries the
+/// single-value `fallback_agent` key (D-01, Phase 55). Unknown keys are
+/// otherwise ignored, so without this a configured fallback would be dropped
+/// silently.
+/// The refusal of a `devflow.toml` that carries both the old `fallback_agent` key
+/// and `fallback_agents` (IN-04): renaming the old key would duplicate the new one.
+const OLD_FALLBACK_KEY_WITH_NEW_REFUSAL: &str =
+    "devflow.toml: remove the old `fallback_agent` key; `fallback_agents` is already set";
+
+pub const OLD_FALLBACK_KEY_REFUSAL: &str = "devflow.toml: rename `fallback_agent` to `fallback_agents` (a list, for example fallback_agents = [\"codex\"])";
+
+/// Resolve the standing fallback rotation from `devflow.toml`'s
+/// `fallback_agents` list key (D-01, Phase 55), in the order written.
+///
+/// **No environment variable, by operator decision** (Phase 51 R-3, kept by
+/// D-01): a tracked project file is the only standing source of a rotation.
+/// `commands::start` uses this list when no `--fallback-agent` flag is given,
+/// and always reads it, so a broken key refuses `start` even when the flag
+/// wins the value.
+///
+/// A missing file, or a file without the key, is `Ok(vec![])`. An unreadable
+/// file follows [`load_config`]'s warn-and-default path and is treated as no
+/// key. A file that does not parse is refused with the generic
+/// `devflow.toml: <error>`; a file that still carries the old `fallback_agent`
+/// key is refused with [`OLD_FALLBACK_KEY_REFUSAL`]; a value that is not a
+/// list of agent names is refused naming `fallback_agents`. Duplicates and a
+/// member equal to the run's agent are not checked here: `start` refuses a
+/// duplicate, whatever the flags say, and skips a member equal to the run's
+/// agent with a note.
+pub fn fallback_agents(project_root: &Path) -> Result<Vec<AgentKind>, String> {
+    fallback_agents_to(project_root, &mut std::io::stderr())
+}
+
+/// [`fallback_agents`], writing the unreadable-file warning line to `err`.
+fn fallback_agents_to(
+    project_root: &Path,
+    err: &mut dyn std::io::Write,
+) -> Result<Vec<AgentKind>, String> {
+    let path = project_root.join("devflow.toml");
+    let contents = match std::fs::read_to_string(&path) {
+        Ok(contents) => contents,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => {
+            tracing::warn!(path = %path.display(), %error, "failed to read devflow config; no fallback_agents key read");
+            let _ = writeln!(
+                err,
+                "warning: could not read {} ({error}); no `fallback_agents` was read from it",
+                path.display()
+            );
+            return Ok(Vec::new());
+        }
+    };
+    let refusal = |error: &dyn std::fmt::Display| {
+        format!(
+            "devflow.toml: cannot read `fallback_agents`: {error}\nfix the file, or remove \
+             the `fallback_agents` key"
+        )
+    };
+    let table = toml::from_str::<toml::Table>(&contents)
+        .map_err(|error| format!("devflow.toml: {error}"))?;
+    if table.contains_key("fallback_agent") {
+        // IN-04: with both keys, renaming the old one would duplicate the new one.
+        if table.contains_key("fallback_agents") {
+            return Err(OLD_FALLBACK_KEY_WITH_NEW_REFUSAL.to_string());
+        }
+        return Err(OLD_FALLBACK_KEY_REFUSAL.to_string());
+    }
+    let key = toml::Value::Table(table)
+        .try_into::<FallbackAgentsKey>()
+        .map_err(|error| refusal(&error))?;
+    key.fallback_agents
+        .unwrap_or_default()
+        .iter()
+        .map(|value| value.parse::<AgentKind>().map_err(|error| refusal(&error)))
+        .collect()
+}
+
+/// The one key [`rotate_at_utilization`] reads from `devflow.toml`.
+///
+/// Crate-private and separate from [`DevflowConfig`] for the reason
+/// [`FallbackAgentKey`] records: a new public field there is a breaking
+/// change. The value is read as a raw [`toml::Value`] so the refusal can name
+/// what was written.
+#[derive(serde::Deserialize)]
+struct RotateAtUtilizationKey {
+    #[serde(default)]
+    rotate_at_utilization: Option<toml::Value>,
+}
+
+/// The utilization threshold at which a stage boundary rotates to the next
+/// agent early, from `devflow.toml`'s `rotate_at_utilization` key (D-08,
+/// Phase 55).
+///
+/// **Off unless set.** No flag and no environment variable: a tracked project
+/// file is the only source (D-08). A missing file, or a file without the key,
+/// is `Ok(None)`. An unreadable file follows [`load_config`]'s
+/// warn-and-default path and is treated as no key. A file that does not parse
+/// is refused with the generic `devflow.toml: <error>`.
+///
+/// Only a TOML float `x` with `x.is_finite() && 0.0 < x && x < 1.0` is
+/// accepted (T-55-21). `0` and `1` are refused, in either spelling: a
+/// threshold of 0 would rotate every stage and a threshold of 1 never fires
+/// before the quota is spent. Integers, strings, booleans and non-finite
+/// floats are refused naming the key, never coerced.
+pub fn rotate_at_utilization(project_root: &Path) -> Result<Option<f64>, String> {
+    rotate_at_utilization_to(project_root, &mut std::io::stderr())
+}
+
+/// [`rotate_at_utilization`], writing the unreadable-file warning line to `err`.
+fn rotate_at_utilization_to(
+    project_root: &Path,
+    err: &mut dyn std::io::Write,
+) -> Result<Option<f64>, String> {
+    let path = project_root.join("devflow.toml");
+    let contents = match std::fs::read_to_string(&path) {
+        Ok(contents) => contents,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            tracing::warn!(path = %path.display(), %error, "failed to read devflow config; no rotate_at_utilization key read");
+            let _ = writeln!(
+                err,
+                "warning: could not read {} ({error}); no `rotate_at_utilization` was read from it",
+                path.display()
+            );
+            return Ok(None);
+        }
+    };
+    let table = toml::from_str::<toml::Table>(&contents)
+        .map_err(|error| format!("devflow.toml: {error}"))?;
+    let key = toml::Value::Table(table)
+        .try_into::<RotateAtUtilizationKey>()
+        .map_err(|error| format!("devflow.toml: cannot read `rotate_at_utilization`: {error}"))?;
+    key.rotate_at_utilization
+        .map(|value| match value {
+            toml::Value::Float(x) if x.is_finite() && 0.0 < x && x < 1.0 => Ok(x),
+            other => Err(format!(
+                "devflow.toml: rotate_at_utilization must be a number strictly between 0 and 1 \
+                 (got {other})"
+            )),
+        })
         .transpose()
 }
 
@@ -1365,6 +1528,30 @@ mod tests {
     }
 
     #[test]
+    fn an_unreadable_devflow_toml_reads_no_fallback_agents() {
+        let dir = project_with_unreadable_config();
+        let mut sink = Vec::new();
+        assert_eq!(fallback_agents_to(dir.path(), &mut sink), Ok(vec![]));
+        let text = written(sink);
+        assert!(
+            text.starts_with("warning: could not read ") && text.contains("fallback_agents"),
+            "the operator must be told no rotation was read: {text:?}"
+        );
+    }
+
+    #[test]
+    fn an_unreadable_devflow_toml_reads_no_rotation_threshold() {
+        let dir = project_with_unreadable_config();
+        let mut sink = Vec::new();
+        assert_eq!(rotate_at_utilization_to(dir.path(), &mut sink), Ok(None));
+        let text = written(sink);
+        assert!(
+            text.starts_with("warning: could not read ") && text.contains("rotate_at_utilization"),
+            "the operator must be told no threshold was read: {text:?}"
+        );
+    }
+
+    #[test]
     fn default_uses_hardcoded_constants() {
         let config = GitFlowConfig::default();
         assert_eq!(config.main, "main");
@@ -1809,6 +1996,7 @@ mod tests {
     /// file that does not parse, is an error naming the key and the file
     /// rather than a silently unarmed fallback.
     #[test]
+    #[allow(deprecated)] // D-01: pins the deprecated scalar reader's own behavior until it is removed
     fn fallback_agent_key_resolves_from_devflow_toml() {
         let resolve = |contents: Option<&str>| {
             let dir = tempfile::tempdir().unwrap();
@@ -1875,6 +2063,141 @@ mod tests {
         assert!(
             not_a_string.contains("cannot read `fallback_agent`"),
             "the refusal names the key: {not_a_string}"
+        );
+    }
+
+    /// D-01 (Phase 55): the `fallback_agents` list key. No file and no key arm
+    /// nothing; a list resolves in order through the flag's parser; a bad
+    /// member or a non-list value is refused naming the key; the old
+    /// single-value key is refused with the one-line rename message, so a
+    /// configured fallback is never dropped silently; a file that does not
+    /// parse is a file problem, not a key problem.
+    #[test]
+    fn fallback_agents_key_resolves_and_the_old_key_is_refused() {
+        let resolve = |contents: Option<&str>| {
+            let dir = tempfile::tempdir().unwrap();
+            if let Some(contents) = contents {
+                std::fs::write(dir.path().join("devflow.toml"), contents).unwrap();
+            }
+            fallback_agents(dir.path())
+        };
+
+        assert_eq!(resolve(None), Ok(vec![]), "no devflow.toml arms nothing");
+        assert_eq!(
+            resolve(Some("capture_retention = 9\n")),
+            Ok(vec![]),
+            "a file without the key arms nothing"
+        );
+        assert_eq!(
+            resolve(Some("fallback_agents = [\"codex\", \"pi\"]\n")),
+            Ok(vec![AgentKind::Codex, AgentKind::Pi]),
+            "the list resolves in the order written"
+        );
+        assert_eq!(
+            resolve(Some("fallback_agents = [\"Codex\"]\n")),
+            Ok(vec![AgentKind::Codex]),
+            "members are case-insensitive, like the flag"
+        );
+
+        let unknown = resolve(Some("fallback_agents = [\"nope\"]\n"))
+            .expect_err("a member naming no agent is refused");
+        assert!(
+            unknown.contains("fallback_agents") && unknown.contains("devflow.toml"),
+            "the refusal names the key and the file: {unknown}"
+        );
+
+        let scalar = resolve(Some("fallback_agents = \"codex\"\n"))
+            .expect_err("a value that is not a list is refused");
+        assert!(
+            scalar.contains("fallback_agents"),
+            "the refusal names the key: {scalar}"
+        );
+
+        assert_eq!(
+            resolve(Some("fallback_agent = \"codex\"\n")),
+            Err(OLD_FALLBACK_KEY_REFUSAL.to_string()),
+            "the old single-value key is refused with the rename message"
+        );
+        // IN-04: with both keys, the refusal says to remove the old one, since a
+        // rename would duplicate the new one.
+        assert_eq!(
+            resolve(Some(
+                "fallback_agent = \"codex\"\nfallback_agents = [\"pi\"]\n"
+            )),
+            Err(OLD_FALLBACK_KEY_WITH_NEW_REFUSAL.to_string()),
+        );
+        assert!(
+            !OLD_FALLBACK_KEY_REFUSAL.contains('\n'),
+            "the rename message is one line"
+        );
+
+        let broken = resolve(Some("capture_retention = [9\n"))
+            .expect_err("a file that does not parse is refused");
+        assert!(
+            broken.starts_with("devflow.toml: "),
+            "the refusal names the file: {broken}"
+        );
+        assert!(
+            !broken.contains("fallback_agents"),
+            "a parse error does not blame the fallback_agents key: {broken}"
+        );
+    }
+
+    /// D-08: `rotate_at_utilization` is off unless set, and only a float
+    /// strictly between 0 and 1 turns it on. Every other value is refused
+    /// naming the key and the file; a file that does not parse is a file
+    /// problem, not a key problem.
+    #[test]
+    fn rotate_at_utilization_key_resolves_and_out_of_range_is_refused() {
+        let resolve = |contents: Option<&str>| {
+            let dir = tempfile::tempdir().unwrap();
+            if let Some(contents) = contents {
+                std::fs::write(dir.path().join("devflow.toml"), contents).unwrap();
+            }
+            rotate_at_utilization(dir.path())
+        };
+
+        assert_eq!(resolve(None), Ok(None), "no devflow.toml is off");
+        assert_eq!(
+            resolve(Some("capture_retention = 9\n")),
+            Ok(None),
+            "a file without the key is off"
+        );
+        assert_eq!(
+            resolve(Some("rotate_at_utilization = 0.9\n")),
+            Ok(Some(0.9))
+        );
+        assert_eq!(
+            resolve(Some("rotate_at_utilization = 0.01\n")),
+            Ok(Some(0.01)),
+            "one step inside the lower bound is accepted"
+        );
+        assert_eq!(
+            resolve(Some("rotate_at_utilization = 0.99\n")),
+            Ok(Some(0.99)),
+            "one step inside the upper bound is accepted"
+        );
+
+        for value in [
+            "0", "1", "0.0", "1.0", "1.2", "-0.1", "\"0.9\"", "true", "nan", "inf",
+        ] {
+            let refused = resolve(Some(&format!("rotate_at_utilization = {value}\n")))
+                .expect_err("a value outside 0 < x < 1, or not a float, is refused");
+            assert!(
+                refused.contains("rotate_at_utilization") && refused.contains("devflow.toml"),
+                "the refusal for {value} names the key and the file: {refused}"
+            );
+        }
+
+        let broken = resolve(Some("capture_retention = [9\n"))
+            .expect_err("a file that does not parse is refused");
+        assert!(
+            broken.starts_with("devflow.toml: "),
+            "the refusal names the file: {broken}"
+        );
+        assert!(
+            !broken.contains("rotate_at_utilization"),
+            "a parse error does not blame the rotate_at_utilization key: {broken}"
         );
     }
 

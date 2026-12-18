@@ -203,6 +203,13 @@ pub struct State {
     /// resume reuses it. `None` means no halt recorded a target, OR the state
     /// was written by a binary predating this field: a resume then advances to
     /// [`Stage::next`] of the halted stage.
+    ///
+    /// A pause halt writes it too (#342): the target of the transition it
+    /// stopped, `None` before a same-stage relaunch, and Code at a loop-back to
+    /// Code, which has already entered Code, so that resume advances nowhere,
+    /// relaunches Code with its fix pass and routes on utilization (FAIL-02,
+    /// D-08). That resume uses it up: its commit clears it (IN-07), so a later
+    /// same-stage halt at Code cannot inherit it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub until_halt_target: Option<Stage>,
     /// Set by `transition()` when `stop_until` names the stage just
@@ -293,7 +300,14 @@ pub struct State {
     /// R-2): a rate limit at any other stage waits at the stage's gate and
     /// leaves the fallback unused. One handoff sets [`Self::fallback_consumed`],
     /// after which a later rate limit waits at the gate too (D-05).
+    ///
+    /// Deprecated in Phase 55 (D-01): replaced by [`Self::fallback_agents`] and
+    /// [`Self::fallback_spent`]. Nothing reads it; it stays because removing a
+    /// `pub` field is a semver break.
     #[serde(default)]
+    #[deprecated(
+        note = "replaced by fallback_agents and fallback_spent (Phase 55, D-01); never read"
+    )]
     pub fallback_agent: Option<AgentKind>,
     /// Whether this run has already handed off to [`Self::fallback_agent`]
     /// (D-05). Set in the same state write that makes the fallback the run's
@@ -302,8 +316,39 @@ pub struct State {
     ///
     /// `false` means EITHER "the fallback has not been used" OR "the state was
     /// written by a binary predating this field" — both behave identically.
+    ///
+    /// Deprecated in Phase 55 (D-01) with [`Self::fallback_agent`].
     #[serde(default)]
+    #[deprecated(
+        note = "replaced by fallback_agents and fallback_spent (Phase 55, D-01); never read"
+    )]
     pub fallback_consumed: bool,
+    /// The run's unused fallback rotation (FAIL-01, D-01): the agents a denial
+    /// hands the run to, in the order the operator gave them, walked once at any
+    /// stage. The first member that differs from [`Self::agent`] takes the next
+    /// hop, and the handoff commit removes it from the list, so the agent the
+    /// run is on is never in its own rotation (D-02). There is no wrap-around.
+    ///
+    /// Empty means EITHER "no rotation was configured", "every member has been
+    /// used" OR "the state was written by a binary predating this field" — all
+    /// behave identically: a denial waits at the stage's gate. A state carrying
+    /// only the older [`Self::fallback_agent`] has no rotation (operator answer
+    /// Q1, 2026-12-14: no migration).
+    ///
+    /// Persisted for the reason [`Self::fallback_agent`] gives. Where it comes
+    /// from: `devflow start --fallback-agent` (repeatable) or `devflow.toml`,
+    /// and `devflow resume --fallback-agent`, which replaces it. It is never read
+    /// from an environment variable.
+    #[serde(default)]
+    pub fallback_agents: Vec<AgentKind>,
+    /// The agents a rotation hop left, in hop order (FAIL-01, D-02): the run's
+    /// hop history. A rate-limit hop appends the agent it leaves in the same
+    /// state write that removes its target from [`Self::fallback_agents`].
+    ///
+    /// Empty means EITHER "no rotation hop has happened" OR "the state was
+    /// written by a binary predating this field" — both behave identically.
+    #[serde(default)]
+    pub fallback_spent: Vec<AgentKind>,
     /// Whether this run's one automatic relaunch at a rate-limit gate has
     /// happened (D-16, D-27.3, D-38). Only the reset timer sets it, for the
     /// gate whose single claim takes the timer's answer; an operator's approve
@@ -368,6 +413,23 @@ pub struct State {
     /// fix pass rather than the stage.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relaunch_note: Option<String>,
+    /// The handoff the current stage's agent inherits (FAIL-03, D-10, D-11):
+    /// written in the handoff commit (a rate-limit hop, `devflow resume
+    /// --agent`), so a restart between that commit and the relaunch keeps it,
+    /// and rendered at every launch of the stage by
+    /// [`crate::prompt::handoff_block`]. Cleared once the run leaves the stage:
+    /// by `transition`, by the loop-back from Validate to Code, by an `--until`
+    /// halt and when the run finishes. A same-stage relaunch keeps it, because
+    /// that agent is still the one that inherited the work.
+    ///
+    /// It holds the two types, never rendered text, so nothing but the enums
+    /// reaches the prompt.
+    ///
+    /// `None` means EITHER "no handoff into this stage" OR "the state was
+    /// written by a binary predating this field" — both launch without the
+    /// block.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff_note: Option<HandoffNote>,
     /// The operator's abort of the run from a question gate (D-10): the abort's
     /// note, committed by the `devflow __ask` server before it closes the gate
     /// or replies, or by the runner when it finds an abort bound to a question
@@ -487,6 +549,26 @@ pub enum AgentKind {
     Hermes,
 }
 
+/// The handoff a stage's agent inherits (FAIL-03, D-11): the agent it took
+/// the stage over from and why, persisted in [`State::handoff_note`].
+///
+/// `#[non_exhaustive]` so a later field is additive, as for [`State`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct HandoffNote {
+    /// The agent the stage was taken over from.
+    pub from: AgentKind,
+    /// Why the stage moved.
+    pub cause: crate::prompt::HandoffCause,
+}
+
+impl HandoffNote {
+    /// A note that `from` handed the stage over for `cause`.
+    pub fn new(from: AgentKind, cause: crate::prompt::HandoffCause) -> Self {
+        HandoffNote { from, cause }
+    }
+}
+
 impl fmt::Display for AgentKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let name = match self {
@@ -525,6 +607,8 @@ pub struct AgentParseError(String);
 impl State {
     /// Create a new state for starting a phase at the [`Stage::Plan`] stage, the first stage
     /// a run launches.
+    // D-01: the deprecated scalar fallback fields still need a value in the literal.
+    #[allow(deprecated)]
     pub fn new(phase: PhaseId, agent: AgentKind, mode: Mode, project_root: PathBuf) -> Self {
         State {
             stage: Stage::Plan,
@@ -552,12 +636,15 @@ impl State {
             gate_notify_cmd: None,
             fallback_agent: None,
             fallback_consumed: false,
+            fallback_agents: Vec::new(),
+            fallback_spent: Vec::new(),
             rate_limit_auto_relaunch_used: false,
             auto_answer_off: false,
             code_fix: None,
             code_fix_note: None,
             code_fix_report: None,
             relaunch_note: None,
+            handoff_note: None,
             abort_requested: None,
             pause_requested: false,
             validate_pass_head: None,
@@ -732,6 +819,7 @@ mod tests {
     /// file written before either field existed still loads, as "no fallback,
     /// unused".
     #[test]
+    #[allow(deprecated)] // D-01: pins the deprecated scalar fields' persisted keys
     fn fallback_fields_round_trip_and_tolerate_states_predating_them() {
         let mut state = State::new(
             PhaseId::new(1),
@@ -768,6 +856,94 @@ mod tests {
         let loaded: State = serde_json::from_str(predating).unwrap();
         assert_eq!(loaded.fallback_agent, None);
         assert!(!loaded.fallback_consumed);
+    }
+
+    /// FAIL-03 (D-11): a new run has no handoff note and writes no key for it;
+    /// a note is persisted as its two types (`from`, snake_case `cause`) and
+    /// survives a round trip.
+    #[test]
+    fn the_handoff_note_round_trips_and_is_absent_by_default() {
+        let mut state = State::new(
+            PhaseId::new(1),
+            AgentKind::Claude,
+            Mode::Auto,
+            PathBuf::from("/repo"),
+        );
+        assert_eq!(state.handoff_note, None, "a new run inherits no handoff");
+        let json = serde_json::to_string(&state).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert!(
+            value.get("handoff_note").is_none(),
+            "no handoff means no key: {json}"
+        );
+
+        state.handoff_note = Some(HandoffNote::new(
+            AgentKind::Codex,
+            crate::prompt::HandoffCause::Utilization,
+        ));
+        let json = serde_json::to_string(&state).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            value.get("handoff_note"),
+            Some(&serde_json::json!({"from": "codex", "cause": "utilization"})),
+            "the note is persisted as its two types: {json}"
+        );
+        let loaded: State = serde_json::from_str(&json).unwrap();
+        assert_eq!(loaded.handoff_note, state.handoff_note);
+    }
+
+    /// FAIL-01 (D-01, D-02): the unused rotation and the spent agents are
+    /// persisted under their own keys, in order, and survive a round trip; a
+    /// state file written before either field existed loads with both empty, as
+    /// "no rotation, no hop".
+    #[test]
+    fn rotation_fields_round_trip_and_tolerate_states_predating_them() {
+        let mut state = State::new(
+            PhaseId::new(1),
+            AgentKind::Claude,
+            Mode::Auto,
+            PathBuf::from("/repo"),
+        );
+        state.fallback_agents = vec![AgentKind::Pi, AgentKind::Codex];
+        state.fallback_spent = vec![AgentKind::Antigravity];
+        let json = serde_json::to_string(&state).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            value.get("fallback_agents"),
+            Some(&serde_json::json!(["pi", "codex"])),
+            "fallback_agents must be persisted under its own key, in order: {json}"
+        );
+        assert_eq!(
+            value.get("fallback_spent"),
+            Some(&serde_json::json!(["antigravity"])),
+            "fallback_spent must be persisted under its own key: {json}"
+        );
+        let loaded: State = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            loaded.fallback_agents,
+            vec![AgentKind::Pi, AgentKind::Codex]
+        );
+        assert_eq!(loaded.fallback_spent, vec![AgentKind::Antigravity]);
+
+        let predating = r#"{
+            "stage": "code",
+            "phase": 1,
+            "agent": "claude",
+            "mode": "auto",
+            "started_at": "0",
+            "project_root": "/repo",
+            "fallback_agent": "codex",
+            "fallback_consumed": false
+        }"#;
+        let loaded: State = serde_json::from_str(predating).unwrap();
+        assert!(
+            loaded.fallback_agents.is_empty(),
+            "no rotation predates the field"
+        );
+        assert!(
+            loaded.fallback_spent.is_empty(),
+            "no hop predates the field"
+        );
     }
 
     /// D-38: the run's automatic-relaunch flag is persisted under its own key,

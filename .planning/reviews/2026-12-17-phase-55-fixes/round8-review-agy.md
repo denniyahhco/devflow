@@ -1,0 +1,22 @@
+## CONFIRMED
+
+### 1. `FsuidNobody::engage` panics under `uid 0` in single-UID Linux user namespaces, `CAP_CHOWN`-dropped containers, or a `0o700` root `TMPDIR`
+- **Location:** [agent_result.rs](file://crates/devflow-core/src/agent_result.rs#L9151-L9202) (`a_capture_path_that_is_not_a_file_is_not_read`, `FsuidNobody::engage`)
+- **Failing scenario:**
+  1. Running as `euid == 0` inside a single-UID Linux user namespace (e.g., `unshare -Ur`, rootless containers without UID `65534` mapped in `/proc/self/uid_map`, Nix/Bubblewrap sandboxes) or a root container with `CAP_CHOWN` dropped: `libc::geteuid()` is `0`, and `std::os::unix::fs::chown(path, Some(65534), Some(65534)).unwrap()` at [agent_result.rs](file://crates/devflow-core/src/agent_result.rs#L9187) panics (`EINVAL` — reproduced via `unshare -Ur` with `os.chown(..., 65534, 65534)` returning `Errno 22: Invalid argument` — or `EPERM`).
+  2. Running as `euid == 0` when `TMPDIR` is a `0o700` root-owned directory (e.g., `pam_tmpdir`'s `/tmp/user/0` or `TMPDIR=/root/tmp`): `engage` chowns only `root`, `capture.parent()`, and `capture` (not `TMPDIR`), so after `setfsuid(65534)` at line 9191, `std::fs::read(&capture)` fails with `EACCES` on `TMPDIR` traversal (passing `assert!(unreadable)` for the wrong reason) and `std::fs::write(&marker, b"").unwrap()` at line 9157 panics with `PermissionDenied`.
+  *(Scope note: this does not break the pinned Docker image in [check-in-container.sh](file://scripts/check-in-container.sh), where UID `65534` is mapped and `/tmp` is `1777`, and pre-existing `FsuidGuard` in [events.rs](file://crates/devflow-core/src/events.rs#L957-L988) carries the same assumption.)*
+- **Fix shape:** Either verify that `chown` and `setfsuid` actually transitioned (e.g., read back `setfsuid(u32::MAX)` and handle `EINVAL`/`EPERM` cleanly if unmapped-userns support is wanted, or create the temp dir under `/tmp` / verify `marker` writability before asserting `unreadable`) and share one `FsuidGuard` helper with [events.rs](file://crates/devflow-core/src/events.rs#L957-L988) instead of duplicating the `unsafe` block.
+
+*(No defects found in the `history_view.rs` `timer_answered` refactor, `View::resolution`, `View::launch_label`, `a_capture_symlink_is_not_followed`'s symlink guard, or `OPERATIONS.md`'s rollover update; all `rate_limit_timer_fired` call sites in `crates/` were checked and no twin was missed.)*
+
+## SUSPECTED
+
+Nothing suspected (every candidate was verified against the snapshot source).
+
+## RESIDUAL RISKS
+
+1. **Non-Linux root still skips the marker-first test:** `FsuidNobody` and `assert!(unreadable, ...)` in [agent_result.rs](file://crates/devflow-core/src/agent_result.rs#L9151-L9156) are `#[cfg(target_os = "linux")]`, so a root test run on macOS/BSD still skips the `if unreadable` branch silently.
+2. **Symlink test's positive control only exercises one of the two functions under test:** [agent_result.rs](file://crates/devflow-core/src/agent_result.rs#L9221-L9246) checks both `archive_denial_before_rollover` and `archive_first_denial_event` against the symlink, then runs its positive control on `&target` only through `archive_first_denial_event` (line 9242). Both share `read_regular_capture` and rollover archiving of regular files is covered by [agent_result.rs](file://crates/devflow-core/src/agent_result.rs#L8972-L9008), so removing the symlink guard still fails both assertions; calling `archive_denial_before_rollover(root, phase, &target)` before `archive_first_denial_event` would make the test self-contained for both paths.
+3. **Abort sub-case timestamps do not separate timer time from resolution time:** In `a_failed_rate_limit_timer_labels_no_relaunch` at [history_view.rs](file://crates/devflow-cli/src/history_view.rs#L1247-L1261), `fired` (`DAY + 20`), `timer` (`DAY + 30`), and `gate_resolved` (`DAY + 35`) all format as `"under a minute"`, so that sub-case tests `by_timer` but does not assert that `Resolution::ts` measures to `gate_resolved` rather than the non-resolving timer (mitigated because the loop at lines 1223–1243 already fails on `(not answered)` if `resolving` accepts `failed` or `operator_answered_first`).
+4. **Slight wording narrowness in `OPERATIONS.md`:** [OPERATIONS.md](file://OPERATIONS.md#L921-L923) says "when its write fails, the rollover logs a warning and goes on", whereas [agent_result.rs](file://crates/devflow-core/src/agent_result.rs#L3888-L3892) warns and continues on any `archive_denial_before_rollover` I/O error (capture read or marker stat errors as well as archive write failures).

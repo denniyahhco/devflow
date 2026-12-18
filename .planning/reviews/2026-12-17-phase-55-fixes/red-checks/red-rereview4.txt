@@ -1,0 +1,139 @@
+    Blocking waiting for file lock on build directory
+   Compiling devflow v4.0.0-alpha.4 (/var/home/denniyahh/Github/devflow/.worktrees/phase-55/crates/devflow-cli)
+   Compiling devflow-core v4.0.0-alpha.4 (/var/home/denniyahh/Github/devflow/.worktrees/phase-55/crates/devflow-core)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 14.44s
+────────────
+ Nextest run ID 85be5fd0-4e90-4295-a628-224836429130 with nextest profile: default
+    Starting 2 tests across 1 binary (1208 tests skipped)
+        FAIL [   0.009s] (1/2) devflow::bin/devflow history_view::tests::a_rate_limit_kind_gate_without_a_reset_reads_as_a_usage_limit
+  stdout ───
+
+    running 1 test
+    test history_view::tests::a_rate_limit_kind_gate_without_a_reset_reads_as_a_usage_limit ... FAILED
+
+    failures:
+
+    failures:
+        history_view::tests::a_rate_limit_kind_gate_without_a_reset_reads_as_a_usage_limit
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1209 filtered out; finished in 0.00s
+
+  stderr ───
+
+    thread 'history_view::tests::a_rate_limit_kind_gate_without_a_reset_reads_as_a_usage_limit' (443696) panicked at crates/devflow-cli/src/history_view.rs:1160:9:
+    phase 7 — started Dec 9 00:00 · last event Dec 9 01:10 (1 h 10 m)
+
+    Plan — 1 launch, under a minute
+      00:00  launched: Plan
+      00:00  gate: rate limited, resets 03:20 (not answered)
+
+    Code — 1 launch, under a minute
+      01:00  gate: rate limited, resets 03:20 (waited 10 m; you chose relaunch)
+      01:10  launched: Code, relaunch after rate limit
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+        FAIL [   0.055s] (2/2) devflow::bin/devflow pipeline_gate::tests::a_utilization_handoff_at_the_loop_back_renders_the_new_drivers_prompt
+  stdout ───
+
+    running 1 test
+    test pipeline_gate::tests::a_utilization_handoff_at_the_loop_back_renders_the_new_drivers_prompt ... FAILED
+
+    failures:
+
+    failures:
+        pipeline_gate::tests::a_utilization_handoff_at_the_loop_back_renders_the_new_drivers_prompt
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1209 filtered out; finished in 0.05s
+
+  stderr ───
+
+    thread 'pipeline_gate::tests::a_utilization_handoff_at_the_loop_back_renders_the_new_drivers_prompt' (443697) panicked at crates/devflow-core/src/test_support.rs:242:5:
+    child test process must exit 0; status ExitStatus(unix_wait_status(25856))
+    --- child stdout ---
+
+    running 1 test
+    test pipeline_gate::tests::a_utilization_handoff_at_the_loop_back_renders_the_new_drivers_prompt ... unattended-launch prerequisites — phase 6127, stage code, mode supervise:
+      [DOES NOT HOLD] GSD config can hold the chain flag — no `.planning/config.json` under the launch root — nowhere for the chain flag to live
+      [COULD NOT BE DETERMINED] no plan declares a human-only checkpoint — the phase has no plan files yet, but Code expects them
+    unattended-launch prerequisites — phase 6127, stage code, mode supervise:
+      [DOES NOT HOLD] GSD config can hold the chain flag — no `.planning/config.json` under the launch root — nowhere for the chain flag to live
+      [COULD NOT BE DETERMINED] no plan declares a human-only checkpoint — the phase has no plan files yet, but Code expects them
+    FAILED
+
+    failures:
+
+    ---- pipeline_gate::tests::a_utilization_handoff_at_the_loop_back_renders_the_new_drivers_prompt stdout ----
+    looping back to Code (0 validate failure(s) this phase, 0 in the current streak)
+
+    thread 'pipeline_gate::tests::a_utilization_handoff_at_the_loop_back_renders_the_new_drivers_prompt' (443701) panicked at crates/devflow-cli/src/pipeline_gate.rs:4424:14:
+    the launch carries the hop
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+    failures:
+        pipeline_gate::tests::a_utilization_handoff_at_the_loop_back_renders_the_new_drivers_prompt
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1209 filtered out; finished in 0.04s
+
+
+    --- child stderr ---
+
+    --- end child output ---
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+────────────
+     Summary [   0.058s] 2 tests run: 0 passed, 2 failed, 1208 skipped
+        FAIL [   0.009s] (1/2) devflow::bin/devflow history_view::tests::a_rate_limit_kind_gate_without_a_reset_reads_as_a_usage_limit
+        FAIL [   0.055s] (2/2) devflow::bin/devflow pipeline_gate::tests::a_utilization_handoff_at_the_loop_back_renders_the_new_drivers_prompt
+error: test run failed
+[exit 100]
+====
+   Compiling devflow-core v4.0.0-alpha.4 (/var/home/denniyahh/Github/devflow/.worktrees/phase-55/crates/devflow-core)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 6.98s
+────────────
+ Nextest run ID 228ceaf8-ecf0-4be8-b469-73da74edc4b1 with nextest profile: default
+    Starting 2 tests across 1 binary (1530 tests skipped)
+        FAIL [   0.011s] (1/2) devflow-core monitor::tests::a_capture_create_that_fails_keeps_the_marker
+  stdout ───
+
+    running 1 test
+    test monitor::tests::a_capture_create_that_fails_keeps_the_marker ... FAILED
+
+    failures:
+
+    failures:
+        monitor::tests::a_capture_create_that_fails_keeps_the_marker
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1531 filtered out; finished in 0.00s
+
+  stderr ───
+
+    thread 'monitor::tests::a_capture_create_that_fails_keeps_the_marker' (444561) panicked at crates/devflow-core/src/monitor.rs:3739:9:
+    the earlier capture's marker stays
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+        FAIL [   0.310s] (2/2) devflow-core monitor::tests::a_capture_lock_held_past_the_deadline_appends_nothing_and_returns_on_time
+  stdout ───
+
+    running 1 test
+    test monitor::tests::a_capture_lock_held_past_the_deadline_appends_nothing_and_returns_on_time ... FAILED
+
+    failures:
+
+    failures:
+        monitor::tests::a_capture_lock_held_past_the_deadline_appends_nothing_and_returns_on_time
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1531 filtered out; finished in 0.30s
+
+  stderr ───
+
+    thread 'monitor::tests::a_capture_lock_held_past_the_deadline_appends_nothing_and_returns_on_time' (444559) panicked at crates/devflow-core/src/monitor.rs:7333:9:
+    the flag is set on a timed-out close
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+────────────
+     Summary [   0.314s] 2 tests run: 0 passed, 2 failed, 1530 skipped
+        FAIL [   0.011s] (1/2) devflow-core monitor::tests::a_capture_create_that_fails_keeps_the_marker
+        FAIL [   0.310s] (2/2) devflow-core monitor::tests::a_capture_lock_held_past_the_deadline_appends_nothing_and_returns_on_time
+error: test run failed
+[exit 100]

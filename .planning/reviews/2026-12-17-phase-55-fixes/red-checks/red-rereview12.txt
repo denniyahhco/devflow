@@ -1,0 +1,85 @@
+### mutation: no line limit
+    Blocking waiting for file lock on build directory
+   Compiling devflow-core v4.0.0-alpha.4 (/var/home/denniyahh/Github/devflow/.worktrees/phase-55/crates/devflow-core)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 11.38s
+────────────
+ Nextest run ID aecb4c3b-b3e7-418d-820f-9d0ff397c7ab with nextest profile: default
+    Starting 1 test across 1 binary (1536 tests skipped)
+        FAIL [   0.040s] (1/1) devflow-core agent_result::tests::an_overlong_capture_line_is_skipped_by_the_denial_archive
+  stdout ───
+
+    running 1 test
+    test agent_result::tests::an_overlong_capture_line_is_skipped_by_the_denial_archive ... FAILED
+
+    failures:
+
+    failures:
+        agent_result::tests::an_overlong_capture_line_is_skipped_by_the_denial_archive
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1536 filtered out; finished in 0.03s
+
+  stderr ───
+
+    thread 'agent_result::tests::an_overlong_capture_line_is_skipped_by_the_denial_archive' (348863) panicked at crates/devflow-core/src/agent_result.rs:9367:13:
+    assertion `left == right` failed
+
+... [output cut at 1091 chars; the whole of it is in /home/denniyahh/.claude/projects/-var-home-denniyahh-Github-devflow/7d6dcd1c-3b6d-41a4-ab70-faa9d0486906/tool-results/bq62lcpqq.txt]
+=====
+### mutation: limit off by one (the newline is not allowed for)
+    Blocking waiting for file lock on build directory
+   Compiling devflow-core v4.0.0-alpha.4 (/var/home/denniyahh/Github/devflow/.worktrees/phase-55/crates/devflow-core)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 11.57s
+────────────
+ Nextest run ID be67fd61-85c4-4768-85b1-f32ed85d1c95 with nextest profile: default
+    Starting 1 test across 1 binary (1536 tests skipped)
+        FAIL [   0.039s] (1/1) devflow-core agent_result::tests::an_overlong_capture_line_is_skipped_by_the_denial_archive
+  stdout ───
+
+    running 1 test
+    test agent_result::tests::an_overlong_capture_line_is_skipped_by_the_denial_archive ... FAILED
+
+    failures:
+
+    failures:
+        agent_result::tests::an_overlong_capture_line_is_skipped_by_the_denial_archive
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1536 filtered out; finished in 0.03s
+
+  stderr ───
+
+    thread 'agent_result::tests::an_overlong_capture_line_is_skipped_by_the_denial_archive' (350538) panicked at crates/devflow-core/src/agent_result.rs:9367:13:
+    assertion `left == right` failed
+
+... [output cut at 1091 chars; the whole of it is in /home/denniyahh/.claude/projects/-var-home-denniyahh-Github-devflow/7d6dcd1c-3b6d-41a4-ab70-faa9d0486906/tool-results/bu9adfav0.txt]
+=====
+### mutation: the rest of an overlong line is not skipped, whole read
+    Blocking waiting for file lock on build directory
+   Compiling devflow-core v4.0.0-alpha.4 (/var/home/denniyahh/Github/devflow/.worktrees/phase-55/crates/devflow-core)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 16.67s
+────────────
+ Nextest run ID 0908e6ec-0172-4954-bae3-5c3700d152e8 with nextest profile: default
+    Starting 1 test across 1 binary (1536 tests skipped)
+        FAIL [   0.007s] (1/1) devflow-core agent_result::tests::the_denial_scan_stops_at_the_first_denial
+  stdout ───
+
+    running 1 test
+    test agent_result::tests::the_denial_scan_stops_at_the_first_denial ... FAILED
+
+    failures:
+
+    failures:
+        agent_result::tests::the_denial_scan_stops_at_the_first_denial
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1536 filtered out; finished in 0.00s
+
+  stderr ───
+
+    thread 'agent_result::tests::the_denial_scan_stops_at_the_first_denial' (352621) panicked at crates/devflow-core/src/agent_result.rs:9410:14:
+    nothing after the first denial is read: Custom { kind: Other, error: "read past the denial" }
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+  Cancelling due to test failure
+────────────
+     Summary [   0.010s] 1 test run: 0 passed, 1 failed, 1536 skipped
+        FAIL [   0.007s] (1/1) devflow-core agent_result::tests::the_denial_scan_stops_at_the_first_denial
+error: test run failed

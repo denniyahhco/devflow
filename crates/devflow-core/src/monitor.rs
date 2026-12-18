@@ -17,7 +17,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, TryLockError, mpsc};
 use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
@@ -711,6 +711,15 @@ pub fn user_turn_line_for(agent: AgentKind, prompt: &str) -> String {
 /// reader then discards what it reads and keeps reading to EOF.
 type SharedCapture = Arc<Mutex<Option<std::fs::File>>>;
 
+/// The bytes of the line the stream reader has read but not yet seen end
+/// (FAIL-04 order 2, D-12): at most one unterminated line, emptied each time
+/// a line completes, whether [`CaptureFilter`] keeps it or not. Shared with
+/// [`StreamThreads`] so the bounded close ([`close_shared_capture`]) can
+/// append bytes an escaped process keeps from ever reaching EOF.
+///
+/// Lock order, wherever both are held: the capture first, then this.
+type PendingLine = Arc<Mutex<Vec<u8>>>;
+
 /// How long [`run_stage`] waits for a stream stage's threads once
 /// the agent has exited (WR-03). The agent's own output is already in the
 /// pipe by then and drains in milliseconds; a thread still running at the
@@ -726,6 +735,10 @@ struct StreamThreads {
     reader: std::thread::JoinHandle<()>,
     exit_watch: std::thread::JoinHandle<()>,
     capture: SharedCapture,
+    pending: PendingLine,
+    /// Set by [`close_shared_capture`] once it has taken the capture, so the reader
+    /// discards what it reads from then on without taking the capture lock.
+    closed: Arc<AtomicBool>,
 }
 
 /// What [`StreamThreads::join_within`] left running at its bound.
@@ -738,6 +751,19 @@ struct UnjoinedStreamThreads {
     /// Whether the capture file was taken from the reader (and closed), so
     /// nothing more reaches it.
     capture_closed: bool,
+    /// Whether the reader's unterminated bytes were appended to the capture
+    /// before it closed (FAIL-04 order 2).
+    pending_bytes_appended: bool,
+}
+
+/// What [`close_shared_capture`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CaptureClose {
+    /// The capture was taken from the reader and closed.
+    closed: bool,
+    /// Unterminated bytes the reader had read were written to the capture,
+    /// with no newline, before it closed.
+    pending_bytes_appended: bool,
 }
 
 impl StreamThreads {
@@ -764,6 +790,8 @@ impl StreamThreads {
             reader,
             exit_watch,
             capture,
+            pending,
+            closed,
         } = self;
         let mut unfinished = Vec::new();
         for (name, handle) in [
@@ -781,57 +809,135 @@ impl StreamThreads {
         if unfinished.is_empty() {
             return None;
         }
+        let close = close_shared_capture(&capture, &pending, &closed, wait);
         Some(UnjoinedStreamThreads {
             unfinished,
             waited,
-            capture_closed: close_shared_capture(&capture, wait),
+            capture_closed: close.closed,
+            pending_bytes_appended: close.pending_bytes_appended,
         })
     }
 }
 
 /// Take the capture from the reader and close it: `try_lock`, retried every
 /// [`crate::agent::TERMINATE_VERIFY_POLL`] for at most `wait`. A poisoned
-/// lock is recovered, as `runtime.rs` does. `false` when the lock stayed
-/// held for the whole wait (a capture write blocked), leaving it in place.
-fn close_shared_capture(capture: &SharedCapture, wait: Duration) -> bool {
+/// lock is recovered, as `runtime.rs` does.
+///
+/// Under that same lock, before the close, the reader's unterminated bytes
+/// (`pending`) are appended with no newline (FAIL-04 order 2, D-12): a partial
+/// line that an escaped process keeps from reaching EOF then reaches the
+/// capture as the torn tail it is, instead of vanishing with the detached
+/// reader. The reader holds `pending` only for in-memory updates, never while
+/// blocked on I/O, so taking it here cannot outlast the bound.
+///
+/// `closed: false` (and nothing appended) when the capture lock stayed held
+/// for the whole wait (a capture write blocked), leaving it in place: the
+/// append never waits on the capture past `wait`.
+fn close_shared_capture(
+    capture: &SharedCapture,
+    pending: &PendingLine,
+    closed: &AtomicBool,
+    wait: Duration,
+) -> CaptureClose {
     let started = std::time::Instant::now();
     loop {
-        match capture.try_lock() {
-            Ok(mut slot) => {
-                *slot = None;
-                return true;
-            }
-            Err(TryLockError::Poisoned(poisoned)) => {
-                *poisoned.into_inner() = None;
-                return true;
-            }
-            Err(TryLockError::WouldBlock) => {}
+        let slot = match capture.try_lock() {
+            Ok(slot) => Some(slot),
+            Err(TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+            Err(TryLockError::WouldBlock) => None,
+        };
+        if let Some(mut slot) = slot {
+            // Set before the drain and its write (re-review 2), so a reader stops
+            // extending `pending` while this close flushes it.
+            closed.store(true, Ordering::Release);
+            let pending_bytes_appended = append_pending_bytes(&mut slot, pending);
+            *slot = None;
+            return CaptureClose {
+                closed: true,
+                pending_bytes_appended,
+            };
         }
         if started.elapsed() >= wait {
-            return false;
+            // Re-review 5: the flag stays unset. The reader still owns this capture, so
+            // it keeps writing whole lines (`pending` and the chunk that ends one);
+            // discarding the unterminated part here would write a line's tail alone.
+            return CaptureClose {
+                closed: false,
+                pending_bytes_appended: false,
+            };
         }
         std::thread::sleep(crate::agent::TERMINATE_VERIFY_POLL);
     }
 }
 
+/// Write and empty `pending` into the capture `slot` the caller holds, with
+/// no trailing newline; `true` when bytes were written. Emptying it makes
+/// each byte the reader published reach the capture once: through the
+/// reader's own line write, or through this append, never both.
+fn append_pending_bytes(slot: &mut Option<std::fs::File>, pending: &PendingLine) -> bool {
+    let bytes = std::mem::take(&mut *pending.lock().unwrap_or_else(PoisonError::into_inner));
+    let Some(file) = slot.as_mut() else {
+        return false;
+    };
+    if bytes.is_empty() {
+        return false;
+    }
+    if let Err(err) = file.write_all(&bytes) {
+        warn!("could not append the reader's unterminated bytes to the capture file: {err}");
+        return false;
+    }
+    let _ = file.flush();
+    true
+}
+
+/// Publish `chunk`, bytes of a line that has not ended yet, into `pending` for the
+/// bounded close. Once the close has taken the capture (`closed`), the bytes are
+/// discarded instead (#584 item 6): nothing reads `pending` after that close, so a
+/// detached reader that kept extending it would grow it for as long as an escaped
+/// process writes. A close that gave up leaves the flag unset: the reader still owns
+/// that capture and writes whole lines to it, so a line that never ends is held
+/// (#585). The flag, not the capture lock, so a reader flooded with unterminated
+/// bytes never contends with the close's `try_lock`.
+fn publish_unterminated_bytes(closed: &AtomicBool, pending: &PendingLine, chunk: &[u8]) {
+    if closed.load(Ordering::Acquire) {
+        return;
+    }
+    pending
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .extend_from_slice(chunk);
+}
+
+/// Whether a stream stage's capture is final once its threads were waited for
+/// (#584 item 8): every thread joined (`None`), or the bounded close took the
+/// capture. A capture the close could not take may still grow, so nothing is
+/// judged or archived from it.
+fn stream_capture_is_final(report: Option<&UnjoinedStreamThreads>) -> bool {
+    report.is_none_or(|report| report.capture_closed)
+}
+
 /// Wait at most [`READER_DRAIN_WAIT`] for a stream stage's threads, and when
 /// one is still running at the bound, log it and record a
 /// `stream_wait_bounded` event (`stage`, `waited_ms`, `unfinished`,
-/// `capture_closed`): the event is the run's on-disk record of the bound
-/// (WR-03).
+/// `capture_closed`, `pending_bytes_appended`): the event is the run's
+/// on-disk record of the bound (WR-03, FAIL-04). Returns whether the capture
+/// is final ([`stream_capture_is_final`]).
 fn finish_stream_threads(
     threads: StreamThreads,
     project_root: &Path,
     phase: PhaseId,
     stage: Option<Stage>,
-) {
-    let Some(report) = threads.join_within(READER_DRAIN_WAIT) else {
-        return;
+) -> bool {
+    let joined = threads.join_within(READER_DRAIN_WAIT);
+    let is_final = stream_capture_is_final(joined.as_ref());
+    let Some(report) = joined else {
+        return is_final;
     };
     warn!(
         "stream threads {:?} still running {:?} after the agent exited: a process the agent \
-         started still holds its stdout or stdin; detaching them (capture closed: {})",
-        report.unfinished, report.waited, report.capture_closed
+         started still holds its stdout or stdin; detaching them (capture closed: {}, \
+         unterminated bytes appended: {})",
+        report.unfinished, report.waited, report.capture_closed, report.pending_bytes_appended
     );
     crate::events::emit(
         project_root,
@@ -842,8 +948,10 @@ fn finish_stream_threads(
             "waited_ms": u64::try_from(report.waited.as_millis()).unwrap_or(u64::MAX),
             "unfinished": report.unfinished,
             "capture_closed": report.capture_closed,
+            "pending_bytes_appended": report.pending_bytes_appended,
         }),
     );
+    is_final
 }
 
 /// One thing [`drive_stream_io`]'s loop hears about.
@@ -857,17 +965,51 @@ enum StreamEvent {
     AgentExited,
 }
 
-/// Append `line` to the shared capture and flush, exactly as the reader
-/// always teed; discard it once the capture has been taken. The lock is
-/// released before the line is forwarded.
-fn tee_to_capture(capture: &SharedCapture, line: &str) {
-    let mut slot = capture.lock().unwrap_or_else(PoisonError::into_inner);
+/// Append `line` and a newline to the capture `slot` the caller already
+/// holds, and flush; discard it once the capture has been taken. Takes no
+/// lock itself (review round 1 item 9): the reader calls it with the capture
+/// guard it holds, and std's `Mutex` is not reentrant.
+fn write_capture_line(slot: &mut Option<std::fs::File>, line: &str) {
     if let Some(file) = slot.as_mut() {
         if let Err(err) = writeln!(file, "{line}") {
             warn!("could not append to the capture file: {err}");
         }
         let _ = file.flush();
     }
+}
+
+/// One line the stream reader has seen end (or the last bytes at EOF).
+/// Inside one critical section that holds the capture, then `pending`: append
+/// `segment` to `pending`, take the whole line out of it (emptying it for
+/// every completed line, kept by `filter` or not, review round 1 item 9),
+/// strip trailing `\n`/`\r`, decode lossily and, when `filter` keeps it,
+/// write it through the held guard. Returns the decoded line.
+fn complete_stream_line(
+    capture: &SharedCapture,
+    pending: &PendingLine,
+    filter: &mut CaptureFilter,
+    segment: &[u8],
+) -> String {
+    let mut slot = capture.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut raw = {
+        let mut held = pending.lock().unwrap_or_else(PoisonError::into_inner);
+        held.extend_from_slice(segment);
+        std::mem::take(&mut *held)
+    };
+    while raw.last().is_some_and(|b| *b == b'\n' || *b == b'\r') {
+        raw.pop();
+    }
+    let line = String::from_utf8_lossy(&raw).into_owned();
+    // Tee VERBATIM before any interpretation: the whole Layer 1 cascade reads
+    // this file, and a line the close rule ignores (unparseable noise,
+    // interleaved prose) must still reach it. The one exception is a Claude
+    // partial message (D-11): it is redundant with the final assistant
+    // message, which still arrives whole, so `CaptureFilter` keeps it out. It
+    // is still forwarded by the reader, because it is liveness.
+    if filter.keep(&line) {
+        write_capture_line(&mut slot, &line);
+    }
+    line
 }
 
 /// Whether `line` is a Claude partial-message line (D-11, #362): it parses as
@@ -1020,9 +1162,13 @@ fn drive_stream_io(
     });
 
     let capture: SharedCapture = Arc::new(Mutex::new(Some(capture)));
+    let pending: PendingLine = Arc::new(Mutex::new(Vec::new()));
     let (event_tx, event_rx) = mpsc::channel::<StreamEvent>();
     let reader_tx = event_tx.clone();
     let reader_capture = Arc::clone(&capture);
+    let reader_pending = Arc::clone(&pending);
+    let closed = Arc::new(AtomicBool::new(false));
+    let reader_closed = Arc::clone(&closed);
     // Lines the reader has read, counted before the tee and the send, so a
     // wake can tell a line still on its way from a real silence (review #9).
     let lines_read = Arc::new(AtomicU64::new(0));
@@ -1039,42 +1185,64 @@ fn drive_stream_io(
         // Decoding is now lossy and NON-fatal: undecodable bytes become U+FFFD
         // and the line still reaches the capture and the close rule. A genuine
         // I/O error still ends the loop, because that one really is EOF.
+        //
+        // The line is split here over `fill_buf`/`consume`, not by
+        // `read_until` (FAIL-04 order 2, D-12): `read_until` keeps an
+        // unterminated line in a buffer local to this thread, so when an
+        // escaped process holds stdout and the bounded close detaches this
+        // reader, those bytes never reached the capture and the verdict saw a
+        // clean denial instead of a torn tail. The unterminated bytes live in
+        // `pending` instead, shared with the bounded close.
         let mut reader_buf = BufReader::new(child_stdout);
-        let mut raw = Vec::new();
         let mut forwarding = true;
         let mut filter = CaptureFilter::new(agent);
-        loop {
-            raw.clear();
-            match reader_buf.read_until(b'\n', &mut raw) {
-                Ok(0) => break, // real EOF
-                Ok(_) => {}
-                Err(err) => {
-                    warn!("stdout read error, treating as EOF: {err}");
-                    break;
-                }
-            }
-            reader_lines_read.fetch_add(1, Ordering::Release);
-            while raw.last().is_some_and(|b| *b == b'\n' || *b == b'\r') {
-                raw.pop();
-            }
-            let line = String::from_utf8_lossy(&raw).into_owned();
-            // Tee VERBATIM before any interpretation: the whole Layer 1
-            // cascade reads this file, and a line the close rule ignores
-            // (unparseable noise, interleaved prose) must still reach it.
-            // The one exception is a Claude partial message (D-11): it is
-            // redundant with the final assistant message, which still arrives
-            // whole, so `CaptureFilter` keeps it out. It is still sent below,
-            // because it is liveness.
-            if filter.keep(&line) {
-                tee_to_capture(&reader_capture, &line);
-            }
+        let forward = |line: String, forwarding: &mut bool| {
             // A failed send means the loop below has ended. Keep reading:
             // the agent's last buffered lines still reach the capture, and
             // the pipe's read end stays open and drained, so a leftover
             // writer is never killed by SIGPIPE while this process lives.
-            if forwarding && reader_tx.send(StreamEvent::Line(line)).is_err() {
-                forwarding = false;
+            if *forwarding && reader_tx.send(StreamEvent::Line(line)).is_err() {
+                *forwarding = false;
             }
+        };
+        loop {
+            let chunk = match reader_buf.fill_buf() {
+                Ok([]) => break, // real EOF
+                Ok(chunk) => chunk,
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err) => {
+                    warn!("stdout read error, treating as EOF: {err}");
+                    break;
+                }
+            };
+            let Some(newline) = chunk.iter().position(|b| *b == b'\n') else {
+                // No line ended in this read: publish its bytes and read on.
+                let read = chunk.len();
+                publish_unterminated_bytes(&reader_closed, &reader_pending, chunk);
+                reader_buf.consume(read);
+                continue;
+            };
+            reader_lines_read.fetch_add(1, Ordering::Release);
+            let line = complete_stream_line(
+                &reader_capture,
+                &reader_pending,
+                &mut filter,
+                &chunk[..=newline],
+            );
+            reader_buf.consume(newline + 1);
+            forward(line, &mut forwarding);
+        }
+        // At EOF an unterminated last line is still a line, exactly as
+        // `read_until` returned it (FAIL-04 order 1 relies on this). Nothing
+        // is left when the bounded close already appended it.
+        let unterminated = !reader_pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty();
+        if unterminated {
+            reader_lines_read.fetch_add(1, Ordering::Release);
+            let line = complete_stream_line(&reader_capture, &reader_pending, &mut filter, &[]);
+            forward(line, &mut forwarding);
         }
         let _ = reader_tx.send(StreamEvent::Eof);
     });
@@ -1276,6 +1444,8 @@ fn drive_stream_io(
         reader,
         exit_watch,
         capture,
+        pending,
+        closed,
     })
 }
 
@@ -1447,6 +1617,9 @@ pub fn run_stage(
         crate::workflow::ensure_devflow_dir(parent)?;
     }
 
+    // Names this capture for its first-denial archive (D-13), taken once
+    // before the agent can write to it.
+    let capture_started_ms = epoch_millis_now();
     let (mut child, stream_capture) = spawn_stage_agent(&spec)?;
     let pid = child.id();
 
@@ -1460,6 +1633,10 @@ pub fn run_stage(
         crate::stop::end_group_while_running(token, pid);
     }
 
+    // An idle timeout that was suppressed on a quota denial at the idle check
+    // (a stream stage's, or a capture-idle Codex stage's), re-judged once the
+    // capture is final (FAIL-04 order 1).
+    let mut suppressed: Option<SuppressedIdleTimeout> = None;
     let threads = match (&spec.io, stream_capture) {
         (
             StageIo::Stream {
@@ -1478,7 +1655,8 @@ pub fn run_stage(
                 idle,
                 hold,
                 |kill| {
-                    fire_idle_timeout(&spec.project_root, spec.phase, &spec.workdir, pid, kill);
+                    suppressed =
+                        fire_idle_timeout(&spec.project_root, spec.phase, &spec.workdir, pid, kill);
                 },
             );
             match driven {
@@ -1513,7 +1691,11 @@ pub fn run_stage(
                 &exit_rx,
                 || {},
                 |kill| {
-                    fire_idle_timeout(&spec.project_root, spec.phase, &spec.workdir, pid, kill);
+                    // #584 item 4 re-review: a Codex quota denial is suppressed
+                    // here too, so it is judged again below once the agent ends:
+                    // a line Codex writes as it is terminated can still tear it.
+                    suppressed =
+                        fire_idle_timeout(&spec.project_root, spec.phase, &spec.workdir, pid, kill);
                 },
             );
             Some(exit_watch)
@@ -1542,15 +1724,59 @@ pub fn run_stage(
         AgentOutcome::Stopped => crate::stop::STOPPED_EXIT_CODE,
     };
     std::fs::write(&exit_file, format!("{code}\n"))?;
+    // The capture-idle shape writes its capture through the agent's own
+    // descriptor, so it is final once the agent is reaped: a suppression is
+    // judged again on it as the stream shape's is below.
+    if matches!(spec.io, StageIo::CaptureIdle { .. })
+        && let Some(suppressed) = suppressed.take()
+    {
+        withdraw_denial_suppression_unless_denied(&spec.project_root, spec.phase, &suppressed);
+    }
     if let Some(threads) = threads {
         // Test-only (50-26): park here, after the exit file and before the
         // stream threads are waited for. Compiled out of release builds.
         #[cfg(any(test, feature = "test-support"))]
         stream_wait_test_hold(token);
-        finish_stream_threads(threads, &spec.project_root, spec.phase, spec.stage);
+        let capture_final =
+            finish_stream_threads(threads, &spec.project_root, spec.phase, spec.stage);
+        if !capture_final {
+            warn!(
+                "the capture stayed open to a detached reader, so the idle suppression is not \
+                 judged again and its first denial is left to the next launch's rollover"
+            );
+        }
+        // The capture is final here, including bytes the bounded close
+        // appended (FAIL-04 order 2), so a suppression is judged again on it.
+        // A capture still open is not (#584 item 8): judging or archiving it
+        // would read a file a detached reader may still append to.
+        if capture_final && let Some(suppressed) = suppressed {
+            withdraw_denial_suppression_unless_denied(&spec.project_root, spec.phase, &suppressed);
+        }
+        // Keep the capture's first denial event where capture pruning cannot
+        // reach it (D-13). Evidence only: a failure never fails the stage.
+        if capture_final
+            && let Err(err) = crate::agent_result::archive_first_denial_event(
+                &spec.project_root,
+                spec.phase,
+                spec.stage,
+                &stdout_file,
+                capture_started_ms,
+            )
+        {
+            warn!("could not archive the capture's first rate-limit denial event: {err}");
+        }
     }
     info!("{} agent {pid} ended: {outcome:?}", spec.io.label());
     Ok(outcome)
+}
+
+/// Milliseconds since the Unix epoch, or 0 for a clock set before it.
+fn epoch_millis_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| {
+            u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+        })
 }
 
 /// How long [`stream_wait_test_hold`] waits for its release file: above the
@@ -1595,10 +1821,12 @@ fn stream_wait_test_hold(token: &crate::stop::StopToken) {
 fn spawn_stage_agent(
     spec: &StageSpec,
 ) -> Result<(std::process::Child, Option<std::fs::File>), MonitorError> {
-    let capture = std::fs::File::create(crate::agent_result::stdout_path(
-        &spec.project_root,
-        spec.phase,
-    ))?;
+    let capture_path = crate::agent_result::stdout_path(&spec.project_root, spec.phase);
+    let capture = std::fs::File::create(&capture_path)?;
+    // A marker left by an earlier capture at this path is not this one's (#584 item 9,
+    // re-reviews 2 and 3). Removed only once the capture is replaced, so a create that
+    // fails leaves the earlier capture and its marker together.
+    let _ = std::fs::remove_file(crate::agent_result::denial_archived_marker(&capture_path));
     let stderr = std::fs::File::create(crate::agent_result::stderr_path(
         &spec.project_root,
         spec.phase,
@@ -1708,13 +1936,18 @@ fn abandon_agent(child: &mut std::process::Child) {
 /// enumerate, write, or log must still leave the child terminated and the
 /// stage machine advancing to a never-silent gate; the operator loses detail,
 /// never the verdict.
+///
+/// Returns what it suppressed when it wrote no record because the capture
+/// held a quota denial at this check, so [`run_stage`] can judge the final
+/// capture again ([`withdraw_denial_suppression_if_torn`], FAIL-04 order 1);
+/// `None` when it wrote the record.
 fn fire_idle_timeout(
     project_root: &Path,
     phase: PhaseId,
     workdir: &Path,
     child_pid: u32,
     kill: &IdleKill,
-) {
+) -> Option<SuppressedIdleTimeout> {
     let idle_secs = kill.silence.as_secs();
     let kill_text = kill.text();
     warn!("idle timeout: no output for {idle_secs}s ({kill_text})");
@@ -1748,6 +1981,12 @@ fn fire_idle_timeout(
     //    replaced it), by the same rule the verdict uses
     //    (`agent_result::classify_capture_denial`), so such a capture is never
     //    suppressed here as a rate limit.
+    //
+    //    FAIL-04 order 1 (D-12, #255): a partial line the killed agent was
+    //    writing reaches the capture only at EOF, after this check, so a
+    //    `Denied` here is provisional. The suppression is returned, and
+    //    `run_stage` re-reads the final capture and writes the torn-flagged
+    //    record when it is torn after all.
     let denial = crate::agent_result::capture_rate_limit_denial(project_root, phase);
     if denial == CaptureDenial::Denied {
         warn!(
@@ -1756,7 +1995,11 @@ fn fire_idle_timeout(
              classifier decides and the run stays resumable"
         );
         terminate_child_group(child_pid);
-        return;
+        return Some(SuppressedIdleTimeout {
+            kill: kill.clone(),
+            child_pid,
+            workdir: workdir.to_path_buf(),
+        });
     }
 
     // 1. Enumerate. A failure degrades to an empty list plus a note; it never
@@ -1776,8 +2019,8 @@ fn fire_idle_timeout(
     if torn {
         warn!(
             "idle timeout after {idle_secs}s: the capture has a torn JSON line with no parsed \
-             result after it, so if the agent is Claude a quota denial cannot be ruled out \
-             (only Claude's stream is classified for one); recording the timeout with \
+             result after it, so for a Claude or Codex capture a quota denial cannot be ruled \
+             out (only those two are classified for one); recording the timeout with \
              capture_torn_final_line"
         );
     }
@@ -1820,6 +2063,71 @@ fn fire_idle_timeout(
         entry.push_str(&format!(" [verdict file could not be written: {err}]"));
     }
     warn!("{entry}");
+    None
+}
+
+/// An idle timeout [`fire_idle_timeout`] did not record because the capture
+/// held a quota denial at its check (FAIL-04 order 1). It holds only what was
+/// known there: the commits and the cause are computed at withdrawal, from
+/// the final capture.
+#[derive(Debug, Clone)]
+struct SuppressedIdleTimeout {
+    /// The idle kill that was suppressed.
+    kill: IdleKill,
+    /// The agent that was terminated at the suppression.
+    child_pid: u32,
+    /// Where the agent's commits are enumerated from.
+    workdir: PathBuf,
+}
+
+/// Judge a suppressed idle timeout again on the final capture (D-12, #255).
+/// When the capture no longer reads `Denied`, write the idle-timeout record the
+/// check would have written, so the monitor and the verdict agree: torn-flagged
+/// when a partial line reached it at EOF or at the bounded close, and plain
+/// when it now reads `NotDenied` (IN-02: a later complete `allowed` event
+/// flushed at the kill). The agent was already terminated at the suppression,
+/// so this kills nothing. A capture still `Denied` keeps the suppression: no
+/// record.
+fn withdraw_denial_suppression_unless_denied(
+    project_root: &Path,
+    phase: PhaseId,
+    suppressed: &SuppressedIdleTimeout,
+) {
+    let answer = crate::agent_result::capture_rate_limit_denial(project_root, phase);
+    if answer == CaptureDenial::Denied {
+        return;
+    }
+    let torn = answer == CaptureDenial::Torn;
+    let idle_secs = suppressed.kill.silence.as_secs();
+    if torn {
+        warn!(
+            "idle timeout after {idle_secs}s: the quota denial suppression is withdrawn, because \
+             a torn JSON line followed the denial in the final capture; recording the timeout \
+             with capture_torn_final_line"
+        );
+    } else {
+        warn!(
+            "idle timeout after {idle_secs}s: the quota denial suppression is withdrawn, because \
+             the final capture no longer reads as a denial; recording the timeout"
+        );
+    }
+    let (commits, enumeration_note) =
+        enumerate_phase_commits(project_root, &suppressed.workdir, phase);
+    if let Some(note) = enumeration_note {
+        warn!("idle timeout: commit enumeration degraded: {note}");
+    }
+    let cause = crate::agent_result::idle_timeout_cause(project_root, phase);
+    if let Err(err) = write_idle_timeout_record(
+        project_root,
+        phase,
+        &suppressed.kill,
+        suppressed.child_pid,
+        &commits,
+        cause,
+        torn,
+    ) {
+        warn!("idle timeout: could not persist the withdrawn suppression's verdict: {err}");
+    }
 }
 
 /// Enumerate the commits on this phase's feature branch, as
@@ -2943,10 +3251,9 @@ exit 0
     /// The stub prints a complete but malformed line, which is the only way a
     /// torn line can reach the capture before the kill: the reader tees whole
     /// lines, and a killed child's partial line arrives at EOF, after this
-    /// check. The read side re-checks for it only when this check wrote a
-    /// record: after a complete denial this check suppresses the record, so
-    /// that order ends as an indeterminate `Failed` gate while the runner's log
-    /// says rate-limited (known residual, backlog 999.207; not tested here).
+    /// check. That order is covered by
+    /// `a_partial_line_read_at_eof_after_the_idle_check_is_torn` (FAIL-04
+    /// order 1, #255).
     #[test]
     fn a_torn_final_line_at_the_idle_timeout_is_flagged_on_the_record() {
         let run_silent_stub = |root: &Path, phase: PhaseId, last_line: Option<&str>| {
@@ -3061,6 +3368,98 @@ exit 0
         assert_eq!(
             verdict.status,
             crate::agent_result::AgentStatus::IdleTimeout,
+            "{verdict:?}"
+        );
+    }
+
+    /// A Claude stream stub for FAIL-04 order 1, supervised with a 1 s idle
+    /// timeout in `root` for `phase`: it prints the init line and a complete
+    /// quota denial, then `tail` (shell lines), and stays silent past the
+    /// timeout. No process holds its stdout, so whatever it printed reaches
+    /// the capture at the latest at EOF, after the idle check.
+    fn supervise_denial_then_silence(root: &Path, phase: PhaseId, tail: &str) {
+        std::fs::create_dir_all(root.join(".devflow")).unwrap();
+        let script = format!(
+            "set -u\n\
+             IFS= read -r _turn || exit 91\n\
+             printf '%s\\n' '{INIT_LINE}'\n\
+             printf '%s\\n' '{REJECTED_DENIAL_LINE}'\n\
+             {tail}\
+             sleep 3\n\
+             exit 0\n"
+        );
+        let _ = supervise_stream_child(
+            root,
+            phase,
+            root,
+            "prompt",
+            Duration::from_secs(1),
+            "sh",
+            &["-c".to_string(), script],
+            &[],
+            AgentKind::Claude,
+        );
+    }
+
+    /// FAIL-04 order 1 (D-12, closes 999.207 / #255): a partial line read
+    /// only at EOF, after the idle check answered `Denied`, makes the final
+    /// capture torn, and the monitor withdraws its denial suppression by
+    /// writing the torn-flagged idle-timeout record, so monitor and verdict
+    /// agree. Before the fix the monitor wrote no record.
+    #[test]
+    fn a_partial_line_read_at_eof_after_the_idle_check_is_torn() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(55);
+        supervise_denial_then_silence(
+            root,
+            phase,
+            &format!("printf '%s' '{TORN_DENIAL_PREFIX}'\n"),
+        );
+
+        assert_eq!(
+            crate::agent_result::capture_rate_limit_denial(root, phase),
+            CaptureDenial::Torn
+        );
+        let verdict = crate::agent_result::evaluate_layer1(root, phase);
+        assert!(
+            verdict
+                .as_ref()
+                .is_none_or(|v| v.status != crate::agent_result::AgentStatus::RateLimited),
+            "a torn tail after a denial must not read as RateLimited: {verdict:?}"
+        );
+        let raw = std::fs::read_to_string(crate::agent_result::idle_timeout_path(root, phase))
+            .expect(
+                "the denial suppression was not withdrawn: the final capture is torn but the \
+                 monitor wrote no idle-timeout record",
+            );
+        let record: serde_json::Value = serde_json::from_str(&raw).expect("the record parses");
+        assert_eq!(
+            record.get("capture_torn_final_line"),
+            Some(&serde_json::Value::Bool(true)),
+            "the withdrawn suppression writes the torn flag: {record}"
+        );
+    }
+
+    /// FAIL-04 order 1 control (D-12): a complete denial at the idle check
+    /// with no later partial line stays suppressed: no idle-timeout record,
+    /// verdict `RateLimited`.
+    #[test]
+    fn a_complete_denial_at_the_idle_check_is_rate_limited() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(56);
+        supervise_denial_then_silence(root, phase, "");
+
+        assert!(
+            !crate::agent_result::idle_timeout_path(root, phase).exists(),
+            "a clean denial at the idle check writes no idle-timeout record"
+        );
+        let verdict =
+            crate::agent_result::evaluate_layer1(root, phase).expect("a denial is a verdict");
+        assert_eq!(
+            verdict.status,
+            crate::agent_result::AgentStatus::RateLimited,
             "{verdict:?}"
         );
     }
@@ -3269,6 +3668,151 @@ exit 0
         }
     }
 
+    /// #584 item 9, re-review 2: a stage that starts a fresh capture removes a
+    /// `.denial-archived` marker an earlier capture left at its path, so a later
+    /// rollover does not take that marker for this capture's. Control: the capture
+    /// file itself is created afresh.
+    #[test]
+    fn a_new_capture_drops_a_stale_denial_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(64);
+        std::fs::create_dir_all(root.join(".devflow")).unwrap();
+        let capture = crate::agent_result::stdout_path(root, phase);
+        std::fs::write(&capture, b"earlier capture\n").unwrap();
+        let marker = crate::agent_result::denial_archived_marker(&capture);
+        std::fs::write(&marker, b"").unwrap();
+        let mut spec = StageSpec::new(
+            root.to_path_buf(),
+            phase,
+            AgentKind::Claude,
+            "sh".to_string(),
+            StageIo::Stream {
+                prompt: "prompt".to_string(),
+                idle_timeout: Duration::from_secs(60),
+            },
+        );
+        spec.stage = Some(Stage::Code);
+        spec.args = vec![
+            "-c".to_string(),
+            format!("IFS= read -r _turn; printf '%s\\n' '{INIT_LINE}'; exit 0"),
+        ];
+        let token = crate::stop::StopToken::for_run();
+        run_stage(spec, &token).expect("the monitor supervises the stub");
+        assert!(!marker.exists(), "the earlier capture's marker is gone");
+        assert!(
+            !std::fs::read_to_string(&capture)
+                .unwrap()
+                .contains("earlier capture"),
+            "control: the capture was created afresh"
+        );
+    }
+
+    /// #584 item 9, re-review 4: a capture that cannot be created leaves an earlier
+    /// capture's marker in place, so a later rollover does not archive that capture's
+    /// denial twice. The capture path is a directory, so the create fails.
+    #[test]
+    fn a_capture_create_that_fails_keeps_the_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(65);
+        let capture = crate::agent_result::stdout_path(root, phase);
+        std::fs::create_dir_all(capture.join("occupied")).unwrap();
+        let marker = crate::agent_result::denial_archived_marker(&capture);
+        std::fs::write(&marker, b"").unwrap();
+        let mut spec = StageSpec::new(
+            root.to_path_buf(),
+            phase,
+            AgentKind::Claude,
+            "sh".to_string(),
+            StageIo::Stream {
+                prompt: "prompt".to_string(),
+                idle_timeout: Duration::from_secs(60),
+            },
+        );
+        spec.stage = Some(Stage::Code);
+        spec.args = vec!["-c".to_string(), "exit 0".to_string()];
+        let token = crate::stop::StopToken::for_run();
+        assert!(
+            run_stage(spec, &token).is_err(),
+            "the capture cannot be created"
+        );
+        assert!(marker.exists(), "the earlier capture's marker stays");
+    }
+
+    /// D-13 call site: after a stream stage, the capture's first denial event
+    /// is archived as `phase-NN-code-<capture_started_ms>-<uuid>.json`, with
+    /// `capture_started_ms` taken before the agent was spawned.
+    #[test]
+    fn a_stage_capture_with_a_denial_is_archived_after_the_stage() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(63);
+        std::fs::create_dir_all(root.join(".devflow")).unwrap();
+        let denial = crate::test_support::live_shape_denial_event(
+            crate::test_support::LIVE_RATE_LIMIT_EVENT_PHASE44,
+            None,
+        );
+        let uuid = serde_json::from_str::<serde_json::Value>(&denial).unwrap()["uuid"]
+            .as_str()
+            .expect("the live line carries a uuid")
+            .to_owned();
+        let script = format!(
+            "set -u\nIFS= read -r _turn || exit 91\nprintf '%s\\n' '{INIT_LINE}'\nprintf '%s\\n' '{denial}'\nexit 0\n"
+        );
+        let mut spec = StageSpec::new(
+            root.to_path_buf(),
+            phase,
+            AgentKind::Claude,
+            "sh".to_string(),
+            StageIo::Stream {
+                prompt: "prompt".to_string(),
+                idle_timeout: Duration::from_secs(60),
+            },
+        );
+        spec.stage = Some(Stage::Code);
+        spec.args = vec!["-c".to_string(), script];
+        let now_ms = || {
+            u64::try_from(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_millis(),
+            )
+            .unwrap()
+        };
+        let before = now_ms();
+        let token = crate::stop::StopToken::for_run();
+        run_stage(spec, &token).expect("the monitor supervises the stub");
+        let after = now_ms();
+
+        let files: Vec<String> =
+            std::fs::read_dir(crate::agent_result::rate_limit_events_dir(root))
+                .map(|entries| {
+                    entries
+                        .flatten()
+                        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                        .collect()
+                })
+                .unwrap_or_default();
+        assert_eq!(files.len(), 1, "exactly one archive expected: {files:?}");
+        let started: u64 = files[0]
+            .strip_prefix("phase-63-code-")
+            .and_then(|rest| rest.strip_suffix(&format!("-{uuid}.json")))
+            .unwrap_or_else(|| panic!("unexpected archive name {}", files[0]))
+            .parse()
+            .expect("the capture start is epoch milliseconds");
+        assert!(
+            (before..=after).contains(&started),
+            "capture_started_ms {started} is outside the stage run [{before}, {after}]"
+        );
+        let content = std::fs::read_to_string(
+            crate::agent_result::rate_limit_events_dir(root).join(&files[0]),
+        )
+        .unwrap();
+        assert_eq!(content, format!("{denial}\n"));
+    }
+
     /// Phase 53, review concern 13: an agent held on `devflow_ask` is silent
     /// while the operator decides; inside the question bound that silence is
     /// not a hang.
@@ -3403,6 +3947,48 @@ exit 0
             "a capture-idle stage silent past its 1 s window was not recorded as an idle \
              timeout (exit code {code})"
         );
+    }
+
+    /// #584 item 4 re-review: a capture-idle Codex stage idle-killed on a quota
+    /// denial, which tears its capture as it is terminated, is recorded as a torn
+    /// idle timeout once it ends. Control: the same denial with no write at the
+    /// kill stays suppressed (no record), so the denial decides the stage.
+    #[test]
+    fn a_codex_denial_torn_at_its_idle_kill_is_recorded() {
+        let denial = serde_json::json!({
+            "type": "turn.failed",
+            "error": {"message": "You\u{2019}ve hit your usage limit. Try again at 3:36 PM."}
+        })
+        .to_string();
+        for (number, tear) in [(73, true), (74, false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let phase = PhaseId::new(number);
+            std::fs::create_dir_all(root.join(".devflow")).unwrap();
+            let on_term = if tear {
+                r#"on_term() { printf '%s' '{"type":"item.comp'; exit 143; }"#
+            } else {
+                "on_term() { exit 143; }"
+            };
+            let script = format!(
+                "{on_term}\ntrap on_term TERM\nprintf '%s\\n' '{denial}'\nsleep 5 &\nwait $!\n"
+            );
+            supervise_capture_idle_child(root, phase, Duration::from_secs(1), None, &script);
+            let record = crate::agent_result::idle_timeout_path(root, phase);
+            if tear {
+                let written: serde_json::Value =
+                    serde_json::from_str(&std::fs::read_to_string(&record).expect(
+                        "a torn capture after the suppression is recorded as an idle timeout",
+                    ))
+                    .unwrap();
+                assert_eq!(written["capture_torn_final_line"], true, "{written}");
+            } else {
+                assert!(
+                    !record.exists(),
+                    "control: a clean denial keeps the suppression"
+                );
+            }
+        }
     }
 
     /// Control for the test above: an agent that writes within its window is
@@ -6424,6 +7010,425 @@ exit 0
             events.len() == 1,
             "WR-03: expected exactly one stream_wait_bounded event, found {events:?}"
         );
+    }
+
+    /// A parsed top-level Claude quota denial (`rejected`), as the torn-line
+    /// tests below print it (FAIL-04, D-12).
+    const REJECTED_DENIAL_LINE: &str = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":1786222800,"rateLimitType":"seven_day","overageStatus":"rejected","overageDisabledReason":"out_of_credits","isUsingOverage":false},"uuid":"u-rl","session_id":"s-rl"}"#;
+
+    /// The first bytes of [`REJECTED_DENIAL_LINE`]: a line torn before its
+    /// newline, which does not parse.
+    const TORN_DENIAL_PREFIX: &str =
+        r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rej"#;
+
+    /// A Claude stream agent script for the escaped-holder tests (order 2 of
+    /// FAIL-04): it reads its first turn, prints `body` (shell lines), starts
+    /// `sleep 300` in its own session holding its stdout (`setsid`, out of
+    /// reach of the exit's group SIGKILL, #317), records it at `record` and
+    /// exits 0.
+    fn escaped_holder_script(body: &str, record: &Path) -> String {
+        format!(
+            "PATH=/usr/bin:/bin\n\
+             IFS= read -r _turn || exit 91\n\
+             {body}\
+             setsid sleep 300 &\n\
+             {record_lines}exit 0\n",
+            record_lines = record_holder(record)
+        )
+    }
+
+    /// Run [`escaped_holder_script`] with `body` through the stream
+    /// supervisor in `root`, and return the holder once the supervisor has
+    /// returned 0 within 15 s (the bounded wait, not the holder, ended it).
+    fn supervise_with_an_escaped_holder(root: &Path, body: &str) -> HeldStdout {
+        std::fs::create_dir_all(root.join(".devflow")).unwrap();
+        let record = root.join("holder");
+        let result = supervise_stream_on_thread(root, escaped_holder_script(body, &record));
+        let held = HeldStdout::take(&record);
+        let returned = result.recv_timeout(Duration::from_secs(30));
+        assert!(
+            matches!(returned, Ok(Ok(0))),
+            "the stream supervisor did not return 0 while an escaped process held its \
+             agent's stdout: {returned:?}"
+        );
+        assert!(
+            held.is_alive(),
+            "FIXTURE: the escaped holder still runs when the supervisor returns"
+        );
+        held
+    }
+
+    /// The final capture of [`STAGE_PHASE`] in `root`, as raw bytes.
+    fn final_capture(root: &Path) -> Vec<u8> {
+        std::fs::read(crate::agent_result::stdout_path(root, STAGE_PHASE))
+            .expect("the stream stage wrote its capture")
+    }
+
+    /// FAIL-04 order 2 (D-12, closes 999.209): a partial line that an escaped
+    /// process keeps from reaching EOF ends up in the capture as a torn tail
+    /// at the bounded close, so the verdict is not `RateLimited`. Before the
+    /// fix the reader kept the bytes in a buffer local to its thread and the
+    /// capture ended at the denial.
+    #[test]
+    fn a_partial_line_held_by_an_escaped_process_is_torn() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let held = supervise_with_an_escaped_holder(
+            root,
+            &format!(
+                "printf '%s\\n' '{INIT_LINE}'\n\
+                 printf '%s\\n' '{REJECTED_DENIAL_LINE}'\n\
+                 printf '%s' '{TORN_DENIAL_PREFIX}'\n"
+            ),
+        );
+        let capture = final_capture(root);
+        assert!(
+            capture.ends_with(TORN_DENIAL_PREFIX.as_bytes()),
+            "the partial line held by the escaped process must end the capture: {:?}",
+            String::from_utf8_lossy(&capture)
+        );
+        assert_eq!(
+            crate::agent_result::capture_rate_limit_denial(root, STAGE_PHASE),
+            CaptureDenial::Torn
+        );
+        let verdict = crate::agent_result::evaluate_layer1(root, STAGE_PHASE);
+        assert!(
+            verdict
+                .as_ref()
+                .is_none_or(|v| v.status != crate::agent_result::AgentStatus::RateLimited),
+            "a torn tail after a denial must not read as RateLimited: {verdict:?}"
+        );
+        let events = stream_wait_events(root, STAGE_PHASE);
+        assert!(
+            events.len() == 1 && events[0]["pending_bytes_appended"] == serde_json::json!(true),
+            "the bounded close records that it appended the pending bytes: {events:?}"
+        );
+        drop(held);
+    }
+
+    /// FAIL-04 order 2 control (D-12): the same denial arriving complete,
+    /// with the escaped holder, classifies as `RateLimited`.
+    #[test]
+    fn a_complete_denial_held_by_an_escaped_process_is_rate_limited() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let held = supervise_with_an_escaped_holder(
+            root,
+            &format!(
+                "printf '%s\\n' '{INIT_LINE}'\n\
+                 printf '%s\\n' '{REJECTED_DENIAL_LINE}'\n"
+            ),
+        );
+        // #584 item 15: the denial is written once, so the verdict rests on the
+        // line under test and nothing else.
+        assert_eq!(
+            String::from_utf8_lossy(&final_capture(root)),
+            format!("{INIT_LINE}\n{REJECTED_DENIAL_LINE}\n")
+        );
+        assert_eq!(
+            crate::agent_result::capture_rate_limit_denial(root, STAGE_PHASE),
+            CaptureDenial::Denied
+        );
+        let verdict = crate::agent_result::evaluate_layer1(root, STAGE_PHASE)
+            .expect("a denial capture is a verdict");
+        assert_eq!(
+            verdict.status,
+            crate::agent_result::AgentStatus::RateLimited,
+            "{verdict:?}"
+        );
+        drop(held);
+    }
+
+    /// FAIL-04 empty case (D-15 case a): an escaped holder with no partial
+    /// bytes changes nothing. The capture is exactly what the agent printed
+    /// minus the one partial message `CaptureFilter` drops (review round 1
+    /// item 9: a filtered line leaves nothing pending to append at the close),
+    /// the verdict is `RateLimited`, and the bound records no appended bytes.
+    #[test]
+    fn an_escaped_holder_with_no_partial_bytes_changes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let held = supervise_with_an_escaped_holder(
+            root,
+            &format!(
+                "printf '%s\\n' '{INIT_LINE}'\n\
+                 printf '%s\\n' '{REJECTED_DENIAL_LINE}'\n\
+                 printf '%s\\n' '{STREAM_EVENT_LINE}'\n"
+            ),
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&final_capture(root)),
+            format!("{INIT_LINE}\n{REJECTED_DENIAL_LINE}\n"),
+            "the filtered stream_event line must not reach the capture at the close"
+        );
+        let verdict = crate::agent_result::evaluate_layer1(root, STAGE_PHASE)
+            .expect("a denial capture is a verdict");
+        assert_eq!(
+            verdict.status,
+            crate::agent_result::AgentStatus::RateLimited,
+            "{verdict:?}"
+        );
+        let events = stream_wait_events(root, STAGE_PHASE);
+        assert!(
+            events.len() == 1 && events[0]["pending_bytes_appended"] == serde_json::json!(false),
+            "the bounded close records that it appended nothing: {events:?}"
+        );
+        drop(held);
+    }
+
+    /// #584 item 6: once the bounded close has taken the capture, the reader's
+    /// unterminated bytes are discarded, not kept in `pending`. Control: before
+    /// the close they are published.
+    #[test]
+    fn unterminated_bytes_after_the_close_are_discarded() {
+        let dir = tempfile::tempdir().unwrap();
+        let capture: SharedCapture = Arc::new(Mutex::new(Some(
+            std::fs::File::create(dir.path().join("capture")).unwrap(),
+        )));
+        let pending: PendingLine = Arc::new(Mutex::new(Vec::new()));
+        let closed = AtomicBool::new(false);
+
+        publish_unterminated_bytes(&closed, &pending, b"{\"type\":");
+        assert_eq!(*pending.lock().unwrap(), b"{\"type\":".to_vec(), "control");
+
+        let close = close_shared_capture(&capture, &pending, &closed, Duration::from_millis(300));
+        assert!(close.closed);
+        assert!(closed.load(Ordering::Acquire), "the close sets the flag");
+        publish_unterminated_bytes(&closed, &pending, b"\"rate_limit_event\"");
+        assert!(
+            pending.lock().unwrap().is_empty(),
+            "{:?}",
+            pending.lock().unwrap()
+        );
+    }
+
+    /// #584 item 6, re-review 3: the close sets its flag before it drains `pending`, so
+    /// a reader stops extending it while the drain waits. Held: the test holds
+    /// `pending`'s lock, so the close blocks at its drain; the flag must already be set.
+    #[test]
+    fn the_close_sets_its_flag_before_it_drains_pending() {
+        let dir = tempfile::tempdir().unwrap();
+        let capture: SharedCapture = Arc::new(Mutex::new(Some(
+            std::fs::File::create(dir.path().join("capture")).unwrap(),
+        )));
+        let pending: PendingLine = Arc::new(Mutex::new(b"partial".to_vec()));
+        let closed = Arc::new(AtomicBool::new(false));
+        let held = pending.lock().unwrap();
+        let closer = {
+            let (capture, pending, closed) = (capture.clone(), pending.clone(), closed.clone());
+            std::thread::spawn(move || {
+                close_shared_capture(&capture, &pending, &closed, Duration::from_secs(5))
+            })
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !closed.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let set_while_draining = closed.load(Ordering::Acquire);
+        drop(held);
+        let close = closer.join().unwrap();
+        assert!(
+            set_while_draining,
+            "the flag was not set while the drain waited"
+        );
+        assert!(
+            close.closed && close.pending_bytes_appended,
+            "control: the close drained"
+        );
+    }
+
+    /// #584 item 8: a capture is final when every stream thread joined or the
+    /// bounded close took it; one the close could not take is not.
+    #[test]
+    fn only_a_joined_or_closed_capture_is_final() {
+        let report = |capture_closed| UnjoinedStreamThreads {
+            unfinished: vec!["reader"],
+            waited: Duration::from_millis(1),
+            capture_closed,
+            pending_bytes_appended: false,
+        };
+        assert!(stream_capture_is_final(None));
+        assert!(stream_capture_is_final(Some(&report(true))));
+        assert!(!stream_capture_is_final(Some(&report(false))));
+    }
+
+    /// IN-02: a suppressed idle timeout whose final capture reads `NotDenied` is
+    /// recorded, not torn-flagged. Control: a capture still `Denied` records none.
+    #[test]
+    fn a_suppression_whose_capture_is_no_longer_denied_is_recorded() {
+        let suppressed = |root: &Path| SuppressedIdleTimeout {
+            kill: IdleKill {
+                class: idle_budget::BudgetClass::SingleWindow,
+                budget: Duration::from_secs(120),
+                silence: Duration::from_secs(120),
+                item: None,
+                at: Duration::from_secs(130),
+            },
+            child_pid: 1,
+            workdir: root.to_path_buf(),
+        };
+        let record = |root: &Path| crate::agent_result::idle_timeout_path(root, STAGE_PHASE);
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let capture = crate::agent_result::stdout_path(root, STAGE_PHASE);
+        std::fs::create_dir_all(capture.parent().unwrap()).unwrap();
+        std::fs::write(&capture, format!("{INIT_LINE}\n")).unwrap();
+        withdraw_denial_suppression_unless_denied(root, STAGE_PHASE, &suppressed(root));
+        let written: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(record(root)).unwrap()).unwrap();
+        assert!(
+            written
+                .get("capture_torn_final_line")
+                .is_none_or(|torn| torn == false),
+            "{written}"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let capture = crate::agent_result::stdout_path(root, STAGE_PHASE);
+        std::fs::create_dir_all(capture.parent().unwrap()).unwrap();
+        std::fs::write(&capture, format!("{INIT_LINE}\n{REJECTED_DENIAL_LINE}\n")).unwrap();
+        withdraw_denial_suppression_unless_denied(root, STAGE_PHASE, &suppressed(root));
+        assert!(
+            !record(root).exists(),
+            "control: a denial keeps the suppression"
+        );
+    }
+
+    /// Control for the bounded close (review round 1 item 9): a capture lock
+    /// held past the deadline (a blocked capture write) appends nothing and
+    /// returns on time. An unbounded `lock()` in the close would block until
+    /// the helper releases the lock and fail the bound. The helper holds it
+    /// for ten times the wait (3 s), above the wait plus the 1 s slack, so
+    /// the timing assertion itself catches a blocking close, not only the
+    /// `closed` answer.
+    #[test]
+    fn a_capture_lock_held_past_the_deadline_appends_nothing_and_returns_on_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("capture");
+        let capture: SharedCapture =
+            Arc::new(Mutex::new(Some(std::fs::File::create(&path).unwrap())));
+        let pending: PendingLine = Arc::new(Mutex::new(b"{\"type\":\"rate_lim".to_vec()));
+        let wait = Duration::from_millis(300);
+
+        let (locked_tx, locked_rx) = mpsc::channel();
+        let holder_capture = Arc::clone(&capture);
+        let helper = std::thread::spawn(move || {
+            let _guard = holder_capture
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            locked_tx.send(()).unwrap();
+            std::thread::sleep(wait * 10);
+        });
+        locked_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the helper takes the capture lock");
+
+        let started = Instant::now();
+        let flag = AtomicBool::new(false);
+        let close = close_shared_capture(&capture, &pending, &flag, wait);
+        let elapsed = started.elapsed();
+        // #584 item 6, re-review 5: a close that gave up leaves the flag unset, so the
+        // reader, which still owns the capture, writes whole lines and never a tail.
+        assert!(
+            !flag.load(Ordering::Acquire),
+            "a timed-out close must not set the discard flag"
+        );
+        helper.join().expect("the helper thread");
+
+        assert!(
+            elapsed <= wait + Duration::from_secs(1),
+            "the bounded close must return within its wait plus 1 s, took {elapsed:?}"
+        );
+        assert_eq!(
+            close,
+            CaptureClose {
+                closed: false,
+                pending_bytes_appended: false,
+            }
+        );
+        assert!(
+            capture.lock().unwrap().is_some(),
+            "a capture the close could not take stays in place"
+        );
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            Vec::<u8>::new(),
+            "no pending byte reached the capture"
+        );
+    }
+
+    /// #548 (D-15, RESEARCH Open Question 5): a leftover that stays in the
+    /// agent's process group (a plain `&`, no `setsid`; the agent leads its
+    /// own group, #451) and holds the agent's stdout is killed by the
+    /// exit-time group SIGKILL (`wait_owned_agent`, #317) before the bounded
+    /// stdout wait, so the run returns in less than `READER_DRAIN_WAIT`,
+    /// records no `stream_wait_bounded` event, and the leftover is gone.
+    #[test]
+    fn a_same_group_leftover_holding_stdout_is_killed_before_the_bounded_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join(".devflow")).unwrap();
+        let record = root.join("leftover");
+        let script = format!(
+            "PATH=/usr/bin:/bin\n\
+             IFS= read -r _turn || exit 91\n\
+             printf '%s\\n' '{INIT_LINE}'\n\
+             sleep 60 &\n\
+             leftover=$!\n\
+             echo \"$leftover $(cut -d' ' -f22 /proc/$leftover/stat)\" > '{record}.tmp'\n\
+             mv '{record}.tmp' '{record}'\n\
+             exit 0\n",
+            record = record.display()
+        );
+        let started = Instant::now();
+        let result = supervise_stream_on_thread(root, script);
+        let returned = result.recv_timeout(Duration::from_secs(30));
+        let elapsed = started.elapsed();
+
+        let text =
+            std::fs::read_to_string(&record).expect("FIXTURE: the agent recorded its leftover");
+        let fields: Vec<&str> = text.split_whitespace().collect();
+        let (pid, start) = match fields.as_slice() {
+            [pid, start] => (
+                pid.parse::<u32>().expect("FIXTURE: a pid"),
+                start.parse::<u64>().expect("FIXTURE: a start time"),
+            ),
+            _ => panic!("FIXTURE: the leftover record is not `<pid> <start>`: {text:?}"),
+        };
+        let leftover_alive = || {
+            crate::agent::is_same_process(pid, start) && crate::test_support::process_is_live(pid)
+        };
+        let killed = stage_wait_until(Duration::from_secs(5), || !leftover_alive());
+        if !killed {
+            // Never leave the fixture's leftover running past the test: by its
+            // recorded pid, and only while it is still that process.
+            if let Ok(raw) = libc::pid_t::try_from(pid)
+                && raw > 1
+                && leftover_alive()
+            {
+                // SAFETY: `raw > 1` is the leftover this test's agent
+                // recorded, confirmed by its start time to still be it.
+                unsafe { libc::kill(raw, libc::SIGKILL) };
+            }
+        }
+
+        assert!(
+            matches!(returned, Ok(Ok(0))),
+            "#548: the stream supervisor did not return 0: {returned:?}"
+        );
+        assert!(
+            elapsed < READER_DRAIN_WAIT,
+            "#548: a same-group leftover holding stdout delayed the run by the bounded wait: \
+             returned after {elapsed:?}"
+        );
+        let events = stream_wait_events(root, STAGE_PHASE);
+        assert!(
+            events.is_empty(),
+            "#548: a same-group leftover must not cost a bounded wait: {events:?}"
+        );
+        assert!(killed, "#548: the same-group leftover {pid} is still alive");
     }
 
     /// The line F's leftover writes every 0.2 s.

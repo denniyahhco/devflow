@@ -1,0 +1,20 @@
+You are a skeptical reviewer. Challenge the following code change. Do not summarize or praise it. Find, with the exact file and the exact line/quoted text for each:
+1. Contradictions between the code, its docs, and the phase's decisions.
+2. Unstated assumptions that would break under real use or edge loads.
+3. Logic that does not survive contact with the actual codebase or tools.
+4. Scope leaks (work that belongs in another phase or abstraction layer).
+5. Tests that are not falsifiable or have no negative control.
+6. Missing edge cases, concurrency hazards, or unhandled failure modes.
+
+Be specific and unsparing. Prefer 5 sharp, reproducible findings with file:line citations to 20 vague ones. Where a finding is speculation, label it explicitly as speculation. Do not modify any file.
+
+TARGET: Phase 55 "Failover Generalized" of DevFlow, a Rust CLI that runs coding agents (Claude, Codex, Pi, ...) through Plan -> Code -> Validate stages. The phase adds: a fallback rotation list (fallback_agents) walked on quota denials at any stage; utilization-aware early routing (rotate_at_utilization) at stage boundaries and on resume; a handoff note telling the next agent it inherits uncommitted work; torn-line handling in the stream capture; archiving the first rate-limit event; Codex quota classification; resume --agent <same> re-running a refused delivery canary; health-check timeouts as named refusals.
+
+FILES (all relative to the current directory, a read-only snapshot of the branch at commit 6611128):
+- The full code diff against the base 997aa31: /tmp/claude-1000/s/325922555148/scratchpad/xr55/phase55.diff (822 KB; crates/, OPERATIONS.md, README.md, ARCHITECTURE.md, docs/). Read it selectively.
+- Decisions: .planning/phases/55-failover-generalized/55-CONTEXT.md (D-01..D-19).
+- Main changed sources: crates/devflow-cli/src/pipeline_launch.rs, pipeline_gate.rs, pipeline_outcomes.rs, commands.rs, preflight.rs, wait.rs; crates/devflow-core/src/agent_result.rs, monitor.rs, config.rs, state.rs, prompt.rs, agents/*.rs.
+
+ALREADY KNOWN — do not report these again: a refused advancing resume --agent keeps the advance (WR-05); an operator resume --agent refusal writes no agent_handoff_refused; the far rate-limit gate can suggest a spent agent (WR-02); a failed relaunch after a utilization handoff is not reported as agent_handoff_relaunch_failed (WR-04); wait/pause text names only --agent <other>; the utilization gate does not list reject/abort; the loop-back resume leaves until_halt_target = Some(Code) (IN-07). Everything in .planning/phases/55-failover-generalized/55-REVIEW.md is known.
+
+Output format: a "## CONFIRMED" section (findings you verified by reading the code, each with file:line and a concrete failure scenario) and a "## SUSPECTED" section (speculation, labelled), then a one-line count of each.

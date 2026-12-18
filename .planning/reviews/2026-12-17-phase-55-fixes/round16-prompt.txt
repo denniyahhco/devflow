@@ -1,0 +1,9 @@
+You are a skeptical reviewer. Challenge the following diff. Do not summarize or praise it.
+
+Context. DevFlow, a Rust workspace. Read-only snapshot of commit 9366409. Review round 16, narrow: REVIEW-ROUND16.diff (8126044..9366409), crates/devflow-core/src/agent_result.rs plus two doc paragraphs.
+
+Background (#592): a raw Codex turn.failed quota line on another agent's stdout made a successful stage read as RateLimited. 8126044 made codex_owns_capture true only when the capture holds a Codex event (thread.started/turn.*) and no other agent's marker anywhere. Round 15 found that Claude's marker was only system/init, so a Claude capture cut off before init (only system/hook_started lines, then a hook's stray Codex line) still read as Codex. 9366409 makes any event typed system, user or assistant mark the capture as Claude's (new is_claude_typed_event, shared with classify rule 2, whose doc says real Codex captures never carry these types), fixes two stale comments, and documents in README.md and OPERATIONS.md that a mixed capture is not read as Codex.
+
+Look hard for a regression: a real Codex capture that carries an event typed system, user or assistant (check the Codex CLI's event schema as far as the repo shows it: agents/codex.rs, fixtures, archived captures under .planning), any change to classify's behaviour, verdict/idle-check disagreement (D-16) this commit creates, and whether the doc wording is accurate.
+
+Filed, not to be re-reported: #591, #593-#598 (#598: classification guesses the agent from line shapes; mixed captures in general). Report with exact file and line, at most 5 findings, under "## CONFIRMED" and "## SUSPECTED". Label speculation. If you find nothing, say so and list what you checked. Do not modify tracked files.

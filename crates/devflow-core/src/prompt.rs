@@ -346,6 +346,58 @@ pub fn override_block(overrides: &[crate::history::PendingOverride]) -> Option<S
     note_block(OVERRIDE_INTRODUCTION, &lines.join("\n"))
 }
 
+/// Why a stage moved from one agent to another (FAIL-03, D-10, D-11):
+/// persisted in [`crate::state::HandoffNote`] by the handoff commit and
+/// rendered by [`handoff_block`].
+///
+/// `#[non_exhaustive]` for the reason [`FixType`] records: this enum is public
+/// in the published crate, so a later cause stays an additive change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum HandoffCause {
+    /// The previous agent hit its usage limit: a quota denial.
+    RateLimited,
+    /// The previous agent's rate-limit utilization crossed the configured
+    /// threshold before a denial.
+    Utilization,
+    /// The previous agent's delivery canary was refused.
+    CanaryRefused,
+    /// The operator moved the run with `devflow resume --agent`.
+    OperatorResume,
+}
+
+/// The sentence of [`handoff_block`] that tells the agent taking over not to
+/// discard the previous agent's uncommitted work (D-10), verbatim.
+pub const HANDOFF_KEEP_UNCOMMITTED_WORK: &str = "The working tree may hold that agent's \
+uncommitted work. Do not discard it: do not reset, stash, clean or check out over it. Inspect it \
+with `git status` and continue from it.";
+
+/// The section a launch prompt ends with after a handoff (FAIL-03, D-10,
+/// D-11): the agent the stage was taken over from, why, and
+/// [`HANDOFF_KEEP_UNCOMMITTED_WORK`].
+///
+/// Built from the two enums only: no capture, note or event text reaches it
+/// (T-55-12), and it names no slash command, so every driver renders it the
+/// same. The launch appends it last, after the override block, because a
+/// prompt can begin with a workflow command (T-55-13).
+pub fn handoff_block(from: crate::state::AgentKind, cause: HandoffCause) -> String {
+    let reason = match cause {
+        HandoffCause::RateLimited => format!("{from} hit its usage limit (a quota denial)"),
+        HandoffCause::Utilization => {
+            format!("{from}'s rate-limit utilization crossed the configured threshold")
+        }
+        HandoffCause::CanaryRefused => format!("{from}'s delivery canary was refused"),
+        HandoffCause::OperatorResume => {
+            "the operator moved the run with devflow resume --agent".to_string()
+        }
+    };
+    format!(
+        "You are taking over this stage from {from} because {reason}. \
+{HANDOFF_KEEP_UNCOMMITTED_WORK}"
+    )
+}
+
 /// `- question `q1` ("text"): the answer is now option `b`, replacing option `a`.`
 fn override_line(change: &crate::history::PendingOverride) -> String {
     let question = change.question.as_deref().map_or_else(
@@ -3005,6 +3057,47 @@ mod tests {
         prompts.push(render_workflow_style(&intent, "/workflows"));
         for prompt in prompts {
             assert!(!prompt.contains("covered_files"), "{prompt}");
+        }
+    }
+
+    /// FAIL-03 (D-10, D-11): for every cause, the handoff block names the
+    /// agent it takes over from, the cause's reason, and the instruction not to
+    /// discard that agent's uncommitted work, verbatim. It is agent-neutral: no
+    /// GSD slash command, so it reads the same to every driver.
+    #[test]
+    fn the_handoff_block_names_the_agent_the_reason_and_the_uncommitted_work() {
+        use crate::state::AgentKind;
+        let cases = [
+            (HandoffCause::RateLimited, "hit its usage limit"),
+            (
+                HandoffCause::Utilization,
+                "rate-limit utilization crossed the configured threshold",
+            ),
+            (HandoffCause::CanaryRefused, "delivery canary was refused"),
+            (HandoffCause::OperatorResume, "devflow resume --agent"),
+        ];
+        assert!(
+            !HANDOFF_KEEP_UNCOMMITTED_WORK.is_empty(),
+            "the keep-uncommitted-work sentence must say something"
+        );
+        for (cause, reason) in cases {
+            let block = handoff_block(AgentKind::Claude, cause);
+            assert!(
+                block.contains("claude"),
+                "{cause:?} names no agent: {block:?}"
+            );
+            assert!(
+                block.contains(reason),
+                "{cause:?} lacks {reason:?}: {block:?}"
+            );
+            assert!(
+                block.contains(HANDOFF_KEEP_UNCOMMITTED_WORK),
+                "{cause:?} lacks the uncommitted-work sentence: {block:?}"
+            );
+            assert!(
+                !block.contains("/gsd-"),
+                "{cause:?} names a slash command: {block:?}"
+            );
         }
     }
 }

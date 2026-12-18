@@ -2,19 +2,19 @@
 gsd_state_version: "1.0"
 milestone: v4.0
 milestone_name: milestone (ACTIVE — Session Continuity)
-current_phase: 55
-current_phase_name: Failover Generalized
+current_phase: 56
+current_phase_name: devflow init and run chaining
 status: planning
-stopped_at: "Paused at 55 Plan done/Code: start Code with devflow resume --phase 55 after operator go"
-last_updated: "2026-12-15T12:29:44.613Z"
-last_activity: 2026-12-13
-last_activity_desc: Phase 54.8 complete, transitioned to Phase 55
-state_head: 997aa31b01180781794e246eec704b7a963fabd4
+stopped_at: Phase 55 complete, ready to plan Phase 56
+last_updated: "2026-12-18T02:05:20.270Z"
+last_activity: 2026-12-17
+last_activity_desc: Phase 55 learnings extracted
+state_head: afe20dd7312c1232722df3defa7818d02c5cfdc2
 progress:
   total_phases: 17
   completed_phases: 1
-  total_plans: 273
-  completed_plans: 273
+  total_plans: 287
+  completed_plans: 287
   percent: 6
 last_gate_trip: 54.8-43/1
 ---
@@ -78,12 +78,12 @@ Phase 51 (Rate-Limit Agent Failover) closed v3.0.0 on 2026-11-08: see `.planning
 
 ## Project Reference
 
-See: `.planning/PROJECT.md` (updated 2026-11-27)
+See: `.planning/PROJECT.md` (updated 2026-12-16)
 
 **Core value:** a coding session that outlives any one agent — the session is the repository, so another agent
 continues the same work when one runs out of quota or budget, and the run asks a human only for the decisions nothing
 else can make (restated by the operator 2026-11-08).
-**Current focus:** Phase 54.8 — Stop, state and recovery integrity
+**Current focus:** Phase 56 — devflow init and run chaining
 
 ## Operator Next Steps
 
@@ -179,10 +179,10 @@ change earns 2.0.
 
 ## Current Position
 
-Phase: 55 — Failover Generalized
+Phase: 56 — devflow init and run chaining
 Plan: Not started
 Status: Ready to plan
-Last activity: 2026-12-13 — Phase 54.8 complete, transitioned to Phase 55
+Last activity: 2026-12-17 — Phase 55 learnings extracted
 ## Recently Shipped
 
 - **Phase 21 — Operator Legibility & Observability (Complete + Verified +
@@ -1355,6 +1355,41 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 54.8]: Operator denniyahh selected require_archive_event in 18e1a5cff1877ee9. A retained capture requires an exact marker with unambiguous launch ownership to supply a hint or logs output.
 - [Phase 54.8]: Verified the final #500 phase head and tree with both SC3 gates, including the configured Mac pinned-image route and Docker cache retention check.
 - [Phase 54.8]: Used the successful host gate invocation for its identical automated tracer verification.
+- [Phase 55]: 55-01: the fallback rotation (fallback_agents, fallback_spent) is walked once at every stage; every handoff commit removes its target, a rate-limit hop appends the agent it leaves to fallback_spent
+- [Phase 55]: 55-01: resume --fallback-agent replaces the unused rotation; the final resume commit writes the re-arm only when no handoff commit carried it (rearm_written)
+- [Phase 55]: 55-01: start prints the rotation notice only for a non-empty rotation; the far rate-limit gate names the last spent agent, never an unused member
+- [Phase 55]: 55-02: the stream reader keeps unterminated bytes in a shared pending buffer that the bounded close appends inside its deadline-bounded try_lock (FAIL-04 order 2, #302)
+- [Phase 55]: 55-02: a denial suppression at the idle check is returned and judged again on the final capture; a torn capture gets the torn-flagged idle-timeout record (FAIL-04 order 1, #255)
+- [Phase 55]: 55-02: #548 needs no code change; wait_owned_agent's group SIGKILL already runs before the bounded stdout wait
+- [Phase 55]: 55-03: a Codex quota turn.failed (usage limit, out of credits, Quota exceeded, retry-exhausted 429) is RateLimited from the final error.message prefix only; empty try-again text falls back to usage limit (#571)
+- [Phase 55]: 55-03: the single-document rate-limit decision and retry text read top-level fields only, with is_top_level; the recursive json_scan helpers are removed (#272)
+- [Phase 55]: 55-04: every driver health probe runs under opencode::spawn_with_timeout; an expiry is an error prefixed HEALTH_CHECK_TIMED_OUT (pub const + pub fn health_check_timed_out) built by the private agents::health_probe_error, naming only the command and the bound
+- [Phase 55]: 55-04: pi and hermes health probes pass stdin null explicitly, keeping .output() semantics under spawn_with_timeout
+- [Phase 55]: 55-05: a key-supplied duplicate is refused as devflow.toml's fallback_agents lists <member> twice, naming the key
+- [Phase 55]: 55-05: the config refusal hint reads remove <member> from fallback_agents in devflow.toml, since the old key is now refused
+- [Phase 55]: 55-06: The restart control simulates the after_failover_commit hold (hand_off_agent, record_runner_stop, resume) because test_hold fires only inside a runner
+- [Phase 55]: 55-06: The handoff note is cleared at the four relaunch_note sites and kept across same-stage relaunches
+- [Phase 55]: 55-07: the newer live fixture is .devflow/phase-53.2-stdout line 21 (keys type, rate_limit_info, uuid, session_id; no written_at), copied verbatim
+- [Phase 55]: 55-07: archive_first_denial_event returns Ok(None) for a missing capture and runs for the stream shape only, after finish_stream_threads; a failure is a warning
+- [Phase 55]: 55-07: capture_started_ms is taken just before the agent is spawned and names the capture for exact-name per-capture dedup
+- [Phase 55]: 55-08: the far exhausted-rotation gate lead opens with fixed words and names spent/refused after its two commands, keeping the D-04 route inside the 450-char display cut (plan wording overflowed it); operator to review
+- [Phase 55]: 55-08: a timed-out health check is carried as RotationRefusal.timed_out and emitted as agent_health_check_timed_out at handoff, preflight and resume (#287)
+- [Phase 55]: 55-08: a failed relaunch at MAX_INFRA_FAILURES - 1 aborts (gate_or_abort_infra); one lower it gates (#323)
+- [Phase 55]: 55-09: a null resetsAt drops its utilization candidate like any non-number; only a missing key means no reset
+- [Phase 55]: 55-09: rotate_at_utilization refuses nan and inf (valid TOML floats) through the is_finite check
+- [Phase 55]: 55-10: any resume --agent passes the recorded-canary check; --agent <same> clears a recorded refusal in the resume's final commit and emits canary_cleared_by_resume; a plain resume still refuses (D-16)
+- [Phase 55]: 55-10: resume --agent <other> after a canary refusal uses HandoffReason::ResumeAfterCanaryRefusal (wire string resume --agent, cause CanaryRefused, no fallback_spent push) (D-11)
+- [Phase 55]: 55-11: routing at a resume is keyed on resume_advance being Some with no --agent; a same-stage resume never routes
+- [Phase 55]: 55-11: a resume's utilization handoff carries the advance (HandoffExtras.advance) so the advance, re-arm, spend and switch are one commit, each member checked once
+- [Phase 55]: 55-11: every member refused at a resume refuses it with nothing written (operator-confirmed 2026-12-15); at a boundary the run waits at a plain gate with no timer
+- [Phase 55]: 55-11: start and resume refuse an unreadable rotate_at_utilization; a boundary only warns and emits utilization_check_skipped
+- [Phase 55]: 55-12 (D-01): scalar fallback items deprecated, not removed; semver-checks --release-type minor against origin/develop passes (208 checks)
+- [Phase 55]: 55-12 operator decision (55-10, mention both): status and the plain-resume refusal name resume --agent <same> (runs the delivery canary again) and --agent <other> (hands off)
+- [Phase 55]: 55-12 operator decision (55-11, own opening line now): the plain utilization gate leads with its own line; the RateLimit gate text is unchanged
+- [Phase 55]: 55-12 (D-14): no real denial was archived during the phase, so no real-denial fixture was added
+- [Phase 55]: 55-13: #434 launch guard removed on agent-hooks PR #24 (58f3528, CI green); merge and chezmoi refresh left to the operator
+- [Phase 55]: 55-14: the loop-back pause halt records until_halt_target Some(Code) (no new field); resume_advance ignores a pause target equal to the halted stage, and paused_at_a_loop_back_to_code routes the resumed Code fix pass on utilization
+- [Phase 55]: 55-14: refuse_resume_handoff records agent_health_check_timed_out (during resume) for both resume --agent refusal branches, keyed on health_check_timed_out
 
 ## Roadmap Evolution
 
@@ -1737,12 +1772,26 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 54.8 P49 | 10 min | 2 tasks | 5 files |
 | Phase 54.8 P50 | 9min | 2 tasks | 3 files |
 | Phase 54.8 P51 | 33min | 2 tasks | 0 files |
+| Phase 55 P01 | 29 min | 3 tasks | 9 files |
+| Phase 55 P02 | 17 min | 3 tasks | 4 files |
+| Phase 55 P03 | 19 min | 2 tasks | 1 files |
+| Phase 55 P04 | 16 min | 2 tasks | 4 files |
+| Phase 55 P05 | 14 min | 2 tasks | 5 files |
+| Phase 55 P06 | 19 min | 2 tasks | 4 files |
+| Phase 55 P07 | 12 min | 3 tasks | 5 files |
+| Phase 55 P08 | 40min | 3 tasks | 4 files |
+| Phase 55 P09 | 9 min | 2 tasks | 2 files |
+| Phase 55 P10 | 11 min | 2 tasks | 2 files |
+| Phase 55 P11 | 27min | 3 tasks | 5 files |
+| Phase 55 P12 | 38 min | 2 tasks | 12 files |
+| Phase 55 P13 | 5min | 1 tasks | 2 files |
+| Phase 55 P14 | 33 min | 3 tasks | 5 files |
 
 ## Session
 
-**Last session:** 2026-12-15T12:29:28.897Z
-**Stopped at:** Paused at 55 Plan done/Code: start Code with devflow resume --phase 55 after operator go
-**Resume file:** .planning/phases/55-failover-generalized/55-CONTEXT.md
+**Last session:** 2026-12-16T23:40:00Z
+**Stopped at:** Phase 55 complete, ready to plan Phase 56
+**Resume file:** None
 
 ## Operator Next Steps
 

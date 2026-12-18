@@ -1,0 +1,192 @@
+    Blocking waiting for file lock on build directory
+   Compiling devflow v4.0.0-alpha.4 (/var/home/denniyahh/Github/devflow/.worktrees/phase-55/crates/devflow-cli)
+   Compiling devflow-core v4.0.0-alpha.4 (/var/home/denniyahh/Github/devflow/.worktrees/phase-55/crates/devflow-core)
+warning: unused variable: `on_settled`
+    --> crates/devflow-cli/src/pipeline_launch.rs:2070:5
+     |
+2070 |     on_settled: &dyn Fn(),
+     |     ^^^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_on_settled`
+     |
+     = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
+
+warning: `devflow` (bin "devflow" test) generated 1 warning (run `cargo fix --bin "devflow" -p devflow --tests` to apply 1 suggestion)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 15.50s
+────────────
+ Nextest run ID d36061e5-e9be-4c83-b4a8-faf013541e11 with nextest profile: default
+    Starting 4 tests across 1 binary (1206 tests skipped)
+        FAIL [   0.011s] (1/4) devflow::bin/devflow pipeline_outcomes::tests::a_rate_limit_gate_with_no_reset_names_no_limit_in_its_context
+  stdout ───
+
+    running 1 test
+    test pipeline_outcomes::tests::a_rate_limit_gate_with_no_reset_names_no_limit_in_its_context ... FAILED
+
+    failures:
+
+    failures:
+        pipeline_outcomes::tests::a_rate_limit_gate_with_no_reset_names_no_limit_in_its_context
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1209 filtered out; finished in 0.00s
+
+  stderr ───
+
+    thread 'pipeline_outcomes::tests::a_rate_limit_gate_with_no_reset_names_no_limit_in_its_context' (227148) panicked at crates/devflow-cli/src/pipeline_outcomes.rs:7208:9:
+    [never-silent] Answers — approve: relaunches the code stage now on the same agent, into the same limit until it resets; reject with a note: relaunches the code stage with the note; abort: ends the run. stage code failed: rate limited with no usable fallback; once this waiting runner has ended, `devflow resume --phase 584` relaunches the stage; the denial carried no reset time. Cause: rate limited until 3:36 PM
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+        FAIL [   0.012s] (2/4) devflow::bin/devflow history_view::tests::a_rate_limit_kind_gate_without_a_reset_reads_as_a_usage_limit
+  stdout ───
+
+    running 1 test
+    test history_view::tests::a_rate_limit_kind_gate_without_a_reset_reads_as_a_usage_limit ... FAILED
+
+    failures:
+
+    failures:
+        history_view::tests::a_rate_limit_kind_gate_without_a_reset_reads_as_a_usage_limit
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1209 filtered out; finished in 0.00s
+
+  stderr ───
+
+    thread 'history_view::tests::a_rate_limit_kind_gate_without_a_reset_reads_as_a_usage_limit' (227149) panicked at crates/devflow-cli/src/history_view.rs:1158:9:
+    phase 7 — started Dec 9 00:00 · last event Dec 9 01:10 (1 h 10 m)
+
+    Plan — 1 launch, 59 m
+      00:00  gate: rate limited, resets 03:20 (not answered)
+      00:00  launched: Plan
+
+    Code — 1 launch, under a minute
+      01:00  gate: usage limit (waited 10 m; you chose relaunch)
+      01:10  launched: Code, relaunch after rate limit
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+        FAIL [   0.042s] (3/4) devflow::bin/devflow pipeline_launch::tests::a_stop_before_a_hops_agent_fails_to_spawn_is_left_to_the_runner
+  stdout ───
+
+    running 1 test
+    test pipeline_launch::tests::a_stop_before_a_hops_agent_fails_to_spawn_is_left_to_the_runner ... FAILED
+
+    failures:
+
+    failures:
+        pipeline_launch::tests::a_stop_before_a_hops_agent_fails_to_spawn_is_left_to_the_runner
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1209 filtered out; finished in 0.03s
+
+  stderr ───
+
+    thread 'pipeline_launch::tests::a_stop_before_a_hops_agent_fails_to_spawn_is_left_to_the_runner' (227150) panicked at crates/devflow-core/src/test_support.rs:242:5:
+    child test process must exit 0; status ExitStatus(unix_wait_status(25856))
+    --- child stdout ---
+
+    running 1 test
+    test pipeline_launch::tests::a_stop_before_a_hops_agent_fails_to_spawn_is_left_to_the_runner ... FAILED
+
+    failures:
+
+    ---- pipeline_launch::tests::a_stop_before_a_hops_agent_fails_to_spawn_is_left_to_the_runner stdout ----
+    stage code → launched Claude Code (runner pid 227154, stream)
+    gate written: .devflow/gates/54-code.json — awaiting response
+
+    thread 'pipeline_launch::tests::a_stop_before_a_hops_agent_fails_to_spawn_is_left_to_the_runner' (227156) panicked at crates/devflow-cli/src/pipeline_launch.rs:18798:9:
+    a stopped run's failed spawn names no handoff
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+    failures:
+        pipeline_launch::tests::a_stop_before_a_hops_agent_fails_to_spawn_is_left_to_the_runner
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1209 filtered out; finished in 0.02s
+
+
+    --- child stderr ---
+
+    --- end child output ---
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+        FAIL [   1.033s] (4/4) devflow::bin/devflow pipeline_gate::tests::a_launch_failing_after_an_approved_post_hop_preflight_names_the_hop
+  stdout ───
+
+    running 1 test
+    test pipeline_gate::tests::a_launch_failing_after_an_approved_post_hop_preflight_names_the_hop ... FAILED
+
+    failures:
+
+    failures:
+        pipeline_gate::tests::a_launch_failing_after_an_approved_post_hop_preflight_names_the_hop
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1209 filtered out; finished in 1.02s
+
+  stderr ───
+
+    thread 'pipeline_gate::tests::a_launch_failing_after_an_approved_post_hop_preflight_names_the_hop' (227147) panicked at crates/devflow-core/src/test_support.rs:242:5:
+    child test process must exit 0; status ExitStatus(unix_wait_status(25856))
+    --- child stdout ---
+
+    running 1 test
+    test pipeline_gate::tests::a_launch_failing_after_an_approved_post_hop_preflight_names_the_hop ... unattended-launch prerequisites — phase 6194, stage code, mode supervise:
+      [DOES NOT HOLD] GSD config can hold the chain flag — no `.planning/config.json` under the launch root — nowhere for the chain flag to live
+      [COULD NOT BE DETERMINED] no plan declares a human-only checkpoint — the phase has no plan files yet, but Code expects them
+    FAILED
+
+    failures:
+
+    ---- pipeline_gate::tests::a_launch_failing_after_an_approved_post_hop_preflight_names_the_hop stdout ----
+    gate written: .devflow/gates/6194-code.json — awaiting response
+
+    thread 'pipeline_gate::tests::a_launch_failing_after_an_approved_post_hop_preflight_names_the_hop' (227159) panicked at crates/devflow-cli/src/pipeline_gate.rs:4107:17:
+    assertion `left == right` failed: the refusal, then the launch: [Object {"v": Number(1), "ts": Number(1797483370), "phase": Number(6194), "event": String("agent_handoff_relaunch_failed"), "stage": String("code"), "from_agent": String("codex"), "to_agent": String("claude"), "reason": String("test fault: the preflight refused")}]
+      left: 1
+     right: 2
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+    failures:
+        pipeline_gate::tests::a_launch_failing_after_an_approved_post_hop_preflight_names_the_hop
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1209 filtered out; finished in 1.01s
+
+
+    --- child stderr ---
+
+    --- end child output ---
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+────────────
+     Summary [   1.035s] 4 tests run: 0 passed, 4 failed, 1206 skipped
+        FAIL [   0.011s] (1/4) devflow::bin/devflow pipeline_outcomes::tests::a_rate_limit_gate_with_no_reset_names_no_limit_in_its_context
+        FAIL [   0.012s] (2/4) devflow::bin/devflow history_view::tests::a_rate_limit_kind_gate_without_a_reset_reads_as_a_usage_limit
+        FAIL [   0.042s] (3/4) devflow::bin/devflow pipeline_launch::tests::a_stop_before_a_hops_agent_fails_to_spawn_is_left_to_the_runner
+        FAIL [   1.033s] (4/4) devflow::bin/devflow pipeline_gate::tests::a_launch_failing_after_an_approved_post_hop_preflight_names_the_hop
+error: test run failed
+[exit 100]
+====
+   Compiling devflow-core v4.0.0-alpha.4 (/var/home/denniyahh/Github/devflow/.worktrees/phase-55/crates/devflow-core)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 5.19s
+────────────
+ Nextest run ID 2cdf790c-7f4d-4876-b9a9-c2e77d9d8664 with nextest profile: default
+    Starting 1 test across 1 binary (1530 tests skipped)
+        FAIL [   5.010s] (1/1) devflow-core monitor::tests::the_close_sets_its_flag_before_it_drains_pending
+  stdout ───
+
+    running 1 test
+    test monitor::tests::the_close_sets_its_flag_before_it_drains_pending ... FAILED
+
+    failures:
+
+    failures:
+        monitor::tests::the_close_sets_its_flag_before_it_drains_pending
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1530 filtered out; finished in 5.00s
+
+  stderr ───
+
+    thread 'monitor::tests::the_close_sets_its_flag_before_it_drains_pending' (227949) panicked at crates/devflow-core/src/monitor.rs:7195:9:
+    the flag was not set while the drain waited
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+────────────
+     Summary [   5.013s] 1 test run: 0 passed, 1 failed, 1530 skipped
+        FAIL [   5.010s] (1/1) devflow-core monitor::tests::the_close_sets_its_flag_before_it_drains_pending
+error: test run failed
+[exit 100]

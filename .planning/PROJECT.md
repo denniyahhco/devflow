@@ -502,7 +502,7 @@ seven of the ten (#174, #204, #206, 999.115, 999.116, 999.118, #200), plus 999.1
 - [x] Foreground runner replaces the detached supervisor (inserted, no REQ IDs; carries 52.1's plans 09-15) — Phase 52.2, complete 2026-11-17 (verification passed 8/8; unreleased: ships as 4.0.0)
 - [ ] The question channel: an MCP ask tool with an operator-gate answer path (ASK)
 - [x] Decision triage with a calibrated model and a decision ledger (TRIAGE) — Phase 54, complete 2026-11-27 (verification passed 133/133; unreleased)
-- [ ] Failover generalized to any stage with rotation and utilization-aware routing (FAIL)
+- [x] Failover generalized to any stage with rotation and utilization-aware routing (FAIL) — Phase 55, complete 2026-12-16 (verification passed 15/15 after UAT; unreleased)
 
 v3.0.0's ten items were all delivered; #185 (SUPV-01) moved to Validated at its close.
 
@@ -707,6 +707,9 @@ milestone audit (operator). 48 historical audit items acknowledged as deferred. 
 as 3.0.0; Phase 51 merged to `develop` (PR #234), 3.1.0 skipped. Core Value restated; SUPV-01, SURV-03/04
 and SUPV-03/04/05 moved to Validated (their footers had claimed it without writing the rows). Next:
 `/gsd-new-milestone` v4.0.*
+
+---
+*Last updated: 2026-12-16 after Phase 55 (Failover Generalized) — 14/14 plans; verification passed 15/15 after UAT (operator sign-off on 9 human-verification items: 8 passed, WR-05 deferred as #580). A quota denial at any stage hands the run to the next member of the configured `fallback_agents` rotation, utilization over the threshold routes the next stage early, the agent taking over is told whose uncommitted work it inherits, and the capture classifier no longer reads a torn line as a rate limit. FAIL-01..06 complete. Unreleased; follow-ups #580, #581 and review warnings #582 (WR-02), #583 (WR-04) stay open. Next: Phase 56 (devflow init and run chaining).*
 
 ---
 *Last updated: 2026-12-09 after Phase 54.7 (Unattended dead ends, inserted) — 14/14 plans; verification passed after UAT (8 judgment-tier prohibitions confirmed at HEAD). Liveness verdicts recorded for the six dead ends (#315, #278 not live); fixes for #477 (`wait --for`), #306 (clean-tree rule ignores GSD runtime files), #378 (Codex capture idle window; pi self-bounded), #475, #424/#167, #432 (rule 6 counts blocked human-only plans as unexecuted), #460, #339 (Code failure over gaps_found opens the gaps gate), #484 (`gate signoff`) and #215 (orphaned-plan check after Code success). Closed by hand after the Validate loop (#517). Unreleased; #509, #510 and #519 stay open, #515 and #514 accepted for later. Next: Phase 54.8 (Stop, state and recovery integrity).*

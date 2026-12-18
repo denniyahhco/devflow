@@ -89,7 +89,7 @@ impl super::AgentDriver for OpenCodeDriver {
         let mut cmd = std::process::Command::new("opencode");
         cmd.args(["providers", "list"]);
         let output = spawn_with_timeout(&mut cmd, PROBE_TIMEOUT)
-            .map_err(|e| format!("could not run `opencode providers list`: {e}"))?;
+            .map_err(|e| super::health_probe_error("opencode providers list", &e))?;
         if output.status.success()
             && opencode_configured_provider_count(&String::from_utf8_lossy(&output.stdout)) > 0
         {
@@ -114,7 +114,7 @@ impl super::AgentDriver for OpenCodeDriver {
 /// before being killed (43-REVIEW.md WR-02). `opencode providers list` and
 /// `opencode agent list` are local, non-interactive, small-output commands —
 /// 5s is generous headroom, not a tuned budget.
-const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+pub(super) const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// How often [`spawn_with_timeout`] polls the child for exit.
 const PROBE_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(20);
@@ -359,6 +359,20 @@ fn collect_probe_pipe(
     }
 }
 
+/// A probe whose leader exited while a process of its group still ran (#584
+/// item 13). The group is killed; the probe is refused as not ready, never read
+/// as a timeout, because it finished within its bound.
+#[derive(Debug)]
+pub(super) struct ProbeLeftLiveGroupMember;
+
+impl std::fmt::Display for ProbeLeftLiveGroupMember {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the probe exited and left a process of its group running")
+    }
+}
+
+impl std::error::Error for ProbeLeftLiveGroupMember {}
+
 /// Run `cmd` to completion, killing it if it does not exit within `timeout`
 /// (43-REVIEW.md WR-02). Without this, a blocked `opencode` subprocess
 /// (hung credential re-auth prompt, network stall) stalls `health()`/
@@ -374,7 +388,10 @@ fn collect_probe_pipe(
 /// pipe holder fails the probe closed rather than hanging `health()` or
 /// `capabilities()`. Such an unsupported escape can leave a reader thread
 /// waiting for the inherited descriptor; it cannot leave the caller waiting.
-fn spawn_with_timeout(
+///
+/// Every driver's `health` probe runs through here (#287), so a hung probe
+/// returns `ErrorKind::TimedOut` instead of parking the caller.
+pub(super) fn spawn_with_timeout(
     cmd: &mut std::process::Command,
     timeout: std::time::Duration,
 ) -> std::io::Result<std::process::Output> {
@@ -419,10 +436,9 @@ fn spawn_with_timeout(
                 });
                 let status = child.wait()?;
                 if had_live_group_member {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::TimedOut,
-                        "probe parent exited with a live process-group descendant",
-                    ));
+                    // #584 item 13: the probe finished; it was not slow, so this is
+                    // not a timeout, and the health check reports it as not ready.
+                    return Err(std::io::Error::other(ProbeLeftLiveGroupMember));
                 }
                 let stdout = collect_probe_pipe(stdout_receiver, deadline, "stdout")?;
                 let stderr = collect_probe_pipe(stderr_receiver, deadline, "stderr")?;
@@ -1403,7 +1419,13 @@ mod tests {
         let start = std::time::Instant::now();
         let err = spawn_with_timeout(&mut cmd, std::time::Duration::from_millis(200))
             .expect_err("a silent same-group descendant must make the probe fail closed");
-        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        // #584 item 13: the leader finished, so this is not a timeout.
+        assert_ne!(err.kind(), std::io::ErrorKind::TimedOut, "{err}");
+        assert!(
+            err.get_ref()
+                .is_some_and(|inner| inner.is::<ProbeLeftLiveGroupMember>()),
+            "{err}"
+        );
         let pid = hanging_stub_child_pid(&stub_dir);
         assert_probe_descendant_reaped(
             pid,
@@ -1425,6 +1447,16 @@ mod tests {
         let start = std::time::Instant::now();
         let err = spawn_with_timeout(&mut cmd, std::time::Duration::from_millis(200))
             .expect_err("a pipe-holding descendant must keep the probe from succeeding");
+        // #584 item 13: on Linux x86_64 the exited leader is seen with its child
+        // still alive, which is not a timeout; elsewhere the held pipes run the
+        // probe into its deadline.
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        assert!(
+            err.get_ref()
+                .is_some_and(|inner| inner.is::<ProbeLeftLiveGroupMember>()),
+            "{err}"
+        );
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
         assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
         let pid = hanging_stub_child_pid(&stub_dir);
         assert_probe_descendant_reaped(
@@ -1618,7 +1650,10 @@ mod tests {
             let err = OpenCodeDriver
                 .health(&test_state())
                 .expect_err("a hung `opencode providers list` must fail closed, not hang forever");
-            assert!(!err.is_empty());
+            assert!(
+                err.starts_with(crate::agents::HEALTH_CHECK_TIMED_OUT),
+                "a timed-out probe must carry the named timeout prefix (#287): {err}"
+            );
             return;
         }
         let stub_dir = stub_hanging_opencode_on_path(60);

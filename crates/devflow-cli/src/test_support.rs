@@ -471,6 +471,47 @@ pub(crate) fn add_agent_stub(path_dir: &Path, program: &str) {
     devflow_core::test_support::write_executable(&path, "#!/bin/sh\nexit 0\n");
 }
 
+/// A Claude `rate_limit_event` in the live phase 44 shape (D-14) whose highest live
+/// utilization is `utilization` (FAIL-02): the top-level figure and the seven-day window
+/// read `utilization`, the five-hour window reads 0.11, and every `resetsAt` is an hour
+/// from now, so no candidate has reset.
+pub(crate) fn utilization_event(utilization: f64) -> String {
+    let mut event: serde_json::Value =
+        serde_json::from_str(devflow_core::test_support::LIVE_RATE_LIMIT_EVENT_PHASE44)
+            .expect("the live rate_limit_event line is JSON");
+    let reset = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 3600;
+    let info = &mut event["rate_limit_info"];
+    info["utilization"] = serde_json::json!(utilization);
+    info["resetsAt"] = serde_json::json!(reset);
+    info["unifiedWindows"]["seven_day"] =
+        serde_json::json!({ "utilization": utilization, "resetsAt": reset });
+    info["unifiedWindows"]["five_hour"] =
+        serde_json::json!({ "utilization": 0.11, "resetsAt": reset });
+    serde_json::to_string(&event).expect("a JSON value serializes")
+}
+
+/// Write `phase`'s stage capture as a finished Claude stage whose last rate-limit event
+/// reads `utilization` ([`utilization_event`]).
+pub(crate) fn write_utilization_capture(root: &Path, phase: PhaseId, utilization: f64) {
+    let stdout = devflow_core::agent_result::stdout_path(root, phase);
+    std::fs::create_dir_all(stdout.parent().unwrap()).unwrap();
+    std::fs::write(&stdout, format!("{}\n", utilization_event(utilization))).unwrap();
+}
+
+/// Write `root`'s `devflow.toml` holding only `rotate_at_utilization = {threshold}`,
+/// spelled as given so a test can write an invalid value.
+pub(crate) fn write_rotate_at_utilization(root: &Path, threshold: &str) {
+    std::fs::write(
+        root.join("devflow.toml"),
+        format!("rotate_at_utilization = {threshold}\n"),
+    )
+    .unwrap();
+}
+
 /// An agent `program` stand-in that answers `--version`, then waits for `go`
 /// in its working directory (the project root) and exits 0, with `sleep`
 /// linked beside it so the wait works under the replaced PATH. A capture-shape

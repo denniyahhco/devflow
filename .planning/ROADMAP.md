@@ -62,7 +62,7 @@ replies (Telegram and similar) are a later milestone (REMOTE-01/02 under `REQUIR
 | 52.2 | Foreground Runner (INSERTED) | none (carries 52.1's D-11, D-09.1, D-09.5, D-20, D-24, D-26, D-27, D-08, D-15) | 52.1 | Complete    |
 | 53 | The Question Channel | ASK-01, ASK-02, ASK-03, ASK-04, ASK-05 | 52.2 (and through it 52.1 and 52 — the stage set must be final) | Complete    |
 | 54 | Decision Triage | TRIAGE-01, TRIAGE-02, TRIAGE-03, TRIAGE-04 | 53 (its recorded questions are the bake-off corpus) | Complete    |
-| 55 | Failover Generalized | FAIL-01, FAIL-02, FAIL-03, FAIL-04, FAIL-05, FAIL-06 | 52 (independent of 53-54; sequenced last) | Not started |
+| 55 | Failover Generalized | FAIL-01, FAIL-02, FAIL-03, FAIL-04, FAIL-05, FAIL-06 | 52 (independent of 53-54; sequenced last) | Complete    |
 
 ### Phase 52: Subtract and Stabilize
 
@@ -1109,7 +1109,34 @@ synthetic denial (claude → codex, 2026-11-08) and no surviving raw capture of 
      old shape fails; a second canary refusal for the same agent ends at a gate again, not in a loop. (FAIL-05,
      FAIL-06; closes 999.212, 999.194)
 
-**Plans**: TBD
+**Plans**: 14/14 plans complete
+**Wave 1**
+- [x] 55-01-PLAN.md
+- [x] 55-02-PLAN.md
+- [x] 55-03-PLAN.md
+- [x] 55-04-PLAN.md
+
+**Wave 2** *(blocked on Wave 1 completion)*
+- [x] 55-05-PLAN.md
+- [x] 55-06-PLAN.md
+- [x] 55-07-PLAN.md
+
+**Wave 3** *(blocked on Wave 2 completion)*
+- [x] 55-08-PLAN.md
+- [x] 55-09-PLAN.md
+
+**Wave 4** *(blocked on Wave 3 completion)*
+- [x] 55-10-PLAN.md
+
+**Wave 5** *(blocked on Wave 4 completion)*
+- [x] 55-11-PLAN.md
+
+**Wave 6** *(blocked on Wave 5 completion)*
+- [x] 55-12-PLAN.md
+
+**Wave 7** *(blocked on Wave 6 completion)*
+- [x] 55-13-PLAN.md
+- [x] 55-14-PLAN.md — gap closure: utilization routing after a loop-back pause (FAIL-02); timeout event at `resume --agent` (D-17, #287)
 **UI hint**: no
 
 ### Phase 56: devflow init and run chaining
@@ -1283,7 +1310,7 @@ exists to fix, only the (unused-by-HYGIENE-03) plans-total figure.
 | 52.2 | 26/26 | Complete | 2026-11-17 |
 | 53 | 14/14 | Complete | 2026-11-20 |
 | 54 | 16/16 | Complete | 2026-11-27 |
-| 55 | 0/? | Not started | — |
+| 55 | 14/14 | Complete    | 2026-12-16 |
 | 53.1. Phase 53 remediation | 8/8 | Complete | 2026-11-21 |
 | 53.2. wsx/UDE first-use and dogfood remediation | 19/19 | Complete | 2026-11-23 |
 | 54.1. Pause at the stage boundary | 5/5 | Complete    | 2026-11-30 |

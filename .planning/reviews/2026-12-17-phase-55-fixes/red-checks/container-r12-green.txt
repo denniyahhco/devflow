@@ -1,0 +1,39 @@
+==> worktree detected: gitdir component /var/home/denniyahh/Github/devflow/.git/worktrees/phase-55 is outside the mount; binding it through
+==> worktree detected: gitdir component /var/home/denniyahh/Github/devflow/.git is outside the mount; binding it through
+==> image:  mcr.microsoft.com/devcontainers/rust:2.0.13-1-bookworm
+==> target: exec
+==> cpus:   0,1
+==> cargo-nextest 0.9.152 already installed in /ctarget/tools/bin
+0
+info: syncing channel updates for 1.97.1-x86_64-unknown-linux-gnu
+info: latest update on 2026-07-16 for version 1.97.1 (8bab26f4f 2026-07-14)
+info: downloading 6 components
+[1m[92m   Compiling[0m devflow-core v4.0.0-alpha.4 (/workspace/crates/devflow-core)
+[1m[92m    Finished[0m `test` profile [unoptimized + debuginfo] target(s) in 28.48s
+────────────
+[32;1m Nextest run[0m ID [1mc8c5ff84-c7de-4d3e-b04f-b17acfe702ec[0m with nextest profile: [1mdefault[0m
+[32;1m    Starting[0m [1m1[0m test across [1m1[0m binary ([1m1536[0m tests [33;1mskipped[0m)
+default TMPDIR exit 0
+[32;1m        PASS[0m [   0.014s] (1/1) [35;1mdevflow-core[0m [36magent_result::tests[0m[36m::[0m[34;1ma_capture_path_that_is_not_a_file_is_not_read[0m
+────────────
+[32;1m     Summary[0m [   0.020s] [1m1[0m test run: [1m1[0m [32;1mpassed[0m, [1m1536[0m [33;1mskipped[0m
+700 0 /root
+700 0 /root/private-tmp
+[1m[92m    Finished[0m `test` profile [unoptimized + debuginfo] target(s) in 0.10s
+────────────
+[32;1m Nextest run[0m ID [1m233f0c59-dfe0-4f6e-8c99-6f4e7e1c90cd[0m with nextest profile: [1mdefault[0m
+[32;1m    Starting[0m [1m1[0m test across [1m1[0m binary ([1m1536[0m tests [33;1mskipped[0m)
+[32;1m        PASS[0m [   0.013s] (1/1) [35;1mdevflow-core[0m [36magent_result::tests[0m[36m::[0m[34;1ma_capture_path_that_is_not_a_file_is_not_read[0m
+────────────
+[32;1m     Summary[0m [   0.017s] [1m1[0m test run: [1m1[0m [32;1mpassed[0m, [1m1536[0m [33;1mskipped[0m
+private TMPDIR exit 0
+left behind: 0
+===== root without CAP_DAC_OVERRIDE and CAP_FOWNER, with CAP_DAC_READ_SEARCH
+CapEff:	00000000a80425f5
+
+running 1 test
+test agent_result::tests::a_capture_path_that_is_not_a_file_is_not_read ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1536 filtered out; finished in 0.00s
+
+left behind: 0

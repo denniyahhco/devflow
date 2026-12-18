@@ -951,7 +951,7 @@ fn a_resume_with_a_fallback_agent_prints_its_notice_on_stderr() {
     only_the_still_running_line(&output, rig.phase);
     assert!(
         String::from_utf8_lossy(&output.stderr).contains(
-            "fallback agent: codex takes over the Code stage once if claude is rate-limited"
+            "fallback rotation after claude: codex (in order, on a rate limit at any stage)"
         ),
         "{}",
         describe(&output)

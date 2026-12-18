@@ -55,6 +55,9 @@ pub(crate) fn read_history(
 /// The group an event with no stage is printed under.
 const RUN_GROUP: &str = "run";
 
+/// The clause a rate-limit gate's context names its reset with.
+const RESET_CLAUSE: &str = "the limit resets at ";
+
 /// How many characters of a gate context's detail a gate line keeps.
 const DETAIL_CHARS: usize = 80;
 
@@ -387,15 +390,10 @@ fn gate_cause(event: &Value, tz: i64) -> String {
 }
 
 /// `rate limited`, with the reset its context names at the local clock (and date,
-/// when it falls on another day than the gate).
+/// when it falls on another day than the gate). With no reset named it is `usage
+/// limit` (#584 item 2): a utilization stop opens the same gate kind with no limit hit.
 fn rate_limit_cause(context: &str, fired: i64, tz: i64) -> String {
-    const RESET_CLAUSE: &str = "the limit resets at ";
-    let reset = context.find(RESET_CLAUSE).and_then(|at| {
-        let rest = &context[at + RESET_CLAUSE.len()..];
-        let end = rest.find(" UTC")? + " UTC".len();
-        parse_utc(&rest[..end])
-    });
-    match reset {
+    match named_reset(context) {
         Some(reset) if local_day(reset, tz) == local_day(fired, tz) => {
             format!("rate limited, resets {}", local_clock(reset, tz))
         }
@@ -404,8 +402,26 @@ fn rate_limit_cause(context: &str, fired: i64, tz: i64) -> String {
             local_date(reset, tz),
             local_clock(reset, tz)
         ),
-        None => "rate limited".to_string(),
+        None => "usage limit".to_string(),
     }
+}
+
+/// A `rate_limit_timer_fired` that answered its gate, or an older one with no outcome;
+/// one that failed, or found the operator first, relaunched nothing (re-review 7).
+fn timer_answered(event: &Value) -> bool {
+    name(event) == "rate_limit_timer_fired"
+        && field(event, "outcome").is_none_or(|outcome| outcome == "answered")
+}
+
+/// The reset a rate-limit gate's context names after [`RESET_CLAUSE`], as a UTC time.
+/// Read only from the text DevFlow wrote before ` Cause: `, so a cause that quotes
+/// the clause names no reset (re-review 4).
+fn named_reset(context: &str) -> Option<i64> {
+    let generated = context.split(" Cause: ").next().unwrap_or(context);
+    let at = generated.find(RESET_CLAUSE)?;
+    let rest = &generated[at + RESET_CLAUSE.len()..];
+    let end = rest.find(" UTC")? + " UTC".len();
+    parse_utc(&rest[..end])
 }
 
 /// How the plumbing footer names a hidden event: `canary` for a confirmed delivery
@@ -554,11 +570,34 @@ impl View<'_> {
         let resolved_with = |event: &Value, action: &str| {
             name(event) == "gate_resolved" && field(event, "action") == Some(action)
         };
-        if any(&|event| {
-            name(event) == "rate_limit_timer_fired"
-                || (resolved_with(event, "relaunch")
-                    && field(event, "gate_kind") == Some("rate_limit"))
+        // #584 item 2, re-reviews 2 and 3: a rate-limit-kind gate is a rate limit only
+        // when it named a reset (its timer, or the reset clause [`rate_limit_cause`]
+        // reads); otherwise, as for the utilization stop, a usage limit.
+        // The last resolution in the window is the one this launch follows (re-review 5).
+        if let Some(resolved) = between.iter().rfind(|event| {
+            resolved_with(event, "relaunch") && field(event, "gate_kind") == Some("rate_limit")
         }) {
+            // The gate this answer resolved, by its id: a rate limit when its timer fired or
+            // its own context named a reset, read as [`rate_limit_cause`] reads it.
+            let gate_id = field(resolved, "gate_id");
+            let same_gate = |event: &Value| gate_id.is_some() && field(event, "gate_id") == gate_id;
+            let timer_fired =
+                any(&|event| name(event) == "rate_limit_timer_fired" && same_gate(event));
+            let reset_named = self.events[..index].iter().any(|event| {
+                name(event) == "gate_fired"
+                    && same_gate(event)
+                    && field(event, "context").and_then(named_reset).is_some()
+            });
+            let cause = if timer_fired || reset_named {
+                "rate limit"
+            } else {
+                "usage limit"
+            };
+            return format!("{stage}, relaunch after {cause}");
+        }
+        // A timer that answered its gate (or an older event with no outcome); one that
+        // failed, or found the operator first, relaunched nothing (re-review 6).
+        if any(&|event| timer_answered(event) && !self.answer_set_aside(event)) {
             return format!("{stage}, relaunch after rate limit");
         }
         let moved = any(&|event| name(event) == "transition");
@@ -587,30 +626,56 @@ impl View<'_> {
         stage
     }
 
+    /// Whether a stop set the answer `timer` wrote aside before the waiter claimed it:
+    /// a `gate_answer_quarantined` for the same gate, after `timer`, for a closed gate
+    /// (re-reviews 8 and 9). A quarantine for another reason, or before the timer's
+    /// answer, is another publication's.
+    fn answer_set_aside(&self, timer: &Value) -> bool {
+        let Some(gate) = field(timer, "gate_id") else {
+            return false;
+        };
+        let Some(at) = self
+            .events
+            .iter()
+            .position(|event| std::ptr::eq(*event, timer))
+        else {
+            return false;
+        };
+        self.events[at + 1..].iter().any(|event| {
+            name(event) == "gate_answer_quarantined"
+                && field(event, "gate_id") == Some(gate)
+                && field(event, "reason") == Some("gate_closed")
+        })
+    }
+
     /// How the gate fired at `index` ended: the first later event that resolves it.
     fn resolution(&self, index: usize) -> Option<Resolution> {
         let gate = self.gate_id(index)?;
+        // Re-review 8: an answer a stop set aside before the waiter claimed it relaunched
+        // nothing, so the timer that wrote it neither ended the wait nor answered.
+        let timer = |event: &Value| timer_answered(event) && !self.answer_set_aside(event);
         let resolving = |event: &&Value| {
             field(event, "gate_id") == Some(gate)
-                && matches!(
+                && (matches!(
                     name(event),
                     "gate_resolved"
-                        | "rate_limit_timer_fired"
                         | "gate_claimed_answer_removed"
                         | events::QUESTION_ANSWERED
                         | events::QUESTION_CLOSED
                         | "gate_reaped"
                         | "gate_timeout"
-                )
+                ) || timer(event))
         };
         let later = &self.events[index + 1..];
         let first = later.iter().copied().find(resolving)?;
         let resolved = later
             .iter()
             .find(|event| name(event) == "gate_resolved" && field(event, "gate_id") == Some(gate));
+        // Re-review 7: a timer that failed, or found the operator first, neither ended
+        // the wait nor answered the gate.
         let by_timer = later.iter().any(|event| {
             field(event, "gate_id") == Some(gate)
-                && (name(event) == "rate_limit_timer_fired"
+                && (timer(event)
                     || field(event, "responded_by") == Some("devflow-rate-limit-timer"))
         });
         Some(Resolution {
@@ -1100,6 +1165,184 @@ mod tests {
         );
     }
 
+    /// #584 item 2 re-reviews 1 and 2: a rate_limit-kind gate whose context names no
+    /// reset (the utilization stop, where no limit was hit) reads as a usage limit, not
+    /// as a rate limit, on its gate line and on the launch its approval relaunches. The
+    /// gates of `a_rate_limit_gate_fired_line_names_its_cause` and the launch-label
+    /// test, with a reset, still name the rate limit.
+    #[test]
+    fn a_rate_limit_kind_gate_without_a_reset_reads_as_a_usage_limit() {
+        let gate_at = DAY + 3600;
+        let events = vec![
+            started(DAY),
+            launched(DAY + 10, "plan"),
+            // Re-reviews 3 and 4: an earlier gate in the same window that named a reset
+            // does not label a later gate's relaunch; the label reads the resolved gate
+            // by its id.
+            serde_json::json!({"ts": DAY + 20, "event": "gate_fired", "stage": "plan",
+                "unexpected": true, "gate_kind": "rate_limit", "gate_id": "g7",
+                "context": "rate limited; the limit resets at 2026-12-09 03:20 UTC"}),
+            // Re-review 5: g7 was answered too, earlier; the launch follows the last
+            // resolution (g8's), and g7's timer is not g8's.
+            serde_json::json!({"ts": DAY + 30, "event": "rate_limit_timer_fired",
+                "stage": "plan", "gate_id": "g7", "outcome": "failed"}),
+            serde_json::json!({"ts": DAY + 40, "event": "gate_resolved",
+                "stage": "plan", "gate_id": "g7", "gate_kind": "rate_limit",
+                "approved": true, "action": "relaunch", "responded_by": "denniyahh",
+                "route": "relaunch_now"}),
+            serde_json::json!({"ts": gate_at, "event": "gate_fired", "stage": "code",
+                "unexpected": true, "gate_kind": "rate_limit", "gate_id": "g8",
+                "context": "[never-silent] Utilization reached rotate_at_utilization (0.95 >= \
+                    0.90) and every fallback member was refused. Cause: the agent said \
+                    the limit resets at 2026-12-09 03:20 UTC"}),
+            serde_json::json!({"ts": gate_at + 600, "event": "gate_resolved",
+                "stage": "code", "gate_id": "g8", "gate_kind": "rate_limit",
+                "approved": true, "action": "relaunch", "responded_by": "denniyahh",
+                "route": "relaunch_now"}),
+            launched(gate_at + 600, "code"),
+        ];
+        let lines = render(&events, 0);
+        let text = lines.join("\n");
+        assert!(
+            lines.iter().any(|line| line.contains("gate: usage limit")),
+            "{text}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.ends_with("  launched: Code, relaunch after usage limit")),
+            "{text}"
+        );
+        assert!(!text.contains("relaunch after rate limit"), "{text}");
+        assert!(
+            lines.iter().any(|line| line.contains("gate: rate limited")),
+            "control: the earlier gate with a reset is a rate limit:\n{text}"
+        );
+    }
+
+    /// Re-reviews 6 and 7: a rate-limit timer relaunches the stage only when it
+    /// answered its gate (or, in an older log, named no outcome). One that failed, or
+    /// found the operator first, labels no relaunch and does not end the gate's wait,
+    /// and an operator's abort after it reads as the operator's. The answered and
+    /// outcome-less cases are the positive controls, with no `gate_resolved` in the
+    /// window, so the timer fallback alone labels them.
+    #[test]
+    fn a_failed_rate_limit_timer_labels_no_relaunch() {
+        let fired = serde_json::json!({"ts": DAY + 20, "event": "gate_fired",
+            "stage": "plan", "unexpected": true, "gate_kind": "rate_limit", "gate_id": "g5",
+            "context": "rate limited; the limit resets at 2026-12-09 03:20 UTC"});
+        let timer = |outcome: Option<&str>| {
+            let mut event = serde_json::json!({"ts": DAY + 60,
+                "event": "rate_limit_timer_fired", "stage": "plan", "gate_id": "g5"});
+            if let Some(outcome) = outcome {
+                event["outcome"] = serde_json::json!(outcome);
+            }
+            event
+        };
+        for (outcome, relaunched) in [
+            (Some("answered"), true),
+            (None, true),
+            (Some("failed"), false),
+            (Some("operator_answered_first"), false),
+        ] {
+            let events = vec![
+                started(DAY),
+                launched(DAY + 10, "plan"),
+                fired.clone(),
+                timer(outcome),
+                launched(DAY + 80, "plan"),
+            ];
+            let text = render(&events, 0).join("\n");
+            assert_eq!(
+                text.contains("launched: Plan, relaunch after rate limit"),
+                relaunched,
+                "{outcome:?}: {text}"
+            );
+            assert_eq!(
+                text.contains("relaunched by the rate-limit timer"),
+                relaunched,
+                "{outcome:?}: {text}"
+            );
+            if !relaunched {
+                assert!(text.contains("(not answered)"), "{outcome:?}: {text}");
+            }
+        }
+        // The operator aborted after the timer found them first: their answer, not the
+        // timer's.
+        let events = vec![
+            started(DAY),
+            launched(DAY + 10, "plan"),
+            fired,
+            timer(Some("operator_answered_first")),
+            serde_json::json!({"ts": DAY + 260, "event": "gate_resolved", "stage": "plan",
+                "gate_id": "g5", "gate_kind": "rate_limit", "approved": false,
+                "action": "abort", "responded_by": "denniyahh"}),
+        ];
+        let text = render(&events, 0).join("\n");
+        assert!(
+            !text.contains("relaunched by the rate-limit timer"),
+            "{text}"
+        );
+        // The wait runs to the operator's answer (4 m), not to the timer's attempt.
+        assert!(text.contains("(waited 4 m; you chose abort)"), "{text}");
+
+        // The timer answered, but a stop set the answer aside before the waiter
+        // claimed it: no relaunch, and the gate was not answered.
+        let events = vec![
+            started(DAY),
+            launched(DAY + 10, "plan"),
+            serde_json::json!({"ts": DAY + 20, "event": "gate_fired",
+                "stage": "plan", "unexpected": true, "gate_kind": "rate_limit", "gate_id": "g5",
+                "context": "rate limited; the limit resets at 2026-12-09 03:20 UTC"}),
+            timer(Some("answered")),
+            serde_json::json!({"ts": DAY + 70, "event": "gate_answer_quarantined",
+                "stage": "plan", "gate_id": "g5", "reason": "gate_closed"}),
+            launched(DAY + 400, "plan"),
+        ];
+        let text = render(&events, 0).join("\n");
+        assert!(!text.contains("relaunch after rate limit"), "{text}");
+        assert!(
+            !text.contains("relaunched by the rate-limit timer"),
+            "{text}"
+        );
+        assert!(text.contains("(not answered)"), "{text}");
+
+        // Controls, each excluded by one guard alone: a closed-gate set-aside before the
+        // timer answered (another publication's), an unparsable file quarantined after
+        // it (not the timer's answer), and another gate's set-aside. The timer's
+        // relaunch stands in all three.
+        for (quarantine_ts, gate, reason) in [
+            (DAY + 30, "g5", "gate_closed"),
+            (DAY + 70, "g5", "unparsable"),
+            (DAY + 70, "g6", "gate_closed"),
+        ] {
+            let quarantine = serde_json::json!({"ts": quarantine_ts,
+                "event": "gate_answer_quarantined", "stage": "plan", "gate_id": gate,
+                "reason": reason});
+            let mut events = vec![
+                started(DAY),
+                launched(DAY + 10, "plan"),
+                serde_json::json!({"ts": DAY + 20, "event": "gate_fired",
+                    "stage": "plan", "unexpected": true, "gate_kind": "rate_limit",
+                    "gate_id": "g5",
+                    "context": "rate limited; the limit resets at 2026-12-09 03:20 UTC"}),
+                timer(Some("answered")),
+                launched(DAY + 80, "plan"),
+            ];
+            let at = if quarantine_ts < DAY + 60 { 3 } else { 4 };
+            events.insert(at, quarantine);
+            let text = render(&events, 0).join("\n");
+            assert!(
+                text.contains("launched: Plan, relaunch after rate limit"),
+                "{gate} {reason}: {text}"
+            );
+            assert!(
+                text.contains("relaunched by the rate-limit timer"),
+                "{gate} {reason}: {text}"
+            );
+        }
+    }
+
     #[test]
     fn a_rate_limit_gate_fired_line_names_its_cause() {
         let gate_at = DAY + 3600;
@@ -1209,7 +1452,12 @@ mod tests {
             launched(DAY + 1800, "code"),
             serde_json::json!({"ts": gate_at, "event": "gate_fired", "stage": "code",
                 "unexpected": true, "gate_kind": "rate_limit", "gate_id": "g9",
-                "context": "stage code failed: rate limited"}),
+                "context": "[never-silent] Answers — approve: relaunches the code stage now on \
+                    the same agent, into the same limit until it resets; abort: ends the run. \
+                    stage code failed: rate limited with no usable fallback; once this waiting \
+                    runner has ended, `devflow resume --phase 51` relaunches the stage; the \
+                    limit resets at 2026-12-09 03:20 UTC. Cause: rate limited until \
+                    1797481200"}),
             serde_json::json!({"ts": gate_at + 600, "event": "gate_resolved",
                 "stage": "code", "gate_id": "g9", "gate_kind": "rate_limit",
                 "approved": true, "action": "relaunch", "responded_by": "denniyahh",

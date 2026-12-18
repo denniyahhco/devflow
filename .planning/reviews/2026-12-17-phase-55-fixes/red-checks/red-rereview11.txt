@@ -1,0 +1,214 @@
+    Blocking waiting for file lock on build directory
+   Compiling devflow-core v4.0.0-alpha.4 (/var/home/denniyahh/Github/devflow/.worktrees/phase-55/crates/devflow-core)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 13.92s
+────────────
+ Nextest run ID 55d941d5-aab4-48cc-a39b-29472f74fa4e with nextest profile: default
+    Starting 1 test across 1 binary (1535 tests skipped)
+        FAIL [   0.012s] (1/1) devflow-core agent_result::tests::a_denial_at_the_start_of_a_huge_capture_is_archived
+  stdout ───
+
+    running 1 test
+    test agent_result::tests::a_denial_at_the_start_of_a_huge_capture_is_archived ... FAILED
+
+    failures:
+
+    failures:
+        agent_result::tests::a_denial_at_the_start_of_a_huge_capture_is_archived
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1535 filtered out; finished in 0.00s
+
+  stderr ───
+
+    thread 'agent_result::tests::a_denial_at_the_start_of_a_huge_capture_is_archived' (51785) panicked at crates/devflow-core/src/agent_result.rs:9308:14:
+    the rollover archive reads only up to the denial: Kind(OutOfMemory)
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+  Cancelling due to test failure
+────────────
+     Summary [   0.017s] 1 test run: 0 passed, 1 failed, 1535 skipped
+        FAIL [   0.012s] (1/1) devflow-core agent_result::tests::a_denial_at_the_start_of_a_huge_capture_is_archived
+error: test run failed
+=====
+    Blocking waiting for file lock on build directory
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 9.02s
+────────────
+ Nextest run ID f60560de-cd18-41ac-b85f-37f6469d2869 with nextest profile: default
+    Starting 1 test across 1 binary (1535 tests skipped)
+        FAIL [   0.010s] (1/1) devflow-core agent_result::tests::an_occupied_archive_name_is_not_a_saved_denial
+  stdout ───
+
+    running 1 test
+    test agent_result::tests::an_occupied_archive_name_is_not_a_saved_denial ... FAILED
+
+    failures:
+
+    failures:
+        agent_result::tests::an_occupied_archive_name_is_not_a_saved_denial
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1535 filtered out; finished in 0.00s
+
+  stderr ───
+
+    thread 'agent_result::tests::an_occupied_archive_name_is_not_a_saved_denial' (52547) panicked at crates/devflow-core/src/agent_result.rs:9349:13:
+    symlink false: Ok(None)
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+  Cancelling due to test failure
+────────────
+     Summary [   0.014s] 1 test run: 0 passed, 1 failed, 1535 skipped
+        FAIL [   0.010s] (1/1) devflow-core agent_result::tests::an_occupied_archive_name_is_not_a_saved_denial
+error: test run failed
+=====
+────────────
+ Nextest run ID d30bffcb-a2c3-49ec-bee6-0f031dc75e32 with nextest profile: default
+    Starting 1 test across 1 binary (1210 tests skipped)
+        FAIL [   1.062s] (1/1) devflow::bin/devflow pipeline_gate::tests::utilization_with_every_member_refused_waits_at_a_plain_gate
+  stdout ───
+
+    running 1 test
+    test pipeline_gate::tests::utilization_with_every_member_refused_waits_at_a_plain_gate ... FAILED
+
+    failures:
+
+    failures:
+        pipeline_gate::tests::utilization_with_every_member_refused_waits_at_a_plain_gate
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1210 filtered out; finished in 1.06s
+
+  stderr ───
+
+    thread 'pipeline_gate::tests::utilization_with_every_member_refused_waits_at_a_plain_gate' (53431) panicked at crates/devflow-core/src/test_support.rs:242:5:
+    child test process must exit 0; status ExitStatus(unix_wait_status(25856))
+    --- child stdout ---
+
+    running 1 test
+    test pipeline_gate::tests::utilization_with_every_member_refused_waits_at_a_plain_gate ... unattended-launch prerequisites — phase 6126, stage code, mode supervise:
+      [DOES NOT HOLD] GSD config can hold the chain flag — no `.planning/config.json` under the launch root — nowhere for the chain flag to live
+      [COULD NOT BE DETERMINED] no plan declares a human-only checkpoint — the phase has no plan files yet, but Code expects them
+    unattended-launch prerequisites — phase 6126, stage code, mode supervise:
+      [DOES NOT HOLD] GSD config can hold the chain flag — no `.planning/config.json` under the launch root — nowhere for the chain flag to live
+      [COULD NOT BE DETERMINED] no plan declares a human-only checkpoint — the phase has no plan files yet, but Code expects them
+    unattended-launch prerequisites — phase 6126, stage code, mode supervise:
+      [DOES NOT HOLD] GSD config can hold the chain flag — no `.planning/config.json` under the launch root — nowhere for the chain flag to live
+      [COULD NOT BE DETERMINED] no plan declares a human-only checkpoint — the phase has no plan files yet, but Code expects them
+    FAILED
+
+    failures:
+
+    ---- pipeline_gate::tests::utilization_with_every_member_refused_waits_at_a_plain_gate stdout ----
+    gate written: .devflow/gates/6126-code.json — awaiting response
+
+    thread 'pipeline_gate::tests::utilization_with_every_member_refused_waits_at_a_plain_gate' (53434) panicked at crates/devflow-cli/src/pipeline_gate.rs:4335:13:
+    `approve: continues code on claude` inside the cut: [never-silent] Utilization reached rotate_at_utilization (0.95 >= 0.90) and every fallback member was refused. The fallback rotation is exhausted (spent: none; refused: codex, pi). Nothing relaunches by itself; once this runner has ended, `devflow resume --phase 6126 --agent claude` continues on the same agent, or `devflow resume --phase 6126 --agent <other>` hands code to another. Answers — approve: continu… [truncated; full output in .devflow/]
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+    failures:
+        pipeline_gate::tests::utilization_with_every_member_refused_waits_at_a_plain_gate
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1210 filtered out; finished in 1.05s
+
+
+    --- child stderr ---
+
+    --- end child output ---
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+  Cancelling due to test failure
+────────────
+     Summary [   1.065s] 1 test run: 0 passed, 1 failed, 1210 skipped
+        FAIL [   1.062s] (1/1) devflow::bin/devflow pipeline_gate::tests::utilization_with_every_member_refused_waits_at_a_plain_gate
+error: test run failed
+=====
+### mutation: whole capture read before the scan
+    Blocking waiting for file lock on build directory
+   Compiling devflow-core v4.0.0-alpha.4 (/var/home/denniyahh/Github/devflow/.worktrees/phase-55/crates/devflow-core)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 36.12s
+────────────
+ Nextest run ID b3a3c5a6-f77e-425c-aa66-9e543ea76c44 with nextest profile: default
+    Starting 1 test across 1 binary (1536 tests skipped)
+        FAIL [   0.017s] (1/1) devflow-core agent_result::tests::the_denial_scan_stops_at_the_first_denial
+  stdout ───
+
+    running 1 test
+    test agent_result::tests::the_denial_scan_stops_at_the_first_denial ... FAILED
+
+    failures:
+
+    failures:
+        agent_result::tests::the_denial_scan_stops_at_the_first_denial
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1536 filtered out; finished in 0.00s
+
+  stderr ───
+
+    thread 'agent_result::tests::the_denial_scan_stops_at_the_first_denial' (153956) panicked at crates/devflow-core/src/agent_result.rs:9387:14:
+    nothing after the first denial is read: Custom { kind: Other, error: "read past the denial" }
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+  Cancelling due to test failure
+────────────
+     Summary [   0.029s] 1 test run: 0 passed, 1 failed, 1536 skipped
+        FAIL [   0.017s] (1/1) devflow-core agent_result::tests::the_denial_scan_stops_at_the_first_denial
+error: test run failed    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.13s
+────────────
+ Nextest run ID 5123f88a-d39d-484a-a0f3-45107911de00 with nextest profile: default
+    Starting 1 test across 1 binary (1536 tests skipped)
+        FAIL [   0.029s] (1/1) devflow-core agent_result::tests::a_denial_at_the_start_of_a_huge_capture_is_archived
+  stdout ───
+
+    running 1 test
+    test agent_result::tests::a_denial_at_the_start_of_a_huge_capture_is_archived ... FAILED
+
+    failures:
+
+    failures:
+        agent_result::tests::a_denial_at_the_start_of_a_huge_capture_is_archived
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1536 filtered out; finished in 0.00s
+
+  stderr ───
+
+    thread 'agent_result::tests::a_denial_at_the_start_of_a_huge_capture_is_archived' (154496) panicked at crates/devflow-core/src/agent_result.rs:9354:14:
+    the rollover archive reads only up to the denial: Kind(OutOfMemory)
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+  Cancelling due to test failure
+────────────
+     Summary [   0.045s] 1 test run: 0 passed, 1 failed, 1536 skipped
+        FAIL [   0.029s] (1/1) devflow-core agent_result::tests::a_denial_at_the_start_of_a_huge_capture_is_archived
+error: test run failed
+=====
+### mutation: unterminated last line skipped
+    Blocking waiting for file lock on build directory
+   Compiling devflow-core v4.0.0-alpha.4 (/var/home/denniyahh/Github/devflow/.worktrees/phase-55/crates/devflow-core)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 45.66s
+────────────
+ Nextest run ID bf40ad6c-e5b7-4320-adcc-c2e971027741 with nextest profile: default
+    Starting 1 test across 1 binary (1536 tests skipped)
+        FAIL [   0.038s] (1/1) devflow-core agent_result::tests::the_denial_scan_stops_at_the_first_denial
+  stdout ───
+
+    running 1 test
+    test agent_result::tests::the_denial_scan_stops_at_the_first_denial ... FAILED
+
+    failures:
+
+    failures:
+        agent_result::tests::the_denial_scan_stops_at_the_first_denial
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1536 filtered out; finished in 0.01s
+
+  stderr ───
+
+    thread 'agent_result::tests::the_denial_scan_stops_at_the_first_denial' (166786) panicked at crates/devflow-core/src/agent_result.rs:9391:9:
+    assertion `left == right` failed: a last line with no newline
+      left: None
+     right: Some(([123, 34, 116, 121, 112, 101, 34, 58, 34, 114, 97, 116, 101, 95, 108, 105, 109, 105, 116, 95, 101, 118, 101, 110, 116, 34, 44, 34, 114, 97, 116, 101, 95, 108, 105, 109, 105, 116, 95, 105, 110, 102, 111, 34, 58, 123, 34, 115, 116, 97, 116, 117, 115, 34, 58, 34, 114, 101, 106, 101, 99, 116, 101, 100, 34, 44, 34, 114, 101, 115, 101, 116, 115, 65, 116, 34, 58, 49, 55, 56, 56, 48, 51, 55, 50, 48, 48, 44, 34, 114, 97, 116, 101, 76, 105, 109, 105, 116, 84, 121, 112, 101, 34, 58, 34, 115, 101, 118, 101, 110, 95, 100, 97, 121, 34, 44, 34, 117, 116, 105, 108, 105, 122, 97, 116, 105, 111, 110, 34, 58, 48, 46, 55, 55, 44, 34, 105, 115, 85, 115, 105, 110, 103, 79, 118, 101, 114, 97, 103, 101, 34, 58, 102, 97, 108, 115, 101, 44, 34, 115, 117, 114, 112, 97, 115, 115, 101, 100, 84, 104, 114, 101, 115, 104, 111, 108, 100, 34, 58, 48, 46, 55, 53, 44, 34, 117, 110, 105, 102, 105, 101, 100, 87, 105, 110, 100, 111, 119, 115, 34, 58, 123, 34, 102, 105, 118, 101, 95, 104, 111, 117, 114, 34, 58, 123, 34, 117, 116, 105, 108, 105, 122, 97, 116, 105, 111, 110, 34, 58, 48, 46, 49, 49, 44, 34, 114, 101, 115, 101, 116, 115, 65, 116, 34, 58, 49, 55, 56, 55, 56, 51, 56, 54, 48, 48, 125, 44, 34, 115, 101, 118, 101, 110, 95, 100, 97, 121, 34, 58, 123, 34, 117, 116, 105, 108, 105, 122, 97, 116, 105, 111, 110, 34, 58, 48, 46, 55, 55, 44, 34, 114, 101, 115, 101, 116, 115, 65, 116, 34, 58, 49, 55, 56, 56, 48, 51, 55, 50, 48, 48, 125, 125, 125, 44, 34, 115, 101, 115, 115, 105, 111, 110, 95, 105, 100, 34, 58, 34, 99, 102, 99, 51, 99, 48, 98, 100, 45, 98, 52, 97, 52, 45, 52, 50, 52, 49, 45, 97, 51, 52, 101, 45, 50, 101, 52, 56, 57, 54, 99, 99, 50, 99, 52, 49, 34, 125], "00b1420bdc4ba937"))
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+  Cancelling due to test failure
+────────────
+     Summary [   0.046s] 1 test run: 0 passed, 1 failed, 1536 skipped
+        FAIL [   0.038s] (1/1) devflow-core agent_result::tests::the_denial_scan_stops_at_the_first_denial
+error: test run failed

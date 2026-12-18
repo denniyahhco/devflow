@@ -1,0 +1,29 @@
+Round 14 findings, red before the fix (5956ae2 code + new cases):
+agent_result::tests::a_codex_turn_failed_counts_only_in_a_codex_capture:
+    thread 'agent_result::tests::a_codex_turn_failed_counts_only_in_a_codex_capture' (1055940) panicked at crates/devflow-core/src/agent_result.rs:5737:9:
+    assertion `left == right` failed: a stray Codex line before Claude's init
+      left: (Some(RateLimited), Denied)
+     right: (Some(Success), NotDenied)
+     Summary [   0.012s] 1 test run: 0 passed, 1 failed, 1537 skipped
+agent_result::tests::an_overlong_capture_line_is_skipped_by_the_denial_archive: assertion failed: a lone CR at the end is a byte of the line, not a newline (left: Some(line), right: None)
+
+Mutations after the fix (each red):
+[
+ [
+  "no Claude exclusion",
+  100,
+  "    assertion `left == right` failed: a stray Codex line does not overturn the Claude stage's success |       left: (Some(RateLimited), Denied)"
+ ],
+ [
+  "no Antigravity exclusion",
+  100,
+  "    assertion `left == right` failed: an Antigravity stream |       left: Denied"
+ ],
+ [
+  "no OpenCode exclusion",
+  100,
+  "    assertion `left == right` failed: an OpenCode stream |       left: Some(RateLimited)"
+ ]
+]
+
+scripts/check.sh all: 3549 passed, 58 skipped, all OK.

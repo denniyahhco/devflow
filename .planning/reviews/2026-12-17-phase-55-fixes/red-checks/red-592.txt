@@ -1,0 +1,41 @@
+Before the fix (45e77b1 code + new test):
+    Blocking waiting for file lock on package cache
+    Blocking waiting for file lock on package cache
+    Blocking waiting for file lock on package cache
+   Compiling devflow-core v4.0.0-alpha.4 (/var/home/denniyahh/Github/devflow/.worktrees/phase-55/crates/devflow-core)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 19.01s
+────────────
+ Nextest run ID 13922d51-db4c-4943-b0ee-c85ce7dd32ac with nextest profile: default
+    Starting 1 test across 1 binary (1537 tests skipped)
+        FAIL [   0.032s] (1/1) devflow-core agent_result::tests::a_codex_turn_failed_inside_a_claude_stream_is_not_a_denial
+  stdout ───
+
+    running 1 test
+    test agent_result::tests::a_codex_turn_failed_inside_a_claude_stream_is_not_a_denial ... FAILED
+
+    failures:
+
+    failures:
+        agent_result::tests::a_codex_turn_failed_inside_a_claude_stream_is_not_a_denial
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1537 filtered out; finished in 0.01s
+
+  stderr ───
+
+    thread 'agent_result::tests::a_codex_turn_failed_inside_a_claude_stream_is_not_a_denial' (557881) panicked at crates/devflow-core/src/agent_result.rs:5648:9:
+    assertion `left == right` failed: a stray Codex line does not overturn the Claude stage's success
+      left: Some(RateLimited)
+     right: Some(Success)
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+  Cancelling due to test failure
+────────────
+     Summary [   0.052s] 1 test run: 0 passed, 1 failed, 1537 skipped
+        FAIL [   0.032s] (1/1) devflow-core agent_result::tests::a_codex_turn_failed_inside_a_claude_stream_is_not_a_denial
+error: test run failed
+After the fix:
+311-190af8ae60b3 with nextest profile: default
+    Starting 1 test across 1 binary (1537 tests skipped)
+        PASS [   0.022s] (1/1) devflow-core agent_result::tests::a_codex_turn_failed_inside_a_claude_stream_is_not_a_denial
+────────────
+     Summary [   0.037s] 1 test run: 1 passed, 1537 skipped

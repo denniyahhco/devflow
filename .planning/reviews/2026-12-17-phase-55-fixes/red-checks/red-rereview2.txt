@@ -1,0 +1,274 @@
+    Blocking waiting for file lock on build directory
+   Compiling devflow v4.0.0-alpha.4 (/var/home/denniyahh/Github/devflow/.worktrees/phase-55/crates/devflow-cli)
+   Compiling devflow-core v4.0.0-alpha.4 (/var/home/denniyahh/Github/devflow/.worktrees/phase-55/crates/devflow-core)
+warning: unused variable: `refusal_recorded`
+    --> crates/devflow-cli/src/pipeline_launch.rs:2669:5
+     |
+2669 |     refusal_recorded: bool,
+     |     ^^^^^^^^^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_refusal_recorded`
+     |
+     = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
+
+warning: `devflow` (bin "devflow" test) generated 1 warning (run `cargo fix --bin "devflow" -p devflow --tests` to apply 1 suggestion)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 49.13s
+────────────
+ Nextest run ID 4a6a6eb8-0b59-4026-93a7-c5ca82bf8649 with nextest profile: default
+    Starting 5 tests across 1 binary (1202 tests skipped)
+        FAIL [   0.025s] (1/5) devflow::bin/devflow history_view::tests::a_rate_limit_kind_gate_without_a_reset_reads_as_a_usage_limit
+  stdout ───
+
+    running 1 test
+    test history_view::tests::a_rate_limit_kind_gate_without_a_reset_reads_as_a_usage_limit ... FAILED
+
+    failures:
+
+    failures:
+        history_view::tests::a_rate_limit_kind_gate_without_a_reset_reads_as_a_usage_limit
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1206 filtered out; finished in 0.00s
+
+  stderr ───
+
+    thread 'history_view::tests::a_rate_limit_kind_gate_without_a_reset_reads_as_a_usage_limit' (3939570) panicked at crates/devflow-cli/src/history_view.rs:1148:9:
+    phase 7 — started Dec 9 00:00 · last event Dec 9 01:10 (1 h 10 m)
+
+    Plan — 1 launch, 59 m
+      00:00  launched: Plan
+
+    Code — 1 launch, under a minute
+      01:00  gate: usage limit (waited 10 m; you chose relaunch)
+      01:10  launched: Code, relaunch after rate limit
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+        FAIL [   0.068s] (2/5) devflow::bin/devflow commands::tests::approving_a_rate_limit_gate_without_a_reset_names_no_limit
+  stdout ───
+
+    running 1 test
+    test commands::tests::approving_a_rate_limit_gate_without_a_reset_names_no_limit ... FAILED
+
+    failures:
+
+    failures:
+        commands::tests::approving_a_rate_limit_gate_without_a_reset_names_no_limit
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1206 filtered out; finished in 0.01s
+
+  stderr ───
+
+    thread 'commands::tests::approving_a_rate_limit_gate_without_a_reset_names_no_limit' (3939577) panicked at crates/devflow-cli/src/commands.rs:16138:13:
+    assertion `left == right` failed: reset false: approved gate for phase 6300 code — response was written; a registered waiter may pick up this response; this is not a lifetime guarantee (response at /tmp/.tmpedP2Oc/.devflow/gates/6300-code.18f1efe821bbb472.response.json)
+    route: relaunch_now — relaunches the code stage now on the same agent, into the same limit until it resets, on claude (the run's current agent)
+
+      left: true
+     right: false
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+        FAIL [   0.114s] (3/5) devflow::bin/devflow pipeline_launch::tests::a_relaunch_passes_through_what_the_runner_settles_itself
+  stdout ───
+
+    running 1 test
+    test pipeline_launch::tests::a_relaunch_passes_through_what_the_runner_settles_itself ... FAILED
+
+    failures:
+
+    failures:
+        pipeline_launch::tests::a_relaunch_passes_through_what_the_runner_settles_itself
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1206 filtered out; finished in 0.04s
+
+  stderr ───
+
+    thread 'pipeline_launch::tests::a_relaunch_passes_through_what_the_runner_settles_itself' (3939576) panicked at crates/devflow-core/src/test_support.rs:242:5:
+    child test process must exit 0; status ExitStatus(unix_wait_status(25856))
+    --- child stdout ---
+
+    running 1 test
+    test pipeline_launch::tests::a_relaunch_passes_through_what_the_runner_settles_itself ... FAILED
+
+    failures:
+
+    ---- pipeline_launch::tests::a_relaunch_passes_through_what_the_runner_settles_itself stdout ----
+    workflow aborted for phase 54: infrastructure failures reached the ceiling (5 of 5) — aborting rather than gating again
+
+    thread 'pipeline_launch::tests::a_relaunch_passes_through_what_the_runner_settles_itself' (3939585) panicked at crates/devflow-cli/src/pipeline_launch.rs:18713:17:
+    an error after a recorded refusal: passed through: Ok(None)
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+    failures:
+        pipeline_launch::tests::a_relaunch_passes_through_what_the_runner_settles_itself
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1206 filtered out; finished in 0.01s
+
+
+    --- child stderr ---
+
+    --- end child output ---
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+        FAIL [   0.104s] (4/5) devflow::bin/devflow pipeline_launch::tests::a_stop_before_a_hops_stage_fails_to_begin_is_left_to_the_runner
+  stdout ───
+
+    running 1 test
+    test pipeline_launch::tests::a_stop_before_a_hops_stage_fails_to_begin_is_left_to_the_runner ... FAILED
+
+    failures:
+
+    failures:
+        pipeline_launch::tests::a_stop_before_a_hops_stage_fails_to_begin_is_left_to_the_runner
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1206 filtered out; finished in 0.07s
+
+  stderr ───
+
+    thread 'pipeline_launch::tests::a_stop_before_a_hops_stage_fails_to_begin_is_left_to_the_runner' (3939583) panicked at crates/devflow-core/src/test_support.rs:242:5:
+    child test process must exit 0; status ExitStatus(unix_wait_status(25856))
+    --- child stdout ---
+
+    running 1 test
+    test pipeline_launch::tests::a_stop_before_a_hops_stage_fails_to_begin_is_left_to_the_runner ... FAILED
+
+    failures:
+
+    ---- pipeline_launch::tests::a_stop_before_a_hops_stage_fails_to_begin_is_left_to_the_runner stdout ----
+    gate written: .devflow/gates/54-code.json — awaiting response
+
+    thread 'pipeline_launch::tests::a_stop_before_a_hops_stage_fails_to_begin_is_left_to_the_runner' (3939588) panicked at crates/devflow-cli/src/pipeline_launch.rs:18787:9:
+    a stopped run's failed begin names no handoff
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+    failures:
+        pipeline_launch::tests::a_stop_before_a_hops_stage_fails_to_begin_is_left_to_the_runner
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1206 filtered out; finished in 0.03s
+
+
+    --- child stderr ---
+
+    --- end child output ---
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+        FAIL [   0.377s] (5/5) devflow::bin/devflow commands::tests::a_config_member_equal_to_the_run_agent_is_skipped_with_a_note
+  stdout ───
+
+    running 1 test
+    test commands::tests::a_config_member_equal_to_the_run_agent_is_skipped_with_a_note ... FAILED
+
+    failures:
+
+    failures:
+        commands::tests::a_config_member_equal_to_the_run_agent_is_skipped_with_a_note
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1206 filtered out; finished in 0.34s
+
+  stderr ───
+
+    thread 'commands::tests::a_config_member_equal_to_the_run_agent_is_skipped_with_a_note' (3939572) panicked at crates/devflow-cli/src/commands.rs:21441:13:
+    the child failed
+    --- stdout ---
+
+    running 1 test
+    test commands::tests::a_config_member_equal_to_the_run_agent_is_skipped_with_a_note ... note: devflow.toml's fallback_agents names codex, the run's own agent; it is skipped for this run
+    not checked by the dry run: base currency (`develop` against its remote), phase reachability (phase 5151 on `develop`), and the CONTEXT.md/PLAN.md checks on `develop`; a real start runs them after these checks
+    dry run — phase 5151 | agent codex | mode supervise
+
+    stage pipeline:
+      plan /gsd-plan-phase 5151
+      code /gsd-execute-phase 5151
+      validate /gsd-validate-phase 5151 [GATE]
+    note: devflow.toml's fallback_agents names codex, the run's own agent; it is skipped for this run
+    not checked by the dry run: base currency (`develop` against its remote), phase reachability (phase 5151 on `develop`), and the CONTEXT.md/PLAN.md checks on `develop`; a real start runs them after these checks
+    dry run — phase 5151 | agent codex | mode supervise
+
+    stage pipeline:
+      plan /gsd-plan-phase 5151
+      code /gsd-execute-phase 5151
+      validate /gsd-validate-phase 5151 [GATE]
+    FAILED
+
+    failures:
+
+    failures:
+        commands::tests::a_config_member_equal_to_the_run_agent_is_skipped_with_a_note
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1206 filtered out; finished in 0.31s
+
+
+    --- stderr ---
+    warning: GSD writes derived files that git does not ignore here; add these lines to .gitignore:
+      .planning/state.json
+      .planning/milestone.lock
+      .gsd/
+    warning: GSD writes derived files that git does not ignore here; add these lines to .gitignore:
+      .planning/state.json
+      .planning/milestone.lock
+      .gsd/
+
+    thread 'commands::tests::a_config_member_equal_to_the_run_agent_is_skipped_with_a_note' (3939580) panicked at crates/devflow-cli/src/commands.rs:21496:9:
+    a duplicate own-agent member is refused: Ok(None)
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+────────────
+     Summary [   0.385s] 5 tests run: 0 passed, 5 failed, 1202 skipped
+        FAIL [   0.025s] (1/5) devflow::bin/devflow history_view::tests::a_rate_limit_kind_gate_without_a_reset_reads_as_a_usage_limit
+        FAIL [   0.068s] (2/5) devflow::bin/devflow commands::tests::approving_a_rate_limit_gate_without_a_reset_names_no_limit
+        FAIL [   0.114s] (3/5) devflow::bin/devflow pipeline_launch::tests::a_relaunch_passes_through_what_the_runner_settles_itself
+        FAIL [   0.104s] (4/5) devflow::bin/devflow pipeline_launch::tests::a_stop_before_a_hops_stage_fails_to_begin_is_left_to_the_runner
+        FAIL [   0.377s] (5/5) devflow::bin/devflow commands::tests::a_config_member_equal_to_the_run_agent_is_skipped_with_a_note
+error: test run failed
+[exit 100]
+====
+   Compiling devflow-core v4.0.0-alpha.4 (/var/home/denniyahh/Github/devflow/.worktrees/phase-55/crates/devflow-core)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 29.12s
+────────────
+ Nextest run ID e624e6f3-2580-406f-a2b3-adb501875996 with nextest profile: default
+    Starting 2 tests across 1 binary (1528 tests skipped)
+        FAIL [   0.056s] (1/2) devflow-core agent_result::tests::a_retried_failed_rollover_archives_the_denial_once
+  stdout ───
+
+    running 1 test
+    test agent_result::tests::a_retried_failed_rollover_archives_the_denial_once ... FAILED
+
+    failures:
+
+    failures:
+        agent_result::tests::a_retried_failed_rollover_archives_the_denial_once
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1529 filtered out; finished in 0.01s
+
+  stderr ───
+
+    thread 'agent_result::tests::a_retried_failed_rollover_archives_the_denial_once' (3943090) panicked at crates/devflow-core/src/agent_result.rs:9067:9:
+    assertion `left == right` failed: the retry adds no second copy: ["/tmp/.tmpLM6bp3/.devflow/history/rate-limit-events/phase-86-unstaged-1797481537927-00b1420bdc4ba937.json", "/tmp/.tmpLM6bp3/.devflow/history/rate-limit-events/phase-86-unstaged-1797481537927-2-00b1420bdc4ba937.json"]
+      left: 2
+     right: 1
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+        FAIL [   0.103s] (2/2) devflow-core monitor::tests::a_new_capture_drops_a_stale_denial_marker
+  stdout ───
+
+    running 1 test
+    test monitor::tests::a_new_capture_drops_a_stale_denial_marker ... FAILED
+
+    failures:
+
+    failures:
+        monitor::tests::a_new_capture_drops_a_stale_denial_marker
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1529 filtered out; finished in 0.08s
+
+  stderr ───
+
+    thread 'monitor::tests::a_new_capture_drops_a_stale_denial_marker' (3943085) panicked at crates/devflow-core/src/monitor.rs:3697:9:
+    the earlier capture's marker is gone
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+────────────
+     Summary [   0.124s] 2 tests run: 0 passed, 2 failed, 1528 skipped
+        FAIL [   0.056s] (1/2) devflow-core agent_result::tests::a_retried_failed_rollover_archives_the_denial_once
+        FAIL [   0.103s] (2/2) devflow-core monitor::tests::a_new_capture_drops_a_stale_denial_marker
+error: test run failed
+[exit 100]

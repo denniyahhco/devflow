@@ -1,0 +1,60 @@
+==> worktree detected: gitdir component /var/home/denniyahh/Github/devflow/.git/worktrees/phase-55 is outside the mount; binding it through
+==> worktree detected: gitdir component /var/home/denniyahh/Github/devflow/.git is outside the mount; binding it through
+==> image:  mcr.microsoft.com/devcontainers/rust:2.0.13-1-bookworm
+==> target: exec
+==> cpus:   0,1
+==> cargo-nextest 0.9.152 already installed in /ctarget/tools/bin
+0
+info: syncing channel updates for 1.97.1-x86_64-unknown-linux-gnu
+info: latest update on 2026-07-16 for version 1.97.1 (8bab26f4f 2026-07-14)
+info: downloading 6 components
+[1m[92m   Compiling[0m devflow-core v4.0.0-alpha.4 (/workspace/crates/devflow-core)
+[1m[92m    Finished[0m `test` profile [unoptimized + debuginfo] target(s) in 13.19s
+────────────
+[32;1m Nextest run[0m ID [1m633bf2f2-ca24-4456-bc59-1b98ef69300f[0m with nextest profile: [1mdefault[0m
+[32;1m    Starting[0m [1m1[0m test across [1m1[0m binary ([1m1535[0m tests [33;1mskipped[0m)
+[32;1m        PASS[0m [   0.038s] (1/1) [35;1mdevflow-core[0m [36magent_result::tests[0m[36m::[0m[34;1ma_capture_path_that_is_not_a_file_is_not_read[0m
+────────────
+[32;1m     Summary[0m [   0.047s] [1m1[0m test run: [1m1[0m [32;1mpassed[0m, [1m1535[0m [33;1mskipped[0m
+default TMPDIR exit 0
+700 0 /root
+700 0 /root/private-tmp
+[1m[92m    Finished[0m `test` profile [unoptimized + debuginfo] target(s) in 0.19s
+────────────
+[32;1m Nextest run[0m ID [1m85129d87-82dc-4ef9-91d7-27f6b8fa03ad[0m with nextest profile: [1mdefault[0m
+[32;1m    Starting[0m [1m1[0m test across [1m1[0m binary ([1m1535[0m tests [33;1mskipped[0m)
+[31;1m        FAIL[0m [   0.011s] (1/1) [35;1mdevflow-core[0m [36magent_result::tests[0m[36m::[0m[34;1ma_capture_path_that_is_not_a_file_is_not_read[0m
+[31;1m [0m [31;1mstdout[0m [31;1m───[0m
+
+    running 1 test
+    test agent_result::tests::a_capture_path_that_is_not_a_file_is_not_read ... FAILED
+
+    failures:
+
+    failures:
+        agent_result::tests::a_capture_path_that_is_not_a_file_is_not_read
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1535 filtered out; finished in 0.00s
+    [0m
+[31;1m [0m [31;1mstderr[0m [31;1m───[0m
+
+    [0m[31;1mthread 'agent_result::tests::a_capture_path_that_is_not_a_file_is_not_read' (639) panicked at crates/devflow-core/src/agent_result.rs:9169:42:[0m
+    [31;1mcalled `Result::unwrap()` on an `Err` value: Os { code: 13, kind: PermissionDenied, message: "Permission denied" }[0m
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace[0m
+
+[31;1m  Cancelling[0m due to [31;1mtest failure[0m
+────────────
+[31;1m     Summary[0m [   0.015s] [1m1[0m test run: [1m0[0m [32;1mpassed[0m, [1m1[0m [31;1mfailed[0m, [1m1535[0m [33;1mskipped[0m
+[31;1m        FAIL[0m [   0.011s] (1/1) [35;1mdevflow-core[0m [36magent_result::tests[0m[36m::[0m[34;1ma_capture_path_that_is_not_a_file_is_not_read[0m
+[31;1merror[0m: test run failed
+private TMPDIR exit 100
+left behind: 0
+===== mutation: Drop does not hand the tree back; root without CAP_DAC_OVERRIDE and CAP_FOWNER
+CapEff:	00000000a80425f5
+
+running 1 test
+test agent_result::tests::a_capture_path_that_is_not_a_file_is_not_read ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1536 filtered out; finished in 0.00s
+
+left behind: 1
