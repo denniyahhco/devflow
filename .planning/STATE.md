@@ -2,20 +2,20 @@
 gsd_state_version: "1.0"
 milestone: v4.0
 milestone_name: milestone (ACTIVE — Session Continuity)
-current_phase: 56
-current_phase_name: devflow init and run chaining
+current_phase: "55.1"
+current_phase_name: Review fix round on a finished phase
 status: planning
-stopped_at: Phase 55 complete, ready to plan Phase 56
-last_updated: "2026-12-18T02:05:20.270Z"
-last_activity: 2026-12-17
-last_activity_desc: Phase 55 learnings extracted
-state_head: afe20dd7312c1232722df3defa7818d02c5cfdc2
+stopped_at: Phase 55 complete; Phase 55.1 inserted 2026-12-18, ready to discuss
+last_updated: "2026-12-18T18:54:02.930Z"
+last_activity: 2026-12-18
+last_activity_desc: backlog triage; Phase 55.1 inserted, Phase 56 narrowed, Phase 57 added
+state_head: 31a8be42d672ec4caf13db47c78ee63fe12d8dda
 progress:
-  total_phases: 17
+  total_phases: 19
   completed_phases: 1
   total_plans: 287
   completed_plans: 287
-  percent: 6
+  percent: 5
 last_gate_trip: 54.8-43/1
 ---
 
@@ -179,10 +179,10 @@ change earns 2.0.
 
 ## Current Position
 
-Phase: 56 — devflow init and run chaining
+Phase: 55.1 — Review fix round on a finished phase
 Plan: Not started
 Status: Ready to plan
-Last activity: 2026-12-17 — Phase 55 learnings extracted
+Last activity: 2026-12-18 — backlog triage; Phase 55.1 inserted, Phase 56 narrowed, Phase 57 added
 ## Recently Shipped
 
 - **Phase 21 — Operator Legibility & Observability (Complete + Verified +
@@ -1790,7 +1790,7 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 ## Session
 
 **Last session:** 2026-12-16T23:40:00Z
-**Stopped at:** Phase 55 complete, ready to plan Phase 56
+**Stopped at:** Phase 55 complete; Phase 55.1 inserted 2026-12-18, ready to discuss
 **Resume file:** None
 
 ## Operator Next Steps
@@ -1834,3 +1834,5 @@ None pending in `.planning/todos/pending/` (the two phase-48 merge-back todos cl
 - Phase 54.7 inserted after Phase 54: Stop, state and recovery integrity (category review), operator 2026-12-05
 - Phase 54.8 inserted after Phase 54: Test isolation and flaky tests (category review), operator 2026-12-05
 - Phase 54.5 edited after Phase 54: Reordered: test isolation and flaky tests now 54.5 (runs first); auto-answer 54.6, unattended dead ends 54.7, stop/state 54.8, operator 2026-12-05
+- Phase 55.1 inserted after Phase 55: Review fix round on a finished phase (#461, #450, #541, #459); operator 2026-12-18, ahead of Phase 56 (URGENT)
+- Phase 57 added: Multi-phase chaining (#423 part 2), split out of Phase 56 by the operator 2026-12-18; Phase 56 keeps #261, #186, #207 and #423 part 1

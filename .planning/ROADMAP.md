@@ -1139,18 +1139,53 @@ synthetic denial (claude → codex, 2026-11-08) and no surviving raw capture of 
 - [x] 55-14-PLAN.md — gap closure: utilization routing after a loop-back pause (FAIL-02); timeout event at `resume --agent` (D-17, #287)
 **UI hint**: no
 
-### Phase 56: devflow init and run chaining
+### Phase 55.1: Review fix round on a finished phase (INSERTED)
 
-**Goal:** A new project can be bootstrapped for DevFlow with one command (base branch, `devflow.toml`, ignores, clean
-tree, checked by `doctor`), and an operator can wait on typed stop kinds and chain several phases in one run.
-Scope set by the operator 2026-12-05.
-**Requirements**: GitHub issues #261 (devflow init + doctor), #423 (typed stop kinds in `devflow wait`, `--through`
-multi-phase chaining), #186 (`--base` override), #207 (base_branch validator vs the raw start point)
+**Goal:** A phase whose run has finished (Validate passed, not yet closed out) can take one more fix round inside
+DevFlow, on its kept worktree and branch, instead of by hand: a Plan pass over the phase's REVIEWS.md or a
+`/gsd-code-review N --fix` pass, then Code and Validate, with the same gates, auto-answer and logging as any other
+stage. The Validate gate at `gaps_found` says in plain words what each answer does.
+Inserted by the operator 2026-12-18, ahead of Phase 56: the Phase 55 post-review fixes were made by hand as a recorded
+dogfooding exception because `devflow resume` refuses a finished run (#584), and Phase 54.8 took four review rounds.
+The verb or flag that reopens a finished phase is not designed; it is the discuss step's first question, and it changes
+DevFlow's operation, so it is the operator's call.
+**Requirements**: GitHub issues #461 (reopen a finished phase for a review fix round), #450 (run
+`/gsd-code-review --fix` on an existing phase branch), #541 and #459 (Validate gate text at `gaps_found`)
 **Depends on:** Phase 55
 **Plans:** 0 plans
 
 Plans:
+- [ ] TBD (run /gsd-plan-phase 55.1 to break down)
+
+### Phase 56: devflow init and run chaining
+
+**Goal:** A new project can be bootstrapped for DevFlow with one command (base branch, `devflow.toml`, ignores, clean
+tree, checked by `doctor`), a single run can fork from a named base, and a caller of `devflow wait` can tell a
+waiting gate, a stopped or paused run and a finished phase apart.
+Scope set by the operator 2026-12-05 and narrowed 2026-12-18: `--through` multi-phase chaining moved to Phase 57. The
+phase keeps its name and directory.
+**Requirements**: GitHub issues #261 (devflow init + doctor), #423 part 1 only (typed stop kinds in `devflow wait`),
+#186 (`--base` override), #207 (base_branch validator vs the raw start point)
+**Depends on:** Phase 55.1
+**Plans:** 0 plans
+
+Plans:
 - [ ] TBD (run /gsd-plan-phase 56 to break down)
+
+### Phase 57: Multi-phase chaining
+
+**Goal:** DevFlow chains phases itself (`devflow start --phase N --through M`): phase N+1 starts only once phase N
+has finished, and a gate pauses the chain. Split out of Phase 56 by the operator 2026-12-18.
+Open before planning: #423 asks that N+1 start only when DevFlow's own records show N merged into the base, and since
+Phase 52 DevFlow has no merge step (a run ends after Validate; close-out merges outside it). The discuss step settles
+whether the chain waits for an outside merge, stacks N+1 on N's unmerged branch through Phase 56's `--base`, or takes
+another route.
+**Requirements**: GitHub issue #423 part 2 (`--through` multi-phase chaining)
+**Depends on:** Phase 56
+**Plans:** 0 plans
+
+Plans:
+- [ ] TBD (run /gsd-plan-phase 57 to break down)
 
 ## ✅ v2.8.0 milestone (CLOSED 2026-09-03 — Remaining Harness Support + Pi Dogfood)
 
@@ -1321,7 +1356,9 @@ exists to fix, only the (unused-by-HYGIENE-03) plans-total figure.
 | 54.6. Auto-answer correctness and close-out tooling | 26/26 | Complete    | 2026-12-08 |
 | 54.7. Unattended dead ends | 14/14 | Complete    | 2026-12-09 |
 | 54.8. Stop, state and recovery integrity | 51/51 | Complete    | 2026-12-13 |
+| 55.1. Review fix round on a finished phase | 0/0 | Not started | - |
 | 56. devflow init and run chaining | 0/0 | Not started | - |
+| 57. Multi-phase chaining | 0/0 | Not started | - |
 
 ## v2.4.0 milestone (CLOSED 2026-08-06 — Resume Unattended Dogfooding)
 
