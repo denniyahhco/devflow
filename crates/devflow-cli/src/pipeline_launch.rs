@@ -21,12 +21,13 @@
 
 use crate::CliError;
 use crate::pipeline_outcomes::{
-    ValidateOutcome, classify_validate_outcome, gate_or_abort_infra, handle_infra_outcome,
-    handle_rate_limited_outcome, handle_stage_failure, handle_validate_outcome, truncate_reason,
+    ValidateOutcome, classify_validate_outcome, gate_or_abort_infra,
+    handle_exhausted_rotation_outcome, handle_infra_outcome, handle_rate_limited_outcome,
+    handle_stage_failure, handle_validate_outcome, truncate_reason,
 };
 use crate::preflight::{
-    PreflightOutcome, agent_program, ensure_agent_binary, print_fallback_notice_to, run_preflight,
-    validate_fallback_agent, worktree_writable_roots,
+    PreflightOutcome, RotationRefusal, RotationSource, agent_program, ensure_agent_binary,
+    print_rotation_notice_to, validate_fallback_rotation, worktree_writable_roots,
 };
 use crate::wait::StopKind;
 use devflow_core::config::capture_retention;
@@ -36,7 +37,7 @@ use devflow_core::outcome_policy::{self, Action};
 use devflow_core::phase_id::PhaseId;
 use devflow_core::prompt;
 use devflow_core::stage::Stage;
-use devflow_core::state::{AgentKind, State};
+use devflow_core::state::{AgentKind, HandoffNote, State};
 use devflow_core::stop::{AgentOutcome, OwnerPhase, SafePoint, StopSource, StopToken};
 use devflow_core::{agent_result, agents, canary, events, gsd_config, mode, monitor, workflow};
 use std::path::{Path, PathBuf};
@@ -196,6 +197,14 @@ fn prepare_stage_launch(
     if let Some(block) = prompt::override_block(&pending) {
         prompt.push_str("\n\n");
         prompt.push_str(&block);
+    }
+    // FAIL-03 (D-10, D-11): the agent that took this stage over is told whose work
+    // it inherits and why, last, after the override block, for the same reason. Read
+    // from the persisted note, so a restart between the handoff commit and this
+    // launch still carries it.
+    if let Some(note) = state.handoff_note {
+        prompt.push_str("\n\n");
+        prompt.push_str(&prompt::handoff_block(note.from, note.cause));
     }
     let (program, args, launch) = resolve_launch_shape(
         state.agent,
@@ -1592,6 +1601,25 @@ fn run_one_stage(
         test_hold("after_stop_check");
     }
     if let Err(err) = begin_runner_stage(&launch) {
+        // #584 item 11: a stage a hop committed that the runner cannot begin is the
+        // handoff's relaunch failure, never an ordinary advance failure (D-07). A stop
+        // that landed after the check above is the runner's to settle first, as for
+        // any other failed begin (re-review 2).
+        if let Some(relaunch) = launch.relaunch.as_ref()
+            && !token.stop_requested()
+        {
+            let stage = launch.state.stage;
+            let (event, payload, reason) =
+                failed_start(stage, launch.state.agent, Some(relaunch), &err.to_string());
+            events::emit(project_root, phase, event, payload);
+            let mut state = workflow::load_state(project_root, phase)?;
+            return Ok(handle_infra_outcome(
+                project_root,
+                &mut state,
+                stage,
+                Some(reason),
+            ));
+        }
         return Ok(Err(err));
     }
     #[cfg(test)]
@@ -1638,6 +1666,9 @@ fn run_one_stage(
     }
     let outcome = match ran {
         Ok(outcome) => outcome,
+        // Re-review 3: a stop that landed before the agent could be spawned is the
+        // runner's to settle first, as for a stage that could not begin.
+        Err(err) if token.stop_requested() => return Ok(Err(err)),
         Err(err) => {
             let (event, payload, reason) =
                 failed_start(stage, agent, relaunch.as_ref(), &err.to_string());
@@ -1694,8 +1725,8 @@ fn recover_failed_advance(
 
 /// The event, its payload and the infra reason for a stage the runner could not start
 /// (W-2). With `relaunch` it is the handoff's `agent_handoff_relaunch_failed`, with the
-/// keys and reason text [`fail_over_on_rate_limit`] has always written, so the two paths
-/// cannot drift; without one it is `stage_launch_failed`.
+/// keys every handoff path writes and a reason naming the denial or the utilization hop
+/// (#583), so the paths cannot drift; without one it is `stage_launch_failed`.
 fn failed_start(
     stage: Stage,
     agent: AgentKind,
@@ -1707,8 +1738,15 @@ fn failed_start(
             from,
             to,
             rate_limit,
+            reason,
         }) => {
-            let rate_limit = rate_limit.as_deref().unwrap_or("no reason given");
+            let after = match reason {
+                HandoffReason::Utilization => "after a utilization handoff".to_string(),
+                _ => format!(
+                    "after the rate limit: {}",
+                    rate_limit.as_deref().unwrap_or("no reason given")
+                ),
+            };
             (
                 "agent_handoff_relaunch_failed",
                 serde_json::json!({
@@ -1718,8 +1756,7 @@ fn failed_start(
                     "reason": error,
                 }),
                 format!(
-                    "the handoff to {to} could not relaunch the {stage} stage: {error} \
-                     (after the rate limit: {rate_limit})"
+                    "the handoff to {to} could not relaunch the {stage} stage: {error} ({after})"
                 ),
             )
         }
@@ -1775,6 +1812,12 @@ pub(crate) fn runner_exit_code(state: Option<&State>) -> i32 {
 /// ([`archive_prior_capture`]), register the phase (best effort, as a supervised
 /// launch does), and emit `stage_launched` with this runner's pid.
 fn begin_runner_stage(launch: &StageLaunch) -> Result<(), CliError> {
+    #[cfg(test)]
+    if BEGIN_FAILS.get() {
+        return Err(CliError::Message(
+            "test fault: the stage could not begin".to_string(),
+        ));
+    }
     let state = &launch.state;
     archive_prior_capture(state, launch.archived_stage)?;
     let cache_dir = launch_cache_dir()?;
@@ -1874,16 +1917,20 @@ pub(crate) fn launch_cache_dir() -> Result<PathBuf, CliError> {
         })
 }
 
-/// The rate-limit handoff a [`StageLaunch`] relaunches the stage after (SUPV-02), so a
-/// runner that cannot start it names the handoff ([`failed_start`]).
+/// The handoff a [`StageLaunch`] relaunches the stage after (SUPV-02): a denial or a
+/// utilization hop (#583), so a runner that cannot start it names the handoff
+/// ([`failed_start`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct HandoffRelaunch {
-    /// The agent that hit the rate limit.
+    /// The agent the handoff left.
     pub(crate) from: AgentKind,
     /// The fallback the stage was handed to.
     pub(crate) to: AgentKind,
-    /// The rate-limit reason the handoff followed, when the outcome gave one.
+    /// The denial's reason when the handoff followed one and the outcome gave it;
+    /// `None` for a utilization hop.
     pub(crate) rate_limit: Option<String>,
+    /// Why the run was handed off: a denial or a utilization hop (#583).
+    pub(crate) reason: HandoffReason,
 }
 
 /// Give the phase back after a `start` that failed, or returned without launching: a
@@ -1915,8 +1962,8 @@ pub(crate) struct StageLaunch {
     pub(crate) archived_stage: Option<Stage>,
     /// The supervision shape.
     pub(crate) launch: StageShape,
-    /// The rate-limit handoff this launch relaunches the stage after, set only by
-    /// [`fail_over_on_rate_limit`].
+    /// The handoff this launch relaunches the stage after (a denial or a utilization
+    /// hop), set by [`relaunch_after_handoff`].
     pub(crate) relaunch: Option<HandoffRelaunch>,
     /// The `override_id`s whose override section this launch's prompt carries
     /// (D-17), recorded as delivered once the agent ran.
@@ -1952,7 +1999,10 @@ fn stage_launch(
 /// and `-exit` move into history and `-idle-timeout` and `-agent-pid` are removed
 /// ([`agent_result::archive_phase_files`]), with a `capture_archived` event when
 /// anything was archived.
-fn archive_prior_capture(state: &State, archived_stage: Option<Stage>) -> Result<(), CliError> {
+pub(crate) fn archive_prior_capture(
+    state: &State,
+    archived_stage: Option<Stage>,
+) -> Result<(), CliError> {
     if let Some(stamp) = agent_result::archive_phase_files(
         &state.project_root,
         state
@@ -1989,6 +2039,8 @@ thread_local! {
     /// unit test's launch seam, where no agent binary is on `PATH`.
     pub(crate) static LAUNCH_PROBE: std::cell::RefCell<Option<Vec<(Stage, AgentKind)>>> =
         const { std::cell::RefCell::new(None) };
+    /// Set on a thread to make [`begin_runner_stage`] fail (#584 item 11).
+    pub(crate) static BEGIN_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Resolve the launch of `state.stage` and hand it back for the runner's loop to run
@@ -2005,6 +2057,20 @@ pub(crate) fn launch_stage(
     state: &mut State,
     prompt_override: Option<String>,
     archived_stage: Option<Stage>,
+) -> Result<Option<StageLaunch>, CliError> {
+    launch_stage_with(state, prompt_override, archived_stage, &|_| {}, &|| {})
+}
+
+/// [`launch_stage`], calling `on_refused` with the failing check's reason when the
+/// preflight refuses the launch, before its gate opens or its ceiling aborts
+/// ([`crate::preflight::run_preflight_with`]), and `on_settled` once the preflight has
+/// returned an outcome, so an error after it is known not to be the preflight's.
+pub(crate) fn launch_stage_with(
+    state: &mut State,
+    prompt_override: Option<String>,
+    archived_stage: Option<Stage>,
+    on_refused: &dyn Fn(&str),
+    on_settled: &dyn Fn(),
 ) -> Result<Option<StageLaunch>, CliError> {
     #[cfg(test)]
     LAUNCH_PROBE.with_borrow_mut(|probe| {
@@ -2032,7 +2098,9 @@ pub(crate) fn launch_stage(
     // CR-01 (17-08 gap closure): the preflight launches nothing itself, so the
     // agent is resolved exactly once, here, whichever way the preflight ended.
     let project_root = state.project_root.clone();
-    let outcome = run_preflight(&project_root, state, driver.as_ref())?;
+    let outcome =
+        crate::preflight::run_preflight_with(&project_root, state, driver.as_ref(), on_refused)?;
+    on_settled();
     launch_after_preflight(state, outcome, prompt_override, archived_stage)
 }
 
@@ -2099,37 +2167,63 @@ pub(crate) fn handle_ambiguous_outcome(
     launch_stage(state, None, Some(stage))
 }
 
-/// The agent a rate limit at `stage` hands off to (SUPV-02), or `None` when the
-/// run should wait at the rate-limit gate instead
-/// ([`handle_rate_limited_outcome`]).
+/// The rotation member a denial hands the run to (FAIL-01), or `None` when the run
+/// should wait at the rate-limit gate instead ([`handle_rate_limited_outcome`]).
 ///
-/// `stage` is the stage the supervisor launched. Only [`Stage::Code`] is
-/// eligible (operator ruling R-2): a Plan relaunch would meet the PLAN.md
-/// short-circuit in the idempotent stage prompt and could accept a partial plan
-/// (T-51-33), and no other stage was designed for a mid-stage driver change. The
-/// fallback must also be unused (D-05) and differ from the agent driving the run,
-/// since handing a stage to the agent that just hit the limit is no handoff.
-fn failover_target(state: &State, stage: Stage) -> Option<AgentKind> {
-    let fallback = state.fallback_agent?;
-    (stage == Stage::Code && !state.fallback_consumed && fallback != state.agent)
-        .then_some(fallback)
+/// The first member of [`State::fallback_agents`] that differs from the agent
+/// driving the run, since handing a stage to the agent that just hit the limit is
+/// no handoff. There is no stage term (D-05): Plan, Code and Validate each select
+/// the first unused member. This supersedes 51 R-2's Code-only rule; the Plan half
+/// of T-51-33 (a relaunch accepting a partial plan) is closed by #460's completion
+/// check in `prompt.rs`. A handoff commit removes its target from the list, so a
+/// member is never selected twice and the walk never wraps around (D-02).
+fn next_rotation_member(state: &State) -> Option<AgentKind> {
+    state
+        .fallback_agents
+        .iter()
+        .copied()
+        .find(|member| *member != state.agent)
 }
 
 /// Why [`hand_off_agent`] substitutes the agent. Its wire text is the
 /// `agent_handoff` event's `reason`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum HandoffReason {
+pub(crate) enum HandoffReason {
     /// The operator's `devflow resume --agent`.
     ResumeAgent,
-    /// A rate limit at Code with an unused fallback (SUPV-02).
+    /// The operator's `devflow resume --agent <other>` on a run whose recorded delivery
+    /// canary refused its agent (FAIL-06, D-11, D-16): an operator's move like
+    /// [`HandoffReason::ResumeAgent`], whose note names the canary refusal as the cause.
+    ResumeAfterCanaryRefusal,
+    /// A rate limit at any stage with an unused rotation member (FAIL-01).
     RateLimited,
+    /// The finished stage's rate-limit utilization reached `rotate_at_utilization`,
+    /// so the next stage goes to an unused rotation member before any denial (FAIL-02,
+    /// D-08, D-09).
+    Utilization,
 }
 
 impl HandoffReason {
     fn as_wire_str(self) -> &'static str {
         match self {
-            HandoffReason::ResumeAgent => "resume --agent",
+            // The operator's command either way: the OPERATIONS events table and
+            // doc_check pin this string, and the cause rides the handoff note.
+            HandoffReason::ResumeAgent | HandoffReason::ResumeAfterCanaryRefusal => {
+                "resume --agent"
+            }
             HandoffReason::RateLimited => "rate_limited",
+            HandoffReason::Utilization => "utilization",
+        }
+    }
+
+    /// The cause the handoff note records, which the new agent's prompt renders
+    /// (FAIL-03, D-11).
+    fn cause(self) -> prompt::HandoffCause {
+        match self {
+            HandoffReason::ResumeAgent => prompt::HandoffCause::OperatorResume,
+            HandoffReason::ResumeAfterCanaryRefusal => prompt::HandoffCause::CanaryRefused,
+            HandoffReason::RateLimited => prompt::HandoffCause::RateLimited,
+            HandoffReason::Utilization => prompt::HandoffCause::Utilization,
         }
     }
 }
@@ -2178,8 +2272,9 @@ enum HandoffOutcome {
 /// the phase "handed off" to a driver whose launch never actually ran
 /// (44-CORE-REVIEW-FINDINGS.md finding 2b).
 ///
-/// Then ONE commit sets the agent and, for a rate-limit hop, marks the fallback
-/// consumed in the same write (D-05). The same write clears the recorded delivery
+/// Then ONE commit sets the agent, removes `to` from the unused rotation and, for a
+/// rate-limit hop, appends the agent it leaves to the spent list in the same write
+/// (FAIL-01, D-02). The same write clears the recorded delivery
 /// canary and session id (D-04): both are evidence about the previous agent, so
 /// the new one proves its own delivery path. Then `agent_handoff` is emitted with
 /// the tree it hands over: `tree_dirty` and the phase branch's `commit_count`,
@@ -2187,19 +2282,38 @@ enum HandoffOutcome {
 /// (D-10): nothing here resets, stashes, cleans or checks out the worktree, and no
 /// commit count is required (D-08).
 ///
-/// `rearm` is a resume's `--fallback-agent`: with `Some(fallback)` the same commit sets
-/// it as the armed, unspent fallback, so a resume's re-arm is written with the switch
-/// (#299) and no state between two writes names the new agent as its own fallback.
+/// `extras.rearm` is a resume's `--fallback-agent` list: with `Some(list)` the same
+/// commit replaces the unused rotation with it (D-03: replace, not append; the spent
+/// list is the run's hop history and is kept) before it removes `to`, so a resume's
+/// re-arm is written with the switch (#299) and no state between two writes names the
+/// new agent in its own rotation. `extras.telemetry` is the reading and the threshold a
+/// [`HandoffReason::Utilization`] handoff records in its `agent_handoff` event (D-09).
+///
+/// `extras.advance` is a resume's advance to the next stage (FAIL-02, review round 1
+/// item 7): `to` is judged at the stage it will run, on a copy with
+/// [`apply_resume_advance`] applied, and the ONE commit applies the advance before the
+/// handoff fields, so a member refused here leaves nothing written and an admitted one
+/// never leaves the run advanced but not handed off. A `transition` event then precedes
+/// `agent_handoff`.
 fn hand_off_agent(
     project_root: &Path,
     state: &mut State,
     to: AgentKind,
     reason: HandoffReason,
-    rearm: Option<AgentKind>,
+    extras: HandoffExtras,
     report: &mut dyn std::io::Write,
 ) -> Result<HandoffOutcome, CliError> {
+    let HandoffExtras {
+        rearm,
+        telemetry,
+        advance,
+    } = extras;
     let from = state.agent;
-    if let Some(refusal) = handoff_refusal(project_root, state, to, report) {
+    let mut judged = state.clone();
+    if let Some((stage_from, stage_to)) = advance {
+        apply_resume_advance(&mut judged, stage_from, stage_to);
+    }
+    if let Some(refusal) = handoff_refusal(project_root, &judged, to, report) {
         return Ok(HandoffOutcome::Refused(refusal));
     }
 
@@ -2215,9 +2329,18 @@ fn hand_off_agent(
     );
 
     commit(state, |s| {
+        // Review round 1 item 7: a resume's advance rides the switch's commit.
+        if let Some((stage_from, stage_to)) = advance {
+            apply_resume_advance(s, stage_from, stage_to);
+        }
         s.agent = to;
-        if reason == HandoffReason::RateLimited {
-            s.fallback_consumed = true;
+        // FAIL-01 (D-02): a rate-limit hop records the agent it leaves as spent, and
+        // so does a utilization hop, which leaves it before its denial (FAIL-02, D-08).
+        if matches!(
+            reason,
+            HandoffReason::RateLimited | HandoffReason::Utilization
+        ) {
+            s.fallback_spent.push(from);
         }
         // D-04: the canary outcome and the session id are evidence about the
         // agent that produced them. Cleared here, `canary_gate` runs the new
@@ -2225,26 +2348,84 @@ fn hand_off_agent(
         // on the previous agent's `Confirmed`.
         s.canary = None;
         s.session_id = None;
-        // D-13 (#299): a resume's re-arm rides the switch's commit.
-        if let Some(fallback) = rearm {
-            s.fallback_agent = Some(fallback);
-            s.fallback_consumed = false;
+        // FAIL-03 (D-11): the note the new agent's launches render, in the switch's
+        // own commit, so a restart before the relaunch keeps it.
+        s.handoff_note = Some(HandoffNote::new(from, reason.cause()));
+        // D-13 (#299), D-03: a resume's re-arm rides the switch's commit.
+        if let Some(rotation) = rearm {
+            s.fallback_agents = rotation;
         }
+        // D-02: whatever the reason, the run's agent is never in its own rotation.
+        // Applied after any re-arm, so the rotation this commit leaves armed never
+        // names `to`, and a reason added later gets the removal without code of its own.
+        s.fallback_agents.retain(|member| *member != to);
     })?;
-    events::emit(
-        project_root,
-        state.phase,
-        "agent_handoff",
-        serde_json::json!({
-            "stage": state.stage.to_string(),
-            "from_agent": from.to_string(),
-            "to_agent": to.to_string(),
-            "reason": reason.as_wire_str(),
-            "tree_dirty": tree_dirty,
-            "commit_count": commit_count,
-        }),
-    );
+    if let Some((stage_from, stage_to)) = advance {
+        events::emit(
+            project_root,
+            state.phase,
+            "transition",
+            serde_json::json!({
+                "from": stage_from.to_string(),
+                "to": stage_to.to_string(),
+            }),
+        );
+    }
+    let mut payload = serde_json::json!({
+        "stage": state.stage.to_string(),
+        "from_agent": from.to_string(),
+        "to_agent": to.to_string(),
+        "reason": reason.as_wire_str(),
+        "tree_dirty": tree_dirty,
+        "commit_count": commit_count,
+    });
+    // D-09: an early hop names the reading that moved the run and the threshold it met.
+    if let Some(HandoffTelemetry {
+        utilization,
+        threshold,
+    }) = telemetry
+    {
+        payload["utilization"] = serde_json::json!(utilization);
+        payload["threshold"] = serde_json::json!(threshold);
+    }
+    events::emit(project_root, state.phase, "agent_handoff", payload);
     Ok(HandoffOutcome::HandedOff { from })
+}
+
+/// The reading a utilization handoff acted on and the `rotate_at_utilization` it met
+/// (FAIL-02, D-09), carried into its `agent_handoff` event.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct HandoffTelemetry {
+    /// The finished stage's highest live utilization.
+    pub(crate) utilization: f64,
+    /// The configured `rotate_at_utilization`.
+    pub(crate) threshold: f64,
+}
+
+/// What a [`hand_off_agent`] call writes or records besides the switch itself.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct HandoffExtras {
+    /// A resume's `--fallback-agent` re-arm, written in the switch's commit (#299).
+    rearm: Option<Vec<AgentKind>>,
+    /// A utilization handoff's reading and threshold (D-09).
+    telemetry: Option<HandoffTelemetry>,
+    /// A resume's advance `(from, to)`, written in the switch's commit (review round 1
+    /// item 7).
+    advance: Option<(Stage, Stage)>,
+}
+
+/// The bookkeeping a resume's advance from `from` to `to` writes (999.251, D-02): the
+/// cap is spent only by the advance its own halt asked for, so a later plain resume
+/// after a refused handoff cannot re-halt on it, while a pause halt keeps it (#342,
+/// D-02): the capped stage has not run yet. Read before
+/// [`crate::pipeline_gate::enter_stage`], which moves the stage the check compares.
+/// Shared by the plain advance commit and a utilization handoff's, so they cannot drift.
+fn apply_resume_advance(s: &mut State, from: Stage, to: Stage) {
+    let cap_fired = crate::pipeline_gate::until_cap_fired(s);
+    crate::pipeline_gate::enter_stage(s, from, to);
+    if cap_fired {
+        s.stop_until = None;
+    }
 }
 
 /// The checks [`hand_off_agent`] makes before it writes anything, on a copy of `state`
@@ -2316,21 +2497,71 @@ fn resume_handoff_refused(requested: AgentKind, stage: Stage, refusal: HandoffRe
     })
 }
 
-/// Continue a rate-limited Code stage under the unused fallback `to` (SUPV-02).
+/// A refused `devflow resume --agent <requested>` handoff at `stage`, the stage the
+/// resume launches, turned into its error (D-17, #287, review WR-03). When the
+/// refusal is a health check that timed out, it first records one
+/// `agent_health_check_timed_out` (`during: resume`) in the run's log, with the keys
+/// the `--fallback-agent` refusal writes; any other refusal records nothing. It is the
+/// one place a refused `resume --agent` handoff becomes an error, so both refusal
+/// branches record the timeout alike. It writes no stdout
+/// (`resume_writes_no_stdout_line_before_its_follow`).
+fn refuse_resume_handoff(
+    project_root: &Path,
+    phase: PhaseId,
+    from: AgentKind,
+    requested: AgentKind,
+    stage: Stage,
+    refusal: HandoffRefusal,
+) -> CliError {
+    if agents::health_check_timed_out(refusal.reason()) {
+        events::emit(
+            project_root,
+            phase,
+            "agent_health_check_timed_out",
+            serde_json::json!({
+                "stage": stage.to_string(),
+                "agent": requested.to_string(),
+                "during": "resume",
+            }),
+        );
+    }
+    // #581 (D-07): an operator's refused handoff is never silent either. After the
+    // timeout event, the order OPERATIONS.md gives (#584 item 14).
+    events::emit(
+        project_root,
+        phase,
+        "agent_handoff_refused",
+        serde_json::json!({
+            "stage": stage.to_string(),
+            "from_agent": from.to_string(),
+            "to_agent": requested.to_string(),
+            "reason": refusal.reason(),
+        }),
+    );
+    resume_handoff_refused(requested, stage, refusal)
+}
+
+/// Walk the fallback rotation for a rate-limited stage (SUPV-02, FAIL-01, D-07).
 ///
-/// Reached only from the explicit `RateLimited` arm of `advance_with`, after
-/// [`failover_target`] selected `to`, instead of [`handle_rate_limited_outcome`]'s
-/// gate. A hop is not an infra fault, so a successful one leaves
-/// `infra_failures` alone (D-06). Once handed off, the same stage is relaunched
-/// under the new driver — the tail of [`handle_ambiguous_outcome`] without its
-/// bump and ceiling check. No commit-count precondition applies (D-08) and the
-/// worktree is handed over untouched (D-10).
+/// Reached only from the explicit `RateLimited` arm of `advance_with`, when
+/// [`next_rotation_member`] has a member, instead of [`handle_rate_limited_outcome`]'s
+/// gate. The walk tries each member of a snapshot of the unused rotation once, in
+/// order, skipping any equal to the run's agent, and hands the run to the first
+/// [`hand_off_agent`] admits. A hop is not an infra fault, so a successful one leaves
+/// `infra_failures` alone (D-06). Once handed off, the same stage is relaunched under
+/// the new driver — the tail of [`handle_ambiguous_outcome`] without its bump and
+/// ceiling check. No commit-count precondition applies (D-08) and the worktree is
+/// handed over untouched (D-10).
 ///
-/// A refused handoff is never a silent skip (D-07): `agent_handoff_refused`
-/// names the fallback and the refusal, then the run waits at the rate-limit
-/// gate exactly as it would have with no fallback, given the ORIGINAL
-/// rate-limit reason so the gate still names its reset time. Only a committed hop consumes the fallback (D-05),
-/// so a refusal leaves it unused.
+/// A refused member is never a silent skip (D-07, operator Q2):
+/// `agent_handoff_refused` names it and the refusal, and a refusal whose health check
+/// timed out also emits `agent_health_check_timed_out` (`during: handoff`, D-17,
+/// #287). The walk then tries the next member. Only a committed hop pops a member
+/// from the rotation (D-02), so a refused one stays unused. With no member handed
+/// off, the run waits at 52's rate-limit gate ([`handle_exhausted_rotation_outcome`])
+/// given the ORIGINAL rate-limit reason, so the gate still names its reset, and the
+/// members this walk refused. The snapshot is finite and walked once, so an
+/// exhausted rotation ends at a gate, never a loop (D-02 no wrap-around, T-55-17).
 ///
 /// A relaunch that fails AFTER the handoff commit is never silent either (D-04,
 /// R2-D1): `agent_handoff_relaunch_failed` names the stage, both agents and the
@@ -2343,57 +2574,328 @@ fn fail_over_on_rate_limit(
     state: &mut State,
     phase: PhaseId,
     stage: Stage,
-    to: AgentKind,
     reason: Option<String>,
 ) -> Result<Option<StageLaunch>, CliError> {
-    match hand_off_agent(
+    let members = state.fallback_agents.clone();
+    let walked = walk_rotation(
         project_root,
         state,
-        to,
         HandoffReason::RateLimited,
-        None,
+        &members,
+        HandoffExtras::default(),
         &mut std::io::stdout(),
-    )? {
-        HandoffOutcome::HandedOff { from } => {
-            #[cfg(test)]
-            test_hold("after_failover_commit");
-            let relaunch = HandoffRelaunch {
-                from,
-                to,
-                rate_limit: reason,
-            };
-            let relaunched = launch_stage(state, None, Some(stage));
-            match relaunched {
-                // Inside the runner the launch comes back here: it carries the handoff,
-                // so a start the runner cannot make names it (`failed_start`).
-                Ok(Some(mut launch)) => {
-                    launch.relaunch = Some(relaunch);
-                    Ok(Some(launch))
+    )?;
+    let (from, to) = match walked {
+        RotationWalk::HandedOff { from, to } => (from, to),
+        RotationWalk::AllRefused(refused) => {
+            return handle_exhausted_rotation_outcome(
+                project_root,
+                state,
+                phase,
+                stage,
+                reason,
+                &refused,
+            );
+        }
+        RotationWalk::Empty => {
+            return handle_exhausted_rotation_outcome(
+                project_root,
+                state,
+                phase,
+                stage,
+                reason,
+                &[],
+            );
+        }
+    };
+    #[cfg(test)]
+    test_hold("after_failover_commit");
+    let relaunch = HandoffRelaunch {
+        from,
+        to,
+        rate_limit: reason,
+        reason: HandoffReason::RateLimited,
+    };
+    relaunch_after_handoff(project_root, state, Some(stage), relaunch)
+}
+
+/// Launch the stage a committed handoff gave the new agent, `state.stage`, archiving
+/// `archived_stage`'s capture, and make a launch that does not happen the handoff's
+/// (D-07, 51 D-04: never silent). Shared by the denial walk
+/// ([`fail_over_on_rate_limit`]) and the utilization boundaries (#583), so they cannot
+/// drift. A launch that resolves carries `relaunch`, so a start the runner cannot make
+/// names the handoff ([`failed_start`]). A preflight that refuses the new agent records
+/// `agent_handoff_relaunch_failed` with the check's reason before its gate opens or its
+/// ceiling aborts (#584 item 11); what its gate then does is the preflight's. Any other
+/// launch error goes through [`settle_relaunch_error`].
+pub(crate) fn relaunch_after_handoff(
+    project_root: &Path,
+    state: &mut State,
+    archived_stage: Option<Stage>,
+    relaunch: HandoffRelaunch,
+) -> Result<Option<StageLaunch>, CliError> {
+    let phase = state.phase;
+    let stage = state.stage;
+    let agent = state.agent;
+    // #584 item 11 (re-review): a preflight that refuses the relaunch records the
+    // handoff's failure with the check's reason before it opens its gate or aborts
+    // at its ceiling, so the event is on disk while the gate waits.
+    let refusal_recorded = std::cell::Cell::new(false);
+    let refused = |reason: &str| {
+        let (event, payload, _) = failed_start(stage, agent, Some(&relaunch), reason);
+        events::emit(project_root, phase, event, payload);
+        refusal_recorded.set(true);
+    };
+    // Re-review 3: once the preflight has an outcome (an approved gate among them), an
+    // error is the launch's own again and names the hop with its own reason.
+    let settled = || refusal_recorded.set(false);
+    match launch_stage_with(state, None, archived_stage, &refused, &settled) {
+        Ok(Some(mut launch)) => {
+            launch.relaunch = Some(relaunch);
+            Ok(Some(launch))
+        }
+        Ok(None) => Ok(None),
+        Err(err) => settle_relaunch_error(
+            project_root,
+            state,
+            stage,
+            &relaunch,
+            err,
+            refusal_recorded.get(),
+        ),
+    }
+}
+
+/// Where a launch error after a committed handoff goes (#584 item 11, re-reviews 1
+/// to 3). Passed through untouched, to the runner's settle order, which handles it as
+/// it would with no hop: an error from a preflight that already recorded the hop's
+/// failure (`refusal_recorded`: its gate timing out or its answer unclaimable; the
+/// runner then records `runner_advance_failed` and counts an infra failure, as for any
+/// preflight gate, but the hop is not named twice), a stop requested during the launch,
+/// an abort that could not be recorded, and an answer whose decision could not be read.
+/// Any other error records `agent_handoff_relaunch_failed` and goes through
+/// [`handle_infra_outcome`].
+fn settle_relaunch_error(
+    project_root: &Path,
+    state: &mut State,
+    stage: Stage,
+    relaunch: &HandoffRelaunch,
+    err: CliError,
+    refusal_recorded: bool,
+) -> Result<Option<StageLaunch>, CliError> {
+    if refusal_recorded || relaunch_error_route(&err) == RelaunchErrorRoute::PassThrough {
+        return Err(err);
+    }
+    let (event, payload, infra_reason) =
+        failed_start(stage, state.agent, Some(relaunch), &err.to_string());
+    events::emit(project_root, state.phase, event, payload);
+    handle_infra_outcome(project_root, state, stage, Some(infra_reason))
+}
+
+/// Where [`relaunch_after_handoff`] sends a launch error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RelaunchErrorRoute {
+    /// Back to the runner, whose settle order handles it: a stop requested during the
+    /// launch (a preflight gate wait it ended), an abort that could not be recorded, an
+    /// answer whose decision could not be read. None is an infra failure of the hop.
+    PassThrough,
+    /// The handoff's own failure: named and counted as an infra failure.
+    Infra,
+}
+
+/// The route of `err` out of a relaunch after a handoff (#584 item 11, re-review).
+fn relaunch_error_route(err: &CliError) -> RelaunchErrorRoute {
+    let settled_by_runner = matches!(
+        err,
+        CliError::AbortNotRecorded(_) | CliError::GateDecisionUnreadable(_)
+    ) || with_stop_token(StopToken::stop_requested).unwrap_or(false);
+    if settled_by_runner {
+        RelaunchErrorRoute::PassThrough
+    } else {
+        RelaunchErrorRoute::Infra
+    }
+}
+
+/// What [`walk_rotation`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RotationWalk {
+    /// The run now names `to`; `from` is the agent it left.
+    HandedOff { from: AgentKind, to: AgentKind },
+    /// Members existed and every one was refused, in order; nothing was written.
+    AllRefused(Vec<AgentKind>),
+    /// No member other than the run's agent: nothing was tried.
+    Empty,
+}
+
+/// Walk `members` (the caller's snapshot of the rotation) once, in order, skipping the
+/// run's agent, and hand the run to the first member [`hand_off_agent`] admits, for
+/// `reason` with `extras` (FAIL-01, FAIL-02). Shared by the denial walk
+/// ([`fail_over_on_rate_limit`]) and the utilization walk ([`route_on_utilization`],
+/// a resume that launches the next stage).
+///
+/// Each member is checked once, by [`hand_off_agent`] itself, immediately before its own
+/// commit; the walk makes no separate pre-check whose answer a second check could
+/// contradict (review round 1 item 7). A refused member is never a silent skip (D-07):
+/// `agent_handoff_refused` names it and the refusal, at the stage it would have run
+/// (the advanced stage when `extras` carries a resume's advance), and a refusal whose
+/// health check timed out also emits `agent_health_check_timed_out` (`during:
+/// handoff`, #287). Only a committed hop removes a member from the rotation (D-02), so
+/// a refused one stays unused. The snapshot is finite and walked once: never a loop.
+pub(crate) fn walk_rotation(
+    project_root: &Path,
+    state: &mut State,
+    reason: HandoffReason,
+    members: &[AgentKind],
+    extras: HandoffExtras,
+    report: &mut dyn std::io::Write,
+) -> Result<RotationWalk, CliError> {
+    let phase = state.phase;
+    let candidates: Vec<AgentKind> = members
+        .iter()
+        .copied()
+        .filter(|member| *member != state.agent)
+        .collect();
+    if candidates.is_empty() {
+        return Ok(RotationWalk::Empty);
+    }
+    // The stage a refused member would have run: the advanced one for a resume's advance.
+    let stage = extras.advance.map_or(state.stage, |(_, to)| to);
+    let mut refused = Vec::new();
+    for to in candidates {
+        match hand_off_agent(project_root, state, to, reason, extras.clone(), report)? {
+            HandoffOutcome::HandedOff { from } => return Ok(RotationWalk::HandedOff { from, to }),
+            HandoffOutcome::Refused(refusal) => {
+                // #584 item 14: the timeout first, "followed by its
+                // agent_handoff_refused", as OPERATIONS.md documents.
+                if agents::health_check_timed_out(refusal.reason()) {
+                    events::emit(
+                        project_root,
+                        phase,
+                        "agent_health_check_timed_out",
+                        serde_json::json!({
+                            "stage": stage.to_string(),
+                            "agent": to.to_string(),
+                            "during": "handoff",
+                        }),
+                    );
                 }
-                Ok(None) => Ok(None),
-                Err(err) => {
-                    let (event, payload, infra_reason) =
-                        failed_start(stage, state.agent, Some(&relaunch), &err.to_string());
-                    events::emit(project_root, phase, event, payload);
-                    handle_infra_outcome(project_root, state, stage, Some(infra_reason))
-                }
+                events::emit(
+                    project_root,
+                    phase,
+                    "agent_handoff_refused",
+                    serde_json::json!({
+                        "stage": stage.to_string(),
+                        "from_agent": state.agent.to_string(),
+                        "to_agent": to.to_string(),
+                        "reason": refusal.reason(),
+                    }),
+                );
+                refused.push(to);
             }
         }
-        HandoffOutcome::Refused(refusal) => {
+    }
+    Ok(RotationWalk::AllRefused(refused))
+}
+
+/// The finished stage's utilization when it reached `threshold` (FAIL-02, D-08), else
+/// `None`: the one predicate stage boundaries and a resume that launches the next stage
+/// share.
+///
+/// `Some(u)` only when the run is on Claude, the only agent whose stream carries the
+/// telemetry, so a capture another agent left behind (a handoff committed before a
+/// crash) never moves the run (T-55-24); the phase's stage capture reads a live
+/// utilization ([`agent_result::stage_utilization`]); and that reading is at or above
+/// `threshold`.
+pub(crate) fn utilization_trigger(
+    project_root: &Path,
+    state: &State,
+    phase: PhaseId,
+    threshold: f64,
+) -> Option<f64> {
+    if state.agent != AgentKind::Claude {
+        return None;
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|elapsed| i64::try_from(elapsed.as_secs()).ok())?;
+    agent_result::stage_utilization(project_root, phase, now)
+        .filter(|utilization| *utilization >= threshold)
+}
+
+/// What [`route_on_utilization`] decided at a boundary.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum UtilizationRoute {
+    /// Launch the next stage on the agent the run is on.
+    Stay,
+    /// The run was handed from `from` to `to`, an unused member; launch the next
+    /// stage on it through [`relaunch_after_handoff`] (#583).
+    HandedOff { from: AgentKind, to: AgentKind },
+    /// Members existed and every one was refused: the plain utilization gate
+    /// ([`crate::pipeline_outcomes::handle_utilization_exhausted`]).
+    AllRefused {
+        refused: Vec<AgentKind>,
+        utilization: f64,
+        threshold: f64,
+    },
+}
+
+/// Route the stage the run has just entered on the finished stage's utilization
+/// (FAIL-02, D-08, D-09, operator Q2), after the boundary's commit (`enter_stage`, or a
+/// loop-back's) and before the launch: at or above `rotate_at_utilization`, walk
+/// `state.fallback_agents` for [`HandoffReason::Utilization`], recording the reading and
+/// the threshold. No threshold configured, no trigger ([`utilization_trigger`]) or no
+/// member other than the run's agent stays on the agent. A `rotate_at_utilization` the
+/// boundary cannot read is a warning and a `utilization_check_skipped` event, never a
+/// stop: `start` and `resume` refuse a bad value up front.
+pub(crate) fn route_on_utilization(
+    project_root: &Path,
+    state: &mut State,
+    phase: PhaseId,
+    stage: Stage,
+) -> Result<UtilizationRoute, CliError> {
+    let threshold = match devflow_core::config::rotate_at_utilization(project_root) {
+        Ok(Some(threshold)) => threshold,
+        Ok(None) => return Ok(UtilizationRoute::Stay),
+        Err(why) => {
+            warn!("phase {phase}: the utilization check at {stage} was skipped: {why}");
             events::emit(
                 project_root,
                 phase,
-                "agent_handoff_refused",
-                serde_json::json!({
-                    "stage": stage.to_string(),
-                    "from_agent": state.agent.to_string(),
-                    "to_agent": to.to_string(),
-                    "reason": refusal.reason(),
-                }),
+                "utilization_check_skipped",
+                serde_json::json!({ "stage": stage.to_string(), "reason": why }),
             );
-            handle_rate_limited_outcome(project_root, state, phase, stage, reason)
+            return Ok(UtilizationRoute::Stay);
         }
-    }
+    };
+    let Some(utilization) = utilization_trigger(project_root, state, phase, threshold) else {
+        return Ok(UtilizationRoute::Stay);
+    };
+    let members = state.fallback_agents.clone();
+    let extras = HandoffExtras {
+        telemetry: Some(HandoffTelemetry {
+            utilization,
+            threshold,
+        }),
+        ..HandoffExtras::default()
+    };
+    let walked = walk_rotation(
+        project_root,
+        state,
+        HandoffReason::Utilization,
+        &members,
+        extras,
+        &mut std::io::stdout(),
+    )?;
+    Ok(match walked {
+        RotationWalk::HandedOff { from, to } => UtilizationRoute::HandedOff { from, to },
+        RotationWalk::AllRefused(refused) => UtilizationRoute::AllRefused {
+            refused,
+            utilization,
+            threshold,
+        },
+        RotationWalk::Empty => UtilizationRoute::Stay,
+    })
 }
 
 /// [`resume_with_fallback`] with no `--fallback-agent`: the shorthand the tests use.
@@ -2403,7 +2905,7 @@ pub(crate) fn resume(
     phase: PhaseId,
     agent: Option<AgentKind>,
 ) -> Result<(), CliError> {
-    resume_with_fallback(project_root, phase, agent, None, false, false).map(|_| ())
+    resume_with_fallback(project_root, phase, agent, Vec::new(), false, false).map(|_| ())
 }
 
 /// Resume a rate-limited or infra-paused phase from its saved stage (review
@@ -2453,7 +2955,7 @@ pub(crate) fn resume_with_fallback(
     project_root: &Path,
     phase: PhaseId,
     agent: Option<AgentKind>,
-    fallback_agent: Option<AgentKind>,
+    fallback_agents: Vec<AgentKind>,
     reviews: bool,
     no_auto_answer: bool,
 ) -> Result<Option<crate::wait::WaitFrom>, CliError> {
@@ -2491,12 +2993,20 @@ pub(crate) fn resume_with_fallback(
     let archived_stage = resume_advance(&reserved.state, reviews)
         .map(|(from, _)| from)
         .or_else(|| crate::pipeline_gate::paused_after(&reserved.state));
+    // #584 item 3: the canary outcome before resume's commit, put back if the launch fails,
+    // with the agent it belongs to: a resume that handed the run to another agent cleared
+    // it for that agent, and the old agent's outcome never carries over (D-04).
+    let prior_canary = reserved
+        .state
+        .canary
+        .clone()
+        .map(|outcome| (reserved.state.agent, outcome));
     let mut state = resume_loaded(
         project_root,
         phase,
         reserved.state,
         agent,
-        fallback_agent,
+        fallback_agents,
         reviews,
         no_auto_answer,
     )?;
@@ -2534,6 +3044,7 @@ pub(crate) fn resume_with_fallback(
             &why,
             reviews,
             written.as_ref(),
+            prior_canary.as_ref(),
         )),
         // 999.244: systemd-run was killed at its bound, so the manager may have accepted
         // the unit; the runner is read once under the holder, which it never takes.
@@ -2552,6 +3063,7 @@ pub(crate) fn resume_with_fallback(
                         &why,
                         reviews,
                         written.as_ref(),
+                        prior_canary.as_ref(),
                     ))
                 }
                 crate::commands::TimedOutLaunch::Unknown(reading) => Err(CliError::Message(
@@ -2588,6 +3100,7 @@ fn re_mark_stopped_after_failed_launch(
     why: &str,
     reviews: bool,
     written: Option<&serde_json::Value>,
+    prior_canary: Option<&(AgentKind, canary::CanaryOutcome)>,
 ) -> CliError {
     let err = CliError::Message(format!("resume: phase {phase} was not launched: {why}"));
     let failure = devflow_core::gates::render_gate_context(why, LAUNCH_FAILURE_CHARS);
@@ -2603,6 +3116,17 @@ fn re_mark_stopped_after_failed_launch(
         // 54.3 R3-M1: the failure is written with the stop it restores, so `wait` reads
         // a failed launch even when the restored reason is the Plan cap.
         s.launch_failure = Some(failure.clone());
+        // #584 item 3: `resume --agent <same>` cleared a recorded canary refusal in
+        // its commit so the relaunch would run the canary again. No launch ran it, so
+        // the refusal is put back and a later plain `resume` is still refused. Only
+        // over resume's own write: a runner that ran wrote its own canary outcome.
+        if untouched
+            && s.canary.is_none()
+            && let Some((agent, outcome)) = prior_canary
+            && *agent == s.agent
+        {
+            s.canary = Some(outcome.clone());
+        }
         if reviews && untouched {
             s.stop_reason = Some(crate::pipeline_gate::until_halt_reason(Stage::Plan));
             s.reviews_pass = false;
@@ -2892,6 +3416,27 @@ fn record_leftover_question(project_root: &Path, phase: PhaseId, stage: Stage) {
     }
 }
 
+/// A resume's advance as its own commit ([`apply_resume_advance`]), then its
+/// `transition` event: the path with no utilization handoff to carry the advance.
+fn commit_resume_advance(
+    project_root: &Path,
+    state: &mut State,
+    from: Stage,
+    to: Stage,
+) -> Result<(), CliError> {
+    commit(state, |s| apply_resume_advance(s, from, to))?;
+    events::emit(
+        project_root,
+        state.phase,
+        "transition",
+        serde_json::json!({
+            "from": from.to_string(),
+            "to": to.to_string(),
+        }),
+    );
+    Ok(())
+}
+
 #[cfg(test)]
 thread_local! {
     static AFTER_HANDOFF: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
@@ -2925,7 +3470,7 @@ fn resume_loaded(
     phase: PhaseId,
     mut state: State,
     agent: Option<AgentKind>,
-    fallback_agent: Option<AgentKind>,
+    fallback_agents: Vec<AgentKind>,
     reviews: bool,
     no_auto_answer: bool,
 ) -> Result<State, CliError> {
@@ -2952,6 +3497,10 @@ fn resume_loaded(
     {
         return Err(refusal);
     }
+    // FAIL-02: a `rotate_at_utilization` this resume cannot read refuses it before any
+    // write, as it refuses `start`, so a bad value never reaches a run's boundary.
+    let threshold =
+        devflow_core::config::rotate_at_utilization(project_root).map_err(CliError::Message)?;
     // 999.251 (D-02): a run its own `--until` cap halted resumes at the next stage;
     // any other stop reruns the stage it stopped in.
     let saved_stage = state.stage;
@@ -2964,49 +3513,168 @@ fn resume_loaded(
     }
     // D-01, D-02, D-03: every fallback check runs here, BEFORE any commit below, so a
     // refused resume commits nothing at all (review B-3).
-    refuse_fallback_for_resume(&judged, agent, fallback_agent)?;
-    refuse_recorded_canary_for_resume(&judged, agent)?;
-    let handoff_to = agent.filter(|requested| *requested != state.agent);
-    if let Some(requested) = handoff_to {
-        let mut report = Vec::new();
-        let refusal = handoff_refusal(project_root, &judged, requested, &mut report);
-        write_handoff_report(&report, refusal.is_some());
-        if let Some(refusal) = refusal {
-            return Err(resume_handoff_refused(requested, judged.stage, refusal));
+    if let Err(refusal) = refuse_fallback_for_resume(&judged, agent, &fallback_agents) {
+        // D-17 (#287): a member whose health check timed out is recorded in the run's
+        // log; the refusal itself names the timeout. Nothing else is written.
+        if let Some(member) = refusal.timed_out {
+            events::emit(
+                project_root,
+                phase,
+                "agent_health_check_timed_out",
+                serde_json::json!({
+                    "stage": judged.stage.to_string(),
+                    "agent": member.to_string(),
+                    "during": "resume",
+                }),
+            );
         }
+        return Err(refusal.error);
     }
-    if let Some((from, to)) = advance {
-        // The cap is spent only by the advance its own halt asked for, so a later plain
-        // resume after a raced handoff refusal below cannot re-halt on it. A pause halt
-        // keeps it (#342, D-02): the capped stage has not run yet. Read before
-        // `enter_stage`, which moves the stage the check compares.
-        commit(&mut state, |s| {
-            let cap_fired = crate::pipeline_gate::until_cap_fired(s);
-            crate::pipeline_gate::enter_stage(s, from, to);
-            if cap_fired {
-                s.stop_until = None;
-            }
-        })?;
-        events::emit(
+    refuse_recorded_canary_for_resume(&judged, agent)?;
+    // D-16, the three `--agent` cases: without one, a recorded canary refusal was refused
+    // above; `--agent <same>` clears a recorded refusal in the final commit below, so
+    // the relaunch runs the canary again; `--agent <other>` hands off, and after a recorded
+    // refusal the handoff's note names that refusal as the cause (D-11).
+    let canary_refused = recorded_canary_refusal(&judged).is_some();
+    let same_agent = agent == Some(state.agent);
+    let rerun_canary = same_agent && canary_refused;
+    let handoff_reason = if canary_refused {
+        HandoffReason::ResumeAfterCanaryRefusal
+    } else {
+        HandoffReason::ResumeAgent
+    };
+    // #569: an `--agent <other>` target is checked once, inside `hand_off_agent`, right
+    // before the one commit that writes the switch and any advance (below). No write
+    // happens before it, so a refusal leaves the state byte-identical.
+    let handoff_to = agent.filter(|requested| *requested != state.agent);
+    // #299: set once a handoff commit carried the re-arm, so the final commit below
+    // writes it only when no handoff did, and can never put back a member a handoff
+    // commit just removed.
+    let rearm = (!fallback_agents.is_empty()).then(|| fallback_agents.clone());
+    let mut rearm_written = false;
+    // FAIL-02 (D-08, review round 1 item 6, WR-01): a resume with no `--agent` routes on
+    // utilization when it launches the NEXT stage or relaunches Code after a pause at a
+    // loop-back to Code (a new fix pass), reading the finished stage's capture, which is
+    // still in place because `resume_with_fallback` archives it after this returns. A
+    // same-stage resume never routes. The members are the rotation this resume leaves
+    // armed: the `--fallback-agent` list, else the saved one. No member other than the
+    // run's agent continues on it below.
+    let crosses_boundary = advance.is_some() || paused_at_a_loop_back_to_code(&state);
+    // IN-01: `--agent <same>` turns utilization routing off; say so when it would have
+    // routed, so the note does not claim the flag changed nothing.
+    let routing_skipped = same_agent
+        && crosses_boundary
+        && threshold.is_some_and(|threshold| {
+            utilization_trigger(project_root, &judged, phase, threshold).is_some()
+        })
+        && rearm
+            .as_ref()
+            .unwrap_or(&state.fallback_agents)
+            .iter()
+            .any(|member| *member != state.agent);
+    let utilization_route = match (agent, crosses_boundary, threshold) {
+        (None, true, Some(threshold)) => {
+            utilization_trigger(project_root, &judged, phase, threshold).and_then(|utilization| {
+                let armed = rearm.as_ref().unwrap_or(&state.fallback_agents);
+                let members: Vec<AgentKind> = armed
+                    .iter()
+                    .copied()
+                    .filter(|member| *member != state.agent)
+                    .collect();
+                (!members.is_empty()).then_some((advance, utilization, threshold, members))
+            })
+        }
+        _ => None,
+    };
+    if let Some((advance, utilization, threshold, members)) = utilization_route {
+        // Review round 1 item 7: no separate advance commit. The hop checks each member
+        // inside `hand_off_agent`, right before the one commit that writes any advance,
+        // the re-arm, the switch and the spend together. With no advance (the loop-back
+        // resume) it judges and commits at Code, keeps the fix pass and records no
+        // `transition`. A `--fallback-agent` member was also checked above, when the list
+        // was armed (`refuse_fallback_for_resume`, as on `start`): that check refuses the
+        // resume, this one passes the member over, and neither writes, so a member whose
+        // answer changes between them leaves nothing half-done (#584 item 10).
+        let mut report = Vec::new();
+        let walked = walk_rotation(
             project_root,
-            phase,
-            "transition",
-            serde_json::json!({
-                "from": from.to_string(),
-                "to": to.to_string(),
-            }),
+            &mut state,
+            HandoffReason::Utilization,
+            &members,
+            HandoffExtras {
+                rearm: rearm.clone(),
+                telemetry: Some(HandoffTelemetry {
+                    utilization,
+                    threshold,
+                }),
+                advance,
+            },
+            &mut report,
         );
+        write_handoff_report(
+            &report,
+            !matches!(walked, Ok(RotationWalk::HandedOff { .. })),
+        );
+        match walked? {
+            RotationWalk::HandedOff {
+                from: left,
+                to: new,
+            } => {
+                rearm_written = rearm.is_some();
+                eprintln!("handoff: {left} → {new}");
+                #[cfg(test)]
+                {
+                    if let Some(effect) = AFTER_HANDOFF.with_borrow_mut(Option::take) {
+                        effect();
+                    }
+                }
+            }
+            // Every refusal happened before any commit, so nothing was written. A resume
+            // cannot open the plain utilization gate itself (it holds no runner, and
+            // `runner_first_step` refuses a state left `gate_pending`), so it refuses
+            // with that gate's facts (operator, 2026-12-15).
+            RotationWalk::AllRefused(refused) => {
+                return Err(CliError::Message(format!(
+                    "{} after rate-limit utilization {utilization:.2} reached \
+                     rotate_at_utilization {threshold:.2}; nothing was changed: \
+                     `devflow resume --phase {phase} --agent {agent}` continues on the same \
+                     agent, or pass --fallback-agent to arm another rotation.",
+                    crate::pipeline_outcomes::rotation_exhausted_clause(
+                        &state.fallback_spent,
+                        &refused
+                    ),
+                    agent = state.agent,
+                )));
+            }
+            // `members` names an agent other than the run's, so the walk tried one.
+            RotationWalk::Empty => {
+                if let Some((from, to)) = advance {
+                    commit_resume_advance(project_root, &mut state, from, to)?;
+                }
+            }
+        }
+    } else if handoff_to.is_none()
+        && let Some((from, to)) = advance
+    {
+        commit_resume_advance(project_root, &mut state, from, to)?;
     }
     if let Some(requested) = handoff_to {
         // The shared substitution (D-04): every check runs before anything is
         // mutated, so a refusal leaves the state byte-identical.
         let mut report = Vec::new();
+        let carries_rearm = rearm.is_some();
         let handed = hand_off_agent(
             project_root,
             &mut state,
             requested,
-            HandoffReason::ResumeAgent,
-            fallback_agent,
+            handoff_reason,
+            HandoffExtras {
+                rearm: rearm.clone(),
+                // #569: the advance rides the switch's commit, as the utilization
+                // path's does, so a refusal advances nothing.
+                advance,
+                ..HandoffExtras::default()
+            },
             &mut report,
         );
         write_handoff_report(
@@ -3015,6 +3683,7 @@ fn resume_loaded(
         );
         match handed? {
             HandoffOutcome::HandedOff { from } => {
+                rearm_written = carries_rearm;
                 eprintln!("handoff: {from} → {requested}");
                 #[cfg(test)]
                 {
@@ -3023,8 +3692,17 @@ fn resume_loaded(
                     }
                 }
             }
+            // Refused before its commit: nothing was written, the advance included, so
+            // the refusal names the stage this resume would have launched.
             HandoffOutcome::Refused(refusal) => {
-                return Err(resume_handoff_refused(requested, state.stage, refusal));
+                return Err(refuse_resume_handoff(
+                    project_root,
+                    phase,
+                    state.agent,
+                    requested,
+                    judged.stage,
+                    refusal,
+                ));
             }
         }
     }
@@ -3065,6 +3743,12 @@ fn resume_loaded(
         cleared_pause = s.pause_requested;
         s.pause_requested = false;
         if s.stopped {
+            // IN-07: the loop-back resume uses up the Code target its pause halt wrote, so
+            // a later same-stage halt at Code cannot inherit it. Read before the stop is
+            // cleared below: `paused_at_a_loop_back_to_code` reads the stop reason.
+            if paused_at_a_loop_back_to_code(s) {
+                s.until_halt_target = None;
+            }
             // D-04: a reviews resume reruns the halted Plan, so it does not pass the
             // `--until plan` boundary and keeps the cap; `until_halt_target` stays as the
             // halt wrote it, read only after a fired cap, whose halt rewrites it.
@@ -3086,15 +3770,38 @@ fn resume_loaded(
             s.auto_answer_off = true;
         }
         s.gate_pending = false;
-        // D-01's re-arm, in the commit every resume makes, so it applies to a stopped
-        // run and one whose supervisor exited alike. A plain resume leaves a spent fallback
-        // spent (D-05). After a handoff, whose commit already wrote the re-arm (#299),
-        // this writes the same values.
-        if let Some(fallback) = fallback_agent {
-            s.fallback_agent = Some(fallback);
-            s.fallback_consumed = false;
+        // D-03's re-arm, in the commit every resume makes, so it applies to a stopped
+        // run and one whose supervisor exited alike. A plain resume leaves the saved
+        // rotation as it is (D-05). After a handoff whose commit already wrote the re-arm
+        // (#299), it is not written again.
+        if let Some(rotation) = rearm.filter(|_| !rearm_written) {
+            s.fallback_agents = rotation;
+        }
+        // D-16 (closes 999.194): the operator's `--agent <same>` clears the refusal the
+        // run's canary recorded, so `canary_gate` runs the canary again on the relaunch.
+        // Only here, inside an operator's resume: a second refusal is recorded again and
+        // refuses every later launch, so nothing loops (T-55-22).
+        if rerun_canary {
+            s.canary = None;
         }
     })?;
+    if rerun_canary {
+        events::emit(
+            project_root,
+            phase,
+            "canary_cleared_by_resume",
+            serde_json::json!({
+                "stage": state.stage.to_string(),
+                "agent": state.agent.to_string(),
+            }),
+        );
+    }
+    if same_agent {
+        eprintln!(
+            "{}",
+            same_agent_resume_note(state.agent, rerun_canary, routing_skipped)
+        );
+    }
     if cleared_pause {
         events::emit(
             project_root,
@@ -3110,8 +3817,10 @@ fn resume_loaded(
              --until plan cap still holds, so the run halts again after Plan"
         );
     }
-    if let Some(fallback) = fallback_agent {
-        print_fallback_notice_to(&mut std::io::stderr(), fallback, state.agent);
+    // D-04, review round 1 item 8: read from the rotation the state now holds, after
+    // any handoff commit removed its target, never from the flag list.
+    if !fallback_agents.is_empty() {
+        print_rotation_notice_to(&mut std::io::stderr(), &state.fallback_agents, state.agent);
     }
     Ok(state)
 }
@@ -3125,9 +3834,11 @@ fn resume_loaded(
 /// so a fired cap always has a next.
 ///
 /// A pause halt (#342, [`crate::pipeline_gate::pause_fired`]) advances to the target
-/// its halt recorded, which a pause after Validate (the gap-closure move) sets to Plan,
-/// with no [`Stage::next`] fallback: the pause at auto mode's loop-back to Code records
-/// none, so its resume relaunches Code with the fix pass the state kept.
+/// its halt recorded when that target differs from the halted stage (a pause after
+/// Validate on the gap-closure move records Plan), with no [`Stage::next`] fallback.
+/// The pause at a loop-back to Code records Code, the stage it already entered, so its
+/// resume advances nowhere and relaunches Code with the fix pass the state kept; a
+/// pause before a same-stage relaunch records none.
 ///
 /// A reviews resume (`resume --reviews`, D-04) never advances: it reruns the halted
 /// Plan as a reviews pass, so it is `None` too.
@@ -3142,9 +3853,28 @@ pub(crate) fn resume_advance(state: &State, reviews: bool) -> Option<(Stage, Sta
             .map(|to| (state.stage, to));
     }
     if crate::pipeline_gate::pause_fired(state) {
-        return state.until_halt_target.map(|to| (state.stage, to));
+        return state
+            .until_halt_target
+            .filter(|to| *to != state.stage)
+            .map(|to| (state.stage, to));
     }
     None
+}
+
+/// Whether `state` is stopped by a pause at a loop-back to Code: a pause halt
+/// ([`crate::pipeline_gate::pause_fired`]) at Code whose halt target is Code. Only
+/// [`crate::pipeline_gate::prepare_loop_back_to_code`]'s pause halt writes that shape,
+/// for every loop-back to Code it pauses at: after Validate, and after a gate answer's
+/// fix pass at a Code gate or a gaps Plan gate, the re-verify route included. A pause
+/// halt through `transition` records the transition's target, which never equals the
+/// halted stage, and [`crate::pipeline_gate::pause_before_relaunch`] records none. So
+/// this resume launches a new Code fix pass, a boundary, and routes on utilization as
+/// `loop_back_to_code` does without a pause (FAIL-02, D-08). Never keyed on
+/// `pause_fired` alone or with stage Code alone: both also match the same-stage halt.
+fn paused_at_a_loop_back_to_code(state: &State) -> bool {
+    crate::pipeline_gate::pause_fired(state)
+        && state.stage == Stage::Code
+        && state.until_halt_target == Some(Stage::Code)
 }
 
 /// The refusal of a `resume --reviews` (D-04) on a run that is not halted after Plan by
@@ -3201,19 +3931,21 @@ fn require_reviews_file_in_checkout(launch_root: &Path, phase: PhaseId) -> Resul
 /// Refuse a `resume` the run's recorded delivery canary would refuse, before it writes
 /// anything.
 ///
-/// A `--agent` naming another agent hands the run off, and the handoff clears the
-/// recorded canary, so it is never refused here.
-/// Otherwise a recorded refusal ([`recorded_canary_refusal`]) refuses every launch under
-/// the run's agent. Letting the resume go on would clear `stopped` and `stop_reason`,
-/// fail at [`canary_gate`], and re-mark the run stopped with a reason that no longer names
-/// the way on. Refused here, the stop reason that names it survives.
+/// Any `--agent` is the operator's explicit word on the canary, so it is never refused
+/// here (D-16): one naming another agent hands the run off, and the handoff clears the
+/// recorded canary; one naming the run's own agent clears a recorded refusal in the
+/// resume's commit, so the relaunch runs the canary again (closes 999.194).
+/// Without `--agent`, a recorded refusal ([`recorded_canary_refusal`]) refuses every
+/// launch under the run's agent. Letting the resume go on would clear `stopped` and
+/// `stop_reason`, fail at [`canary_gate`], and re-mark the run stopped with a reason that
+/// no longer names the way on. Refused here, the stop reason that names it survives.
 ///
 /// Reads no file and writes nothing; `state` is the copy `resume` loaded.
 fn refuse_recorded_canary_for_resume(
     state: &State,
     agent: Option<AgentKind>,
 ) -> Result<(), CliError> {
-    if agent.is_some_and(|requested| requested != state.agent) {
+    if agent.is_some() {
         return Ok(());
     }
     match recorded_canary_refusal(state) {
@@ -3221,8 +3953,9 @@ fn refuse_recorded_canary_for_resume(
         Some(refusal) => Err(CliError::Message(format!(
             "resume refused: the delivery canary recorded for this run refuses {agent} at \
              the {stage} stage ({refusal}), so the relaunch would be refused too; run \
-             `devflow resume --phase {phase} --agent <other>` to continue on another agent \
-             (the handoff clears the recorded canary). Nothing was changed.",
+             `devflow resume --phase {phase} --agent {agent}` to run the delivery canary \
+             once more, or `devflow resume --phase {phase} --agent <other>` to continue on \
+             another agent (either clears the recorded canary). Nothing was changed.",
             agent = state.agent,
             stage = state.stage,
             phase = state.phase,
@@ -3230,34 +3963,46 @@ fn refuse_recorded_canary_for_resume(
     }
 }
 
+/// The stderr line a `resume --agent <agent>` naming the run's own agent prints (D-16):
+/// with `cleared`, that the resume cleared the delivery canary refusal recorded for it,
+/// so the relaunch runs the canary again; without, that the flag changed nothing.
+fn same_agent_resume_note(agent: AgentKind, cleared: bool, routing_skipped: bool) -> String {
+    if cleared {
+        format!(
+            "resume: cleared the delivery canary refusal recorded for {agent}; the relaunch \
+             runs the canary again"
+        )
+    } else if routing_skipped {
+        format!(
+            "resume: the run is already on {agent}; --agent {agent} kept it on {agent} past \
+             the utilization check"
+        )
+    } else {
+        format!("resume: the run is already on {agent}; --agent {agent} changed nothing")
+    }
+}
+
 /// The fallback checks `resume` makes before it writes anything (D-01, D-02, D-03).
 ///
-/// The run is judged as it would launch: its agent after `--agent`. Then:
-/// - a `--fallback-agent` is held to [`validate_fallback_agent`], as on `start`;
-/// - with none, a saved fallback that is still unused and equals that agent is refused
-///   (D-02): `--agent` onto the run's own fallback would leave the two coinciding.
+/// The run is judged as it would launch: its agent after `--agent`. A non-empty
+/// `--fallback-agent` list is held to [`validate_fallback_rotation`], as on `start`:
+/// no duplicate, no member equal to that agent, and each member ready. An empty list
+/// refuses nothing: `--agent` onto an unused rotation member is a handoff, and the
+/// handoff's commit drops that member from the rotation (operator answer Q4,
+/// 2026-12-14, superseding 51 D-02's refusal).
 ///
 /// Reads no file and writes nothing; `state` is the copy `resume` loaded.
 fn refuse_fallback_for_resume(
     state: &State,
     agent: Option<AgentKind>,
-    fallback_agent: Option<AgentKind>,
-) -> Result<(), CliError> {
+    fallback_agents: &[AgentKind],
+) -> Result<(), RotationRefusal> {
+    if fallback_agents.is_empty() {
+        return Ok(());
+    }
     let mut candidate = state.clone();
     candidate.agent = agent.unwrap_or(state.agent);
-    match fallback_agent {
-        Some(fallback) => validate_fallback_agent(&candidate, fallback),
-        None => match state.fallback_agent {
-            Some(saved) if !state.fallback_consumed && saved == candidate.agent => {
-                Err(CliError::Message(format!(
-                    "--agent {saved} is this run's saved unused fallback ({saved}); a run's agent \
-                     and its fallback must differ — pass --fallback-agent with another agent to \
-                     re-arm a different one"
-                )))
-            }
-            _ => Ok(()),
-        },
-    }
+    validate_fallback_rotation(&candidate, fallback_agents, RotationSource::Flag)
 }
 
 /// The single active phase: `Ok(Some)` when exactly one is active, `Ok(None)`
@@ -3498,8 +4243,8 @@ pub(crate) fn advance_with(
         // handle_validate_outcome/handle_ship_failure, which would bump
         // consecutive_failures (review consensus #4, D-08).
         Action::GateInfra => handle_infra_outcome(project_root, &mut state, stage, result.reason),
-        // RateLimited / Ambiguous (D-09 / A2). RateLimited hands off to an
-        // unused fallback, or waits at the rate-limit gate without touching
+        // RateLimited / Ambiguous (D-09 / A2). RateLimited hands off to the
+        // next rotation member, or waits at the rate-limit gate without touching
         // the infra counter (D-20); Ambiguous (a transport cancel whose own
         // envelope still carried a success marker) re-drives the SAME stage
         // immediately, bounded by the shared infra-failure ceiling (D-08).
@@ -3510,15 +4255,10 @@ pub(crate) fn advance_with(
             // SUPV-02: the failover branch sits ahead of the rate-limit gate,
             // and only `RateLimited` reaches it; the wildcard below never fails
             // over.
-            agent_result::AgentStatus::RateLimited => match failover_target(&state, stage) {
-                Some(to) => fail_over_on_rate_limit(
-                    project_root,
-                    &mut state,
-                    phase,
-                    stage,
-                    to,
-                    result.reason,
-                ),
+            agent_result::AgentStatus::RateLimited => match next_rotation_member(&state) {
+                Some(_) => {
+                    fail_over_on_rate_limit(project_root, &mut state, phase, stage, result.reason)
+                }
                 None => handle_rate_limited_outcome(
                     project_root,
                     &mut state,
@@ -4749,7 +5489,7 @@ mod tests {
         let state_file = workflow::state_path(root, phase);
         let before = std::fs::read(&state_file).unwrap();
 
-        let result = resume_with_fallback(root, phase, None, None, true, false);
+        let result = resume_with_fallback(root, phase, None, vec![], true, false);
         let _runners = crate::service::double::LaunchedRunners;
         let err = result.err().map(|err| err.to_string()).unwrap_or_default();
         assert!(
@@ -4799,7 +5539,7 @@ mod tests {
         let state_file = workflow::state_path(root, phase);
         let before = std::fs::read(&state_file).unwrap();
 
-        let result = resume_with_fallback(root, phase, None, None, true, false);
+        let result = resume_with_fallback(root, phase, None, vec![], true, false);
         let _runners = crate::service::double::LaunchedRunners;
         let err = result.err().map(|err| err.to_string()).unwrap_or_default();
         assert!(
@@ -4838,7 +5578,7 @@ mod tests {
         );
         write_reviews_file(root, phase);
         crate::service::double::set_launch_end(crate::service::double::LaunchEnd::Failed);
-        let error = resume_with_fallback(root, phase, None, None, true, false)
+        let error = resume_with_fallback(root, phase, None, vec![], true, false)
             .expect_err("a failed launch fails")
             .to_string();
         assert!(
@@ -4854,7 +5594,7 @@ mod tests {
         );
 
         crate::service::double::set_launch_end(crate::service::double::LaunchEnd::Started);
-        let retry = resume_with_fallback(root, phase, None, None, true, false);
+        let retry = resume_with_fallback(root, phase, None, vec![], true, false);
         let _runners = crate::service::double::LaunchedRunners;
         retry.expect("the retried resume --reviews launches");
     }
@@ -4892,7 +5632,7 @@ mod tests {
             .expect("the stand-in runner writes the state");
         });
 
-        let result = resume_with_fallback(root, phase, None, None, true, false);
+        let result = resume_with_fallback(root, phase, None, vec![], true, false);
         let _runners = crate::service::double::LaunchedRunners;
         let error = result
             .expect_err("a timed-out resume with no live runner fails")
@@ -4992,7 +5732,7 @@ mod tests {
         write_reviews_file(root, phase);
         let saved = workflow::load_state(root, phase).unwrap();
 
-        let result = resume_with_fallback(root, phase, None, None, true, false);
+        let result = resume_with_fallback(root, phase, None, vec![], true, false);
         let _runners = crate::service::double::LaunchedRunners;
         result.unwrap();
 
@@ -5186,9 +5926,10 @@ mod tests {
     }
 
     /// #342 (operator OQ1): auto mode's pause at the loop-back to Code leaves the stage
-    /// at Code with the fix pass kept and no halt target. Its resume, after the run's
-    /// lock holders are gone, relaunches Code with that fix, never Validate, and archives
-    /// the halted capture as Validate's.
+    /// at Code with the fix pass kept, and the halt records Code, the stage it already
+    /// entered, as its target. Its resume, after the run's lock holders are gone,
+    /// advances nowhere: it relaunches Code with that fix, never Validate, records no
+    /// `transition`, and archives the halted capture as Validate's.
     #[test]
     fn resume_after_a_loop_back_pause_relaunches_code_with_its_fix() {
         const NAME: &str =
@@ -5216,7 +5957,7 @@ mod tests {
         state.code_fix_report = Some(report.clone());
         state.stopped = true;
         state.stop_reason = Some(crate::pipeline_gate::pause_halt_reason(Stage::Validate));
-        state.until_halt_target = None;
+        state.until_halt_target = Some(Stage::Code);
         workflow::save_state(&state).unwrap();
         std::fs::write(agent_result::stdout_path(root, phase), "validate output\n").unwrap();
         std::fs::write(agent_result::exit_code_path(root, phase), "0\n").unwrap();
@@ -6719,6 +7460,13 @@ mod tests {
             launch_id.as_ref().is_some_and(serde_json::Value::is_string),
             "resume wrote a launch id: {launch_id:?}"
         );
+        // FAIL-03 (D-11): the handoff commit records whose work codex inherits and why.
+        let handoff_note = after.as_object_mut().unwrap().remove("handoff_note");
+        assert_eq!(
+            handoff_note,
+            Some(serde_json::json!({"from": "claude", "cause": "operator_resume"})),
+            "the handoff wrote its note"
+        );
         for value in [&mut before, &mut after] {
             value.as_object_mut().unwrap().remove("agent");
         }
@@ -6782,15 +7530,33 @@ mod tests {
         true
     }
 
+    /// A `pi` stub that answers `pi auth check` ready, as the pi driver's health check
+    /// requires (the same stub `preflight`'s tests use).
+    const PI_READY_STUB: &str = "#!/bin/sh\ncase \"$1\" in\n  auth) printf '%s\\n' '{\"status\":\"ready\"}'; exit 0 ;;\nesac\nexit 0\n";
+
+    /// [`parent_of_a_claude_and_codex_child`] whose `PATH` also holds a ready `pi`, so a
+    /// rotation naming pi passes its per-member checks.
+    fn parent_of_a_claude_codex_and_pi_child(name: &str) -> bool {
+        if devflow_core::test_support::in_child_test(name) {
+            return false;
+        }
+        let path_dir = agent_free_dir_with_agent_stub("claude");
+        add_agent_stub(path_dir.path(), "codex");
+        devflow_core::test_support::write_executable(&path_dir.path().join("pi"), PI_READY_STUB);
+        let output = crate::test_support::run_hermetic_test_in_child(name, path_dir.path(), &[]);
+        devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, name);
+        true
+    }
+
     /// A stopped Code-stage run of `phase` under Claude, in a fresh repo at `root`, with
-    /// `fallback` saved as its fallback and `consumed` as its spent mark. Its delivery
-    /// canary is recorded `Confirmed`, so a stub `claude` relaunches on the stream shape
-    /// without running one.
+    /// `rotation` saved as its unused fallback rotation and `spent` as the agents it has
+    /// left. Its delivery canary is recorded `Confirmed`, so a stub `claude` relaunches on
+    /// the stream shape without running one.
     fn save_stopped_code_run(
         root: &Path,
         phase: PhaseId,
-        fallback: Option<AgentKind>,
-        consumed: bool,
+        rotation: &[AgentKind],
+        spent: &[AgentKind],
     ) -> State {
         init_repo(root);
         let mut state = State::new(
@@ -6803,8 +7569,8 @@ mod tests {
         state.stage = Stage::Code;
         state.stopped = true;
         state.stop_reason = Some("rate limited".to_string());
-        state.fallback_agent = fallback;
-        state.fallback_consumed = consumed;
+        state.fallback_agents = rotation.to_vec();
+        state.fallback_spent = spent.to_vec();
         // A stub `claude` cannot answer the stream launch's canary; a recorded outcome
         // is reused, never re-run.
         state.canary = Some(canary::CanaryOutcome::Confirmed);
@@ -6812,8 +7578,8 @@ mod tests {
         state
     }
 
-    /// D-01 (re-arm, stopped): `resume --fallback-agent` on a stopped run sets the
-    /// fallback and clears a spent mark.
+    /// D-01, D-03 (re-arm, stopped): `resume --fallback-agent` on a stopped run whose
+    /// rotation is used up arms a new one; the agent it already left stays spent.
     #[test]
     fn resume_with_a_fallback_agent_rearms_a_consumed_fallback() {
         const NAME: &str =
@@ -6824,15 +7590,19 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let phase = PhaseId::new(5144);
-        save_stopped_code_run(root, phase, Some(AgentKind::Codex), true);
+        save_stopped_code_run(root, phase, &[], &[AgentKind::Codex]);
 
-        let result = resume_with_fallback(root, phase, None, Some(AgentKind::Codex), false, false);
+        let result = resume_with_fallback(root, phase, None, vec![AgentKind::Codex], false, false);
         let _runners = crate::service::double::LaunchedRunners;
         result.unwrap();
 
         let reloaded = workflow::load_state(root, phase).unwrap();
-        assert!(!reloaded.fallback_consumed, "the spent mark is cleared");
-        assert_eq!(reloaded.fallback_agent, Some(AgentKind::Codex));
+        assert_eq!(reloaded.fallback_agents, vec![AgentKind::Codex], "re-armed");
+        assert_eq!(
+            reloaded.fallback_spent,
+            vec![AgentKind::Codex],
+            "the hop history is kept"
+        );
         assert!(!reloaded.stopped);
         assert_eq!(
             crate::service::double::launched_units().len(),
@@ -6862,8 +7632,7 @@ mod tests {
         );
         state.verification_baseline_captured = true;
         state.stage = Stage::Code;
-        state.fallback_agent = Some(AgentKind::Codex);
-        state.fallback_consumed = true;
+        state.fallback_spent = vec![AgentKind::Codex];
         // A stub `claude` cannot answer the stream launch's canary; a recorded outcome
         // is reused, never re-run.
         state.canary = Some(canary::CanaryOutcome::Confirmed);
@@ -6872,13 +7641,13 @@ mod tests {
         let paused = workflow::load_state(root, phase).unwrap();
         assert!(!paused.stopped, "the run is not stopped");
 
-        let result = resume_with_fallback(root, phase, None, Some(AgentKind::Codex), false, false);
+        let result = resume_with_fallback(root, phase, None, vec![AgentKind::Codex], false, false);
         let _runners = crate::service::double::LaunchedRunners;
         result.unwrap();
 
         let reloaded = workflow::load_state(root, phase).unwrap();
-        assert!(!reloaded.fallback_consumed, "the spent mark is cleared");
-        assert_eq!(reloaded.fallback_agent, Some(AgentKind::Codex));
+        assert_eq!(reloaded.fallback_agents, vec![AgentKind::Codex], "re-armed");
+        assert_eq!(reloaded.fallback_spent, vec![AgentKind::Codex]);
         assert_eq!(reloaded.agent, AgentKind::Claude);
         assert_eq!(
             crate::service::double::launched_units().len(),
@@ -6887,34 +7656,42 @@ mod tests {
         );
     }
 
-    /// D-13 (#299): `resume --agent codex --fallback-agent claude` on a run whose old
-    /// fallback is codex writes the switch and the re-arm in one commit. The state on
-    /// disk right after the handoff, where a kill would leave it, already names claude as
-    /// the armed fallback, never codex as the new agent's own unspent fallback.
+    /// D-03 (#299): `resume --agent codex --fallback-agent claude` on a run whose
+    /// rotation is `[codex]` writes the switch and the replacement rotation in one
+    /// commit: the state on disk right after the handoff, where a kill would leave it,
+    /// already names claude as the rotation, never codex as the new agent's own member.
+    /// The resume's final commit does not write the rotation again: a later write that
+    /// changed it after the handoff (here the hook, standing in for plan 55-11's
+    /// utilization handoff) is what the resume leaves.
     #[test]
-    fn a_resume_handoff_and_its_fallback_rearm_land_in_one_commit() {
+    fn a_resume_handoff_and_its_rotation_rearm_land_in_one_commit() {
         const NAME: &str =
-            "pipeline_launch::tests::a_resume_handoff_and_its_fallback_rearm_land_in_one_commit";
+            "pipeline_launch::tests::a_resume_handoff_and_its_rotation_rearm_land_in_one_commit";
         if parent_of_a_claude_and_codex_child(NAME, &[]) {
             return;
         }
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let phase = PhaseId::new(5831);
-        save_stopped_code_run(root, phase, Some(AgentKind::Codex), false);
+        save_stopped_code_run(root, phase, &[AgentKind::Codex], &[]);
 
         let snapshot: std::rc::Rc<std::cell::RefCell<Option<State>>> = std::rc::Rc::default();
         let seen = std::rc::Rc::clone(&snapshot);
         let hook_root = root.to_path_buf();
         set_after_handoff(move || {
             *seen.borrow_mut() = Some(workflow::load_state(&hook_root, phase).unwrap());
+            workflow::update_state(&hook_root, phase, |s| {
+                s.fallback_agents.clear();
+                Ok::<_, CliError>(())
+            })
+            .unwrap();
         });
 
         let result = resume_with_fallback(
             root,
             phase,
             Some(AgentKind::Codex),
-            Some(AgentKind::Claude),
+            vec![AgentKind::Claude],
             false,
             false,
         );
@@ -6927,23 +7704,22 @@ mod tests {
             .expect("the hook ran after the handoff");
         assert_eq!(between.agent, AgentKind::Codex, "the handoff committed");
         assert_eq!(
-            between.fallback_agent,
-            Some(AgentKind::Claude),
-            "the re-arm is in the handoff's commit"
-        );
-        assert!(
-            !between.fallback_consumed,
-            "the re-armed fallback is unspent"
+            between.fallback_agents,
+            vec![AgentKind::Claude],
+            "the re-arm is in the handoff's commit, without the handoff's target"
         );
 
         let reloaded = workflow::load_state(root, phase).unwrap();
         assert_eq!(reloaded.agent, AgentKind::Codex);
-        assert_eq!(reloaded.fallback_agent, Some(AgentKind::Claude));
-        assert!(!reloaded.fallback_consumed);
+        assert!(
+            reloaded.fallback_agents.is_empty(),
+            "the final commit did not write the rotation again: {:?}",
+            reloaded.fallback_agents
+        );
         assert!(!reloaded.stopped);
     }
 
-    /// D-05: a plain `resume` leaves a spent fallback spent.
+    /// D-05: a plain `resume` leaves a used-up rotation used up.
     #[test]
     fn resume_without_a_fallback_flag_keeps_a_consumed_fallback_spent() {
         const NAME: &str = "pipeline_launch::tests::resume_without_a_fallback_flag_keeps_a_consumed_fallback_spent";
@@ -6953,19 +7729,916 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let phase = PhaseId::new(5145);
-        save_stopped_code_run(root, phase, Some(AgentKind::Codex), true);
+        save_stopped_code_run(root, phase, &[], &[AgentKind::Codex]);
 
         let result = resume(root, phase, None);
         let _runners = crate::service::double::LaunchedRunners;
         result.unwrap();
 
         let reloaded = workflow::load_state(root, phase).unwrap();
-        assert!(reloaded.fallback_consumed, "a plain resume does not re-arm");
-        assert_eq!(reloaded.fallback_agent, Some(AgentKind::Codex));
+        assert!(
+            reloaded.fallback_agents.is_empty(),
+            "a plain resume does not re-arm"
+        );
+        assert_eq!(reloaded.fallback_spent, vec![AgentKind::Codex]);
         assert_eq!(
             crate::service::double::launched_units().len(),
             1,
             "resume launched the runner unit"
+        );
+    }
+
+    // ---- FAIL-02 at resume: a resume that launches the next stage (D-08) ----
+
+    /// An `--until plan` halt of `phase` on claude at `root` (a fresh repo), with
+    /// `rotation` saved unused, `rotate_at_utilization = 0.9`, and the Plan capture
+    /// reading `utilization`. Its delivery canary is recorded `Confirmed`.
+    fn save_until_plan_halt_at(
+        root: &Path,
+        phase: PhaseId,
+        rotation: &[AgentKind],
+        utilization: f64,
+    ) {
+        init_repo(root);
+        save_stopped_in_plan(
+            root,
+            phase,
+            AgentKind::Claude,
+            &crate::pipeline_gate::until_halt_reason(Stage::Plan),
+        );
+        workflow::update_state(root, phase, |s| {
+            s.fallback_agents = rotation.to_vec();
+            s.canary = Some(canary::CanaryOutcome::Confirmed);
+            Ok::<_, CliError>(())
+        })
+        .unwrap();
+        write_rotate_at_utilization(root, "0.9");
+        write_utilization_capture(root, phase, utilization);
+    }
+
+    /// The position of the first `name` event in `root`'s log.
+    fn first_event_at(root: &Path, name: &str) -> Option<usize> {
+        std::fs::read_to_string(devflow_core::events::events_path(root))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .position(|event| event["event"] == name)
+    }
+
+    /// A hook for [`set_after_handoff`] that records the state on disk right after the
+    /// handoff commit, and the cell it records into.
+    fn snapshot_after_handoff(
+        root: &Path,
+        phase: PhaseId,
+    ) -> std::rc::Rc<std::cell::RefCell<Option<State>>> {
+        let snapshot: std::rc::Rc<std::cell::RefCell<Option<State>>> = std::rc::Rc::default();
+        let seen = std::rc::Rc::clone(&snapshot);
+        let hook_root = root.to_path_buf();
+        set_after_handoff(move || {
+            *seen.borrow_mut() = Some(workflow::load_state(&hook_root, phase).unwrap());
+        });
+        snapshot
+    }
+
+    /// FAIL-02 (D-08, "including after a resume or a --until/pause stop"): a resume
+    /// without `--agent` of a run its `--until plan` cap halted launches Code, the next
+    /// stage, so it routes on the Plan capture's 0.95: Code launches under codex, the
+    /// `transition` precedes an `agent_handoff` with reason `utilization`, and the
+    /// handoff note survives the resume's final commit.
+    #[test]
+    fn resume_routes_on_utilization_when_no_agent_is_given() {
+        const NAME: &str =
+            "pipeline_launch::tests::resume_routes_on_utilization_when_no_agent_is_given";
+        if parent_of_a_claude_and_codex_child(NAME, &[]) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(6130);
+        save_until_plan_halt_at(root, phase, &[AgentKind::Codex], 0.95);
+
+        let result = resume(root, phase, None);
+        let _runners = crate::service::double::LaunchedRunners;
+        result.unwrap();
+
+        let moved_at = first_event_at(root, "transition");
+        let handed_at = first_event_at(root, "agent_handoff");
+        assert!(
+            moved_at.is_some() && moved_at < handed_at,
+            "the transition precedes the handoff: {moved_at:?} {handed_at:?}"
+        );
+        let handoffs = events_named(root, "agent_handoff");
+        assert_eq!(handoffs.len(), 1, "{handoffs:?}");
+        assert_eq!(handoffs[0]["reason"], "utilization", "{}", handoffs[0]);
+        assert_eq!(handoffs[0]["stage"], "code", "{}", handoffs[0]);
+        assert_eq!(handoffs[0]["utilization"], 0.95, "{}", handoffs[0]);
+        assert_eq!(handoffs[0]["threshold"], 0.9, "{}", handoffs[0]);
+        let reloaded = workflow::load_state(root, phase).unwrap();
+        assert_eq!(reloaded.stage, Stage::Code);
+        assert_eq!(reloaded.agent, AgentKind::Codex);
+        assert!(!reloaded.stopped);
+        assert_eq!(reloaded.fallback_spent, vec![AgentKind::Claude]);
+        assert_eq!(
+            reloaded.handoff_note,
+            Some(HandoffNote::new(
+                AgentKind::Claude,
+                prompt::HandoffCause::Utilization
+            )),
+            "the handoff note survives the final commit"
+        );
+        let (_, probe) = first_step_after_resume(root, phase);
+        assert_eq!(probe, vec![(Stage::Code, AgentKind::Codex)]);
+    }
+
+    /// Review round 1 item 6 (D-08, never mid-stage): a resume that relaunches the stage
+    /// it stopped in never routes, whatever the capture reads. (a) A run stopped in Code
+    /// (not an `--until` halt) relaunches Code on claude; (b) `resume --reviews` of an
+    /// `--until plan` halt reruns Plan on claude.
+    #[test]
+    fn a_same_stage_resume_never_routes_on_utilization() {
+        const NAME: &str =
+            "pipeline_launch::tests::a_same_stage_resume_never_routes_on_utilization";
+        if parent_of_a_claude_and_codex_child(NAME, &[]) {
+            return;
+        }
+        let code_dir = tempfile::tempdir().unwrap();
+        let root = code_dir.path();
+        let phase = PhaseId::new(6131);
+        save_stopped_code_run(root, phase, &[AgentKind::Codex], &[]);
+        write_rotate_at_utilization(root, "0.9");
+        write_utilization_capture(root, phase, 0.95);
+
+        let result = resume(root, phase, None);
+        let _runners = crate::service::double::LaunchedRunners;
+        result.unwrap();
+
+        assert!(
+            events_named(root, "agent_handoff").is_empty(),
+            "a same-stage resume does not route"
+        );
+        let reloaded = workflow::load_state(root, phase).unwrap();
+        assert_eq!(
+            (reloaded.stage, reloaded.agent),
+            (Stage::Code, AgentKind::Claude)
+        );
+        assert_eq!(reloaded.fallback_agents, vec![AgentKind::Codex]);
+
+        let reviews_dir = tempfile::tempdir().unwrap();
+        let root = reviews_dir.path();
+        let phase = PhaseId::new(6132);
+        save_until_plan_halt_at(root, phase, &[AgentKind::Codex], 0.95);
+        write_reviews_file(root, phase);
+
+        let result = resume_with_fallback(root, phase, None, vec![], true, false);
+        let _runners = crate::service::double::LaunchedRunners;
+        result.unwrap();
+
+        assert!(
+            events_named(root, "agent_handoff").is_empty(),
+            "a reviews resume does not route"
+        );
+        let reloaded = workflow::load_state(root, phase).unwrap();
+        assert_eq!(
+            (reloaded.stage, reloaded.agent),
+            (Stage::Plan, AgentKind::Claude)
+        );
+        assert!(reloaded.reviews_pass);
+        assert_eq!(reloaded.fallback_agents, vec![AgentKind::Codex]);
+    }
+
+    // ---- FAIL-02 at resume: a resume across a pause at a loop-back to Code (D-08) ----
+
+    /// A Supervise run of `phase` on claude at `stage` in a fresh repo at `root`, with
+    /// `rotation` saved unused, a pause pending, `rotate_at_utilization = 0.9` and the
+    /// finished stage's capture reading `utilization`. Its delivery canary is recorded
+    /// `Confirmed`. Returns the saved state.
+    fn a_run_with_a_pause_pending_at(
+        root: &Path,
+        phase: PhaseId,
+        stage: Stage,
+        rotation: &[AgentKind],
+        utilization: f64,
+    ) -> State {
+        init_repo(root);
+        let mut state = State::new(
+            phase,
+            AgentKind::Claude,
+            Mode::Supervise,
+            root.to_path_buf(),
+        );
+        state.verification_baseline_captured = true;
+        state.stage = stage;
+        state.fallback_agents = rotation.to_vec();
+        state.canary = Some(canary::CanaryOutcome::Confirmed);
+        state.pause_requested = true;
+        workflow::save_state(&state).unwrap();
+        std::fs::create_dir_all(agent_result::exit_code_path(root, phase).parent().unwrap())
+            .unwrap();
+        std::fs::write(agent_result::exit_code_path(root, phase), "0\n").unwrap();
+        write_rotate_at_utilization(root, "0.9");
+        write_utilization_capture(root, phase, utilization);
+        state
+    }
+
+    /// The re-verify report the loop-back pause fixtures carry.
+    fn stale_reverify_report() -> prompt::ReverifyReport {
+        prompt::ReverifyReport {
+            status: "stale".to_string(),
+            route: "execute-phase".to_string(),
+            next_action: None,
+        }
+    }
+
+    /// A gate answer's re-verify loop-back to Code from `completed`, halted by the
+    /// pending pause through the real writer ([`crate::pipeline_gate::loop_back_to_code`]),
+    /// on [`a_run_with_a_pause_pending_at`]. The premise: the run is stopped at Code
+    /// after `completed`, with Code as its halt target and the fix pass kept.
+    fn halt_at_a_loop_back_pause(
+        root: &Path,
+        phase: PhaseId,
+        completed: Stage,
+        rotation: &[AgentKind],
+        utilization: f64,
+    ) {
+        let mut state =
+            a_run_with_a_pause_pending_at(root, phase, completed, rotation, utilization);
+        let halted = crate::pipeline_gate::loop_back_to_code(
+            root,
+            &mut state,
+            prompt::FixType::StaleReverify,
+            None,
+            Some(stale_reverify_report()),
+            crate::pipeline_gate::LoopBackReason::GateResponse,
+            false,
+        );
+        assert!(matches!(halted, Ok(None)), "the pause halts the loop-back");
+        let halted = workflow::load_state(root, phase).unwrap();
+        assert_eq!(halted.stage, Stage::Code, "the loop-back moved to Code");
+        assert!(halted.stopped, "the pause stopped the run");
+        assert_eq!(
+            crate::pipeline_gate::paused_after(&halted),
+            Some(completed),
+            "the halt names the stage that completed"
+        );
+        assert_eq!(
+            halted.until_halt_target,
+            Some(Stage::Code),
+            "the loop-back halt records Code as its target"
+        );
+        assert_eq!(halted.code_fix, Some(prompt::FixType::StaleReverify));
+        assert_eq!(halted.code_fix_report, Some(stale_reverify_report()));
+    }
+
+    /// Assert a resume after a loop-back pause routed Code from claude to codex on the
+    /// 0.95 reading: one `agent_handoff` with reason `utilization`, no `transition`, the
+    /// fix pass kept, and the runner's first step launching Code on codex with it.
+    fn assert_loop_back_resume_routed(root: &Path, phase: PhaseId) {
+        let handoffs = events_named(root, "agent_handoff");
+        assert_eq!(handoffs.len(), 1, "{handoffs:?}");
+        assert_eq!(handoffs[0]["reason"], "utilization", "{}", handoffs[0]);
+        assert_eq!(handoffs[0]["stage"], "code", "{}", handoffs[0]);
+        assert_eq!(handoffs[0]["from_agent"], "claude", "{}", handoffs[0]);
+        assert_eq!(handoffs[0]["to_agent"], "codex", "{}", handoffs[0]);
+        assert_eq!(handoffs[0]["utilization"], 0.95, "{}", handoffs[0]);
+        assert_eq!(handoffs[0]["threshold"], 0.9, "{}", handoffs[0]);
+        let transitions = events_named(root, "transition");
+        assert!(
+            transitions.is_empty(),
+            "the loop-back resume advances nowhere: {transitions:?}"
+        );
+        let reloaded = workflow::load_state(root, phase).unwrap();
+        assert_eq!(
+            (reloaded.stage, reloaded.agent),
+            (Stage::Code, AgentKind::Codex)
+        );
+        assert!(!reloaded.stopped);
+        assert_eq!(
+            reloaded.until_halt_target, None,
+            "IN-07: the loop-back resume uses up its Code target"
+        );
+        assert_eq!(reloaded.fallback_spent, vec![AgentKind::Claude]);
+        assert!(reloaded.fallback_agents.is_empty());
+        assert_eq!(reloaded.code_fix, Some(prompt::FixType::StaleReverify));
+        assert_eq!(reloaded.code_fix_report, Some(stale_reverify_report()));
+        assert_eq!(
+            reloaded.handoff_note,
+            Some(HandoffNote::new(
+                AgentKind::Claude,
+                prompt::HandoffCause::Utilization
+            )),
+            "the handoff note survives the final commit"
+        );
+        let (launched, probe) = first_step_after_resume(root, phase);
+        assert_eq!(probe, vec![(Stage::Code, AgentKind::Codex)]);
+        assert_eq!(launched.code_fix, Some(prompt::FixType::StaleReverify));
+    }
+
+    /// The one `capture_archived` event's `(stage, to_stage)`.
+    fn the_archived_capture(root: &Path) -> (serde_json::Value, serde_json::Value) {
+        let archived = events_named(root, "capture_archived");
+        let [archived] = archived.as_slice() else {
+            panic!("resume archived one capture: {archived:?}");
+        };
+        (archived["stage"].clone(), archived["to_stage"].clone())
+    }
+
+    /// FAIL-02 (D-08, D-09, review WR-01): a pause at the loop-back from Validate to
+    /// Code, then `resume` without `--agent`: the relaunched Code fix pass is a new
+    /// pass, a boundary, so it routes on the finished Validate capture's 0.95 against
+    /// 0.9, as the same loop-back without a pause does. Code launches on codex with the
+    /// fix kept, no `transition` is recorded, and the capture is archived as Validate's.
+    #[test]
+    fn a_resume_after_a_loop_back_pause_routes_code_on_utilization() {
+        const NAME: &str = "pipeline_launch::tests::\
+                            a_resume_after_a_loop_back_pause_routes_code_on_utilization";
+        if parent_of_a_claude_and_codex_child(NAME, &[]) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(6144);
+        halt_at_a_loop_back_pause(root, phase, Stage::Validate, &[AgentKind::Codex], 0.95);
+
+        let result = resume(root, phase, None);
+        let _runners = crate::service::double::LaunchedRunners;
+        result.unwrap();
+
+        assert_loop_back_resume_routed(root, phase);
+        assert_eq!(
+            the_archived_capture(root),
+            (serde_json::json!("validate"), serde_json::json!("code"))
+        );
+    }
+
+    /// FAIL-02 (D-08, operator decision 2026-12-16): the same for a gate answer's
+    /// re-verify loop-back at a Code gate, which a pause halts after Code completed:
+    /// the resume routes Code to codex and archives the capture as Code's.
+    #[test]
+    fn a_resume_after_a_code_gate_loop_back_pause_routes_code_on_utilization() {
+        const NAME: &str = "pipeline_launch::tests::\
+                            a_resume_after_a_code_gate_loop_back_pause_routes_code_on_utilization";
+        if parent_of_a_claude_and_codex_child(NAME, &[]) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(6148);
+        halt_at_a_loop_back_pause(root, phase, Stage::Code, &[AgentKind::Codex], 0.95);
+
+        let result = resume(root, phase, None);
+        let _runners = crate::service::double::LaunchedRunners;
+        result.unwrap();
+
+        assert_loop_back_resume_routed(root, phase);
+        assert_eq!(
+            the_archived_capture(root),
+            (serde_json::json!("code"), serde_json::json!("code"))
+        );
+    }
+
+    /// Control (D-09): at 0.89 against 0.9 the loop-back resume relaunches Code on
+    /// claude with the fix pass, and the rotation stays unused.
+    #[test]
+    fn a_loop_back_pause_resume_below_the_threshold_stays() {
+        const NAME: &str =
+            "pipeline_launch::tests::a_loop_back_pause_resume_below_the_threshold_stays";
+        if parent_of_a_claude_and_codex_child(NAME, &[]) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(6145);
+        halt_at_a_loop_back_pause(root, phase, Stage::Validate, &[AgentKind::Codex], 0.89);
+
+        let result = resume(root, phase, None);
+        let _runners = crate::service::double::LaunchedRunners;
+        result.unwrap();
+
+        assert!(
+            events_named(root, "agent_handoff").is_empty(),
+            "below the threshold the run stays"
+        );
+        let reloaded = workflow::load_state(root, phase).unwrap();
+        assert_eq!(
+            (reloaded.stage, reloaded.agent),
+            (Stage::Code, AgentKind::Claude)
+        );
+        assert_eq!(reloaded.fallback_agents, vec![AgentKind::Codex]);
+        assert!(reloaded.fallback_spent.is_empty());
+        assert_eq!(reloaded.code_fix, Some(prompt::FixType::StaleReverify));
+    }
+
+    /// Control (D-08 never mid-stage; 55-11 review round 1 item 6): a pause that halted
+    /// before a same-stage relaunch of Code (`pause_before_relaunch`), written over the
+    /// Code target a resumed loop-back pause leaves in the state, resumes without
+    /// routing, whatever the capture reads.
+    #[test]
+    fn a_same_stage_pause_resume_never_routes_on_utilization() {
+        const NAME: &str =
+            "pipeline_launch::tests::a_same_stage_pause_resume_never_routes_on_utilization";
+        if parent_of_a_claude_and_codex_child(NAME, &[]) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(6146);
+        let mut state =
+            a_run_with_a_pause_pending_at(root, phase, Stage::Code, &[AgentKind::Codex], 0.95);
+        workflow::update_state(root, phase, |s| {
+            s.until_halt_target = Some(Stage::Code);
+            Ok::<_, CliError>(())
+        })
+        .unwrap();
+        let halted =
+            crate::pipeline_gate::pause_before_relaunch(root, &mut state, Stage::Code).unwrap();
+        assert!(halted, "the pending pause halts before the relaunch");
+        let premise = workflow::load_state(root, phase).unwrap();
+        assert_eq!(premise.stage, Stage::Code);
+        assert_eq!(
+            crate::pipeline_gate::paused_after(&premise),
+            Some(Stage::Code)
+        );
+        assert_eq!(
+            premise.until_halt_target, None,
+            "the same-stage halt records no target"
+        );
+
+        let result = resume(root, phase, None);
+        let _runners = crate::service::double::LaunchedRunners;
+        result.unwrap();
+
+        assert!(
+            events_named(root, "agent_handoff").is_empty(),
+            "a same-stage resume does not route"
+        );
+        let reloaded = workflow::load_state(root, phase).unwrap();
+        assert_eq!(
+            (reloaded.stage, reloaded.agent),
+            (Stage::Code, AgentKind::Claude)
+        );
+        assert_eq!(reloaded.fallback_agents, vec![AgentKind::Codex]);
+    }
+
+    /// Operator Q2 (2026-12-15) at the loop-back resume: over the threshold with rotation
+    /// `[codex, pi]` and neither on the PATH, the resume is refused before any write,
+    /// naming the exhausted rotation, the reading, the threshold and `devflow resume
+    /// --phase N --agent claude`. Each member is refused once at Code, nothing is handed
+    /// off or advanced, the state file is unchanged and nothing is launched.
+    #[test]
+    fn a_loop_back_pause_resume_with_every_member_refused_changes_nothing() {
+        const NAME: &str = "pipeline_launch::tests::\
+                            a_loop_back_pause_resume_with_every_member_refused_changes_nothing";
+        enter_agent_free_child!(NAME, "claude");
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(6147);
+        halt_at_a_loop_back_pause(
+            root,
+            phase,
+            Stage::Validate,
+            &[AgentKind::Codex, AgentKind::Pi],
+            0.95,
+        );
+        let state_file = workflow::state_path(root, phase);
+        let before = std::fs::read(&state_file).unwrap();
+
+        let result = resume(root, phase, None);
+        let _runners = crate::service::double::LaunchedRunners;
+        let err = result
+            .expect_err("a loop-back resume with every member refused is refused")
+            .to_string();
+
+        for part in [
+            "the fallback rotation is exhausted (spent: none; refused: codex, pi)".to_string(),
+            "0.95".to_string(),
+            "0.90".to_string(),
+            format!("devflow resume --phase {phase} --agent claude"),
+        ] {
+            assert!(err.contains(&part), "`{part}` is not in: {err}");
+        }
+        let refused = events_named(root, "agent_handoff_refused");
+        let targets: Vec<&serde_json::Value> =
+            refused.iter().map(|event| &event["to_agent"]).collect();
+        assert_eq!(targets, ["codex", "pi"], "{refused:?}");
+        for event in &refused {
+            assert_eq!(event["stage"], "code", "{event}");
+        }
+        assert!(events_named(root, "agent_handoff").is_empty(), "no handoff");
+        assert!(
+            events_named(root, "transition").is_empty(),
+            "nothing advanced"
+        );
+        assert_eq!(
+            std::fs::read(&state_file).unwrap(),
+            before,
+            "a refused resume changes nothing: {err}"
+        );
+        assert!(
+            crate::service::double::launched_units().is_empty(),
+            "nothing launched"
+        );
+    }
+
+    /// A `pi` stub whose `pi auth check` answers ready on its first call and not ready
+    /// on every later one, appending one line per call to `pi-auth-calls` beside itself.
+    const PI_READY_ONCE_STUB: &str = "#!/bin/sh\ncase \"$1\" in\n  auth)\n    \
+        calls=\"${0%/*}/pi-auth-calls\"\n    \
+        if [ -e \"$calls\" ]; then\n      echo call >> \"$calls\"\n      \
+        printf '%s\\n' '{\"status\":\"not_ready\"}'\n      exit 1\n    fi\n    \
+        echo call >> \"$calls\"\n    printf '%s\\n' '{\"status\":\"ready\"}'\n    exit 0 ;;\n\
+        esac\nexit 0\n";
+
+    /// A `pi` stub whose `pi auth check` answers ready on its first call and hangs (60 s)
+    /// on every later one, appending one line per call to `pi-auth-calls` beside itself.
+    const PI_READY_ONCE_THEN_HUNG_STUB: &str = "#!/bin/sh\ncase \"$1\" in\n  auth)\n    \
+        calls=\"${0%/*}/pi-auth-calls\"\n    \
+        if [ -e \"$calls\" ]; then\n      echo call >> \"$calls\"\n      \
+        exec sleep 60\n    fi\n    \
+        echo call >> \"$calls\"\n    printf '%s\\n' '{\"status\":\"ready\"}'\n    exit 0 ;;\n\
+        esac\nexit 0\n";
+
+    /// A `pi` stub whose `pi auth check` answers not ready at once: an unhealthy agent,
+    /// not a hung check.
+    const PI_NOT_READY_STUB: &str = "#!/bin/sh\ncase \"$1\" in\n  \
+        auth) printf '%s\\n' '{\"status\":\"not_ready\"}'; exit 1 ;;\nesac\nexit 0\n";
+
+    /// Review round 1 item 7 (T-55-30): the advance and the utilization handoff are one
+    /// write, with each member checked once, immediately before it. pi answers ready
+    /// only on its first health check, so a resume that checked it twice would refuse
+    /// after advancing. The state on disk right after the handoff commit already reads
+    /// Code, pi and no `--until` cap; `transition` precedes `agent_handoff`; and the
+    /// parent half counts exactly one health check.
+    #[test]
+    fn a_utilization_handoff_on_resume_advances_and_hands_off_in_one_write() {
+        const NAME: &str = "pipeline_launch::tests::\
+                            a_utilization_handoff_on_resume_advances_and_hands_off_in_one_write";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            let path_dir = agent_free_dir_with_agent_stub("claude");
+            devflow_core::test_support::write_executable(
+                &path_dir.path().join("pi"),
+                PI_READY_ONCE_STUB,
+            );
+            let output =
+                crate::test_support::run_hermetic_test_in_child(NAME, path_dir.path(), &[]);
+            devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
+            let calls =
+                std::fs::read_to_string(path_dir.path().join("pi-auth-calls")).unwrap_or_default();
+            assert_eq!(calls.lines().count(), 1, "pi was checked once: {calls:?}");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(6133);
+        save_until_plan_halt_at(root, phase, &[AgentKind::Pi], 0.95);
+        let snapshot = snapshot_after_handoff(root, phase);
+        let state = workflow::load_state(root, phase).unwrap();
+
+        let result = resume_loaded(root, phase, state, None, vec![], false, false);
+
+        let between = snapshot
+            .borrow_mut()
+            .take()
+            .expect("the hook ran after the handoff");
+        result.expect("the resume hands Code to pi");
+        assert_eq!(
+            between.stage,
+            Stage::Code,
+            "the advance is in the handoff's write"
+        );
+        assert_eq!(between.agent, AgentKind::Pi, "the handoff committed");
+        assert_eq!(
+            between.stop_until, None,
+            "the fired cap is spent in the same write"
+        );
+        let moved_at = first_event_at(root, "transition");
+        let handed_at = first_event_at(root, "agent_handoff");
+        assert!(
+            moved_at.is_some() && moved_at < handed_at,
+            "the transition precedes the handoff: {moved_at:?} {handed_at:?}"
+        );
+        assert_eq!(
+            events_named(root, "agent_handoff")[0]["reason"],
+            "utilization"
+        );
+    }
+
+    /// #584 item 10: a re-arming resume that routes on utilization checks a
+    /// `--fallback-agent` member twice: once arming the list (as on `start`), once at
+    /// the hop. pi answers ready only to the first, so the hop passes it over and the
+    /// resume is refused with nothing written. The parent half counts the two checks.
+    #[test]
+    fn a_rearmed_member_is_checked_at_arming_and_at_the_hop() {
+        const NAME: &str =
+            "pipeline_launch::tests::a_rearmed_member_is_checked_at_arming_and_at_the_hop";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            let path_dir = agent_free_dir_with_agent_stub("claude");
+            devflow_core::test_support::write_executable(
+                &path_dir.path().join("pi"),
+                PI_READY_ONCE_STUB,
+            );
+            let output =
+                crate::test_support::run_hermetic_test_in_child(NAME, path_dir.path(), &[]);
+            devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
+            let calls =
+                std::fs::read_to_string(path_dir.path().join("pi-auth-calls")).unwrap_or_default();
+            assert_eq!(calls.lines().count(), 2, "arming and hop checks: {calls:?}");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(6194);
+        save_until_plan_halt_at(root, phase, &[], 0.95);
+        let state_file = workflow::state_path(root, phase);
+        let before = std::fs::read(&state_file).unwrap();
+        let state = workflow::load_state(root, phase).unwrap();
+
+        let err = resume_loaded(root, phase, state, None, vec![AgentKind::Pi], false, false)
+            .expect_err("the hop refuses pi")
+            .to_string();
+
+        assert!(err.contains("nothing was changed"), "{err}");
+        assert_eq!(
+            std::fs::read(&state_file).unwrap(),
+            before,
+            "nothing was written"
+        );
+        assert!(
+            events_named(root, "transition").is_empty(),
+            "nothing advanced"
+        );
+        assert_eq!(
+            events_named(root, "agent_handoff_refused").len(),
+            1,
+            "pi was passed over"
+        );
+    }
+
+    /// IN-01: `resume --agent claude` on a run whose next stage would have routed on
+    /// utilization (0.95 against 0.9, codex unused) says the flag kept the run on claude
+    /// past the utilization check, not that it changed nothing. Control: under the
+    /// threshold the note says nothing changed.
+    #[test]
+    fn a_same_agent_resume_past_a_utilization_check_says_so() {
+        const NAME: &str =
+            "pipeline_launch::tests::a_same_agent_resume_past_a_utilization_check_says_so";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            let path_dir = agent_free_dir_with_agent_stub("claude");
+            add_agent_stub(path_dir.path(), "codex");
+            let output = crate::test_support::run_hermetic_test_in_child(
+                NAME,
+                path_dir.path(),
+                &[("RUST_TEST_NOCAPTURE", std::ffi::OsStr::new("1"))],
+            );
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success(),
+                "the child failed\n{stdout}\n{stderr}"
+            );
+            let past = same_agent_resume_note(AgentKind::Claude, false, true);
+            let nothing = same_agent_resume_note(AgentKind::Claude, false, false);
+            assert_eq!(stderr.matches(&past).count(), 1, "{stderr}");
+            assert_eq!(stderr.matches(&nothing).count(), 1, "control: {stderr}");
+            return;
+        }
+        for (number, utilization) in [(6195, 0.95), (6196, 0.5)] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let phase = PhaseId::new(number);
+            save_until_plan_halt_at(root, phase, &[AgentKind::Codex], utilization);
+            let state = workflow::load_state(root, phase).unwrap();
+            resume_loaded(
+                root,
+                phase,
+                state,
+                Some(AgentKind::Claude),
+                vec![],
+                false,
+                false,
+            )
+            .expect("the resume stays on claude");
+        }
+    }
+
+    /// The rotation notice a resume that leaves codex on the run prints, for `members`.
+    fn notice_after_codex(members: &[AgentKind]) -> String {
+        let mut notice = Vec::new();
+        print_rotation_notice_to(&mut notice, members, AgentKind::Codex);
+        String::from_utf8(notice).unwrap()
+    }
+
+    /// D-02, D-03 (#299), D-08 and review round 1 items 7 and 8: a resume with
+    /// `--fallback-agent` routes on the rotation it leaves armed, in one commit with its
+    /// re-arm and the target's removal. (a) No saved rotation, `--fallback-agent codex`:
+    /// Code goes to codex and nothing is left. (b) Saved `[pi]`, `--fallback-agent codex
+    /// --fallback-agent pi`: the hop takes codex, the re-armed rotation's first member,
+    /// not the saved pi, and pi is left. The run's agent is never in its own rotation,
+    /// and the parent half finds each rotation notice on the child's stderr, printed from
+    /// the rotation the state holds.
+    #[test]
+    fn a_rearming_resume_routes_on_the_new_rotation_in_one_commit() {
+        const NAME: &str =
+            "pipeline_launch::tests::a_rearming_resume_routes_on_the_new_rotation_in_one_commit";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            let path_dir = agent_free_dir_with_agent_stub("claude");
+            add_agent_stub(path_dir.path(), "codex");
+            devflow_core::test_support::write_executable(
+                &path_dir.path().join("pi"),
+                PI_READY_STUB,
+            );
+            let output =
+                crate::test_support::run_hermetic_test_in_child(NAME, path_dir.path(), &[]);
+            devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            for notice in [
+                notice_after_codex(&[]),
+                notice_after_codex(&[AgentKind::Pi]),
+            ] {
+                assert!(
+                    stderr.contains(notice.trim_end()),
+                    "`{}` is not on the child's stderr:\n{stderr}",
+                    notice.trim_end()
+                );
+            }
+            assert!(
+                !stderr.contains("fallback rotation after codex: codex"),
+                "no notice names codex as its own member:\n{stderr}"
+            );
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(6134);
+        save_until_plan_halt_at(root, phase, &[], 0.95);
+        let snapshot = snapshot_after_handoff(root, phase);
+
+        let result = resume_with_fallback(root, phase, None, vec![AgentKind::Codex], false, false);
+        let _runners = crate::service::double::LaunchedRunners;
+        result.unwrap();
+
+        let between = snapshot
+            .borrow_mut()
+            .take()
+            .expect("the hook ran after the handoff");
+        assert_eq!(
+            (between.stage, between.agent, between.fallback_agents),
+            (Stage::Code, AgentKind::Codex, vec![]),
+            "the advance, the handoff, the re-arm and codex's removal are one write"
+        );
+        let handoffs = events_named(root, "agent_handoff");
+        assert_eq!(handoffs.len(), 1, "{handoffs:?}");
+        assert_eq!(handoffs[0]["reason"], "utilization", "{}", handoffs[0]);
+        let reloaded = workflow::load_state(root, phase).unwrap();
+        assert_eq!(reloaded.agent, AgentKind::Codex);
+        assert!(reloaded.fallback_agents.is_empty());
+        assert_eq!(reloaded.fallback_spent, vec![AgentKind::Claude]);
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(6135);
+        save_until_plan_halt_at(root, phase, &[AgentKind::Pi], 0.95);
+        let snapshot = snapshot_after_handoff(root, phase);
+
+        let result = resume_with_fallback(
+            root,
+            phase,
+            None,
+            vec![AgentKind::Codex, AgentKind::Pi],
+            false,
+            false,
+        );
+        let _runners = crate::service::double::LaunchedRunners;
+        result.unwrap();
+
+        let between = snapshot
+            .borrow_mut()
+            .take()
+            .expect("the hook ran after the handoff");
+        assert_eq!(
+            (between.agent, between.fallback_agents.clone()),
+            (AgentKind::Codex, vec![AgentKind::Pi]),
+            "the hop takes the re-armed rotation's first member"
+        );
+        let handoffs = events_named(root, "agent_handoff");
+        assert_eq!(handoffs[0]["to_agent"], "codex", "{}", handoffs[0]);
+        let reloaded = workflow::load_state(root, phase).unwrap();
+        assert_eq!(reloaded.agent, AgentKind::Codex);
+        assert_eq!(reloaded.fallback_agents, vec![AgentKind::Pi]);
+        assert!(!reloaded.fallback_agents.contains(&reloaded.agent));
+    }
+
+    /// Operator Q2, confirmed 2026-12-15 for a resume: over the threshold with rotation
+    /// `[codex, pi]` and neither on the PATH, the foreground resume cannot open the plain
+    /// gate, so it is refused before any write, naming the exhausted rotation, the
+    /// reading, the threshold and `devflow resume --phase N --agent claude`. Each member
+    /// is refused once, no `transition` is recorded, the state file is unchanged and
+    /// nothing is launched.
+    #[test]
+    fn a_resume_whose_every_member_is_refused_is_refused_before_any_write() {
+        const NAME: &str = "pipeline_launch::tests::\
+                            a_resume_whose_every_member_is_refused_is_refused_before_any_write";
+        enter_agent_free_child!(NAME, "claude");
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(6136);
+        save_until_plan_halt_at(root, phase, &[AgentKind::Codex, AgentKind::Pi], 0.95);
+        let state_file = workflow::state_path(root, phase);
+        let before = std::fs::read(&state_file).unwrap();
+
+        let result = resume(root, phase, None);
+        let _runners = crate::service::double::LaunchedRunners;
+        let err = result
+            .expect_err("a resume with every member refused is refused")
+            .to_string();
+
+        for part in [
+            "the fallback rotation is exhausted (spent: none; refused: codex, pi)".to_string(),
+            "0.95".to_string(),
+            "0.90".to_string(),
+            format!("devflow resume --phase {phase} --agent claude"),
+        ] {
+            assert!(err.contains(&part), "`{part}` is not in: {err}");
+        }
+        let refused = events_named(root, "agent_handoff_refused");
+        let targets: Vec<&serde_json::Value> =
+            refused.iter().map(|event| &event["to_agent"]).collect();
+        assert_eq!(targets, ["codex", "pi"], "{refused:?}");
+        assert!(
+            events_named(root, "transition").is_empty(),
+            "nothing advanced"
+        );
+        assert_eq!(
+            std::fs::read(&state_file).unwrap(),
+            before,
+            "a refused resume changes nothing: {err}"
+        );
+        assert!(
+            crate::service::double::launched_units().is_empty(),
+            "nothing launched"
+        );
+    }
+
+    /// Control (D-08): `resume --agent claude` names the agent, so it never routes on
+    /// utilization: Code launches on claude with codex still unused.
+    #[test]
+    fn resume_with_an_agent_does_not_route_on_utilization() {
+        const NAME: &str =
+            "pipeline_launch::tests::resume_with_an_agent_does_not_route_on_utilization";
+        if parent_of_a_claude_and_codex_child(NAME, &[]) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(6137);
+        save_until_plan_halt_at(root, phase, &[AgentKind::Codex], 0.95);
+
+        let result = resume(root, phase, Some(AgentKind::Claude));
+        let _runners = crate::service::double::LaunchedRunners;
+        result.unwrap();
+
+        assert!(events_named(root, "agent_handoff").is_empty(), "no handoff");
+        let reloaded = workflow::load_state(root, phase).unwrap();
+        assert_eq!(
+            (reloaded.stage, reloaded.agent),
+            (Stage::Code, AgentKind::Claude)
+        );
+        assert_eq!(reloaded.fallback_agents, vec![AgentKind::Codex]);
+    }
+
+    /// D-08: an invalid `rotate_at_utilization` refuses `resume` naming the key, with
+    /// nothing written and nothing launched.
+    #[test]
+    fn a_bad_rotation_threshold_refuses_resume() {
+        const NAME: &str = "pipeline_launch::tests::a_bad_rotation_threshold_refuses_resume";
+        if parent_of_a_claude_and_codex_child(NAME, &[]) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(6138);
+        save_until_plan_halt_at(root, phase, &[AgentKind::Codex], 0.95);
+        write_rotate_at_utilization(root, "1.5");
+        let state_file = workflow::state_path(root, phase);
+        let before = std::fs::read(&state_file).unwrap();
+
+        let result = resume(root, phase, None);
+        let _runners = crate::service::double::LaunchedRunners;
+        let err = result
+            .expect_err("a bad threshold refuses the resume")
+            .to_string();
+
+        assert!(
+            err.contains("rotate_at_utilization"),
+            "names the key: {err}"
+        );
+        assert_eq!(
+            std::fs::read(&state_file).unwrap(),
+            before,
+            "nothing was written: {err}"
+        );
+        assert!(
+            crate::service::double::launched_units().is_empty(),
+            "nothing launched"
         );
     }
 
@@ -6974,48 +8647,123 @@ mod tests {
     const SAVED_NOTIFY: &str = "old";
     const ENV_NOTIFY: &str = "new";
 
-    /// D-02 through `resume --agent`: handing the run to its own unused fallback is
-    /// refused before any write, the notify command included (review B-3).
+    /// Operator answer Q4 (2026-12-14, supersedes 51 D-02's refusal): `resume --agent
+    /// codex` on a run whose unused rotation is `[codex, pi]` hands off to codex, with
+    /// the reason `resume --agent`, and the handoff's own commit drops codex from the
+    /// unused rotation.
     #[test]
-    fn resume_refuses_an_agent_equal_to_the_saved_unused_fallback() {
+    fn resume_agent_onto_an_unused_rotation_member_drops_it() {
         const NAME: &str =
-            "pipeline_launch::tests::resume_refuses_an_agent_equal_to_the_saved_unused_fallback";
-        if parent_of_a_claude_and_codex_child(
-            NAME,
-            &[(
-                devflow_core::gates::GATE_NOTIFY_CMD_ENV,
-                std::ffi::OsStr::new(ENV_NOTIFY),
-            )],
-        ) {
+            "pipeline_launch::tests::resume_agent_onto_an_unused_rotation_member_drops_it";
+        if parent_of_a_claude_and_codex_child(NAME, &[]) {
             return;
         }
-        crate::gate_notify::arm();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let phase = PhaseId::new(5146);
-        let mut state = save_stopped_code_run(root, phase, Some(AgentKind::Codex), false);
-        state.gate_notify_cmd = Some(SAVED_NOTIFY.to_string());
-        workflow::save_state(&state).unwrap();
+        save_stopped_code_run(root, phase, &[AgentKind::Codex, AgentKind::Pi], &[]);
 
-        let result = resume_with_fallback(root, phase, Some(AgentKind::Codex), None, false, false);
+        let snapshot: std::rc::Rc<std::cell::RefCell<Option<State>>> = std::rc::Rc::default();
+        let seen = std::rc::Rc::clone(&snapshot);
+        let hook_root = root.to_path_buf();
+        set_after_handoff(move || {
+            *seen.borrow_mut() = Some(workflow::load_state(&hook_root, phase).unwrap());
+        });
+
+        let result =
+            resume_with_fallback(root, phase, Some(AgentKind::Codex), vec![], false, false);
+        let _runners = crate::service::double::LaunchedRunners;
+        result.expect("--agent onto an unused rotation member is a handoff");
+
+        let between = snapshot
+            .borrow_mut()
+            .take()
+            .expect("the hook ran after the handoff");
+        assert_eq!(
+            (between.agent, between.fallback_agents),
+            (AgentKind::Codex, vec![AgentKind::Pi]),
+            "the handoff's commit drops its target from the rotation"
+        );
+        let handoffs = events_named(root, "agent_handoff");
+        assert_eq!(handoffs.len(), 1, "one handoff: {handoffs:?}");
+        assert_eq!(handoffs[0]["to_agent"], "codex", "{}", handoffs[0]);
+        assert_eq!(handoffs[0]["reason"], "resume --agent", "{}", handoffs[0]);
         let reloaded = workflow::load_state(root, phase).unwrap();
-        let err = result
-            .expect_err("handing the run to its own unused fallback is refused")
-            .to_string();
+        assert_eq!(reloaded.agent, AgentKind::Codex);
+        assert_eq!(reloaded.fallback_agents, vec![AgentKind::Pi]);
+        assert!(
+            reloaded.fallback_spent.is_empty(),
+            "an operator's --agent is not a rate-limit hop"
+        );
+    }
 
-        assert!(
-            err.contains("--agent codex"),
-            "names the requested agent: {err}"
+    /// FAIL-01 (D-03): `resume --fallback-agent codex --fallback-agent pi` replaces the
+    /// unused rotation (not appends to it) and keeps the run's hop history. Second
+    /// fixture: `--fallback-agent claude` on the same shape names the run's own agent and
+    /// is refused before any write.
+    #[test]
+    fn resume_fallback_agents_replace_the_unused_rotation() {
+        const NAME: &str =
+            "pipeline_launch::tests::resume_fallback_agents_replace_the_unused_rotation";
+        if parent_of_a_claude_codex_and_pi_child(NAME) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5149);
+        save_stopped_code_run(root, phase, &[AgentKind::Pi], &[AgentKind::Codex]);
+
+        let result = resume_with_fallback(
+            root,
+            phase,
+            None,
+            vec![AgentKind::Codex, AgentKind::Pi],
+            false,
+            false,
         );
-        assert!(
-            err.contains("saved unused fallback (codex)"),
-            "names the saved fallback: {err}"
+        let _runners = crate::service::double::LaunchedRunners;
+        result.expect("the replacement rotation is accepted");
+        let reloaded = workflow::load_state(root, phase).unwrap();
+        assert_eq!(
+            reloaded.fallback_agents,
+            vec![AgentKind::Codex, AgentKind::Pi],
+            "replaced, in the flags' order, not appended"
         );
-        assert_eq!(reloaded.gate_notify_cmd.as_deref(), Some(SAVED_NOTIFY));
-        assert_eq!(reloaded.agent, AgentKind::Claude);
-        assert_eq!(reloaded.fallback_agent, Some(AgentKind::Codex));
-        assert!(!reloaded.fallback_consumed);
-        assert!(reloaded.stopped);
+        assert_eq!(reloaded.fallback_spent, vec![AgentKind::Codex]);
+
+        let refused_dir = tempfile::tempdir().unwrap();
+        let refused_root = refused_dir.path();
+        let refused_phase = PhaseId::new(5150);
+        let saved = save_stopped_code_run(
+            refused_root,
+            refused_phase,
+            &[AgentKind::Pi],
+            &[AgentKind::Codex],
+        );
+        let err = resume_with_fallback(
+            refused_root,
+            refused_phase,
+            None,
+            vec![AgentKind::Claude],
+            false,
+            false,
+        )
+        .expect_err("a rotation naming the run's own agent is refused")
+        .to_string();
+        assert!(
+            err.contains("run's own agent (claude)"),
+            "names the run's own agent: {err}"
+        );
+        let unchanged = workflow::load_state(refused_root, refused_phase).unwrap();
+        assert_eq!(
+            (
+                unchanged.fallback_agents,
+                unchanged.fallback_spent,
+                unchanged.stopped
+            ),
+            (saved.fallback_agents, saved.fallback_spent, true),
+            "a refused resume writes nothing"
+        );
     }
 
     /// D-02 through `resume --fallback-agent`: a fallback equal to the run's agent is
@@ -7037,11 +8785,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let phase = PhaseId::new(5147);
-        let mut state = save_stopped_code_run(root, phase, None, false);
+        let mut state = save_stopped_code_run(root, phase, &[], &[]);
         state.gate_notify_cmd = Some(SAVED_NOTIFY.to_string());
         workflow::save_state(&state).unwrap();
 
-        let result = resume_with_fallback(root, phase, None, Some(AgentKind::Claude), false, false);
+        let result = resume_with_fallback(root, phase, None, vec![AgentKind::Claude], false, false);
         let reloaded = workflow::load_state(root, phase).unwrap();
         let err = result
             .expect_err("a fallback equal to the run's agent is refused")
@@ -7057,8 +8805,8 @@ mod tests {
         );
         assert_eq!(reloaded.gate_notify_cmd.as_deref(), Some(SAVED_NOTIFY));
         assert_eq!(reloaded.agent, AgentKind::Claude);
-        assert_eq!(reloaded.fallback_agent, None);
-        assert!(!reloaded.fallback_consumed);
+        assert!(reloaded.fallback_agents.is_empty());
+        assert!(reloaded.fallback_spent.is_empty());
         assert!(reloaded.stopped);
     }
 
@@ -8865,6 +10613,7 @@ mod tests {
                 "no unit",
                 reviews,
                 written.as_ref(),
+                None,
             );
 
             let on_disk = workflow::load_state(root, phase).unwrap();
@@ -8918,7 +10667,14 @@ mod tests {
             Ok::<(), workflow::WorkflowError>(())
         })
         .unwrap();
-        re_mark_stopped_after_failed_launch(&mut state, phase, "no unit", false, written.as_ref());
+        re_mark_stopped_after_failed_launch(
+            &mut state,
+            phase,
+            "no unit",
+            false,
+            written.as_ref(),
+            None,
+        );
         let on_disk = workflow::load_state(root, phase).unwrap();
         assert_eq!(
             on_disk.stop_reason.as_deref(),
@@ -8929,6 +10685,91 @@ mod tests {
             "the runner's stop is kept as it is"
         );
         assert!(events_named(root, "resume_launch_failed").is_empty());
+    }
+
+    /// #584 item 3: `resume --agent <same>` clears a recorded canary refusal in its
+    /// commit; when the launch then fails before any runner ran, the refusal is put
+    /// back, so a later plain `resume` is still refused. Control: a state a runner
+    /// changed since resume's commit keeps its own canary (none here).
+    #[test]
+    fn a_failed_same_agent_resume_launch_keeps_the_canary_refusal() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5449);
+        let refused = canary::CanaryOutcome::Absent;
+        let mut state = State::new(phase, AgentKind::Claude, Mode::Supervise, root.into());
+        // As resume's commit left it: the refusal cleared, the run active.
+        state.canary = None;
+        workflow::save_state(&state).unwrap();
+        let written = serde_json::to_value(&state).ok();
+
+        re_mark_stopped_after_failed_launch(
+            &mut state,
+            phase,
+            "no unit",
+            false,
+            written.as_ref(),
+            Some(&(AgentKind::Claude, refused.clone())),
+        );
+
+        let on_disk = workflow::load_state(root, phase).unwrap();
+        assert_eq!(
+            on_disk.canary,
+            Some(refused.clone()),
+            "the refusal is put back"
+        );
+        assert!(
+            refuse_recorded_canary_for_resume(&on_disk, None).is_err(),
+            "a later plain resume is still refused"
+        );
+
+        // Control: a runner wrote the state after resume's commit.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5450);
+        let mut state = State::new(phase, AgentKind::Claude, Mode::Supervise, root.into());
+        workflow::save_state(&state).unwrap();
+        let written = serde_json::to_value(&state).ok();
+        workflow::update_state(root, phase, |on_disk| {
+            on_disk.launch_id = Some("00000000000000f9".to_string());
+            Ok::<(), workflow::WorkflowError>(())
+        })
+        .unwrap();
+        re_mark_stopped_after_failed_launch(
+            &mut state,
+            phase,
+            "no unit",
+            false,
+            written.as_ref(),
+            Some(&(AgentKind::Claude, refused.clone())),
+        );
+        let on_disk = workflow::load_state(root, phase).unwrap();
+        assert_eq!(
+            on_disk.canary, None,
+            "a runner's state keeps its own canary"
+        );
+
+        // Re-review control: resume handed the run to codex (the handoff cleared the
+        // canary for codex), so claude's outcome is never put on codex's state (D-04).
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5451);
+        let mut state = State::new(phase, AgentKind::Codex, Mode::Supervise, root.into());
+        workflow::save_state(&state).unwrap();
+        let written = serde_json::to_value(&state).ok();
+        re_mark_stopped_after_failed_launch(
+            &mut state,
+            phase,
+            "no unit",
+            false,
+            written.as_ref(),
+            Some(&(AgentKind::Claude, refused.clone())),
+        );
+        let on_disk = workflow::load_state(root, phase).unwrap();
+        assert_eq!(
+            on_disk.canary, None,
+            "claude's canary does not carry over to codex"
+        );
     }
 
     /// 54.3 R3-M1: a failed `resume --reviews` launch whose record is lost still leaves
@@ -8945,7 +10786,14 @@ mod tests {
         std::fs::create_dir_all(devflow_core::events::events_path(root)).unwrap();
         let written = serde_json::to_value(&state).ok();
 
-        re_mark_stopped_after_failed_launch(&mut state, phase, "no unit", true, written.as_ref());
+        re_mark_stopped_after_failed_launch(
+            &mut state,
+            phase,
+            "no unit",
+            true,
+            written.as_ref(),
+            None,
+        );
 
         let on_disk = workflow::load_state(root, phase).unwrap();
         assert!(
@@ -9108,48 +10956,49 @@ mod tests {
         String::from_utf8(output.stdout).unwrap().trim().to_string()
     }
 
-    /// R-2: the fallback is selected only at Code, and only while it is set,
-    /// unused and different from the agent driving the run. Every `Stage` is
-    /// named in the match, so a new stage is a compile error here rather than
-    /// a case nobody decided.
+    /// FAIL-01 (D-05, supersedes 51 R-2): the selector has no stage term. At Plan,
+    /// Code and Validate it returns the first unused rotation member, skipping a
+    /// member equal to the run's agent; an empty rotation selects nothing. Every
+    /// `Stage` is named in the loop, so a new stage is a decision made here.
     #[test]
-    fn failover_target_selects_the_fallback_only_at_code() {
+    fn the_next_rotation_member_is_selected_at_every_stage() {
         let mut state = State::new(
             PhaseId::new(5100),
             AgentKind::Claude,
             Mode::Supervise,
             PathBuf::from("/repo"),
         );
-        state.fallback_agent = Some(AgentKind::Codex);
+        state.fallback_agents = vec![AgentKind::Codex, AgentKind::Pi];
         for stage in [Stage::Plan, Stage::Code, Stage::Validate] {
-            let expected = match stage {
-                Stage::Code => Some(AgentKind::Codex),
-                Stage::Plan | Stage::Validate => None,
-            };
+            state.stage = stage;
             assert_eq!(
-                failover_target(&state, stage),
-                expected,
-                "an unused fallback at {stage}"
+                next_rotation_member(&state),
+                Some(AgentKind::Codex),
+                "the first unused member at {stage}"
             );
         }
 
-        let mut consumed = state.clone();
-        consumed.fallback_consumed = true;
+        let mut after_a_hop = state.clone();
+        after_a_hop.fallback_agents = vec![AgentKind::Pi];
         assert_eq!(
-            failover_target(&consumed, Stage::Code),
-            None,
-            "a consumed fallback is never selected again"
+            next_rotation_member(&after_a_hop),
+            Some(AgentKind::Pi),
+            "a popped member is never selected again"
         );
-        let mut same = state.clone();
-        same.fallback_agent = Some(AgentKind::Claude);
+        let mut self_first = state.clone();
+        self_first.fallback_agents = vec![AgentKind::Claude, AgentKind::Pi];
         assert_eq!(
-            failover_target(&same, Stage::Code),
-            None,
-            "a fallback equal to the run's agent is no handoff"
+            next_rotation_member(&self_first),
+            Some(AgentKind::Pi),
+            "a member equal to the run's agent is no handoff"
         );
-        let mut absent = state;
-        absent.fallback_agent = None;
-        assert_eq!(failover_target(&absent, Stage::Code), None, "no fallback");
+        let mut empty = state;
+        empty.fallback_agents.clear();
+        assert_eq!(
+            next_rotation_member(&empty),
+            None,
+            "an empty rotation behaves as no fallback"
+        );
     }
 
     /// Write the rate-limit envelope as the phase's capture, for an advance
@@ -9204,7 +11053,7 @@ mod tests {
             root.to_path_buf(),
         );
         state.stage = Stage::Code;
-        state.fallback_agent = Some(AgentKind::Codex);
+        state.fallback_agents = vec![AgentKind::Codex];
         workflow::save_state(&state).unwrap();
         write_rate_limit_capture(root, phase);
 
@@ -9230,9 +11079,10 @@ mod tests {
             "a refused handoff is not a handoff"
         );
         assert_eq!(reloaded.agent, AgentKind::Claude);
-        assert!(
-            !reloaded.fallback_consumed,
-            "only a committed hop consumes it"
+        assert_eq!(
+            (reloaded.fallback_agents, reloaded.fallback_spent),
+            (vec![AgentKind::Codex], vec![]),
+            "only a committed hop pops the member"
         );
         assert_eq!(
             reloaded.infra_failures, 0,
@@ -9240,20 +11090,65 @@ mod tests {
         );
     }
 
-    /// R-2: a rate limit at Plan with an unused fallback configured waits at
-    /// the Plan gate and leaves the fallback alone. A `codex` stub is on PATH, so
-    /// the absence of a hop is not explained by a missing binary.
+    /// Run `advance` for `phase` on a scoped thread that records its stage launches,
+    /// and abort the `stage` gate if one opens first, so a run that waits at the gate
+    /// instead of handing off fails its caller's assertions rather than hanging.
+    /// Returns the launches recorded, whether the gate opened, and `advance`'s error.
+    fn advance_recording_launches(
+        root: &Path,
+        phase: PhaseId,
+        stage: Stage,
+    ) -> (Vec<(Stage, AgentKind)>, bool, Option<String>) {
+        const WITHIN: std::time::Duration = std::time::Duration::from_secs(30);
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                LAUNCH_PROBE.set(Some(Vec::new()));
+                let error = advance(root, Some(phase)).err().map(|err| err.to_string());
+                (LAUNCH_PROBE.take().expect("the probe was set"), error)
+            });
+            let started = std::time::Instant::now();
+            let mut gate_opened = false;
+            while !worker.is_finished() {
+                if Gates::gate_path(root, phase, stage).exists() {
+                    gate_opened = true;
+                    answer_open_gate(root, phase, stage, &abort_response("abort: test cleanup"))
+                        .unwrap();
+                    break;
+                }
+                assert!(
+                    started.elapsed() < WITHIN,
+                    "advance neither returned nor opened the {stage} gate within {WITHIN:?}"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            let (probe, error) = worker.join().unwrap();
+            (probe, gate_opened, error)
+        })
+    }
+
+    /// FAIL-01 (D-05, supersedes 51 R-2): a denial at Plan with the rotation
+    /// `[codex, pi]` hands the run to codex in the same worktree and relaunches
+    /// Plan under it. The handoff commit pops codex from the unused rotation and
+    /// records claude as spent (D-02, D-07), and one `agent_handoff` names the
+    /// reason `rate_limited`.
     ///
-    /// Supervise mode, so that with the stage term removed from
-    /// [`failover_target`] this run reaches a committed hop rather than a
-    /// preflight refusal (the RED-equivalent this control was checked with).
+    /// Supervise mode, so the candidate's preflight admits the codex launch; the
+    /// `claude` and `codex` stubs wait, so the relaunched stage writes nothing more.
     #[test]
-    fn a_rate_limit_at_plan_with_a_fallback_waits_at_the_plan_gate() {
+    fn a_denial_at_plan_hands_off_to_the_next_rotation_member() {
         const NAME: &str =
-            "pipeline_launch::tests::a_rate_limit_at_plan_with_a_fallback_waits_at_the_plan_gate";
-        enter_agent_free_child!(NAME, "codex");
+            "pipeline_launch::tests::a_denial_at_plan_hands_off_to_the_next_rotation_member";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            let path_dir = waiting_agents_dir();
+            let output =
+                crate::test_support::run_hermetic_test_in_child(NAME, path_dir.path(), &[]);
+            devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
+        init_repo(root);
+        ignore_devflow_dir(root);
         let phase = PhaseId::new(5104);
         let mut state = State::new(
             phase,
@@ -9262,29 +11157,91 @@ mod tests {
             root.to_path_buf(),
         );
         state.stage = Stage::Plan;
-        state.fallback_agent = Some(AgentKind::Codex);
+        state.fallback_agents = vec![AgentKind::Codex, AgentKind::Pi];
         workflow::save_state(&state).unwrap();
         write_rate_limit_capture(root, phase);
 
-        let reloaded = state_on_disk_at_gate(root, phase, Stage::Plan, || {
+        let (probe, gate_opened, error) = advance_recording_launches(root, phase, Stage::Plan);
+
+        assert!(
+            !gate_opened,
+            "a denial at Plan with a rotation hands off instead of waiting at the Plan gate"
+        );
+        assert_eq!(error, None, "advance failed");
+        assert_eq!(
+            probe,
+            vec![(Stage::Plan, AgentKind::Codex)],
+            "Plan is relaunched once, under the first rotation member"
+        );
+        let reloaded = workflow::load_state(root, phase).unwrap();
+        assert_eq!(reloaded.agent, AgentKind::Codex);
+        assert_eq!(reloaded.stage, Stage::Plan, "the same stage, not the next");
+        assert_eq!(
+            reloaded.fallback_agents,
+            vec![AgentKind::Pi],
+            "the target is popped from the unused rotation"
+        );
+        assert_eq!(
+            reloaded.fallback_spent,
+            vec![AgentKind::Claude],
+            "the agent the hop left is spent"
+        );
+        let handoffs = events_named(root, "agent_handoff");
+        assert_eq!(handoffs.len(), 1, "one handoff: {handoffs:?}");
+        assert_eq!(handoffs[0]["stage"], "plan", "{}", handoffs[0]);
+        assert_eq!(handoffs[0]["from_agent"], "claude", "{}", handoffs[0]);
+        assert_eq!(handoffs[0]["to_agent"], "codex", "{}", handoffs[0]);
+        assert_eq!(handoffs[0]["reason"], "rate_limited", "{}", handoffs[0]);
+    }
+
+    /// Operator answer Q1 (2026-12-14): a loaded state whose only fallback is the old
+    /// scalar `fallback_agent` (no `fallback_agents` key) has no rotation, so a rate
+    /// limit at Code waits at the gate and emits no `agent_handoff`. A `codex` stub is
+    /// on PATH, so the absent hop is not a missing binary's doing.
+    #[test]
+    fn a_state_with_only_the_old_scalar_fallback_has_no_rotation() {
+        const NAME: &str =
+            "pipeline_launch::tests::a_state_with_only_the_old_scalar_fallback_has_no_rotation";
+        enter_agent_free_child!(NAME, "codex");
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5105);
+        let mut state = State::new(
+            phase,
+            AgentKind::Claude,
+            Mode::Supervise,
+            root.to_path_buf(),
+        );
+        state.stage = Stage::Code;
+        workflow::save_state(&state).unwrap();
+        let path = workflow::state_path(root, phase);
+        let mut json: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        json.remove("fallback_agents");
+        json.remove("fallback_spent");
+        json.insert("fallback_agent".into(), serde_json::json!("codex"));
+        json.insert("fallback_consumed".into(), serde_json::json!(false));
+        std::fs::write(&path, serde_json::to_string(&json).unwrap()).unwrap();
+        assert!(
+            workflow::load_state(root, phase)
+                .unwrap()
+                .fallback_agents
+                .is_empty(),
+            "control: the old scalar loads as no rotation"
+        );
+        write_rate_limit_capture(root, phase);
+
+        let reloaded = state_on_disk_at_gate(root, phase, Stage::Code, || {
             advance(root, Some(phase)).unwrap();
         });
 
-        // The hop checks come first so that a hop at Plan is the failure
-        // reported, not its knock-on missing gate.
         assert!(
             events_named(root, "agent_handoff").is_empty(),
-            "no handoff at Plan: {:?}",
+            "no rotation, no hop: {:?}",
             events_named(root, "agent_handoff")
         );
-        assert!(
-            events_named(root, "agent_handoff_refused").is_empty(),
-            "Plan never attempts a handoff"
-        );
-        assert_waited_at_the_gate(root, phase, Stage::Plan);
+        assert_waited_at_the_gate(root, phase, Stage::Code);
         assert_eq!(reloaded.agent, AgentKind::Claude);
-        assert_eq!(reloaded.fallback_agent, Some(AgentKind::Codex));
-        assert!(!reloaded.fallback_consumed);
     }
 
     // ---- 51-06: what crosses the hop, and its boundaries at Code ----
@@ -9364,7 +11321,7 @@ mod tests {
             &mut state,
             AgentKind::Claude,
             HandoffReason::RateLimited,
-            None,
+            HandoffExtras::default(),
             &mut std::io::stdout(),
         )
         .unwrap();
@@ -9433,7 +11390,7 @@ mod tests {
             &mut state,
             AgentKind::Codex,
             HandoffReason::RateLimited,
-            None,
+            HandoffExtras::default(),
             &mut std::io::stdout(),
         )
         .unwrap();
@@ -9456,7 +11413,8 @@ mod tests {
     }
 
     /// D-13 (#299), the control: the rate-limit failover's handoff passes no re-arm, so
-    /// its one commit still spends the fallback and leaves the saved fallback as it was.
+    /// its one commit records the agent it leaves as spent and pops its target from the
+    /// rotation, leaving the rest of the rotation as it was.
     #[test]
     fn a_rate_limit_handoff_still_spends_the_fallback() {
         const NAME: &str = "pipeline_launch::tests::a_rate_limit_handoff_still_spends_the_fallback";
@@ -9472,8 +11430,7 @@ mod tests {
             root.to_path_buf(),
         );
         state.stage = Stage::Code;
-        state.fallback_agent = Some(AgentKind::Codex);
-        state.fallback_consumed = false;
+        state.fallback_agents = vec![AgentKind::Codex, AgentKind::Pi];
         workflow::save_state(&state).unwrap();
 
         let outcome = hand_off_agent(
@@ -9481,7 +11438,7 @@ mod tests {
             &mut state,
             AgentKind::Codex,
             HandoffReason::RateLimited,
-            None,
+            HandoffExtras::default(),
             &mut std::io::stdout(),
         )
         .unwrap();
@@ -9494,14 +11451,15 @@ mod tests {
 
         let reloaded = workflow::load_state(root, phase).unwrap();
         assert_eq!(reloaded.agent, AgentKind::Codex);
-        assert!(
-            reloaded.fallback_consumed,
-            "the failover spends the fallback"
+        assert_eq!(
+            reloaded.fallback_spent,
+            vec![AgentKind::Claude],
+            "the failover spends the agent it leaves"
         );
         assert_eq!(
-            reloaded.fallback_agent,
-            Some(AgentKind::Codex),
-            "the failover leaves the saved fallback as it was"
+            reloaded.fallback_agents,
+            vec![AgentKind::Pi],
+            "the failover pops its target and leaves the rest of the rotation"
         );
         let handoffs = events_named(root, "agent_handoff");
         assert_eq!(handoffs.len(), 1, "{handoffs:?}");
@@ -9539,7 +11497,7 @@ mod tests {
             root.to_path_buf(),
         );
         state.stage = Stage::Code;
-        state.fallback_agent = Some(AgentKind::Codex);
+        state.fallback_agents = vec![AgentKind::Codex];
         workflow::save_state(&state).unwrap();
         write_rate_limit_capture(root, phase);
 
@@ -9554,7 +11512,11 @@ mod tests {
         assert_eq!(handoff["commit_count"], 0, "{handoff}");
         assert_eq!(handoff["tree_dirty"], false, "{handoff}");
         assert_eq!(reloaded.agent, AgentKind::Codex);
-        assert!(reloaded.fallback_consumed);
+        assert_eq!(
+            (reloaded.fallback_agents, reloaded.fallback_spent),
+            (vec![], vec![AgentKind::Claude]),
+            "the hop popped codex and spent claude"
+        );
         assert_eq!(
             launch.map(|launch| (launch.state.stage, launch.state.agent)),
             Some((Stage::Code, AgentKind::Codex)),
@@ -9567,14 +11529,14 @@ mod tests {
     }
 
     /// A Supervise-mode Code run of `phase` under Claude in a fresh repo at `root`,
-    /// with `fallback` and `consumed` saved, its `infra_failures` at `infra`, and a
+    /// with `rotation` and `spent` saved, its `infra_failures` at `infra`, and a
     /// rate-limit capture for `advance` to read. Its delivery canary is recorded
     /// `Confirmed`, so a Claude relaunch runs none.
     fn save_rate_limited_code_run(
         root: &Path,
         phase: PhaseId,
-        fallback: Option<AgentKind>,
-        consumed: bool,
+        rotation: &[AgentKind],
+        spent: &[AgentKind],
         infra: u32,
     ) {
         init_repo(root);
@@ -9585,8 +11547,8 @@ mod tests {
             root.to_path_buf(),
         );
         state.stage = Stage::Code;
-        state.fallback_agent = fallback;
-        state.fallback_consumed = consumed;
+        state.fallback_agents = rotation.to_vec();
+        state.fallback_spent = spent.to_vec();
         state.infra_failures = infra;
         state.canary = Some(canary::CanaryOutcome::Confirmed);
         workflow::save_state(&state).unwrap();
@@ -9617,7 +11579,7 @@ mod tests {
         let with_fallback = tempfile::tempdir().unwrap();
         let root = with_fallback.path();
         let phase = PhaseId::new(5164);
-        save_rate_limited_code_run(root, phase, Some(AgentKind::Codex), false, below_ceiling);
+        save_rate_limited_code_run(root, phase, &[AgentKind::Codex], &[], below_ceiling);
         let result = advance(root, Some(phase));
         let reloaded = workflow::load_state(root, phase);
         result.unwrap();
@@ -9636,7 +11598,7 @@ mod tests {
         let without_fallback = tempfile::tempdir().unwrap();
         let control_root = without_fallback.path();
         let control_phase = PhaseId::new(5165);
-        save_rate_limited_code_run(control_root, control_phase, None, false, below_ceiling);
+        save_rate_limited_code_run(control_root, control_phase, &[], &[], below_ceiling);
         let at_gate = state_on_disk_at_gate(control_root, control_phase, Stage::Code, || {
             advance(control_root, Some(control_phase)).unwrap();
         });
@@ -9655,23 +11617,23 @@ mod tests {
         );
     }
 
-    /// D-05: one hop per run, no automatic switch back. Once the fallback is
-    /// consumed, a later Code rate limit waits at the Code gate on the current agent.
-    /// Second fixture, the adjacency edge at runtime: an unconsumed fallback equal
-    /// to the agent is no handoff either. A `codex` stub is on PATH, so a missing
+    /// D-02: the rotation is walked once, with no automatic switch back. Once it is
+    /// used up, a later Code rate limit waits at the Code gate on the current agent.
+    /// Second fixture, the adjacency edge at runtime: a rotation whose only member is
+    /// the run's agent is no handoff either. A `codex` stub is on PATH, so a missing
     /// binary does not explain the absent hop.
     #[test]
     fn a_rate_limit_after_the_one_hop_waits_at_the_gate() {
         const NAME: &str =
             "pipeline_launch::tests::a_rate_limit_after_the_one_hop_waits_at_the_gate";
         enter_agent_free_child!(NAME, "codex");
-        for (phase, fallback, consumed) in [
-            (PhaseId::new(5166), AgentKind::Codex, true),
-            (PhaseId::new(5167), AgentKind::Claude, false),
+        for (phase, rotation, spent) in [
+            (PhaseId::new(5166), vec![], vec![AgentKind::Codex]),
+            (PhaseId::new(5167), vec![AgentKind::Claude], vec![]),
         ] {
             let dir = tempfile::tempdir().unwrap();
             let root = dir.path();
-            save_rate_limited_code_run(root, phase, Some(fallback), consumed, 0);
+            save_rate_limited_code_run(root, phase, &rotation, &spent, 0);
 
             let reloaded = state_on_disk_at_gate(root, phase, Stage::Code, || {
                 advance(root, Some(phase)).unwrap();
@@ -9684,8 +11646,649 @@ mod tests {
             );
             assert_waited_at_the_gate(root, phase, Stage::Code);
             assert_eq!(reloaded.agent, AgentKind::Claude, "phase {phase}");
-            assert_eq!(reloaded.fallback_consumed, consumed, "phase {phase}");
+            assert_eq!(
+                (reloaded.fallback_agents, reloaded.fallback_spent),
+                (rotation, spent),
+                "phase {phase}: the rotation is unchanged"
+            );
         }
+    }
+
+    // ---- 55-08: the rotation walk falls through and ends at 52's gate ----
+
+    /// The real `sleep`, linked into a stub PATH dir so a stub's wait works there.
+    fn link_sleep(path_dir: &Path) {
+        let real_sleep = ["/usr/bin/sleep", "/bin/sleep"]
+            .into_iter()
+            .map(Path::new)
+            .find(|path| path.is_file())
+            .expect("sleep must exist to run this test");
+        let link = path_dir.join("sleep");
+        if !link.exists() {
+            std::os::unix::fs::symlink(real_sleep, link).unwrap();
+        }
+    }
+
+    /// A `pi` that answers `pi auth check` ready (as `PiDriver::health` requires), exits
+    /// 0 for `pi list`, and otherwise waits (bounded, about 60 s) like the stubs of
+    /// [`waiting_agents_dir`], so a stage relaunched onto it stays running.
+    const PI_READY_WAITING_STUB: &str = "#!/bin/sh\ncase \"$1\" in\n  \
+         auth) printf '%s\\n' '{\"status\":\"ready\"}'; exit 0 ;;\n  list|--version) exit 0 ;;\nesac\n\
+         i=0\nwhile [ ! -e never-released ] && [ \"$i\" -lt 1200 ]; do sleep 0.05; i=$((i+1)); done\n\
+         exit 0\n";
+
+    /// A `pi` whose `pi auth check` hangs (60 s): the bounded probe (#287) times it out.
+    const PI_HUNG_STUB: &str =
+        "#!/bin/sh\ncase \"$1\" in\n  auth) exec sleep 60 ;;\nesac\nexit 0\n";
+
+    /// Run the child half of `name` with `path_dir` as its PATH; true in the parent.
+    fn parent_of_a_child_with(name: &str, path_dir: tempfile::TempDir) -> bool {
+        if devflow_core::test_support::in_child_test(name) {
+            return false;
+        }
+        let output = crate::test_support::run_hermetic_test_in_child(name, path_dir.path(), &[]);
+        devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, name);
+        true
+    }
+
+    /// A Supervise-mode Code run of `phase` under Claude at `root` with `rotation`
+    /// unused, nothing spent and a rate-limit capture for `advance` to read.
+    fn save_rate_limited_claude_code_run(root: &Path, phase: PhaseId, rotation: &[AgentKind]) {
+        init_repo(root);
+        ignore_devflow_dir(root);
+        let mut state = State::new(
+            phase,
+            AgentKind::Claude,
+            Mode::Supervise,
+            root.to_path_buf(),
+        );
+        state.stage = Stage::Code;
+        state.fallback_agents = rotation.to_vec();
+        workflow::save_state(&state).unwrap();
+        write_rate_limit_capture(root, phase);
+    }
+
+    /// FAIL-01 (D-07, operator Q2): a rotation member refused at runtime (here codex,
+    /// whose binary is absent) falls through to the next. One `agent_handoff_refused`
+    /// names codex, then one `agent_handoff` hands the run to pi and Code relaunches
+    /// under pi. The refused member stays unused; only the agent the hop left is spent.
+    #[test]
+    fn a_refused_rotation_member_falls_through_to_the_next() {
+        const NAME: &str =
+            "pipeline_launch::tests::a_refused_rotation_member_falls_through_to_the_next";
+        let path_dir = waiting_agents_dir();
+        std::fs::remove_file(path_dir.path().join("codex")).unwrap();
+        devflow_core::test_support::write_executable(
+            &path_dir.path().join("pi"),
+            PI_READY_WAITING_STUB,
+        );
+        if parent_of_a_child_with(NAME, path_dir) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5880);
+        save_rate_limited_claude_code_run(root, phase, &[AgentKind::Codex, AgentKind::Pi]);
+
+        let (probe, gate_opened, error) = advance_recording_launches(root, phase, Stage::Code);
+
+        assert!(
+            !gate_opened,
+            "a refused member falls through to the next instead of waiting at the gate"
+        );
+        assert_eq!(error, None, "advance failed");
+        let refused = events_named(root, "agent_handoff_refused");
+        assert_eq!(refused.len(), 1, "one refusal: {refused:?}");
+        assert_eq!(refused[0]["to_agent"], "codex", "{}", refused[0]);
+        assert_eq!(refused[0]["from_agent"], "claude", "{}", refused[0]);
+        assert!(
+            refused[0]["reason"]
+                .as_str()
+                .is_some_and(|reason| reason.contains("not found")),
+            "the refusal names the missing binary: {}",
+            refused[0]
+        );
+        let handoffs = events_named(root, "agent_handoff");
+        assert_eq!(handoffs.len(), 1, "one handoff: {handoffs:?}");
+        assert_eq!(handoffs[0]["from_agent"], "claude", "{}", handoffs[0]);
+        assert_eq!(handoffs[0]["to_agent"], "pi", "{}", handoffs[0]);
+        assert_eq!(handoffs[0]["reason"], "rate_limited", "{}", handoffs[0]);
+        assert_eq!(
+            probe,
+            vec![(Stage::Code, AgentKind::Pi)],
+            "Code is relaunched once, under pi"
+        );
+        let reloaded = workflow::load_state(root, phase).unwrap();
+        assert_eq!(reloaded.agent, AgentKind::Pi);
+        assert_eq!(
+            reloaded.fallback_agents,
+            vec![AgentKind::Codex],
+            "the refused member stays unused"
+        );
+        assert_eq!(reloaded.fallback_spent, vec![AgentKind::Claude]);
+    }
+
+    /// FAIL-01 (D-06, D-07): when every member is refused, each refusal is recorded
+    /// and the run waits at 52's rate-limit gate on the agent it is on. The gate keeps
+    /// the original reset clause and says the rotation is exhausted, naming the
+    /// members this walk refused (review round 1 should-fix).
+    #[test]
+    fn every_rotation_member_refused_waits_at_the_rate_limit_gate() {
+        const NAME: &str =
+            "pipeline_launch::tests::every_rotation_member_refused_waits_at_the_rate_limit_gate";
+        enter_agent_free_child!(NAME, "claude");
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5881);
+        save_rate_limited_claude_code_run(root, phase, &[AgentKind::Codex, AgentKind::Pi]);
+        // A live-shape denial an hour out: the near lead, which carries the whole clause.
+        let reset = epoch_now() + 3600;
+        write_live_denial_capture(root, phase, reset);
+
+        let reloaded = state_on_disk_at_gate(root, phase, Stage::Code, || {
+            advance(root, Some(phase)).unwrap();
+        });
+
+        let refused = events_named(root, "agent_handoff_refused");
+        let targets: Vec<&serde_json::Value> =
+            refused.iter().map(|event| &event["to_agent"]).collect();
+        assert_eq!(
+            targets,
+            ["codex", "pi"],
+            "one refusal per member: {refused:?}"
+        );
+        assert!(events_named(root, "agent_handoff").is_empty(), "no hop");
+        assert_waited_at_the_gate(root, phase, Stage::Code);
+        let context = events_named(root, "gate_fired")[0]["context"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        assert!(
+            context.contains(&format!(
+                "the limit resets at {}",
+                devflow_core::reset_time::format_utc(reset)
+            )),
+            "the original reset clause: {context}"
+        );
+        assert!(
+            context
+                .contains("the fallback rotation is exhausted (spent: none; refused: codex, pi)"),
+            "the exhausted rotation and its refused members: {context}"
+        );
+        assert_eq!(reloaded.agent, AgentKind::Claude);
+        assert_eq!(
+            (reloaded.fallback_agents, reloaded.fallback_spent),
+            (vec![AgentKind::Codex, AgentKind::Pi], vec![]),
+            "refused members stay unused"
+        );
+    }
+
+    /// D-17 (#287): a member whose health check hangs is a named refusal at the
+    /// handoff: `agent_handoff_refused`'s reason starts with `HEALTH_CHECK_TIMED_OUT`,
+    /// and its own `agent_health_check_timed_out` event (`during: handoff`) names pi.
+    #[test]
+    fn a_hung_member_health_check_is_a_refused_handoff() {
+        const NAME: &str =
+            "pipeline_launch::tests::a_hung_member_health_check_is_a_refused_handoff";
+        let path_dir = agent_free_dir_with_agent_stub("claude");
+        devflow_core::test_support::write_executable(&path_dir.path().join("pi"), PI_HUNG_STUB);
+        link_sleep(path_dir.path());
+        if parent_of_a_child_with(NAME, path_dir) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5882);
+        save_rate_limited_claude_code_run(root, phase, &[AgentKind::Pi]);
+
+        state_on_disk_at_gate(root, phase, Stage::Code, || {
+            advance(root, Some(phase)).unwrap();
+        });
+
+        let refused = events_named(root, "agent_handoff_refused");
+        assert_eq!(refused.len(), 1, "{refused:?}");
+        assert_eq!(refused[0]["to_agent"], "pi", "{}", refused[0]);
+        assert!(
+            refused[0]["reason"]
+                .as_str()
+                .is_some_and(|reason| reason.starts_with(agents::HEALTH_CHECK_TIMED_OUT)),
+            "the refusal is named a timeout: {}",
+            refused[0]
+        );
+        let timed_out = events_named(root, "agent_health_check_timed_out");
+        assert_eq!(timed_out.len(), 1, "one timeout event: {timed_out:?}");
+        assert_eq!(timed_out[0]["agent"], "pi", "{}", timed_out[0]);
+        assert_eq!(timed_out[0]["stage"], "code", "{}", timed_out[0]);
+        assert_eq!(timed_out[0]["during"], "handoff", "{}", timed_out[0]);
+        // #584 item 14: the timeout is "followed by its agent_handoff_refused".
+        let timed_out_at = first_event_at(root, "agent_health_check_timed_out");
+        let refused_at = first_event_at(root, "agent_handoff_refused");
+        assert!(
+            timed_out_at.is_some() && timed_out_at < refused_at,
+            "the timeout precedes the refusal: {timed_out_at:?} {refused_at:?}"
+        );
+    }
+
+    /// The Claude stream `init` event (`V3_INIT_EVENT` in `agent_result.rs`), whose
+    /// presence makes Layer 1 read a capture as a Claude event stream.
+    const CLAUDE_INIT_EVENT: &str = r#"{"type":"system","subtype":"init","cwd":"/tmp/scratchpad/999.64-experiment","session_id":"559fef4d-2053-459e-b7a7-f3200c3b3790","tools":["Task","Bash","Read","Write"],"mcp_servers":[{"name":"github","status":"pending"}],"model":"claude-opus-5[1m]","permissionMode":"bypassPermissions","slash_commands":["gsd-execute-phase"],"capabilities":["interrupt_receipt_v1","interrupt_cancel_queued_v1","msg_lifecycle_v1"],"uuid":"597e1613-77cb-4cdd-a716-2aa75dc58c0b"}"#;
+
+    /// The current time in Unix epoch seconds, the base a test's reset is computed
+    /// from, so no fixed epoch ages from future to past.
+    fn epoch_now() -> i64 {
+        i64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+        )
+        .unwrap()
+    }
+
+    /// Write `phase`'s capture as a Claude stream holding the live-shape quota denial
+    /// (D-14) whose `resetsAt` is `reset`, for an advance run with no agent.
+    fn write_live_denial_capture(root: &Path, phase: PhaseId, reset: i64) {
+        let denial = devflow_core::test_support::live_shape_denial_event(
+            devflow_core::test_support::LIVE_RATE_LIMIT_EVENT_PHASE44,
+            Some(reset),
+        );
+        let stdout = devflow_core::agent_result::stdout_path(root, phase);
+        std::fs::create_dir_all(stdout.parent().unwrap()).unwrap();
+        std::fs::write(&stdout, format!("{CLAUDE_INIT_EVENT}\n{denial}\n")).unwrap();
+    }
+
+    /// D-06 control (review round 1 should-fix): after a hop from a codex start (run
+    /// on claude, codex spent, nothing unused), a live-shape claude denial with a known
+    /// reset ends at 52's rate-limit gate exactly as with no rotation: `not_before` is
+    /// the reset plus `RATE_LIMIT_RELAUNCH_MARGIN_SECS` and the timer is armed. The
+    /// gate says the rotation is exhausted and names codex as spent.
+    #[test]
+    fn an_exhausted_rotation_with_a_known_reset_arms_the_timer() {
+        const NAME: &str =
+            "pipeline_launch::tests::an_exhausted_rotation_with_a_known_reset_arms_the_timer";
+        enter_agent_free_child!(NAME, "claude");
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        init_repo(root);
+        let phase = PhaseId::new(5883);
+        let mut state = State::new(
+            phase,
+            AgentKind::Claude,
+            Mode::Supervise,
+            root.to_path_buf(),
+        );
+        state.stage = Stage::Code;
+        state.fallback_spent = vec![AgentKind::Codex];
+        assert!(
+            !state.fallback_spent.contains(&state.agent),
+            "fixture: the run's agent is never spent"
+        );
+        workflow::save_state(&state).unwrap();
+        let reset = epoch_now() + 3600;
+        write_live_denial_capture(root, phase, reset);
+
+        let gate_path = Gates::gate_path(root, phase, Stage::Code);
+        let (gate, on_disk) = std::thread::scope(|scope| {
+            let worker = scope.spawn(|| advance(root, Some(phase)));
+            let started = std::time::Instant::now();
+            while !gate_path.exists() {
+                assert!(!worker.is_finished(), "advance returned without a gate");
+                assert!(
+                    started.elapsed() < Duration::from_secs(30),
+                    "no gate within 30 s"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let gate: devflow_core::gates::GateFile =
+                serde_json::from_str(&std::fs::read_to_string(&gate_path).unwrap()).unwrap();
+            let on_disk = workflow::load_state(root, phase).unwrap();
+            answer_open_gate(
+                root,
+                phase,
+                Stage::Code,
+                &abort_response("abort: test cleanup"),
+            )
+            .unwrap();
+            let _ = worker.join().unwrap();
+            (gate, on_disk)
+        });
+
+        assert!(
+            events_named(root, "agent_handoff").is_empty(),
+            "no member, no hop"
+        );
+        assert_eq!(
+            gate.gate_kind,
+            Some(devflow_core::gates::GateKind::RateLimit),
+            "52's rate-limit gate"
+        );
+        let not_before = reset + devflow_core::reset_time::RATE_LIMIT_RELAUNCH_MARGIN_SECS;
+        assert_eq!(gate.not_before, Some(not_before), "reset plus the margin");
+        assert_eq!(
+            crate::pipeline_gate::rate_limit_timer_deadline(&on_disk, &gate),
+            Some(not_before),
+            "52's timer is armed after a rotation"
+        );
+        assert!(
+            gate.context
+                .contains("the fallback rotation is exhausted (spent: codex; refused: none)"),
+            "{}",
+            gate.context
+        );
+    }
+
+    /// D-17 (#287) at resume: `resume --fallback-agent pi` with a pi whose health check
+    /// hangs is refused within the bound, names the timeout, emits one
+    /// `agent_health_check_timed_out` (`during: resume`) naming pi, and leaves the
+    /// state file as it was.
+    #[test]
+    fn resume_with_a_hung_fallback_member_emits_the_timeout_event() {
+        const NAME: &str =
+            "pipeline_launch::tests::resume_with_a_hung_fallback_member_emits_the_timeout_event";
+        let path_dir = agent_free_dir_with_agent_stub("claude");
+        add_agent_stub(path_dir.path(), "codex");
+        devflow_core::test_support::write_executable(&path_dir.path().join("pi"), PI_HUNG_STUB);
+        link_sleep(path_dir.path());
+        if parent_of_a_child_with(NAME, path_dir) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5884);
+        save_stopped_code_run(root, phase, &[], &[]);
+        let state_file = workflow::state_path(root, phase);
+        let before = std::fs::read(&state_file).unwrap();
+
+        let err = resume_with_fallback(root, phase, None, vec![AgentKind::Pi], false, false)
+            .expect_err("a hung member is refused")
+            .to_string();
+
+        assert!(err.contains("--fallback-agent pi"), "{err}");
+        assert!(err.contains(agents::HEALTH_CHECK_TIMED_OUT), "{err}");
+        let timed_out = events_named(root, "agent_health_check_timed_out");
+        assert_eq!(timed_out.len(), 1, "one timeout event: {timed_out:?}");
+        assert_eq!(timed_out[0]["agent"], "pi", "{}", timed_out[0]);
+        assert_eq!(timed_out[0]["stage"], "code", "{}", timed_out[0]);
+        assert_eq!(timed_out[0]["during"], "resume", "{}", timed_out[0]);
+        assert_eq!(
+            std::fs::read(&state_file).unwrap(),
+            before,
+            "a refused resume leaves the state file as it was"
+        );
+    }
+
+    /// D-17 (#287, review WR-03) at resume: `resume --agent pi` with a pi whose health
+    /// check hangs is refused at the pre-check, names the timeout, emits one
+    /// `agent_health_check_timed_out` (`during: resume`) naming pi and the stage the
+    /// resume launches, hands nothing off and leaves the state file as it was.
+    #[test]
+    fn resume_agent_with_a_hung_target_emits_the_timeout_event() {
+        const NAME: &str =
+            "pipeline_launch::tests::resume_agent_with_a_hung_target_emits_the_timeout_event";
+        let path_dir = agent_free_dir_with_agent_stub("claude");
+        devflow_core::test_support::write_executable(&path_dir.path().join("pi"), PI_HUNG_STUB);
+        link_sleep(path_dir.path());
+        if parent_of_a_child_with(NAME, path_dir) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(6141);
+        save_stopped_code_run(root, phase, &[], &[]);
+        let state_file = workflow::state_path(root, phase);
+        let before = std::fs::read(&state_file).unwrap();
+
+        let err = resume_with_fallback(root, phase, Some(AgentKind::Pi), vec![], false, false)
+            .expect_err("a hung --agent target is refused")
+            .to_string();
+
+        assert!(err.contains("handoff to pi refused"), "{err}");
+        assert!(err.contains(agents::HEALTH_CHECK_TIMED_OUT), "{err}");
+        let timed_out = events_named(root, "agent_health_check_timed_out");
+        assert_eq!(timed_out.len(), 1, "one timeout event: {timed_out:?}");
+        assert_eq!(timed_out[0]["agent"], "pi", "{}", timed_out[0]);
+        assert_eq!(timed_out[0]["stage"], "code", "{}", timed_out[0]);
+        assert_eq!(timed_out[0]["during"], "resume", "{}", timed_out[0]);
+        assert!(
+            events_named(root, "agent_handoff").is_empty(),
+            "a refused --agent resume hands nothing off"
+        );
+        assert_eq!(
+            std::fs::read(&state_file).unwrap(),
+            before,
+            "a refused resume leaves the state file as it was"
+        );
+    }
+
+    /// D-17 (#287), #581, #584 item 14: `resume --agent pi` with a pi whose health check
+    /// hangs is checked once (#569), refused, and leaves `agent_health_check_timed_out`
+    /// (`during: resume`) followed by `agent_handoff_refused` naming the stage, both
+    /// agents and the timeout. The parent half counts one check.
+    #[test]
+    fn a_refused_resume_agent_records_the_timeout_then_the_refusal() {
+        const NAME: &str = "pipeline_launch::tests::\
+                            a_refused_resume_agent_records_the_timeout_then_the_refusal";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            let path_dir = agent_free_dir_with_agent_stub("claude");
+            devflow_core::test_support::write_executable(
+                &path_dir.path().join("pi"),
+                PI_READY_ONCE_THEN_HUNG_STUB,
+            );
+            // The first call answers ready, so seed it: every check this test makes hangs.
+            std::fs::write(path_dir.path().join("pi-auth-calls"), "seed\n").unwrap();
+            link_sleep(path_dir.path());
+            let output =
+                crate::test_support::run_hermetic_test_in_child(NAME, path_dir.path(), &[]);
+            devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
+            let calls =
+                std::fs::read_to_string(path_dir.path().join("pi-auth-calls")).unwrap_or_default();
+            assert_eq!(
+                calls.lines().count(),
+                2,
+                "the seed and one check: {calls:?}"
+            );
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(6142);
+        save_stopped_code_run(root, phase, &[], &[]);
+        let state_file = workflow::state_path(root, phase);
+        let before = std::fs::read(&state_file).unwrap();
+
+        let err = resume_with_fallback(root, phase, Some(AgentKind::Pi), vec![], false, false)
+            .expect_err("a hung --agent target is refused")
+            .to_string();
+
+        assert!(err.contains("handoff to pi refused"), "{err}");
+        assert!(err.contains(agents::HEALTH_CHECK_TIMED_OUT), "{err}");
+        let timed_out = events_named(root, "agent_health_check_timed_out");
+        assert_eq!(timed_out.len(), 1, "one timeout event: {timed_out:?}");
+        assert_eq!(timed_out[0]["during"], "resume", "{}", timed_out[0]);
+        let refused = events_named(root, "agent_handoff_refused");
+        assert_eq!(refused.len(), 1, "one refusal event: {refused:?}");
+        assert_eq!(refused[0]["stage"], "code", "{}", refused[0]);
+        assert_eq!(refused[0]["from_agent"], "claude", "{}", refused[0]);
+        assert_eq!(refused[0]["to_agent"], "pi", "{}", refused[0]);
+        assert!(
+            refused[0]["reason"]
+                .as_str()
+                .is_some_and(|reason| reason.starts_with(agents::HEALTH_CHECK_TIMED_OUT)),
+            "{}",
+            refused[0]
+        );
+        let timed_out_at = first_event_at(root, "agent_health_check_timed_out");
+        let refused_at = first_event_at(root, "agent_handoff_refused");
+        assert!(
+            timed_out_at < refused_at,
+            "the timeout precedes the refusal: {timed_out_at:?} {refused_at:?}"
+        );
+        assert!(
+            events_named(root, "agent_handoff").is_empty(),
+            "nothing handed off"
+        );
+        assert_eq!(
+            std::fs::read(&state_file).unwrap(),
+            before,
+            "the state is as it was"
+        );
+    }
+
+    /// #569: an advancing `resume --agent pi` (a run its `--until plan` cap halted)
+    /// checks pi once, inside the handoff's commit, which also writes the advance. pi
+    /// answers ready only on its first check and hangs after, so the old pre-check plus
+    /// the handoff's own check refused after the advance was committed. The parent half
+    /// counts one check.
+    #[test]
+    fn an_advancing_resume_agent_hands_off_and_advances_in_one_write() {
+        const NAME: &str = "pipeline_launch::tests::\
+                            an_advancing_resume_agent_hands_off_and_advances_in_one_write";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            let path_dir = agent_free_dir_with_agent_stub("claude");
+            devflow_core::test_support::write_executable(
+                &path_dir.path().join("pi"),
+                PI_READY_ONCE_THEN_HUNG_STUB,
+            );
+            link_sleep(path_dir.path());
+            let output =
+                crate::test_support::run_hermetic_test_in_child(NAME, path_dir.path(), &[]);
+            devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
+            let calls =
+                std::fs::read_to_string(path_dir.path().join("pi-auth-calls")).unwrap_or_default();
+            assert_eq!(calls.lines().count(), 1, "pi was checked once: {calls:?}");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(6190);
+        save_until_plan_halt_at(root, phase, &[], 0.1);
+        let snapshot = snapshot_after_handoff(root, phase);
+        let state = workflow::load_state(root, phase).unwrap();
+
+        let result = resume_loaded(
+            root,
+            phase,
+            state,
+            Some(AgentKind::Pi),
+            vec![],
+            false,
+            false,
+        );
+
+        result.expect("the resume hands Code to pi");
+        let between = snapshot
+            .borrow_mut()
+            .take()
+            .expect("the hook ran after the handoff");
+        assert_eq!(
+            between.stage,
+            Stage::Code,
+            "the advance is in the handoff's write"
+        );
+        assert_eq!(between.agent, AgentKind::Pi, "the handoff committed");
+        assert_eq!(
+            between.stop_until, None,
+            "the fired cap is spent in the same write"
+        );
+        let moved_at = first_event_at(root, "transition");
+        let handed_at = first_event_at(root, "agent_handoff");
+        assert!(
+            moved_at.is_some() && moved_at < handed_at,
+            "the transition precedes the handoff: {moved_at:?} {handed_at:?}"
+        );
+        assert!(
+            events_named(root, "agent_handoff_refused").is_empty(),
+            "control (#581): a healthy handoff records no refusal"
+        );
+    }
+
+    /// #569: an advancing `resume --agent pi` whose target is refused leaves the state
+    /// file byte-identical and records no `transition`: nothing was advanced.
+    #[test]
+    fn a_refused_advancing_resume_agent_changes_nothing() {
+        const NAME: &str =
+            "pipeline_launch::tests::a_refused_advancing_resume_agent_changes_nothing";
+        let path_dir = agent_free_dir_with_agent_stub("claude");
+        devflow_core::test_support::write_executable(
+            &path_dir.path().join("pi"),
+            PI_NOT_READY_STUB,
+        );
+        if parent_of_a_child_with(NAME, path_dir) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(6191);
+        save_until_plan_halt_at(root, phase, &[], 0.1);
+        let state_file = workflow::state_path(root, phase);
+        let before = std::fs::read(&state_file).unwrap();
+        let state = workflow::load_state(root, phase).unwrap();
+
+        let err = resume_loaded(
+            root,
+            phase,
+            state,
+            Some(AgentKind::Pi),
+            vec![],
+            false,
+            false,
+        )
+        .expect_err("an unhealthy --agent target is refused")
+        .to_string();
+
+        assert!(err.contains("handoff to pi refused"), "{err}");
+        assert_eq!(
+            std::fs::read(&state_file).unwrap(),
+            before,
+            "the state is as it was"
+        );
+        assert!(
+            events_named(root, "transition").is_empty(),
+            "nothing advanced"
+        );
+        assert!(
+            events_named(root, "agent_handoff").is_empty(),
+            "nothing handed off"
+        );
+    }
+
+    /// Control (D-17, #287): `resume --agent pi` with a pi whose health check answers
+    /// not ready is refused without a timeout in its text and records no
+    /// `agent_health_check_timed_out`, leaving the state file as it was.
+    #[test]
+    fn an_unhealthy_resume_agent_target_emits_no_timeout_event() {
+        const NAME: &str =
+            "pipeline_launch::tests::an_unhealthy_resume_agent_target_emits_no_timeout_event";
+        let path_dir = agent_free_dir_with_agent_stub("claude");
+        devflow_core::test_support::write_executable(
+            &path_dir.path().join("pi"),
+            PI_NOT_READY_STUB,
+        );
+        if parent_of_a_child_with(NAME, path_dir) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(6143);
+        save_stopped_code_run(root, phase, &[], &[]);
+        let state_file = workflow::state_path(root, phase);
+        let before = std::fs::read(&state_file).unwrap();
+
+        let err = resume_with_fallback(root, phase, Some(AgentKind::Pi), vec![], false, false)
+            .expect_err("an unhealthy --agent target is refused")
+            .to_string();
+
+        assert!(err.contains("handoff to pi refused"), "{err}");
+        assert!(!err.contains(agents::HEALTH_CHECK_TIMED_OUT), "{err}");
+        assert!(
+            events_named(root, "agent_health_check_timed_out").is_empty(),
+            "an unhealthy target is not recorded as hung"
+        );
+        assert_eq!(
+            std::fs::read(&state_file).unwrap(),
+            before,
+            "a refused resume leaves the state file as it was"
+        );
     }
 
     /// A transport cancel whose envelope still carries a success marker: the
@@ -9716,7 +12319,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let phase = PhaseId::new(5168);
-        save_rate_limited_code_run(root, phase, Some(AgentKind::Codex), false, 0);
+        save_rate_limited_code_run(root, phase, &[AgentKind::Codex], &[], 0);
         std::fs::write(
             devflow_core::agent_result::stdout_path(root, phase),
             AMBIGUOUS_CANCEL_CAPTURE,
@@ -9736,7 +12339,11 @@ mod tests {
             "an Ambiguous outcome never hands off: {:?}",
             events_named(root, "agent_handoff")
         );
-        assert!(!reloaded.fallback_consumed, "the fallback stays unused");
+        assert_eq!(
+            reloaded.fallback_agents,
+            vec![AgentKind::Codex],
+            "the rotation stays unused"
+        );
         assert_eq!(reloaded.agent, AgentKind::Claude);
         assert_eq!(
             launch.map(|launch| (launch.state.stage, launch.state.agent)),
@@ -9824,7 +12431,7 @@ mod tests {
         } else {
             Stage::Code
         };
-        state.fallback_agent = Some(AgentKind::Codex);
+        state.fallback_agents = vec![AgentKind::Codex];
         workflow::save_state(&state).unwrap();
         if let Some(fix) = fix {
             crate::pipeline_gate::prepare_loop_back_to_code(
@@ -9859,15 +12466,37 @@ mod tests {
         launch.args
     }
 
-    /// D-09 (Code, review B-1): a Code failover in the middle of a gaps-only pass
-    /// hands the fallback the gaps-only workflow, rendered by the FALLBACK's
-    /// driver, and the assertion is on the argv the handed-back `codex` launch carries.
-    /// Control in the same test: the same failover from a plain Code pass
-    /// delivers the plain execute-phase rendering.
+    /// Codex's rendering of the Code intent for `phase` with `fix` and no notes.
+    fn codex_code_prompt(phase: PhaseId, fix: Option<prompt::FixType>) -> String {
+        agents::driver_for(AgentKind::Codex).render_prompt(&prompt::StageIntent::Code {
+            phase,
+            fix,
+            fix_note: None,
+            relaunch_note: None,
+            reverify_report: None,
+        })
+    }
+
+    /// `rendered` followed by the handoff block (FAIL-03) a rate-limit hop from
+    /// claude appends: the prompt a relaunched fallback receives.
+    fn with_claude_handoff_block(rendered: String) -> String {
+        format!(
+            "{rendered}\n\n{}",
+            prompt::handoff_block(AgentKind::Claude, prompt::HandoffCause::RateLimited)
+        )
+    }
+
+    /// D-07 (Code, D-09, review B-1): a Code handoff in the middle of a gaps-only pass
+    /// hands the fallback the gaps-only workflow, replayed from the persisted
+    /// `code_fix` and rendered by the FALLBACK's driver; the assertion is on the argv
+    /// the handed-back `codex` launch carries. The handoff block (FAIL-03) follows that
+    /// rendering, so the expected prompt is the rendering with the block appended, and
+    /// the negative compares against the same block-appended form so it still tells
+    /// the two renderings apart. The plain Code pass is its own control,
+    /// [`a_plain_code_handoff_runs_execute_phase`].
     #[test]
-    fn a_code_failover_during_a_gaps_only_pass_replays_gaps_only() {
-        const NAME: &str =
-            "pipeline_launch::tests::a_code_failover_during_a_gaps_only_pass_replays_gaps_only";
+    fn a_handoff_in_a_gaps_pass_reruns_the_gaps_pass() {
+        const NAME: &str = "pipeline_launch::tests::a_handoff_in_a_gaps_pass_reruns_the_gaps_pass";
         if !devflow_core::test_support::in_child_test(NAME) {
             let path_dir = argv_recording_agents_dir();
             let output =
@@ -9875,16 +12504,8 @@ mod tests {
             devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
             return;
         }
-        let codex = agents::driver_for(AgentKind::Codex);
-        let code_prompt = |phase: PhaseId, fix: Option<prompt::FixType>| {
-            codex.render_prompt(&prompt::StageIntent::Code {
-                phase,
-                fix,
-                fix_note: None,
-                relaunch_note: None,
-                reverify_report: None,
-            })
-        };
+        let code_prompt = codex_code_prompt;
+        let with_block = with_claude_handoff_block;
 
         let fix_dir = tempfile::tempdir().unwrap();
         let fix_phase = PhaseId::new(5171);
@@ -9892,24 +12513,859 @@ mod tests {
         let gaps_only = code_prompt(fix_phase, Some(prompt::FixType::GapsOnly));
         assert_ne!(gaps_only, code_prompt(fix_phase, None));
         assert!(
-            argv.contains(&gaps_only),
-            "the fallback receives the gaps-only pass in Codex's own rendering: {argv:?}"
+            argv.contains(&with_block(gaps_only)),
+            "the fallback receives the gaps-only pass in Codex's own rendering, then the \
+             handoff block: {argv:?}"
         );
         assert!(
-            !argv.contains(&code_prompt(fix_phase, None)),
+            !argv.contains(&with_block(code_prompt(fix_phase, None))),
             "the fallback does not receive the plain execute-phase prompt: {argv:?}"
         );
+    }
 
+    /// The control of [`a_handoff_in_a_gaps_pass_reruns_the_gaps_pass`] (D-07): the
+    /// same handoff from a plain Code pass delivers the plain execute-phase rendering,
+    /// block appended, and no fix pass.
+    #[test]
+    fn a_plain_code_handoff_runs_execute_phase() {
+        const NAME: &str = "pipeline_launch::tests::a_plain_code_handoff_runs_execute_phase";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            let path_dir = argv_recording_agents_dir();
+            let output =
+                crate::test_support::run_hermetic_test_in_child(NAME, path_dir.path(), &[]);
+            devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
+            return;
+        }
         let plain_dir = tempfile::tempdir().unwrap();
         let plain_phase = PhaseId::new(5175);
         let argv = fail_over_from_code(plain_dir.path(), plain_phase, None);
         assert!(
-            argv.contains(&code_prompt(plain_phase, None)),
-            "control: a plain Code failover delivers execute-phase: {argv:?}"
+            argv.contains(&with_claude_handoff_block(codex_code_prompt(
+                plain_phase,
+                None
+            ))),
+            "a plain Code handoff delivers execute-phase: {argv:?}"
         );
         assert!(
-            !argv.contains(&code_prompt(plain_phase, Some(prompt::FixType::GapsOnly))),
-            "control: a plain Code failover delivers no fix prompt: {argv:?}"
+            !argv.contains(&with_claude_handoff_block(codex_code_prompt(
+                plain_phase,
+                Some(prompt::FixType::GapsOnly)
+            ))),
+            "a plain Code handoff delivers no fix prompt: {argv:?}"
+        );
+    }
+
+    /// Run a rate limit at `stage` through a real `advance` for a Supervise-mode
+    /// Claude run of `phase` at `root` whose rotation is `[codex]`, recording the
+    /// launches. Returns the launches and the argv the handed-back `codex` launch
+    /// carries.
+    fn fail_over_at(
+        root: &Path,
+        phase: PhaseId,
+        stage: Stage,
+    ) -> (Vec<(Stage, AgentKind)>, Vec<String>) {
+        init_repo(root);
+        let mut state = State::new(
+            phase,
+            AgentKind::Claude,
+            Mode::Supervise,
+            root.to_path_buf(),
+        );
+        state.stage = stage;
+        state.fallback_agents = vec![AgentKind::Codex];
+        workflow::save_state(&state).unwrap();
+        write_rate_limit_capture(root, phase);
+
+        LAUNCH_PROBE.set(Some(Vec::new()));
+        let launch = advance(root, Some(phase));
+        let probe = LAUNCH_PROBE.take().expect("the probe was set");
+        let launch = launch.unwrap().expect("the handoff relaunches the stage");
+        let reloaded = workflow::load_state(root, phase).unwrap();
+        assert_eq!(reloaded.agent, AgentKind::Codex, "the run handed off");
+        assert_eq!(reloaded.stage, stage, "the same stage, not the next");
+        assert_eq!(
+            launch.state.agent,
+            AgentKind::Codex,
+            "the fallback is launched"
+        );
+        (probe, launch.args)
+    }
+
+    /// D-07, Plan: a denial at Plan hands to codex, whose relaunched prompt is codex's
+    /// own rendering of the Plan intent, the #460 completion check included, with the
+    /// handoff block appended. The relaunch reuses that check, so a hop over
+    /// half-written plans cannot read as a finished Plan.
+    #[test]
+    fn a_plan_handoff_relaunches_the_plan_prompt_with_its_completion_check() {
+        const NAME: &str = "pipeline_launch::tests::a_plan_handoff_relaunches_the_plan_prompt_with_its_completion_check";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            let path_dir = argv_recording_agents_dir();
+            let output =
+                crate::test_support::run_hermetic_test_in_child(NAME, path_dir.path(), &[]);
+            devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let phase = PhaseId::new(5885);
+        let plan_prompt = agents::driver_for(AgentKind::Codex)
+            .render_prompt(&prompt::StageIntent::for_stage(Stage::Plan, phase));
+        const COMPLETION_CHECK: &str = "A PLAN.md on disk alone is not a finished Plan.";
+        assert!(
+            plan_prompt.contains(COMPLETION_CHECK),
+            "fixture: codex's Plan rendering carries the #460 check: {plan_prompt}"
+        );
+
+        let (probe, argv) = fail_over_at(dir.path(), phase, Stage::Plan);
+
+        assert_eq!(probe, vec![(Stage::Plan, AgentKind::Codex)]);
+        assert!(
+            argv.contains(&with_claude_handoff_block(plan_prompt)),
+            "codex relaunches the Plan prompt, then the handoff block: {argv:?}"
+        );
+        assert!(
+            argv.iter().any(|arg| arg.contains(COMPLETION_CHECK)),
+            "the relaunch keeps the completion check: {argv:?}"
+        );
+    }
+
+    /// D-07, Validate: a denial at Validate hands to codex and reruns Validate under
+    /// it (LAUNCH_PROBE `(Validate, Codex)`), with codex's rendering of the Validate
+    /// intent and the handoff block appended.
+    #[test]
+    fn a_denial_at_validate_hands_off_and_reruns_validation() {
+        const NAME: &str =
+            "pipeline_launch::tests::a_denial_at_validate_hands_off_and_reruns_validation";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            let path_dir = argv_recording_agents_dir();
+            let output =
+                crate::test_support::run_hermetic_test_in_child(NAME, path_dir.path(), &[]);
+            devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let phase = PhaseId::new(5886);
+        let validate_prompt = agents::driver_for(AgentKind::Codex)
+            .render_prompt(&prompt::StageIntent::for_stage(Stage::Validate, phase));
+
+        let (probe, argv) = fail_over_at(dir.path(), phase, Stage::Validate);
+
+        assert_eq!(
+            probe,
+            vec![(Stage::Validate, AgentKind::Codex)],
+            "Validate reruns once, under codex"
+        );
+        assert!(
+            argv.contains(&with_claude_handoff_block(validate_prompt)),
+            "codex reruns the Validate prompt, then the handoff block: {argv:?}"
+        );
+    }
+
+    /// D-06/D-07: a rotation hop is not an infra fault, nor is a member the walk
+    /// refused first. With `infra_failures` at 2 and the rotation `[pi, codex]`, pi
+    /// (absent from PATH) is refused, the walk hops to codex, and the counter is 2.
+    #[test]
+    fn a_rotation_hop_leaves_infra_failures_unchanged() {
+        const NAME: &str = "pipeline_launch::tests::a_rotation_hop_leaves_infra_failures_unchanged";
+        if parent_of_a_child_with(NAME, waiting_agents_dir()) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5887);
+        save_rate_limited_code_run(root, phase, &[AgentKind::Pi, AgentKind::Codex], &[], 2);
+
+        let launch = advance(root, Some(phase)).unwrap();
+        let reloaded = workflow::load_state(root, phase).unwrap();
+
+        assert_eq!(
+            events_named(root, "agent_handoff_refused").len(),
+            1,
+            "pi is refused first"
+        );
+        assert_eq!(events_named(root, "agent_handoff").len(), 1, "one hop");
+        assert_eq!(reloaded.agent, AgentKind::Codex);
+        assert_eq!(
+            reloaded.infra_failures, 2,
+            "neither the refusal nor the hop is charged to the infra counter"
+        );
+        assert_eq!(
+            launch.map(|launch| (launch.state.stage, launch.state.agent)),
+            Some((Stage::Code, AgentKind::Codex))
+        );
+    }
+
+    /// D-04/D-07: delivery-canary evidence and the session id do not cross a rotation
+    /// hop. A Code run on claude with a `Confirmed` canary and a session id hops to
+    /// codex through the walk; the state on disk then records neither.
+    #[test]
+    fn a_rotation_hop_clears_the_recorded_canary() {
+        const NAME: &str = "pipeline_launch::tests::a_rotation_hop_clears_the_recorded_canary";
+        if parent_of_a_child_with(NAME, waiting_agents_dir()) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5888);
+        save_rate_limited_code_run(root, phase, &[AgentKind::Codex, AgentKind::Pi], &[], 0);
+        let mut saved = workflow::load_state(root, phase).unwrap();
+        saved.session_id = Some("s-primary".to_string());
+        workflow::save_state(&saved).unwrap();
+        assert_eq!(
+            (saved.canary.clone(), saved.session_id.clone()),
+            (
+                Some(canary::CanaryOutcome::Confirmed),
+                Some("s-primary".to_string())
+            ),
+            "fixture: the primary's evidence is recorded"
+        );
+
+        advance(root, Some(phase)).unwrap();
+        let reloaded = workflow::load_state(root, phase).unwrap();
+
+        assert_eq!(reloaded.agent, AgentKind::Codex, "the walk hopped");
+        assert_eq!(reloaded.fallback_agents, vec![AgentKind::Pi]);
+        assert_eq!(
+            (reloaded.canary, reloaded.session_id),
+            (None, None),
+            "the primary's canary and session id stay behind"
+        );
+    }
+
+    /// The Codex `exec --json` quota denial (D-14): the four JSONL lines a Codex turn
+    /// that hit its usage limit prints, its message carrying the U+2019 apostrophe.
+    fn codex_quota_capture() -> String {
+        let message = "You\u{2019}ve hit your usage limit. Try again later.";
+        [
+            serde_json::json!({"type": "thread.started", "thread_id": "t-1"}),
+            serde_json::json!({"type": "turn.started"}),
+            serde_json::json!({"type": "error", "message": message}),
+            serde_json::json!({"type": "turn.failed", "error": {"message": message}}),
+        ]
+        .iter()
+        .map(|line| format!("{line}\n"))
+        .collect()
+    }
+
+    /// A Code run of `phase` at `root` on codex (Supervise), whose rotation is
+    /// `[claude]` and `infra_failures` is `infra`, with a Codex quota capture.
+    fn save_rate_limited_codex_code_run(root: &Path, phase: PhaseId, infra: u32) {
+        init_repo(root);
+        ignore_devflow_dir(root);
+        let mut state = State::new(phase, AgentKind::Codex, Mode::Supervise, root.to_path_buf());
+        state.stage = Stage::Code;
+        state.fallback_agents = vec![AgentKind::Claude];
+        state.infra_failures = infra;
+        workflow::save_state(&state).unwrap();
+        let stdout = devflow_core::agent_result::stdout_path(root, phase);
+        std::fs::create_dir_all(stdout.parent().unwrap()).unwrap();
+        std::fs::write(&stdout, codex_quota_capture()).unwrap();
+    }
+
+    /// A `claude` that answers the delivery canary with its token (parameter expansion
+    /// only: the agent-free PATH has no grep) and otherwise waits like the stubs of
+    /// [`waiting_agents_dir`].
+    const CLAUDE_CANARY_ANSWERING_STUB: &str = "#!/bin/sh\ncase \"$1\" in --version) exit 0 ;; esac\n\
+         IFS= read -r turn\n\
+         case \"$turn\" in\n  *DEVFLOW_DELIVERY_CANARY_*)\n    \
+         t=${turn#*DEVFLOW_DELIVERY_CANARY_}; t=${t%%[!0-9a-f]*}\n    \
+         printf '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"session_id\":\"s-fake\",\"result\":\"DEVFLOW_DELIVERY_CANARY_%s\"}\\n' \"$t\"\n    \
+         exit 0 ;;\nesac\n\
+         i=0\nwhile [ ! -e never-released ] && [ \"$i\" -lt 1200 ]; do sleep 0.05; i=$((i+1)); done\n\
+         exit 0\n";
+
+    /// #323 (D-17), a non-Claude primary: a Code run on codex whose capture is the
+    /// Codex JSONL quota denial hands to claude, its rotation's one member. Claude
+    /// passes its own delivery canary and is relaunched at Code; the hop spends codex.
+    #[test]
+    fn a_codex_primary_hands_off_on_a_rate_limit() {
+        const NAME: &str = "pipeline_launch::tests::a_codex_primary_hands_off_on_a_rate_limit";
+        let path_dir = waiting_agents_dir();
+        devflow_core::test_support::write_executable(
+            &path_dir.path().join("claude"),
+            CLAUDE_CANARY_ANSWERING_STUB,
+        );
+        if parent_of_a_child_with(NAME, path_dir) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5889);
+        save_rate_limited_codex_code_run(root, phase, 0);
+
+        let (probe, gate_opened, error) = advance_recording_launches(root, phase, Stage::Code);
+        assert!(
+            !gate_opened,
+            "a codex denial with a rotation hands off, no gate"
+        );
+        assert_eq!(error, None, "advance failed");
+        let reloaded = workflow::load_state(root, phase).unwrap();
+
+        let handoffs = events_named(root, "agent_handoff");
+        assert_eq!(handoffs.len(), 1, "one handoff: {handoffs:?}");
+        assert_eq!(handoffs[0]["from_agent"], "codex", "{}", handoffs[0]);
+        assert_eq!(handoffs[0]["to_agent"], "claude", "{}", handoffs[0]);
+        assert_eq!(handoffs[0]["reason"], "rate_limited", "{}", handoffs[0]);
+        assert_eq!(reloaded.agent, AgentKind::Claude);
+        assert_eq!(
+            (reloaded.fallback_agents, reloaded.fallback_spent),
+            (vec![], vec![AgentKind::Codex]),
+            "the hop popped claude and spent codex"
+        );
+        assert_eq!(
+            reloaded.canary,
+            Some(canary::CanaryOutcome::Confirmed),
+            "claude ran its own canary"
+        );
+        assert_eq!(
+            probe,
+            vec![(Stage::Code, AgentKind::Claude)],
+            "Code is relaunched once, under claude"
+        );
+    }
+
+    /// #323 (D-17): a hop whose relaunch fails, with `infra_failures` at
+    /// `MAX_INFRA_FAILURES - 1`. The claude fallback's canary comes back `Absent` (its
+    /// stub prints nothing), so the relaunch is refused: `agent_handoff_relaunch_failed`
+    /// names the hop, and `handle_infra_outcome` charges that one failure, which
+    /// reaches the ceiling, so the run aborts rather than gates (`gate_or_abort_infra`).
+    /// The hop itself charged nothing (D-06). Control in the same test: one lower, the
+    /// same failure gates at Code with the counter one short of the ceiling.
+    #[test]
+    fn a_failed_relaunch_one_short_of_the_infra_ceiling_gates() {
+        const NAME: &str =
+            "pipeline_launch::tests::a_failed_relaunch_one_short_of_the_infra_ceiling_gates";
+        if parent_of_a_child_with(NAME, waiting_agents_dir_with_a_silent_claude()) {
+            return;
+        }
+        let ceiling = mode::MAX_INFRA_FAILURES;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5890);
+        save_rate_limited_codex_code_run(root, phase, ceiling - 1);
+        let (_, gate_opened, error) = advance_recording_launches(root, phase, Stage::Code);
+        assert!(!gate_opened, "no gate at the ceiling");
+        assert_eq!(error, None, "advance failed");
+        let failed = events_named(root, "agent_handoff_relaunch_failed");
+        assert_eq!(failed.len(), 1, "{failed:?}");
+        assert_eq!(failed[0]["from_agent"], "codex", "{}", failed[0]);
+        assert_eq!(failed[0]["to_agent"], "claude", "{}", failed[0]);
+        assert_eq!(events_named(root, "agent_handoff").len(), 1, "the hop ran");
+        let aborted = events_named(root, "workflow_aborted");
+        assert_eq!(aborted.len(), 1, "the ceiling aborts: {aborted:?}");
+        assert!(
+            aborted[0].to_string().contains(&format!(
+                "infrastructure failures reached the ceiling ({ceiling} of {ceiling})"
+            )),
+            "{}",
+            aborted[0]
+        );
+
+        let control_dir = tempfile::tempdir().unwrap();
+        let control_root = control_dir.path();
+        let control_phase = PhaseId::new(5891);
+        save_rate_limited_codex_code_run(control_root, control_phase, ceiling - 2);
+        let at_gate = state_on_disk_at_gate(control_root, control_phase, Stage::Code, || {
+            advance(control_root, Some(control_phase)).unwrap();
+        });
+        assert_eq!(
+            events_named(control_root, "agent_handoff_relaunch_failed").len(),
+            1,
+            "control: the same failed relaunch"
+        );
+        assert_eq!(
+            at_gate.infra_failures,
+            ceiling - 1,
+            "control: one failure charged, one short of the ceiling, and the run gates"
+        );
+        assert_eq!(at_gate.agent, AgentKind::Claude, "control: the hop stands");
+    }
+
+    /// [`waiting_agents_dir`] whose `claude` exits at once with no output, so its
+    /// delivery canary reads `Absent`.
+    fn waiting_agents_dir_with_a_silent_claude() -> tempfile::TempDir {
+        let path_dir = waiting_agents_dir();
+        devflow_core::test_support::write_executable(
+            &path_dir.path().join("claude"),
+            "#!/bin/sh\nexit 0\n",
+        );
+        path_dir
+    }
+
+    /// FAIL-03 (D-10, D-11): after a rate-limit hop claude → codex at Code, the
+    /// relaunched codex prompt ends with the handoff block naming claude and the
+    /// quota denial, and the handoff commit persisted the note it was built from.
+    #[test]
+    fn a_handoff_relaunch_prompt_carries_the_handoff_block() {
+        const NAME: &str =
+            "pipeline_launch::tests::a_handoff_relaunch_prompt_carries_the_handoff_block";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            let path_dir = argv_recording_agents_dir();
+            let output =
+                crate::test_support::run_hermetic_test_in_child(NAME, path_dir.path(), &[]);
+            devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let phase = PhaseId::new(6061);
+        let argv = fail_over_from_code(dir.path(), phase, None);
+        let block = prompt::handoff_block(AgentKind::Claude, prompt::HandoffCause::RateLimited);
+        assert!(
+            argv.iter().any(|arg| arg.ends_with(&block)),
+            "the relaunched codex prompt ends with the handoff block: {argv:?}"
+        );
+        let reloaded = workflow::load_state(dir.path(), phase).unwrap();
+        assert_eq!(
+            reloaded.handoff_note,
+            Some(devflow_core::state::HandoffNote::new(
+                AgentKind::Claude,
+                prompt::HandoffCause::RateLimited
+            )),
+            "the handoff commit persisted the note"
+        );
+    }
+
+    /// FAIL-03 (D-10, ROADMAP criterion 3): a first launch, with no handoff,
+    /// carries none of the handoff block's text. Control in the same test, so
+    /// the absence can fail: the same launch with a handoff note carries the
+    /// block, last, after the operator-override block (T-55-13).
+    #[test]
+    fn a_first_launch_carries_no_handoff_block() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut state = override_launch_state(root);
+        let launch = prepare_stage_launch(&mut state, "stage prompt".to_string(), None).unwrap();
+        let text = delivered_text(&launch);
+        assert!(
+            !text.contains(prompt::HANDOFF_KEEP_UNCOMMITTED_WORK),
+            "a first launch has no uncommitted-work sentence:\n{text}"
+        );
+        assert!(
+            !text.contains("You are taking over this stage"),
+            "a first launch takes nothing over:\n{text}"
+        );
+
+        let run = state.started_at.clone();
+        append_events(
+            root,
+            &[
+                override_asked("q1"),
+                override_event("q1", "o1", "b", "a", &run),
+            ],
+        );
+        state.handoff_note = Some(devflow_core::state::HandoffNote::new(
+            AgentKind::Codex,
+            prompt::HandoffCause::CanaryRefused,
+        ));
+        let launch = prepare_stage_launch(&mut state, "stage prompt".to_string(), None).unwrap();
+        let text = delivered_text(&launch);
+        let block = prompt::handoff_block(AgentKind::Codex, prompt::HandoffCause::CanaryRefused);
+        assert!(
+            text.trim_end().ends_with(&block),
+            "control: a launch with a handoff note ends with the block:\n{text}"
+        );
+        let override_at = text
+            .find(prompt::OVERRIDE_INTRODUCTION)
+            .expect("control: the override block is present");
+        assert!(
+            override_at < text.find(&block).unwrap(),
+            "the handoff block follows the override block:\n{text}"
+        );
+    }
+
+    /// FAIL-03 (D-11, restart control): the run stops after the handoff commit and
+    /// before the relaunch, which is where `after_failover_commit` holds a runner, and
+    /// a plain `resume` then launches the replacement with the block, because the note
+    /// was persisted in the handoff commit rather than held in memory.
+    #[test]
+    fn a_resume_after_the_handoff_commit_keeps_the_handoff_block() {
+        const NAME: &str =
+            "pipeline_launch::tests::a_resume_after_the_handoff_commit_keeps_the_handoff_block";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            let path_dir = argv_recording_agents_dir();
+            let output =
+                crate::test_support::run_hermetic_test_in_child(NAME, path_dir.path(), &[]);
+            devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(6062);
+        init_repo(root);
+        let mut state = State::new(
+            phase,
+            AgentKind::Claude,
+            Mode::Supervise,
+            root.to_path_buf(),
+        );
+        state.verification_baseline_captured = true;
+        state.stage = Stage::Code;
+        state.fallback_agents = vec![AgentKind::Codex];
+        workflow::save_state(&state).unwrap();
+
+        // The commit `fail_over_on_rate_limit` makes, then the stop a runner held at
+        // `after_failover_commit` records when its token fires: nothing is relaunched.
+        let handed = hand_off_agent(
+            root,
+            &mut state,
+            AgentKind::Codex,
+            HandoffReason::RateLimited,
+            HandoffExtras::default(),
+            &mut Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            handed,
+            HandoffOutcome::HandedOff {
+                from: AgentKind::Claude
+            }
+        );
+        let _ = crate::stop_record::record_runner_stop(root, phase, None);
+        let stopped = workflow::load_state(root, phase).unwrap();
+        assert!(
+            stopped.stopped,
+            "premise: the run is stopped before the relaunch"
+        );
+        assert!(
+            !root.join("codex-argv.done").exists(),
+            "premise: codex was never launched"
+        );
+
+        crate::service::double::set_full_runner(true);
+        let result = resume(root, phase, None);
+        let _runners = crate::service::double::LaunchedRunners;
+        result.unwrap();
+        let block = prompt::handoff_block(AgentKind::Claude, prompt::HandoffCause::RateLimited);
+        let argv = recorded_argv(root, "codex");
+        assert!(
+            argv.iter().any(|arg| arg.ends_with(&block)),
+            "the resumed replacement's prompt ends with the handoff block: {argv:?}"
+        );
+    }
+
+    /// FAIL-03 (D-11): `resume --agent codex` writes the note with the operator's
+    /// cause in the handoff commit, and the launched codex prompt ends with that
+    /// block.
+    #[test]
+    fn resume_agent_carries_the_operator_resume_cause() {
+        const NAME: &str = "pipeline_launch::tests::resume_agent_carries_the_operator_resume_cause";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            let path_dir = argv_recording_agents_dir();
+            let output =
+                crate::test_support::run_hermetic_test_in_child(NAME, path_dir.path(), &[]);
+            devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(6063);
+        save_stopped_code_run(root, phase, &[], &[]);
+
+        let snapshot: std::rc::Rc<std::cell::RefCell<Option<State>>> = std::rc::Rc::default();
+        let seen = std::rc::Rc::clone(&snapshot);
+        let hook_root = root.to_path_buf();
+        set_after_handoff(move || {
+            *seen.borrow_mut() = Some(workflow::load_state(&hook_root, phase).unwrap());
+        });
+
+        crate::service::double::set_full_runner(true);
+        let result =
+            resume_with_fallback(root, phase, Some(AgentKind::Codex), vec![], false, false);
+        let _runners = crate::service::double::LaunchedRunners;
+        result.expect("resume --agent codex hands off");
+
+        let between = snapshot
+            .borrow_mut()
+            .take()
+            .expect("the hook ran after the handoff");
+        assert_eq!(
+            between.handoff_note,
+            Some(devflow_core::state::HandoffNote::new(
+                AgentKind::Claude,
+                prompt::HandoffCause::OperatorResume
+            )),
+            "the handoff commit writes the operator's cause"
+        );
+        let block = prompt::handoff_block(AgentKind::Claude, prompt::HandoffCause::OperatorResume);
+        let argv = recorded_argv(root, "codex");
+        assert!(
+            argv.iter().any(|arg| arg.ends_with(&block)),
+            "the codex prompt ends with the operator-resume block: {argv:?}"
+        );
+    }
+
+    // ---- FAIL-06 (D-16): resume's three `--agent` cases on a refused canary ----
+
+    /// [`save_stopped_code_run`] whose recorded delivery canary refused Claude
+    /// (`Absent`), so every launch under Claude at Code is refused until it is cleared.
+    fn save_stopped_code_run_with_a_refused_canary(
+        root: &Path,
+        phase: PhaseId,
+        rotation: &[AgentKind],
+    ) -> State {
+        let mut state = save_stopped_code_run(root, phase, rotation, &[]);
+        state.canary = Some(canary::CanaryOutcome::Absent);
+        workflow::save_state(&state).unwrap();
+        assert!(
+            recorded_canary_refusal(&state).is_some(),
+            "premise: the recorded canary refuses Claude at Code"
+        );
+        state
+    }
+
+    /// FAIL-06 (D-16, closes 999.194): `resume --agent claude` on a Claude run whose
+    /// recorded canary refused Claude clears that refusal in the resume's commit, records
+    /// one `canary_cleared_by_resume` naming the agent and the stage, hands nothing off,
+    /// and relaunches the run once, under Claude, so its launch runs the canary again.
+    /// The relaunch is counted as the runner unit the resume starts: a resume launches the
+    /// stage through that runner, never through an in-process [`launch_stage`].
+    #[test]
+    fn resume_with_the_same_agent_reruns_a_refused_canary_once() {
+        const NAME: &str =
+            "pipeline_launch::tests::resume_with_the_same_agent_reruns_a_refused_canary_once";
+        if parent_of_a_claude_and_codex_child(NAME, &[]) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(6110);
+        save_stopped_code_run_with_a_refused_canary(root, phase, &[]);
+
+        let result =
+            resume_with_fallback(root, phase, Some(AgentKind::Claude), vec![], false, false);
+        let _runners = crate::service::double::LaunchedRunners;
+        let error = result.as_ref().err().map(ToString::to_string);
+        assert!(
+            result.is_ok(),
+            "resume --agent claude reruns the refused canary instead of refusing: {error:?}"
+        );
+
+        let reloaded = workflow::load_state(root, phase).unwrap();
+        assert_eq!(
+            reloaded.canary, None,
+            "the resume's commit cleared the recorded refusal"
+        );
+        assert_eq!(reloaded.agent, AgentKind::Claude, "the run stays on claude");
+        assert!(!reloaded.stopped, "the resume cleared the stop");
+        assert_eq!(
+            reloaded.handoff_note, None,
+            "a same-agent resume is no handoff"
+        );
+        assert!(
+            events_named(root, "agent_handoff").is_empty(),
+            "a same-agent resume emits no agent_handoff"
+        );
+        let cleared = events_named(root, "canary_cleared_by_resume");
+        assert_eq!(cleared.len(), 1, "one clear event: {cleared:?}");
+        assert_eq!(cleared[0]["agent"], "claude", "{}", cleared[0]);
+        assert_eq!(cleared[0]["stage"], "code", "{}", cleared[0]);
+        assert_eq!(
+            crate::service::double::launched_units().len(),
+            1,
+            "the resume relaunched the run exactly once"
+        );
+    }
+
+    /// FAIL-06 control (D-16): a plain `resume` on a run whose recorded canary refused its
+    /// agent is still refused with the existing text, which names the way on, and writes
+    /// nothing: the state file is byte-identical, no clear is recorded, nothing launches.
+    #[test]
+    fn resume_without_an_agent_still_refuses_a_refused_canary() {
+        const NAME: &str =
+            "pipeline_launch::tests::resume_without_an_agent_still_refuses_a_refused_canary";
+        if parent_of_a_claude_and_codex_child(NAME, &[]) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(6111);
+        save_stopped_code_run_with_a_refused_canary(root, phase, &[]);
+        let state_file = workflow::state_path(root, phase);
+        let before = std::fs::read(&state_file).unwrap();
+
+        let error = resume_with_fallback(root, phase, None, vec![], false, false)
+            .expect_err("a plain resume is refused")
+            .to_string();
+
+        assert!(
+            error.starts_with(
+                "resume refused: the delivery canary recorded for this run refuses claude at \
+                 the code stage (background-task notification delivery is ABSENT)"
+            ),
+            "{error}"
+        );
+        // Operator decision 2026-12-16 (55-10, "mention both"): the refusal names both
+        // ways out, the same agent (the canary runs once more) and another (a handoff).
+        for wanted in [
+            format!(
+                "`devflow resume --phase {phase} --agent claude` to run the delivery canary \
+                 once more"
+            ),
+            format!(
+                "`devflow resume --phase {phase} --agent <other>` to continue on another agent"
+            ),
+        ] {
+            assert!(
+                error.contains(&wanted),
+                "the refusal names `{wanted}`: {error}"
+            );
+        }
+        assert!(error.ends_with("Nothing was changed."), "{error}");
+        assert_eq!(
+            std::fs::read(&state_file).unwrap(),
+            before,
+            "a refused resume leaves the state file as it was"
+        );
+        assert!(
+            events_named(root, "canary_cleared_by_resume").is_empty(),
+            "nothing was cleared"
+        );
+        assert!(
+            crate::service::double::launched_units().is_empty(),
+            "nothing launched"
+        );
+    }
+
+    /// FAIL-06 (D-16): `resume --agent claude` on a Claude run with no recorded refusal
+    /// says the run is already on claude and nothing changed, and is otherwise a plain
+    /// resume: the confirmed canary is kept, nothing is cleared or handed off, and the
+    /// run relaunches once under claude.
+    #[test]
+    fn resume_with_the_same_agent_and_no_refusal_says_nothing_changed() {
+        assert_eq!(
+            same_agent_resume_note(AgentKind::Claude, false, false),
+            "resume: the run is already on claude; --agent claude changed nothing"
+        );
+        // IN-01: when the flag kept the run past a utilization check, it says so.
+        assert_eq!(
+            same_agent_resume_note(AgentKind::Claude, false, true),
+            "resume: the run is already on claude; --agent claude kept it on claude past the \
+             utilization check"
+        );
+        assert_eq!(
+            same_agent_resume_note(AgentKind::Claude, true, false),
+            "resume: cleared the delivery canary refusal recorded for claude; the relaunch \
+             runs the canary again"
+        );
+        const NAME: &str = "pipeline_launch::tests::resume_with_the_same_agent_and_no_refusal_says_nothing_changed";
+        if parent_of_a_claude_and_codex_child(NAME, &[]) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(6112);
+        save_stopped_code_run(root, phase, &[AgentKind::Codex], &[]);
+
+        let result =
+            resume_with_fallback(root, phase, Some(AgentKind::Claude), vec![], false, false);
+        let _runners = crate::service::double::LaunchedRunners;
+        let error = result.as_ref().err().map(ToString::to_string);
+        assert!(result.is_ok(), "the same-agent resume runs: {error:?}");
+
+        let reloaded = workflow::load_state(root, phase).unwrap();
+        assert_eq!(reloaded.agent, AgentKind::Claude);
+        assert_eq!(
+            reloaded.canary,
+            Some(canary::CanaryOutcome::Confirmed),
+            "a confirmed canary is kept"
+        );
+        assert_eq!(reloaded.handoff_note, None);
+        assert_eq!(
+            reloaded.fallback_agents,
+            vec![AgentKind::Codex],
+            "the rotation is kept"
+        );
+        assert!(!reloaded.stopped);
+        assert!(events_named(root, "canary_cleared_by_resume").is_empty());
+        assert!(events_named(root, "agent_handoff").is_empty());
+        assert_eq!(crate::service::double::launched_units().len(), 1);
+    }
+
+    /// FAIL-06 with D-11 and operator Q4: `resume --agent codex` on a Claude run whose
+    /// recorded canary refused Claude hands off with the canary cause, not the operator's:
+    /// the handoff commit writes `HandoffNote(claude, CanaryRefused)`, drops codex from the
+    /// unused rotation as every resume handoff does, leaves the spent list as it was (an
+    /// operator's move, not a rotation hop), and the codex prompt ends with that block.
+    #[test]
+    fn resume_agent_after_a_canary_refusal_carries_the_canary_cause() {
+        const NAME: &str =
+            "pipeline_launch::tests::resume_agent_after_a_canary_refusal_carries_the_canary_cause";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            let path_dir = argv_recording_agents_dir();
+            devflow_core::test_support::write_executable(
+                &path_dir.path().join("pi"),
+                PI_READY_STUB,
+            );
+            let output =
+                crate::test_support::run_hermetic_test_in_child(NAME, path_dir.path(), &[]);
+            devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(6113);
+        save_stopped_code_run_with_a_refused_canary(
+            root,
+            phase,
+            &[AgentKind::Codex, AgentKind::Pi],
+        );
+
+        let snapshot: std::rc::Rc<std::cell::RefCell<Option<State>>> = std::rc::Rc::default();
+        let seen = std::rc::Rc::clone(&snapshot);
+        let hook_root = root.to_path_buf();
+        set_after_handoff(move || {
+            *seen.borrow_mut() = Some(workflow::load_state(&hook_root, phase).unwrap());
+        });
+
+        crate::service::double::set_full_runner(true);
+        let result =
+            resume_with_fallback(root, phase, Some(AgentKind::Codex), vec![], false, false);
+        let _runners = crate::service::double::LaunchedRunners;
+        result.expect("resume --agent codex hands off after the canary refusal");
+
+        let between = snapshot
+            .borrow_mut()
+            .take()
+            .expect("the hook ran after the handoff");
+        assert_eq!(
+            between.handoff_note,
+            Some(devflow_core::state::HandoffNote::new(
+                AgentKind::Claude,
+                prompt::HandoffCause::CanaryRefused
+            )),
+            "the handoff commit writes the canary cause"
+        );
+        assert_eq!(
+            between.fallback_agents,
+            vec![AgentKind::Pi],
+            "the handoff commit drops codex from the unused rotation (Q4)"
+        );
+        assert!(
+            between.fallback_spent.is_empty(),
+            "an operator's move spends no agent: {:?}",
+            between.fallback_spent
+        );
+        assert_eq!(
+            between.canary, None,
+            "the handoff cleared the recorded canary"
+        );
+        let handoffs = events_named(root, "agent_handoff");
+        assert_eq!(handoffs.len(), 1, "{handoffs:?}");
+        assert_eq!(handoffs[0]["reason"], "resume --agent", "{}", handoffs[0]);
+        assert_eq!(
+            HandoffReason::ResumeAfterCanaryRefusal.as_wire_str(),
+            "resume --agent",
+            "the wire string the OPERATIONS events table pins"
+        );
+        assert!(
+            events_named(root, "canary_cleared_by_resume").is_empty(),
+            "a handoff is not a same-agent clear"
+        );
+        let block = prompt::handoff_block(AgentKind::Claude, prompt::HandoffCause::CanaryRefused);
+        let argv = recorded_argv(root, "codex");
+        assert!(
+            argv.iter().any(|arg| arg.ends_with(&block)),
+            "the codex prompt ends with the canary-refusal block: {argv:?}"
         );
     }
 
@@ -10658,7 +14114,7 @@ mod tests {
                 Some("fix the gap"),
                 true,
                 Some("paused after validate completed (devflow pause)"),
-                None,
+                Some(Stage::Code),
                 false,
             ),
             "the paused run's state"
@@ -11777,7 +15233,8 @@ mod tests {
     const DEFAULT_RENDER_OUTSIDE: &str = "a default intent is built outside default_stage_prompt";
     const DEFAULT_RENDER_INNER_BYPASS: &str =
         "launch_stage_inner does not call default_stage_prompt";
-    const DEFAULT_RENDER_OUTER_BYPASS: &str = "launch_stage does not call default_stage_prompt";
+    const DEFAULT_RENDER_OUTER_BYPASS: &str =
+        "launch_stage_with does not call default_stage_prompt";
 
     /// The fn named on a top-level line holding `fn <name>(` or `fn <name><`.
     fn top_level_fn_name(line: &str) -> Option<&str> {
@@ -11812,7 +15269,7 @@ mod tests {
     /// `mod tests {` line with comment lines and trailing comments stripped: the
     /// default stage intent is built exactly once, inside `default_stage_prompt`,
     /// and both `launch_stage_inner` (whose prompt the agent receives) and
-    /// `launch_stage` (which resolves the program from it) call that fn.
+    /// `launch_stage_with` (which resolves the program from it) call that fn.
     fn default_render_violations(source: &str) -> Vec<String> {
         let lines = non_test_code_lines(source);
         let owners = enclosing_top_level_fns(&lines);
@@ -11834,7 +15291,9 @@ mod tests {
         }
         for (caller, violation) in [
             ("launch_stage_inner", DEFAULT_RENDER_INNER_BYPASS),
-            ("launch_stage", DEFAULT_RENDER_OUTER_BYPASS),
+            // `launch_stage` delegates to `launch_stage_with`, which resolves the
+            // program (#584 item 11 re-review).
+            ("launch_stage_with", DEFAULT_RENDER_OUTER_BYPASS),
         ] {
             let calls = lines.iter().zip(&owners).any(|(line, owner)| {
                 *owner == Some(caller) && code_part(line).contains("default_stage_prompt(")
@@ -11857,7 +15316,7 @@ mod tests {
         let caller = |header: &str, body: &str| format!("{header}\n{body}}}\n");
         let calls = "    let prompt = default_stage_prompt(state, driver.as_ref());\n";
         let inner = caller("pub(crate) fn launch_stage_inner(", calls);
-        let outer = caller("pub(crate) fn launch_stage(", calls);
+        let outer = caller("pub(crate) fn launch_stage_with(", calls);
         let strings = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<Vec<_>>();
 
         assert_eq!(
@@ -11888,7 +15347,7 @@ mod tests {
             default_render_violations(&format!(
                 "{default_fn}{inner}{}",
                 caller(
-                    "pub(crate) fn launch_stage(",
+                    "pub(crate) fn launch_stage_with(",
                     "    let x = 1; // default_stage_prompt(\n"
                 )
             )),
@@ -11988,7 +15447,7 @@ mod tests {
         state.launch_id = Some("00000000000000c1".to_string());
         workflow::save_state(&state).unwrap();
 
-        let resumed = resume_loaded(root, phase, state, None, None, false, false).unwrap();
+        let resumed = resume_loaded(root, phase, state, None, vec![], false, false).unwrap();
 
         let on_disk = workflow::load_state(root, phase).unwrap();
         let fresh = on_disk
@@ -12025,7 +15484,7 @@ mod tests {
         state.launch_failure = Some("no unit".to_string());
         workflow::save_state(&state).unwrap();
 
-        resume_loaded(root, phase, state, None, None, false, false).unwrap();
+        resume_loaded(root, phase, state, None, vec![], false, false).unwrap();
 
         assert_eq!(
             workflow::load_state(root, phase).unwrap().launch_failure,
@@ -12049,7 +15508,7 @@ mod tests {
         let phase = PhaseId::new(5450);
         planted_unrecorded_abort(root, phase, "00000000000000f9");
 
-        let resumed = resume_with_fallback(root, phase, None, None, false, false);
+        let resumed = resume_with_fallback(root, phase, None, vec![], false, false);
         let _runners = crate::service::double::LaunchedRunners;
         resumed.expect("resume reruns the stage");
 
@@ -12102,7 +15561,7 @@ mod tests {
         })
         .unwrap();
 
-        let result = resume_loaded(root, phase, state, None, None, false, false);
+        let result = resume_loaded(root, phase, state, None, vec![], false, false);
         result.unwrap();
 
         let after = workflow::load_state(root, phase).unwrap();
@@ -12152,7 +15611,7 @@ mod tests {
         let (state, before) = saved_run_for_no_auto_answer(root, phase, true);
         std::fs::write(root.join("devflow.toml"), "[auto_answer]\nenabled = true\n").unwrap();
 
-        let error = resume_loaded(root, phase, state, None, None, false, true)
+        let error = resume_loaded(root, phase, state, None, vec![], false, true)
             .expect_err("a run already off refuses --no-auto-answer")
             .to_string();
 
@@ -12177,7 +15636,7 @@ mod tests {
         let phase = PhaseId::new(5487);
         let (state, before) = saved_run_for_no_auto_answer(root, phase, false);
 
-        let error = resume_loaded(root, phase, state, None, None, false, true)
+        let error = resume_loaded(root, phase, state, None, vec![], false, true)
             .expect_err("a project without auto-answer refuses --no-auto-answer")
             .to_string();
 
@@ -14530,6 +17989,7 @@ mod tests {
             from: AgentKind::Claude,
             to: AgentKind::Codex,
             rate_limit: Some("rate limited until 17:00".to_string()),
+            reason: HandoffReason::RateLimited,
         };
         let (event, payload, reason) = failed_start(
             Stage::Code,
@@ -15098,6 +18558,347 @@ mod tests {
         assert_eq!(pending[0].question_id, "q1");
     }
 
+    /// The relaunch facts of a codex -> claude hop, for the item 11 tests.
+    fn codex_to_claude_relaunch() -> HandoffRelaunch {
+        HandoffRelaunch {
+            from: AgentKind::Codex,
+            to: AgentKind::Claude,
+            rate_limit: Some("rate limited until 17:00".to_string()),
+            reason: HandoffReason::RateLimited,
+        }
+    }
+
+    /// #584 item 11: a hop's stage that the runner cannot begin (its capture archive or
+    /// registration fails) records `agent_handoff_relaunch_failed` and goes through the
+    /// infra route. Control: the same failure with no hop stays the runner's ordinary
+    /// advance failure, with no handoff event.
+    #[test]
+    fn a_hop_whose_stage_cannot_begin_names_the_handoff() {
+        const NAME: &str =
+            "pipeline_launch::tests::a_hop_whose_stage_cannot_begin_names_the_handoff";
+        enter_agent_free_child!(NAME, "claude");
+        let phase = PhaseId::new(54);
+        for hop in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let mut state = override_launch_state(root);
+            state.infra_failures = devflow_core::mode::MAX_INFRA_FAILURES - 1;
+            workflow::save_state(&state).unwrap();
+            let mut launch =
+                prepare_stage_launch(&mut state, "stage prompt".to_string(), None).unwrap();
+            if hop {
+                launch.relaunch = Some(codex_to_claude_relaunch());
+            }
+            BEGIN_FAILS.set(true);
+            let ran = run_one_stage(root, phase, launch, &StopToken::for_run());
+            BEGIN_FAILS.set(false);
+            let ran = ran.expect("the runner reports the failure");
+            let failed = events_named(root, "agent_handoff_relaunch_failed");
+            if hop {
+                assert_eq!(failed.len(), 1, "the hop's failure is named: {failed:?}");
+                assert_eq!(failed[0]["from_agent"], "codex", "{}", failed[0]);
+                assert_eq!(failed[0]["to_agent"], "claude", "{}", failed[0]);
+            } else {
+                assert!(failed.is_empty(), "control: no hop, no handoff event");
+                assert!(ran.is_err(), "control: the ordinary advance failure");
+            }
+        }
+    }
+
+    /// #584 item 11, re-review: a preflight that refuses the relaunch after a hop
+    /// records `agent_handoff_relaunch_failed` with the failing check's reason before
+    /// it aborts at its retry ceiling (or opens its gate), so the event never follows
+    /// the abort. Driven through the real `run_preflight`: this root has no
+    /// `.planning/config.json`, which the generic checks refuse. Control: the same
+    /// refusal with no hop records no handoff event.
+    #[test]
+    fn a_preflight_refusal_after_a_hop_names_the_handoff_before_the_abort() {
+        const NAME: &str = "pipeline_launch::tests::\
+                            a_preflight_refusal_after_a_hop_names_the_handoff_before_the_abort";
+        enter_agent_free_child!(NAME, "claude");
+        for hop in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let mut state = override_launch_state(root);
+            let _ = std::fs::remove_file(root.join(".planning").join("config.json"));
+            state.preflight_retries = devflow_core::mode::MAX_PREFLIGHT_RETRIES;
+            workflow::save_state(&state).unwrap();
+            let launched = if hop {
+                relaunch_after_handoff(root, &mut state, None, codex_to_claude_relaunch())
+            } else {
+                launch_stage(&mut state, None, None)
+            };
+            assert!(
+                matches!(launched, Ok(None)),
+                "nothing is launched: {launched:?}"
+            );
+            let names: Vec<String> =
+                std::fs::read_to_string(devflow_core::events::events_path(root))
+                    .unwrap_or_default()
+                    .lines()
+                    .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                    .filter_map(|event| event["event"].as_str().map(str::to_string))
+                    .collect();
+            let failed_at = names
+                .iter()
+                .position(|name| name == "agent_handoff_relaunch_failed");
+            let ceiling_at = names
+                .iter()
+                .position(|name| name == "preflight_retry_ceiling_reached");
+            assert!(ceiling_at.is_some(), "the ceiling aborted: {names:?}");
+            if hop {
+                assert!(
+                    failed_at.is_some() && failed_at < ceiling_at,
+                    "the handoff's failure precedes the abort: {names:?}"
+                );
+                let failed = events_named(root, "agent_handoff_relaunch_failed");
+                let reason = failed[0]["reason"].as_str().unwrap_or_default().to_string();
+                assert!(
+                    reason.contains("config.json"),
+                    "the check's own reason: {reason}"
+                );
+                assert!(!reason.contains("preflight stopped"), "{reason}");
+            } else {
+                assert_eq!(
+                    failed_at, None,
+                    "control: no hop, no handoff event: {names:?}"
+                );
+            }
+        }
+    }
+
+    /// Re-reviews 1 to 3 of #584 item 11: a launch error after a hop that the runner
+    /// settles itself passes through untouched, on the run as saved: no handoff event
+    /// and no infra failure charged here. That is an abort that could not be recorded,
+    /// an answer whose decision could not be read, an error after the preflight already
+    /// recorded the hop's refusal (the runner then settles it as any preflight gate
+    /// error, with no second hop event), and an ordinary error while a stop is
+    /// requested. Control: the same ordinary error, no stop and no refusal recorded, is
+    /// named and counted (one below the ceiling, so it aborts rather than waiting at a
+    /// gate).
+    #[test]
+    fn a_relaunch_passes_through_what_the_runner_settles_itself() {
+        const NAME: &str =
+            "pipeline_launch::tests::a_relaunch_passes_through_what_the_runner_settles_itself";
+        enter_agent_free_child!(NAME, "claude");
+        let ordinary = || CliError::Message("agent binary missing".to_string());
+        let cases: [(&str, CliError, bool, bool); 5] = [
+            (
+                "an unrecorded abort",
+                CliError::AbortNotRecorded("abort record lost".to_string()),
+                false,
+                false,
+            ),
+            (
+                "an unreadable decision",
+                CliError::GateDecisionUnreadable("decision unreadable".to_string()),
+                false,
+                false,
+            ),
+            ("an error after a recorded refusal", ordinary(), true, false),
+            ("an error under a requested stop", ordinary(), false, true),
+            ("control: an ordinary error", ordinary(), false, false),
+        ];
+        for (what, err, refusal_recorded, stop) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let mut state = override_launch_state(root);
+            state.infra_failures = devflow_core::mode::MAX_INFRA_FAILURES - 1;
+            workflow::save_state(&state).unwrap();
+            let token = StopToken::for_run();
+            let _engaged = StopTokenGuard::engage_token(token.clone());
+            if stop {
+                token.request_stop(devflow_core::stop::StopSource::Socket);
+            }
+            let stage = state.stage;
+            let settled = settle_relaunch_error(
+                root,
+                &mut state,
+                stage,
+                &codex_to_claude_relaunch(),
+                err,
+                refusal_recorded,
+            );
+            let named = events_named(root, "agent_handoff_relaunch_failed").len();
+            if what.starts_with("control") {
+                assert_eq!(named, 1, "{what}: the hop's failure is named");
+                assert!(
+                    workflow::load_state(root, state.phase).is_err(),
+                    "{what}: counted, at the ceiling the run aborts"
+                );
+            } else {
+                assert!(settled.is_err(), "{what}: passed through: {settled:?}");
+                assert_eq!(named, 0, "{what}: no handoff event");
+                assert_eq!(
+                    workflow::load_state(root, state.phase)
+                        .unwrap()
+                        .infra_failures,
+                    devflow_core::mode::MAX_INFRA_FAILURES - 1,
+                    "{what}: no infra failure counted here"
+                );
+            }
+        }
+    }
+
+    /// Re-review 3 of #584 item 11: a stop that lands after the runner's pre-launch
+    /// check, before a hop's agent fails to spawn, is the runner's to settle: no handoff
+    /// event and no infra failure. The program does not exist, so the spawn fails.
+    /// Control: `a_stop_before_a_hops_stage_fails_to_begin_is_left_to_the_runner`'s
+    /// twin with no stop is the spawn failure `failed_start` names (its own tests).
+    #[test]
+    fn a_stop_before_a_hops_agent_fails_to_spawn_is_left_to_the_runner() {
+        const NAME: &str = "pipeline_launch::tests::\
+                            a_stop_before_a_hops_agent_fails_to_spawn_is_left_to_the_runner";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            let path_dir = agent_free_dir_with_agent_stub("claude");
+            let hold_dir = tempfile::tempdir().unwrap();
+            let hold = format!(
+                "after_stop_check:{}",
+                hold_dir.path().join("release").display()
+            );
+            let output = crate::test_support::run_hermetic_test_in_child(
+                NAME,
+                path_dir.path(),
+                &[("DEVFLOW_TEST_HOLD", std::ffi::OsStr::new(&hold))],
+            );
+            devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
+            return;
+        }
+        let release = std::env::var("DEVFLOW_TEST_HOLD")
+            .ok()
+            .and_then(|hold| hold.split_once(':').map(|(_, path)| PathBuf::from(path)))
+            .expect("the parent sets the hold");
+        let phase = PhaseId::new(54);
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut state = override_launch_state(root);
+        workflow::save_state(&state).unwrap();
+        let mut launch =
+            prepare_stage_launch(&mut state, "stage prompt".to_string(), None).unwrap();
+        launch.relaunch = Some(codex_to_claude_relaunch());
+        launch.program = root.join("no-such-agent").display().to_string();
+        let token = StopToken::for_run();
+        let _engaged = StopTokenGuard::engage_token(token.clone());
+        RUNNER_STAGES_BEGUN.with(|begun| begun.set(1));
+        let stopper = {
+            let token = token.clone();
+            std::thread::spawn(move || {
+                let held = PathBuf::from(format!("{}.held", release.display()));
+                let deadline = std::time::Instant::now() + Duration::from_secs(30);
+                while !held.exists() && std::time::Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                token.request_stop(devflow_core::stop::StopSource::Socket);
+                std::fs::write(&release, "stop").unwrap();
+            })
+        };
+        let ran = run_one_stage(root, phase, launch, &token);
+        stopper.join().unwrap();
+        assert!(token.stop_requested(), "the stop landed in the window");
+        assert!(
+            matches!(ran, Ok(Err(_))),
+            "the runner settles the spawn failure: {ran:?}"
+        );
+        assert!(
+            events_named(root, "agent_handoff_relaunch_failed").is_empty(),
+            "a stopped run's failed spawn names no handoff"
+        );
+        assert_eq!(
+            workflow::load_state(root, phase).unwrap().infra_failures,
+            0,
+            "no infra failure counted"
+        );
+    }
+
+    /// Re-review 2 of #584 item 11: a stop that lands after the runner's pre-launch
+    /// check, before a hop's stage fails to begin, is the runner's to settle: no handoff
+    /// event and no infra failure. Held at `after_stop_check` with the stop handshake.
+    /// Control: `a_hop_whose_stage_cannot_begin_names_the_handoff`, the same failure
+    /// with no stop.
+    #[test]
+    fn a_stop_before_a_hops_stage_fails_to_begin_is_left_to_the_runner() {
+        const NAME: &str = "pipeline_launch::tests::\
+                            a_stop_before_a_hops_stage_fails_to_begin_is_left_to_the_runner";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            let path_dir = agent_free_dir_with_agent_stub("claude");
+            let hold_dir = tempfile::tempdir().unwrap();
+            let hold = format!(
+                "after_stop_check:{}",
+                hold_dir.path().join("release").display()
+            );
+            let output = crate::test_support::run_hermetic_test_in_child(
+                NAME,
+                path_dir.path(),
+                &[("DEVFLOW_TEST_HOLD", std::ffi::OsStr::new(&hold))],
+            );
+            devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
+            return;
+        }
+        let release = std::env::var("DEVFLOW_TEST_HOLD")
+            .ok()
+            .and_then(|hold| hold.split_once(':').map(|(_, path)| PathBuf::from(path)))
+            .expect("the parent sets the hold");
+        let phase = PhaseId::new(54);
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut state = override_launch_state(root);
+        workflow::save_state(&state).unwrap();
+        let mut launch =
+            prepare_stage_launch(&mut state, "stage prompt".to_string(), None).unwrap();
+        launch.relaunch = Some(codex_to_claude_relaunch());
+        let token = StopToken::for_run();
+        let _engaged = StopTokenGuard::engage_token(token.clone());
+        // The hold fires only before a stage after the runner's first.
+        RUNNER_STAGES_BEGUN.with(|begun| begun.set(1));
+        let stopper = {
+            let token = token.clone();
+            std::thread::spawn(move || {
+                let held = PathBuf::from(format!("{}.held", release.display()));
+                let deadline = std::time::Instant::now() + Duration::from_secs(30);
+                while !held.exists() && std::time::Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                token.request_stop(devflow_core::stop::StopSource::Socket);
+                std::fs::write(&release, "stop").unwrap();
+            })
+        };
+        BEGIN_FAILS.set(true);
+        let ran = run_one_stage(root, phase, launch, &token);
+        BEGIN_FAILS.set(false);
+        stopper.join().unwrap();
+        assert!(token.stop_requested(), "the stop landed in the window");
+        assert!(
+            matches!(ran, Ok(Err(_))),
+            "the runner's ordinary advance failure: {ran:?}"
+        );
+        assert!(
+            events_named(root, "agent_handoff_relaunch_failed").is_empty(),
+            "a stopped run's failed begin names no handoff"
+        );
+        assert_eq!(
+            workflow::load_state(root, phase).unwrap().infra_failures,
+            0,
+            "no infra failure counted"
+        );
+    }
+
+    /// #584 item 11: `failed_start` names a utilization hop as one, not as a rate limit.
+    #[test]
+    fn a_failed_start_after_a_utilization_hop_says_so() {
+        let relaunch = HandoffRelaunch {
+            from: AgentKind::Claude,
+            to: AgentKind::Codex,
+            rate_limit: None,
+            reason: HandoffReason::Utilization,
+        };
+        let (event, payload, reason) =
+            failed_start(Stage::Code, AgentKind::Codex, Some(&relaunch), "no binary");
+        assert_eq!(event, "agent_handoff_relaunch_failed");
+        assert!(reason.contains("after a utilization handoff"), "{reason}");
+        assert!(!reason.contains("rate limit"), "{reason}");
+        assert_eq!(payload["from_agent"], "claude", "{payload}");
+    }
+
     /// The fns whose bodies write nothing to stdout before resume's follow (D-04).
     const RESUME_BODIES: [&str; 3] = ["resume", "resume_with_fallback", "resume_loaded"];
 
@@ -15378,6 +19179,7 @@ mod tests {
             "the unit did not start",
             false,
             None,
+            None,
         );
 
         let names: Vec<String> = std::fs::read_to_string(devflow_core::events::events_path(root))
@@ -15413,6 +19215,7 @@ mod tests {
             "the unit did not start",
             true,
             Some(&written),
+            None,
         );
 
         assert_eq!(
@@ -15450,6 +19253,7 @@ mod tests {
             phase,
             "the unit did not start",
             false,
+            None,
             None,
         );
         let took = started.elapsed();

@@ -129,17 +129,21 @@ impl AgentDriver for PiDriver {
         // never listed in `models.json`). Fall back to Pi's `--provider`
         // default (`google`) when `settings.json` carries no `defaultProvider`.
         let provider = configured_pi_provider().unwrap_or_else(|| "google".to_string());
-        let output = std::process::Command::new("pi")
-            .args([
-                "auth",
-                "check",
-                "--json",
-                "--provider",
-                &provider,
-                "--no-refresh",
-            ])
-            .output()
-            .map_err(|e| format!("could not run `pi auth check`: {e}"))?;
+        //
+        // The probe is bounded (#287): a hung check fails closed with a
+        // `HEALTH_CHECK_TIMED_OUT` error instead of parking the caller.
+        let mut cmd = std::process::Command::new("pi");
+        cmd.args([
+            "auth",
+            "check",
+            "--json",
+            "--provider",
+            &provider,
+            "--no-refresh",
+        ])
+        .stdin(std::process::Stdio::null());
+        let output = super::opencode::spawn_with_timeout(&mut cmd, super::opencode::PROBE_TIMEOUT)
+            .map_err(|e| super::health_probe_error("pi auth check", &e))?;
         classify_auth_check(&String::from_utf8_lossy(&output.stdout), output.status.success())
             .map_err(|reason| {
                 format!(
@@ -389,6 +393,48 @@ mod tests {
             std::env::var_os("PI_CODING_AGENT_DIR")
                 .expect("child must receive PI_CODING_AGENT_DIR from its parent"),
         )
+    }
+
+    /// #287, D-17: a `pi auth check` that never finishes must fail closed
+    /// within the probe bound with the named timeout error, and its process
+    /// group must be gone afterwards. Before the bound, `health` waited on
+    /// the stub's 60 s `sleep`.
+    #[test]
+    fn health_fails_closed_on_a_hung_probe() {
+        const NAME: &str = "agents::pi::tests::health_fails_closed_on_a_hung_probe";
+        if crate::test_support::in_child_test(NAME) {
+            let started = std::time::Instant::now();
+            let err = PiDriver
+                .health(&test_state())
+                .expect_err("a hung `pi auth check` must fail closed, not hang");
+            assert!(
+                err.starts_with(crate::agents::HEALTH_CHECK_TIMED_OUT),
+                "a timed-out probe must carry the named timeout prefix (#287): {err}"
+            );
+            let bound = crate::agents::opencode::PROBE_TIMEOUT + std::time::Duration::from_secs(5);
+            assert!(
+                started.elapsed() < bound,
+                "health must return within {bound:?}, took {:?}",
+                started.elapsed()
+            );
+            return;
+        }
+        let stub_dir = tempfile::tempdir().expect("create stub dir");
+        crate::agents::write_hanging_stub(stub_dir.path(), "pi", 60);
+        let output = crate::test_support::run_test_in_child(
+            NAME,
+            stub_dir.path(),
+            &[("PI_CODING_AGENT_DIR", stub_dir.path().as_os_str())],
+        );
+        crate::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
+        let pid = crate::agents::hanging_stub_pid(stub_dir.path(), "pi")
+            .expect("the hanging pi stub ran and recorded its sleep pid");
+        // SIGKILL returning does not mean the target is gone yet (999.232).
+        crate::test_support::wait_until(
+            std::time::Duration::from_secs(2),
+            &format!("the timed-out pi probe's sleep descendant {pid} to be gone"),
+            || !crate::agent::agent_running(pid),
+        );
     }
 
     /// The shell-out must actually spawn `pi auth check --json --provider

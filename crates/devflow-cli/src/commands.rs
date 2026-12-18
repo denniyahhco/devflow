@@ -21,8 +21,8 @@ use crate::pipeline_gate::print_dry_run;
 use crate::pipeline_launch::single_active_phase;
 use crate::pipeline_outcomes::render_gate_context;
 use crate::preflight::{
-    agent_program, ensure_agent_binary, ensure_base_ref_current, ensure_phase_reachable_on_base,
-    print_fallback_notice_to, validate_fallback_agent, validate_fallback_agent_from_config,
+    RotationSource, agent_program, ensure_agent_binary, ensure_base_ref_current,
+    ensure_phase_reachable_on_base, print_rotation_notice_to, validate_fallback_rotation,
 };
 use crate::run_ownership::{LivenessKeep, same_path};
 use crate::staleness::{enforce_this_build_staleness, run_git_stdout};
@@ -335,12 +335,12 @@ fn set_aside_leftover_gates(
     }
 }
 
-/// Where `start` takes the run's rate-limit fallback agent from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Where `start` takes the run's fallback rotation from.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum FallbackSource {
-    /// `devflow start`: the `--fallback-agent` flag when given, else
-    /// `devflow.toml`'s `fallback_agent` key (R-3).
-    FlagOrConfig(Option<AgentKind>),
+    /// `devflow start`: the repeated `--fallback-agent` flags, in order, when any
+    /// is given, else `devflow.toml`'s fallback key (R-3, FAIL-01 D-01).
+    FlagOrConfig(Vec<AgentKind>),
 }
 
 /// What `devflow start --until validate` prints (52-27, pi S3): Validate is
@@ -348,6 +348,30 @@ pub(crate) enum FallbackSource {
 /// without `--until`, and a gaps verdict runs the gap-closure loop.
 const UNTIL_VALIDATE_NOTICE: &str = "note: --until validate halts nothing: Validate is the \
 last stage, so the run ends at its finish or at a gate, as it would without --until";
+
+/// `devflow.toml`'s rotation with the run's own agent taken out, and whether it was
+/// in it (#584 item 5, operator amendment to D-02): a run never falls back to itself,
+/// so a key member equal to `agent` is skipped, not refused.
+fn config_rotation_without_run_agent(
+    rotation: Vec<AgentKind>,
+    agent: AgentKind,
+) -> (Vec<AgentKind>, bool) {
+    let before = rotation.len();
+    let kept: Vec<AgentKind> = rotation
+        .into_iter()
+        .filter(|member| *member != agent)
+        .collect();
+    let skipped = kept.len() != before;
+    (kept, skipped)
+}
+
+/// The note `start` prints when it skips the run's own agent from the key.
+fn skipped_config_member_note(agent: AgentKind) -> String {
+    format!(
+        "note: devflow.toml's fallback_agents names {agent}, the run's own agent; it is \
+         skipped for this run"
+    )
+}
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn start(
@@ -377,46 +401,68 @@ pub(crate) fn start(
     state.stop_until = until;
     state.reviews_pass = reviews;
 
-    // R-3: `devflow.toml`'s `fallback_agent` key, combined with the flag: the
-    // flag wins when given, the key applies when it is absent. Resolved
-    // unconditionally, also when the flag is given, so a broken key refuses
-    // `start` whatever the flag says: the flag wins the value, it does not
-    // excuse a broken config file (stricter than `base_branch`, whose env
-    // override skips the file).
-    let (fallback_agent, from_config) = match fallback {
-        FallbackSource::FlagOrConfig(flag) => {
-            let config_fallback =
-                config::fallback_agent(project_root).map_err(CliError::Message)?;
-            (
-                flag.or(config_fallback),
-                flag.is_none() && config_fallback.is_some(),
-            )
+    // R-3, FAIL-01 (D-01): `devflow.toml`'s `fallback_agents` list, combined
+    // with the flags: a non-empty flag list wins, the key applies when no flag
+    // is given. Resolved unconditionally, also when a flag is given, so a broken
+    // key (or the old `fallback_agent` key) refuses `start` whatever the flags
+    // say: the flags win the value, they do not excuse a broken config file
+    // (stricter than `base_branch`, whose env override skips the file).
+    let (rotation, from_config, skipped) = match fallback {
+        FallbackSource::FlagOrConfig(flags) => {
+            let config_rotation =
+                config::fallback_agents(project_root).map_err(CliError::Message)?;
+            // A key that lists a member twice is broken whatever the flags say, and is
+            // refused before the skip below can hide the repeat (#584 item 5,
+            // re-reviews 1 and 2).
+            crate::preflight::refuse_listed_twice(&config_rotation, RotationSource::Config)?;
+            if flags.is_empty() {
+                // #584 item 5 (operator amendment to D-02, 2026-12-16): a key member
+                // equal to the run's agent is skipped with a note, not refused, so a
+                // standing default can name the agent a run starts on. An explicit
+                // `--fallback-agent` naming it is still refused below.
+                let (config_rotation, skipped) =
+                    config_rotation_without_run_agent(config_rotation, state.agent);
+                let from_config = !config_rotation.is_empty();
+                (config_rotation, from_config, skipped)
+            } else {
+                (flags, false, false)
+            }
         }
     };
 
-    // D-01, D-02, D-03: the fallback is checked against the state as combined above
-    // (agent and mode) and set before `dry_run`, the holder and the
-    // guards, so a refused fallback changes nothing and a dry run shows it.
-    if let Some(fallback) = fallback_agent {
-        // D-02 and D-03 apply to the key's value exactly as to the flag's; a refusal
-        // of a key-supplied fallback also names the key and how to override it.
-        if from_config {
-            validate_fallback_agent_from_config(&state, fallback)?;
-        } else {
-            validate_fallback_agent(&state, fallback)?;
-        }
-        state.fallback_agent = Some(fallback);
-        print_fallback_notice_to(&mut *out, fallback, state.agent);
-        // A standing default is never a silent one: name the key when it alone
-        // supplied the fallback.
-        if from_config {
-            let _ = writeln!(
-                out,
-                "note: fallback agent {fallback} set by devflow.toml (fallback_agent) — pass \
-                 --fallback-agent to choose another"
-            );
-        }
+    // D-01, D-02, D-03: the rotation is checked against the state as combined
+    // above (agent and mode) and set before `dry_run`, the holder and the guards,
+    // so a refused member changes nothing and a dry run shows it. D-02 and D-03
+    // apply to the key's value exactly as to the flags'; a refusal of a
+    // key-supplied member also names the key and how to override it.
+    let source = if from_config {
+        RotationSource::Config
+    } else {
+        RotationSource::Flag
+    };
+    validate_fallback_rotation(&state, &rotation, source)?;
+    // Said once the rotation is accepted, so a refused rotation prints no skip note.
+    if skipped {
+        let _ = writeln!(out, "{}", skipped_config_member_note(state.agent));
     }
+    if !rotation.is_empty() {
+        print_rotation_notice_to(&mut *out, &rotation, state.agent);
+    }
+    // A standing default is never a silent one: name the key and every member
+    // when the key alone supplied the rotation.
+    if from_config {
+        let members = rotation
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let _ = writeln!(
+            out,
+            "note: fallback rotation {members} set by devflow.toml (fallback_agents) — pass \
+             --fallback-agent to choose another"
+        );
+    }
+    state.fallback_agents = rotation;
 
     // D-09: judged with the other refusals before `dry_run`, so a dry run prints it too.
     // D-09: judged with the other refusals before `dry_run`, so a dry run prints it too.
@@ -426,6 +472,10 @@ pub(crate) fn start(
         return Err(refusal);
     }
     state.auto_answer_off = no_auto_answer;
+
+    // FAIL-02: a `rotate_at_utilization` that cannot be read refuses the start before
+    // `dry_run` and any write, so a bad value never reaches a run's boundary.
+    devflow_core::config::rotate_at_utilization(project_root).map_err(CliError::Message)?;
 
     if dry_run {
         return start_dry_run(project_root, &state).map(|()| None);
@@ -725,7 +775,7 @@ pub(crate) fn read_timed_out_launch(project_root: &Path, phase: PhaseId) -> Time
 
 /// The note `start` and `resume` print on stderr when the launch timed out but the
 /// runner is live. Written to the stream, not through `eprintln!`, as
-/// [`crate::preflight::print_fallback_notice_to`] is, so a test's child shows it.
+/// [`crate::preflight::print_rotation_notice_to`] is, so a test's child shows it.
 pub(crate) fn print_timed_out_live_note(why: &str) {
     use std::io::Write as _;
     let _ = writeln!(
@@ -3099,9 +3149,9 @@ pub(crate) enum RunStatus {
     },
     /// The run finished.
     Finished,
-    /// The run was stopped; `resume` is the verb that continues it.
+    /// The run was stopped; `resume` is the way on that continues it.
     Stopped {
-        /// The resume line for this run.
+        /// The way on for this run, from [`resume_way_on`] (commands in backticks).
         resume: String,
     },
     /// The runner is gone and the run neither finished nor stopped.
@@ -3110,7 +3160,7 @@ pub(crate) enum RunStatus {
         stage: Stage,
         /// Whether the state records a pending gate nothing waits on now.
         gate_pending: bool,
-        /// The resume line for this run.
+        /// The way on for this run, from [`resume_way_on`] (commands in backticks).
         resume: String,
     },
     /// D-20: the state loads and [`run_never_prepared`] holds, read once the run is not
@@ -3189,7 +3239,7 @@ impl RunStatus {
                 format!("{word} — close the phase out, then remove its run with {discard}")
             }
             RunStatus::Stopped { resume } => {
-                format!("{word} — continue it with `{resume}`, or remove it with {discard}")
+                format!("{word} — continue it with {resume}, or remove it with {discard}")
             }
             RunStatus::Crashed {
                 stage,
@@ -3197,7 +3247,7 @@ impl RunStatus {
                 resume,
             } => format!(
                 "{word} — its runner is gone at {stage}{gate} and nothing advances it; continue \
-                 it with `{resume}`, or remove it with {discard}",
+                 it with {resume}, or remove it with {discard}",
                 gate = if *gate_pending {
                     " with a gate pending"
                 } else {
@@ -3229,16 +3279,28 @@ fn runner_note(pid: Option<u32>) -> String {
     )
 }
 
-/// The verb that continues a stopped or crashed run: `resume --agent <other>` while
-/// its recorded delivery canary refuses the agent, as `resume` judges it
-/// ([`recorded_canary_refusal`](crate::pipeline_launch::recorded_canary_refusal)), since
-/// only a handoff clears that canary.
-pub(crate) fn resume_verb(state: &State) -> String {
+/// The way on `status`, `wait` and `pause` name for a stopped or crashed run, each
+/// command in backticks: the plain `resume`, or, while its recorded delivery canary
+/// refuses the agent (as `resume` judges it,
+/// [`recorded_canary_refusal`](crate::pipeline_launch::recorded_canary_refusal)), both
+/// ways out (operator decision 2026-12-16, 55-10; #574 for `wait` and `pause`):
+/// `resume --agent <same>`, which runs the canary once more, and `resume --agent
+/// <other>`, which hands off.
+pub(crate) fn resume_way_on(state: &State) -> String {
+    resume_way_on_with(state, "")
+}
+
+/// [`resume_way_on`] with `flags` (for example ` --reviews`) after each command.
+pub(crate) fn resume_way_on_with(state: &State, flags: &str) -> String {
     let phase = state.phase;
     if crate::pipeline_launch::recorded_canary_refusal(state).is_some() {
-        format!("devflow resume --phase {phase} --agent <other>")
+        format!(
+            "`devflow resume --phase {phase} --agent {agent}{flags}` (runs the delivery canary \
+             again) or `devflow resume --phase {phase} --agent <other>{flags}` (hands off)",
+            agent = state.agent,
+        )
     } else {
-        format!("devflow resume --phase {phase}")
+        format!("`devflow resume --phase {phase}{flags}`")
     }
 }
 
@@ -3296,12 +3358,12 @@ fn not_live_status(
         },
         workflow::Existing::Loaded(state) if state.finished => RunStatus::Finished,
         workflow::Existing::Loaded(state) if state.stopped => RunStatus::Stopped {
-            resume: resume_verb(state),
+            resume: resume_way_on(state),
         },
         workflow::Existing::Loaded(state) => RunStatus::Crashed {
             stage: state.stage,
             gate_pending: state.gate_pending,
-            resume: resume_verb(state),
+            resume: resume_way_on(state),
         },
     })
 }
@@ -3838,16 +3900,28 @@ fn active_phases_line(states: &[State]) -> String {
     line
 }
 
-/// The fallback agent's state (OPS-04): exactly one of `armed` (configured and
-/// not used), `spent` (`fallback_consumed`) or `none` (no fallback configured).
-fn fallback_line(state: &State) -> String {
-    match state.fallback_agent {
-        Some(agent) if state.fallback_consumed => {
-            format!("  fallback: spent ({agent} already took over this run)")
+/// The fallback rotation's state on one line (OPS-04, FAIL-01 D-04): the unused
+/// members in order and the agents the run already left, each list joined with
+/// `, ` and `none` when empty, or `  rotation: none` when the run has neither.
+fn rotation_line(state: &State) -> String {
+    fn joined(agents: &[AgentKind]) -> String {
+        if agents.is_empty() {
+            return "none".to_string();
         }
-        Some(agent) => format!("  fallback: armed ({agent} takes over if Code is rate-limited)"),
-        None => "  fallback: none".to_string(),
+        agents
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ")
     }
+    if state.fallback_agents.is_empty() && state.fallback_spent.is_empty() {
+        return "  rotation: none".to_string();
+    }
+    format!(
+        "  rotation: unused {}; spent {}",
+        joined(&state.fallback_agents),
+        joined(&state.fallback_spent)
+    )
 }
 
 /// `status`'s lines about what a phase's run did and what is left (OPS-02,
@@ -3876,7 +3950,7 @@ fn status_run_lines(state: &State) -> Vec<String> {
             state.stop_reason.as_deref().unwrap_or("none recorded")
         ));
     }
-    lines.push(fallback_line(state));
+    lines.push(rotation_line(state));
     lines
 }
 
@@ -4449,7 +4523,7 @@ fn pending_gate_word(gate: &PendingGate) -> &'static str {
         PendingGate::Read {
             kind: Some(GateKind::RateLimit),
             ..
-        } => "rate limited",
+        } => "usage limit",
         PendingGate::Read {
             kind: Some(GateKind::StageFailure),
             ..
@@ -4840,8 +4914,8 @@ fn brief_phase_lines(
                 lines.push(format!("  worktree: {}", path.display()));
             }
         }
-        if state.fallback_agent.is_some() {
-            lines.push(fallback_line(state));
+        if !state.fallback_agents.is_empty() || !state.fallback_spent.is_empty() {
+            lines.push(rotation_line(state));
         }
         if state.consecutive_failures > 0 {
             lines.push(format!(
@@ -5092,7 +5166,9 @@ fn render_pending_gates(project_root: &Path, open: &[OpenGate], now: u64) -> Opt
             rate_limit_view::gate_rate_limit_lines(project_root, gate.phase, gate.stage, read_at);
         let (cause, relaunch) = match &rate_limit {
             Some(lines) => (
-                "rate limited \u{2014} waiting for you: ",
+                // #584 item 2 re-review: a rate_limit-kind gate also holds a
+                // utilization stop, where no limit was hit.
+                "usage limit \u{2014} waiting for you: ",
                 lines.iter().map(|line| format!("  {line}\n")).collect(),
             ),
             None => ("", String::new()),
@@ -5878,10 +5954,15 @@ fn answer_route_lines(
             | StatusLessStep::RelaunchWithNote(_) => on_agent.as_str(),
             StatusLessStep::RelaunchRefused { .. } | StatusLessStep::PreflightOverride => "",
         };
-        route_line(
-            step.name(),
-            &format!("{}{agent}", status_less_phrase(step, phase, stage)),
-        )
+        // #584 item 2, re-review 2: a rate-limit gate with no reset (the utilization
+        // stop among them) is not said to relaunch into a limit.
+        let phrase = match step {
+            StatusLessStep::RelaunchNow if gate.not_before.is_none() => {
+                crate::pipeline_outcomes::relaunch_now_without_reset_phrase(stage)
+            }
+            _ => status_less_phrase(step, phase, stage),
+        };
+        route_line(step.name(), &format!("{phrase}{agent}"))
     };
     let refused = |why: &str| format!("route: refused — {why}");
     match kind {
@@ -6466,7 +6547,7 @@ pub(crate) fn pause_report(project_root: &Path, phase: PhaseId) -> Result<String
                 return Ok((None, is(RunStatus::Finished)));
             }
             if s.stopped {
-                let resume = resume_verb(&s);
+                let resume = resume_way_on(&s);
                 return Ok((None, is(RunStatus::Stopped { resume })));
             }
             // D-08: the runner may have exited while this pause waited for the lock, and
@@ -6479,7 +6560,7 @@ pub(crate) fn pause_report(project_root: &Path, phase: PhaseId) -> Result<String
                     let line = RunStatus::Crashed {
                         stage: s.stage,
                         gate_pending: s.gate_pending,
-                        resume: resume_verb(&s),
+                        resume: resume_way_on(&s),
                     }
                     .line(phase);
                     return Ok((
@@ -12351,7 +12432,7 @@ mod tests {
                 false,
                 None,
                 false,
-                FallbackSource::FlagOrConfig(None),
+                FallbackSource::FlagOrConfig(vec![]),
                 false,
             )
             .map_err(|err| err.to_string())
@@ -16019,6 +16100,47 @@ mod tests {
         }
     }
 
+    /// #584 item 2, re-review 2: approving a rate-limit gate with no reset (the
+    /// utilization stop opens one) does not say the relaunch runs into the same limit.
+    /// Control: the same gate with a reset (`not_before`) still says so.
+    #[test]
+    fn approving_a_rate_limit_gate_without_a_reset_names_no_limit() {
+        use devflow_core::gates::GateKind;
+        const LIMIT: &str = "into the same limit until it resets";
+        for reset in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let phase = PhaseId::new(6300 + u32::from(reset));
+            print_state(root, phase, None);
+            let registration = registered_gate_of(
+                root,
+                phase,
+                Stage::Code,
+                Some(GateKind::RateLimit),
+                "[never-silent] Utilization reached rotate_at_utilization (0.95 >= 0.90)",
+            );
+            if reset {
+                let path = Gates::gate_path(root, phase, Stage::Code);
+                let mut gate: serde_json::Value =
+                    serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+                gate["not_before"] = serde_json::json!(4_102_444_800_i64);
+                std::fs::write(&path, gate.to_string()).unwrap();
+            }
+            let printed = gate_respond_report(
+                root,
+                phase,
+                Some(Stage::Code),
+                GateAnswerKind::Approve,
+                None,
+                None,
+            )
+            .unwrap();
+            assert!(printed.contains("route: relaunch_now"), "{printed}");
+            assert_eq!(printed.contains(LIMIT), reset, "reset {reset}: {printed}");
+            registration.finish();
+        }
+    }
+
     /// D-45 rule 2, D-39: `gate approve` prints the route its answer runs. A
     /// verification approve reads GSD and HEAD now through `read_evidence`, prints
     /// the route `approve_route` gives (one row per table row: finish, Validate
@@ -17345,9 +17467,11 @@ mod tests {
         assert!(row.contains("`devflow resume --phase 7`"), "{row}");
     }
 
-    /// A stopped run whose recorded delivery canary refuses its agent names `resume
-    /// --agent <other>`, not the plain `resume` that canary would refuse. Control: the same
-    /// run with a recorded `Confirmed` names the plain `resume`.
+    /// A stopped run whose recorded delivery canary refuses its agent names both ways
+    /// out (operator decision 2026-12-16, 55-10 "mention both"): `resume --agent <same>`,
+    /// which runs the canary once more, and `resume --agent <other>`, which hands off;
+    /// never the plain `resume` that canary would refuse. Control: the same run with a
+    /// recorded `Confirmed` names the plain `resume`.
     #[test]
     fn recovery_hints_name_another_agent_when_the_recorded_canary_refuses_the_run() {
         let dir = tempfile::tempdir().unwrap();
@@ -17376,9 +17500,19 @@ mod tests {
             for stopped in [true, false] {
                 state.stopped = stopped;
                 let row = not_live_row(&state);
+                for wanted in [
+                    "`devflow resume --phase 7 --agent antigravity` (runs the delivery canary \
+                     again)",
+                    "`devflow resume --phase 7 --agent <other>` (hands off)",
+                ] {
+                    assert!(
+                        row.contains(wanted),
+                        "{refusal:?} stopped={stopped}: `{wanted}` is not in: {row}"
+                    );
+                }
                 assert!(
-                    row.contains("`devflow resume --phase 7 --agent <other>`"),
-                    "{refusal:?} stopped={stopped}: {row}"
+                    !row.contains("`devflow resume --phase 7`"),
+                    "{refusal:?} stopped={stopped}: no plain resume: {row}"
                 );
             }
         }
@@ -19437,7 +19571,7 @@ mod tests {
             false,
             None,
             false,
-            FallbackSource::FlagOrConfig(None),
+            FallbackSource::FlagOrConfig(vec![]),
             false,
         )
         .map(|_| ())
@@ -19475,7 +19609,7 @@ mod tests {
             false,
             None,
             false,
-            FallbackSource::FlagOrConfig(fallback),
+            FallbackSource::FlagOrConfig(fallback.into_iter().collect()),
             false,
         )
         .map(|_| ())
@@ -21133,8 +21267,8 @@ mod tests {
             devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
             // D-04: a start that launches writes its pre-follow lines to stderr, so its
             // stdout is left to the follow's one line.
-            let line = "fallback agent: claude takes over the Code stage once if codex is \
-                        rate-limited";
+            let line =
+                "fallback rotation after codex: claude (in order, on a rate limit at any stage)";
             let stderr = String::from_utf8_lossy(&output.stderr);
             let stdout = String::from_utf8_lossy(&output.stdout);
             assert!(
@@ -21164,8 +21298,12 @@ mod tests {
         let state = workflow::load_state(root, phase).unwrap();
 
         assert_eq!(state.agent, AgentKind::Codex);
-        assert_eq!(state.fallback_agent, Some(AgentKind::Claude));
-        assert!(!state.fallback_consumed, "a new fallback is unused");
+        assert_eq!(
+            state.fallback_agents,
+            vec![AgentKind::Claude],
+            "the rotation is the flag's one member"
+        );
+        assert!(state.fallback_spent.is_empty(), "a new rotation has no hop");
         assert_eq!(
             crate::service::double::launched_units().len(),
             1,
@@ -21206,7 +21344,7 @@ mod tests {
             true,
             None,
             false,
-            FallbackSource::FlagOrConfig(None),
+            FallbackSource::FlagOrConfig(vec![]),
             false,
         )
         .expect("the dry run succeeds");
@@ -21243,8 +21381,8 @@ mod tests {
                 "no test was filtered out{context}"
             );
             let fallback_line =
-                "fallback agent: claude takes over the Code stage once if codex is rate-limited";
-            let note = "note: fallback agent claude set by devflow.toml (fallback_agent)";
+                "fallback rotation after codex: claude (in order, on a rate limit at any stage)";
+            let note = "note: fallback rotation claude set by devflow.toml (fallback_agents)";
             let report = "not checked by the dry run:";
             for line in [fallback_line, note, report] {
                 assert!(stdout.contains(line), "`{line}` is not on stdout{context}");
@@ -21258,7 +21396,11 @@ mod tests {
         let root = dir.path();
         let phase = PhaseId::new(5143);
         init_start_repo(root, phase);
-        std::fs::write(root.join("devflow.toml"), "fallback_agent = \"claude\"\n").unwrap();
+        std::fs::write(
+            root.join("devflow.toml"),
+            "fallback_agents = [\"claude\"]\n",
+        )
+        .unwrap();
 
         start(
             root,
@@ -21269,13 +21411,180 @@ mod tests {
             true,
             None,
             false,
-            FallbackSource::FlagOrConfig(None),
+            FallbackSource::FlagOrConfig(vec![]),
             false,
         )
         .expect("the dry run succeeds");
         assert!(
             workflow::load_state(root, phase).is_err(),
             "a dry run writes no run state"
+        );
+    }
+
+    /// #584 item 5 (operator amendment to D-02): a `fallback_agents` member equal to
+    /// the run's agent is skipped with a note, so `--agent codex` starts under
+    /// `fallback_agents = ["codex"]` with no rotation. Control: an explicit
+    /// `--fallback-agent codex --agent codex` is still refused.
+    #[test]
+    fn a_config_member_equal_to_the_run_agent_is_skipped_with_a_note() {
+        const NAME: &str =
+            "commands::tests::a_config_member_equal_to_the_run_agent_is_skipped_with_a_note";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            let path_dir = crate::test_support::go_waiting_agent_dir("codex");
+            let output = crate::test_support::run_hermetic_test_in_child(
+                NAME,
+                path_dir.path(),
+                &[("RUST_TEST_NOCAPTURE", std::ffi::OsStr::new("1"))],
+            );
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let context = format!("\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}");
+            assert!(output.status.success(), "the child failed{context}");
+            assert!(
+                stdout.contains("1 passed"),
+                "not exactly one test passed{context}"
+            );
+            assert_eq!(
+                stdout
+                    .matches(&skipped_config_member_note(AgentKind::Codex))
+                    .count(),
+                1,
+                "the skip note is on stdout once: never for a refused rotation{context}"
+            );
+            assert!(
+                !stdout.contains("fallback rotation after codex"),
+                "no rotation is set{context}"
+            );
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5151);
+        init_start_repo(root, phase);
+        std::fs::write(root.join("devflow.toml"), "fallback_agents = [\"codex\"]\n").unwrap();
+        start(
+            root,
+            phase,
+            AgentKind::Codex,
+            Mode::Supervise,
+            false,
+            true,
+            None,
+            false,
+            FallbackSource::FlagOrConfig(vec![]),
+            false,
+        )
+        .expect("the key's own-agent member is skipped, not refused");
+
+        // Re-review: the skip cannot hide a duplicate; it is refused naming the key.
+        std::fs::write(
+            root.join("devflow.toml"),
+            "fallback_agents = [\"codex\", \"codex\"]\n",
+        )
+        .unwrap();
+        let twice = start(
+            root,
+            phase,
+            AgentKind::Codex,
+            Mode::Supervise,
+            false,
+            true,
+            None,
+            false,
+            FallbackSource::FlagOrConfig(vec![]),
+            false,
+        );
+        assert!(
+            twice
+                .as_ref()
+                .is_err_and(|err| err.to_string().contains("lists codex twice")),
+            "a duplicate own-agent member is refused: {twice:?}"
+        );
+        // Re-review: a rotation refused for another member prints no skip note (the
+        // parent counts the note once, from the accepted start above).
+        std::fs::write(
+            root.join("devflow.toml"),
+            "fallback_agents = [\"codex\", \"antigravity\"]\n",
+        )
+        .unwrap();
+        let other = start(
+            root,
+            phase,
+            AgentKind::Codex,
+            Mode::Supervise,
+            false,
+            true,
+            None,
+            false,
+            FallbackSource::FlagOrConfig(vec![]),
+            false,
+        );
+        assert!(other.is_err(), "antigravity is refused: {other:?}");
+        // Re-review 2: a duplicate in the key is refused when a flag is given too; the
+        // flags win the value, they do not excuse a broken key.
+        std::fs::write(
+            root.join("devflow.toml"),
+            "fallback_agents = [\"claude\", \"claude\"]\n",
+        )
+        .unwrap();
+        let with_flag = start(
+            root,
+            phase,
+            AgentKind::Codex,
+            Mode::Supervise,
+            false,
+            true,
+            None,
+            false,
+            FallbackSource::FlagOrConfig(vec![AgentKind::Claude]),
+            false,
+        );
+        assert!(
+            with_flag
+                .as_ref()
+                .is_err_and(|err| err.to_string().contains("lists claude twice")),
+            "a duplicated key is refused under a flag too: {with_flag:?}"
+        );
+        std::fs::write(root.join("devflow.toml"), "fallback_agents = [\"codex\"]\n").unwrap();
+
+        // Control: the flag naming the run's agent is still refused.
+        let refused = start(
+            root,
+            phase,
+            AgentKind::Codex,
+            Mode::Supervise,
+            false,
+            true,
+            None,
+            false,
+            FallbackSource::FlagOrConfig(vec![AgentKind::Codex]),
+            false,
+        );
+        assert!(
+            refused
+                .as_ref()
+                .is_err_and(|err| err.to_string().contains("is the run's own agent")),
+            "an explicit --fallback-agent naming the run's agent is refused: {refused:?}"
+        );
+    }
+
+    /// #584 item 5: only the run's own agent leaves the key's rotation, in order.
+    #[test]
+    fn config_rotation_without_run_agent_drops_only_the_run_agent() {
+        assert_eq!(
+            config_rotation_without_run_agent(
+                vec![AgentKind::Codex, AgentKind::Pi],
+                AgentKind::Codex
+            ),
+            (vec![AgentKind::Pi], true)
+        );
+        assert_eq!(
+            config_rotation_without_run_agent(
+                vec![AgentKind::Codex, AgentKind::Pi],
+                AgentKind::Claude
+            ),
+            (vec![AgentKind::Codex, AgentKind::Pi], false),
+            "control: a rotation without the run's agent is unchanged"
         );
     }
 
@@ -21377,7 +21686,7 @@ mod tests {
                 "fn repair_leaked_auto_chain_flag(",
                 &[PRINTLN, STDOUT],
             ),
-            (preflight, "fn print_fallback_notice_to(", &[STDOUT]),
+            (preflight, "fn print_rotation_notice_to(", &[STDOUT]),
             (preflight, "fn ensure_base_ref_current(", &[STDOUT]),
             (staleness, "fn enforce_build_staleness(", &[STDOUT]),
         ];
@@ -21704,6 +22013,37 @@ mod tests {
         );
     }
 
+    /// D-08: an invalid `rotate_at_utilization` refuses `start` naming the key, before
+    /// anything is written.
+    #[test]
+    fn a_bad_rotation_threshold_refuses_start() {
+        const NAME: &str = "commands::tests::a_bad_rotation_threshold_refuses_start";
+        if run_in_an_agent_free_child(NAME) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(6140);
+        crate::test_support::write_rotate_at_utilization(root, "1.5");
+
+        let err = start_with_fallback(root, phase, AgentKind::Claude, Mode::Supervise, None)
+            .expect_err("a bad threshold refuses start")
+            .to_string();
+
+        assert!(
+            err.contains("rotate_at_utilization"),
+            "names the key: {err}"
+        );
+        assert!(
+            !workflow::state_path(root, phase).exists(),
+            "no state was written"
+        );
+        assert!(
+            !root.join(".devflow").exists(),
+            "nothing was written under .devflow"
+        );
+    }
+
     /// D-02, #393: in `--mode auto` an installed fallback without a `devflow_ask`
     /// registration is refused before anything is written, naming the fallback and the
     /// registration. The `opencode` stub on the PATH makes the refusal the registration's,
@@ -21945,7 +22285,7 @@ mod tests {
             false,
             None,
             false,
-            FallbackSource::FlagOrConfig(None),
+            FallbackSource::FlagOrConfig(vec![]),
             false,
         )
         .map(|_| ())
@@ -22383,8 +22723,38 @@ mod tests {
         lines.join("\n")
     }
 
-    /// OPS-04: `status` names the fallback agent's state as exactly one of `armed`,
-    /// `spent` or `none`, prints a stopped run's recorded stop reason verbatim, and
+    /// FAIL-01 (D-04): `status` shows the rotation on one line, the unused members in
+    /// order and the spent ones, `none` for an empty list, and the whole line
+    /// `  rotation: none` when the run has neither.
+    #[test]
+    fn status_shows_the_unused_and_spent_rotation() {
+        let mut state = State::new(
+            PhaseId::new(5255),
+            AgentKind::Claude,
+            Mode::Supervise,
+            PathBuf::from("/nonexistent"),
+        );
+        assert_eq!(rotation_line(&state), "  rotation: none");
+        state.fallback_agents = vec![AgentKind::Codex, AgentKind::Pi];
+        assert_eq!(
+            rotation_line(&state),
+            "  rotation: unused codex, pi; spent none"
+        );
+        state.agent = AgentKind::Codex;
+        state.fallback_agents = vec![AgentKind::Pi];
+        state.fallback_spent = vec![AgentKind::Claude];
+        assert_eq!(rotation_line(&state), "  rotation: unused pi; spent claude");
+        state.agent = AgentKind::Pi;
+        state.fallback_agents.clear();
+        state.fallback_spent = vec![AgentKind::Claude, AgentKind::Codex];
+        assert_eq!(
+            rotation_line(&state),
+            "  rotation: unused none; spent claude, codex"
+        );
+    }
+
+    /// OPS-04, FAIL-01 (D-04): `status` names the fallback rotation's state on exactly
+    /// one line, prints a stopped run's recorded stop reason verbatim, and
     /// says a finished run (D-35) finished.
     #[test]
     fn status_prints_the_stop_reason_and_fallback_state() {
@@ -22398,26 +22768,30 @@ mod tests {
                 root.to_path_buf(),
             )
         };
-        let fallback_word = |lines: &[String]| -> Vec<String> {
+        let rotation_lines = |lines: &[String]| -> Vec<String> {
             lines
                 .iter()
-                .filter_map(|line| line.trim().strip_prefix("fallback: "))
-                .map(|rest| rest.split_whitespace().next().unwrap_or("").to_string())
+                .filter(|line| line.trim().starts_with("rotation: "))
+                .cloned()
                 .collect()
         };
 
         let mut armed = state_for(5251);
-        armed.fallback_agent = Some(AgentKind::Codex);
+        armed.fallback_agents = vec![AgentKind::Codex];
         let mut spent = state_for(5252);
-        spent.fallback_agent = Some(AgentKind::Codex);
-        spent.fallback_consumed = true;
+        spent.agent = AgentKind::Codex;
+        spent.fallback_spent = vec![AgentKind::Claude];
         let none = state_for(5253);
-        for (state, word) in [(&armed, "armed"), (&spent, "spent"), (&none, "none")] {
+        for (state, line) in [
+            (&armed, "  rotation: unused codex; spent none"),
+            (&spent, "  rotation: unused none; spent claude"),
+            (&none, "  rotation: none"),
+        ] {
             let lines = status_run_lines(state);
             assert_eq!(
-                fallback_word(&lines),
-                vec![word.to_string()],
-                "exactly one fallback word: {lines:?}"
+                rotation_lines(&lines),
+                vec![line.to_string()],
+                "exactly one rotation line: {lines:?}"
             );
         }
 
@@ -26256,7 +26630,7 @@ mod tests {
         assert!(!banner.contains("in 2 h 8 m"), "a stale distance: {banner}");
         let gate_line = banner.lines().nth(1).unwrap_or_default();
         assert!(
-            gate_line.contains(": rate limited \u{2014} waiting for you"),
+            gate_line.contains(": usage limit \u{2014} waiting for you"),
             "the banner leads with the cause: {banner}"
         );
         assert_eq!(banner.matches(&utc).count(), 1, "{banner}");
@@ -26395,7 +26769,7 @@ mod tests {
         "  started: ",
         "  worktree: ",
         "  run: active",
-        "  fallback: none",
+        "  rotation: none",
         "  in stage code",
         "PENDING GATE",
         "open branches:",
@@ -26403,7 +26777,7 @@ mod tests {
     ];
 
     /// #513 (D-16), in a process of its own with git on `PATH`: by default `status`
-    /// prints no project root, runner pid, `fallback: none`, standard worktree path, or
+    /// prints no project root, runner pid, `rotation: none`, standard worktree path, or
     /// open-branch and worktree sections holding only the run's own; `verbose` prints
     /// every line `status` printed before.
     #[test]
@@ -26447,7 +26821,7 @@ mod tests {
         for plumbing in [
             "project_root",
             "runner pid",
-            "fallback: none",
+            "rotation: none",
             path.as_str(),
             "open branches:",
             "active worktrees:",
@@ -26539,5 +26913,16 @@ mod tests {
                 .any(|line| line.trim() == format!("approve: {approve}")),
             "{brief:#?}"
         );
+    }
+    /// Item 2 (operator, 2026-12-16): `status` words a rate-limit-kind gate, which also
+    /// holds a utilization stop, as a usage limit, never "rate limited".
+    #[test]
+    fn a_rate_limit_kind_gate_reads_as_a_usage_limit_in_status() {
+        let gate = PendingGate::Read {
+            stage: Stage::Code,
+            kind: Some(GateKind::RateLimit),
+            gate_id: "g1".to_string(),
+        };
+        assert_eq!(pending_gate_word(&gate), "usage limit");
     }
 }

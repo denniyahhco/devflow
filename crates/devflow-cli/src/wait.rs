@@ -645,7 +645,8 @@ fn terminal_stop(state: &State) -> Option<WaitOutcome> {
     if !state.stopped {
         return None;
     }
-    let resume = commands::resume_verb(state);
+    // #574: both ways out while a recorded canary refuses the agent.
+    let resume = commands::resume_way_on(state);
     let stage = state.stage;
     // 54.3 R3-M1: a launch that failed to start is a failure, ahead of the Plan cap a
     // failed `resume --reviews` restores.
@@ -657,21 +658,22 @@ fn terminal_stop(state: &State) -> Option<WaitOutcome> {
         };
         return Some(StopKind::Failed.outcome(format!(
             "phase {phase}: its last launch failed to start ({failure}) — retry it with \
-             `{resume}{reviews}`, or remove it with {discard}",
+             {resume}, or remove it with {discard}",
             failure = render_gate_context(failure, REASON_CHARS),
+            resume = commands::resume_way_on_with(state, reviews),
         )));
     }
     if until_cap_fired(state) {
         return Some(StopKind::UntilCap.outcome(format!(
             "phase {phase}: stopped after {stage} completed (--until {stage}) — continue it \
-             with `{resume}`"
+             with {resume}"
         )));
     }
     if pause_fired(state) {
         let completed = paused_after(state).unwrap_or(stage);
         return Some(StopKind::Paused.outcome(format!(
             "phase {phase}: paused after {completed} completed (devflow pause) — continue it \
-             with `{resume}`"
+             with {resume}"
         )));
     }
     let reason = render_gate_context(
@@ -680,12 +682,12 @@ fn terminal_stop(state: &State) -> Option<WaitOutcome> {
     );
     Some(if crate::pipeline_launch::operator_stop_recorded(state) {
         StopKind::Stopped.outcome(format!(
-            "phase {phase}: stopped ({reason}) — continue it with `{resume}`, or remove it \
+            "phase {phase}: stopped ({reason}) — continue it with {resume}, or remove it \
              with {discard}"
         ))
     } else {
         StopKind::Failed.outcome(format!(
-            "phase {phase}: stopped by a failure ({reason}) — continue it with `{resume}`, or \
+            "phase {phase}: stopped by a failure ({reason}) — continue it with {resume}, or \
              remove it with {discard}"
         ))
     })
@@ -697,14 +699,14 @@ fn runner_dead(state: &State) -> WaitOutcome {
     let phase = state.phase;
     StopKind::RunnerDead.outcome(format!(
         "phase {phase}: its runner is gone in {stage}{gate} and nothing advances it — \
-         continue it with `{resume}`, or remove it with `devflow discard --phase {phase}`",
+         continue it with {resume}, or remove it with `devflow discard --phase {phase}`",
         stage = state.stage,
         gate = if state.gate_pending {
             " with a gate pending"
         } else {
             ""
         },
-        resume = commands::resume_verb(state),
+        resume = commands::resume_way_on(state),
     ))
 }
 
@@ -771,7 +773,9 @@ fn live_stop(
 fn gate_outcome(stop: StopKind, phase: PhaseId, stage: Stage, gate: &PendingGate) -> WaitOutcome {
     let what = match stop {
         StopKind::StageFailureGate => format!("its {stage} stage failed and waits at its gate"),
-        StopKind::RateLimitGate => format!("rate-limited in {stage}, waiting at its gate"),
+        // Item 2 (operator, 2026-12-16): a utilization stop shares this gate kind, so the
+        // word fits both it and a denial.
+        StopKind::RateLimitGate => format!("waiting at its {stage} usage-limit gate"),
         StopKind::UnknownGate => {
             format!("waiting at its {stage} gate, whose kind could not be read")
         }
@@ -3430,6 +3434,78 @@ mod tests {
         assert_eq!(
             undeclared_proofs(&["present", "commented", "absent", "doc_only"], &[planted]),
             ["commented", "absent", "doc_only"]
+        );
+    }
+    /// #574: while a recorded delivery canary refuses the run's agent, every stopped
+    /// run's `wait` line names both ways out: `resume --agent <same>` (runs the canary
+    /// again) and `resume --agent <other>` (hands off), a failed reviews launch with
+    /// `--reviews` on both. Control: with no refusal it names the plain `resume`.
+    #[test]
+    fn a_canary_refused_stop_names_both_ways_out() {
+        let phase = PhaseId::new(7);
+        let both = "`devflow resume --phase 7 --agent claude` (runs the delivery canary again) \
+                    or `devflow resume --phase 7 --agent <other>` (hands off)";
+        let refused = |stop_reason: String| {
+            let mut state = State::new(
+                phase,
+                AgentKind::Claude,
+                Mode::Supervise,
+                std::path::PathBuf::from("/nonexistent"),
+            );
+            state.stage = Stage::Code;
+            state.stopped = true;
+            state.stop_reason = Some(stop_reason);
+            state.canary = Some(devflow_core::canary::CanaryOutcome::Absent);
+            state
+        };
+        for state in [
+            refused("the canary refused".to_string()),
+            refused(until_halt_reason(Stage::Code)),
+            refused(pause_halt_reason(Stage::Code)),
+        ] {
+            let line = terminal_stop(&state).expect("a stop").line;
+            assert!(line.contains(both), "{line}");
+        }
+        let mut failed = refused(until_halt_reason(Stage::Plan));
+        failed.stop_until = Some(Stage::Plan);
+        failed.launch_failure = Some("no unit".to_string());
+        let line = terminal_stop(&failed).expect("a stop").line;
+        assert!(
+            line.contains("`devflow resume --phase 7 --agent claude --reviews`")
+                && line.contains("`devflow resume --phase 7 --agent <other> --reviews`"),
+            "{line}"
+        );
+
+        let mut plain = refused("the operator stopped it".to_string());
+        plain.canary = None;
+        let line = terminal_stop(&plain).expect("a stop").line;
+        assert!(
+            line.contains("`devflow resume --phase 7`") && !line.contains("<other>"),
+            "control: {line}"
+        );
+    }
+    /// Item 2 (operator, 2026-12-16): a rate-limit-kind gate also holds a utilization
+    /// stop, so `wait` words it as a usage-limit gate, never "rate-limited"; the exit
+    /// code is unchanged.
+    #[test]
+    fn a_rate_limit_kind_gate_reads_as_a_usage_limit_gate() {
+        let gate = PendingGate::Read {
+            stage: Stage::Code,
+            kind: Some(GateKind::RateLimit),
+            gate_id: "g1".to_string(),
+        };
+        let outcome = gate_outcome(StopKind::RateLimitGate, PhaseId::new(7), Stage::Code, &gate);
+        assert!(
+            outcome
+                .line
+                .contains("waiting at its code usage-limit gate"),
+            "{}",
+            outcome.line
+        );
+        assert!(!outcome.line.contains("rate-limited"), "{}", outcome.line);
+        assert_eq!(
+            outcome.code,
+            StopKind::RateLimitGate.outcome(String::new()).code
         );
     }
 }

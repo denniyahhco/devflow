@@ -248,6 +248,26 @@ pub fn detect_rate_limit(stdout: &str) -> Option<String> {
     detect_claude_rate_limit(stdout).or_else(|| detect_codex_rate_limit(stdout))
 }
 
+/// The single-document Claude envelope's rate limit, decided on TOP-LEVEL
+/// fields only (#272, D-15; OPERATIONS.md: "Only top-level events decide a
+/// rate limit").
+///
+/// The decision: a top-level `subtype` of `error_rate_limit`, or a top-level
+/// `api_error_status`, `status` or `status_code` of 429, on an envelope that
+/// is itself top-level ([`is_top_level`]: no non-null `parent_tool_use_id`).
+/// A 429 nested in a tool result or a subagent's quota result decides nothing
+/// (T-55-07).
+///
+/// The retry text is behavioural, not cosmetic: it becomes the reason's
+/// `rate limited until {retry}`, which `pipeline_outcomes` passes to
+/// `reset_time::parse_reset_time` for the gate's `not_before` and the
+/// auto-relaunch timer. So it is read from top-level fields only, each with a
+/// direct [`serde_json::Value::get`], in this order: `retry_after`;
+/// `message`; `error` when it is a scalar; the exact one-level path `error`
+/// then `message`; else `usage limit` (T-55-29). The stream path's
+/// [`error_rate_limit_result_retry`] reads `retry_after` the same way. No
+/// recursive lookup: the recursive scan removed in #272 let a nested
+/// `retry_after` set the relaunch time.
 fn detect_claude_rate_limit(stdout: &str) -> Option<String> {
     // strip_corruption_padding, not trim(): this detector OUTRANKS the generic
     // envelope-failure detector, and rate-limit envelopes carry `is_error:
@@ -256,17 +276,26 @@ fn detect_claude_rate_limit(stdout: &str) -> Option<String> {
     // to auto-resume) decayed into a generic Failed (routes to review/gating).
     // Fifth adversarial pass, Medium 1.
     let value: serde_json::Value = serde_json::from_str(strip_corruption_padding(stdout)).ok()?;
-    let rate_limited = json_has_str(&value, "subtype", "error_rate_limit")
-        || json_has_i64(&value, "api_error_status", 429)
-        || json_has_i64(&value, "status", 429)
-        || json_has_i64(&value, "status_code", 429);
-    if !rate_limited {
+    let is_429 = |key: &str| value.get(key).and_then(serde_json::Value::as_i64) == Some(429);
+    let rate_limited = value.get("subtype").and_then(serde_json::Value::as_str)
+        == Some("error_rate_limit")
+        || is_429("api_error_status")
+        || is_429("status")
+        || is_429("status_code");
+    if !rate_limited || !is_top_level(&value) {
         return None;
     }
-    json_find_key(&value, "retry_after")
+    value
+        .get("retry_after")
         .and_then(json_scalar_to_string)
-        .or_else(|| json_find_key(&value, "message").and_then(json_scalar_to_string))
-        .or_else(|| json_find_key(&value, "error").and_then(json_scalar_to_string))
+        .or_else(|| value.get("message").and_then(json_scalar_to_string))
+        .or_else(|| value.get("error").and_then(json_scalar_to_string))
+        .or_else(|| {
+            value
+                .get("error")
+                .and_then(|error| error.get("message"))
+                .and_then(json_scalar_to_string)
+        })
         .or_else(|| Some("usage limit".to_string()))
 }
 
@@ -286,9 +315,14 @@ fn detect_codex_rate_limit(stdout: &str) -> Option<String> {
     let stdout: String = stdout
         .lines()
         .filter(|line| {
-            serde_json::from_str::<serde_json::Value>(strip_corruption_padding(line))
-                .map(|v| !v.is_object())
-                .unwrap_or(true)
+            let line = strip_corruption_padding(line);
+            match serde_json::from_str::<serde_json::Value>(line) {
+                Ok(value) => !value.is_object(),
+                // A line that starts like a JSON object but does not parse is a
+                // torn event line, not prose: its text is agent-authored payload
+                // cut short, never the CLI's own message (#584 torn JSON).
+                Err(_) => !line.trim_start().starts_with('{'),
+            }
         })
         .collect::<Vec<_>>()
         .join("\n");
@@ -362,13 +396,14 @@ fn extract_json_result_text(stdout: &str) -> Option<String> {
 ///
 /// D-04 / T-28-04 (this plan's `<threat_model>`): deliberately reads ONLY the
 /// envelope's TOP-LEVEL `session_id` key via a direct [`serde_json::Value::get`],
-/// never the module's [`json_find_key`]/[`json_scan`] traversal helpers. Those
-/// helpers descend into nested objects, and the agent-authored `DEVFLOW_RESULT`
-/// marker payload — embedded inside this same envelope's `result` text and
-/// deserialized by [`parse_marker_lines`] directly into [`AgentResult`] — is
-/// reachable that way. A top-level `get` makes it true BY CONSTRUCTION that an
-/// agent cannot redirect the session DevFlow later resumes into by planting a
-/// different `session_id` key inside its own self-authored marker JSON.
+/// never a nested traversal like `json_find_key`/`json_scan` (the recursive
+/// scan removed in #272). Such a traversal descends into nested objects, and
+/// the agent-authored `DEVFLOW_RESULT` marker payload — embedded inside this
+/// same envelope's `result` text and deserialized by [`parse_marker_lines`]
+/// directly into [`AgentResult`] — is reachable that way. A top-level `get`
+/// makes it true BY CONSTRUCTION that an agent cannot redirect the session
+/// DevFlow later resumes into by planting a different `session_id` key inside
+/// its own self-authored marker JSON.
 /// Regression test: `session_id_in_devflow_result_marker_is_not_returned`.
 ///
 /// Deliberate deviation from RESEARCH.md § "Discretion Resolutions" item 5,
@@ -400,12 +435,13 @@ pub fn claude_session_id(stdout: &str) -> Option<String> {
 /// D-04 / T-28-04 discipline **for the same reason** — read its doc comment
 /// before changing anything here. Only the event's TOP-LEVEL `session_id` is
 /// read, via a direct [`serde_json::Value::get`]; the
-/// [`json_find_key`]/[`json_scan`] traversal helpers are NOT to be used. They
-/// descend into nested objects, and a stream carries agent-authored text in
-/// every `result` event — including the `DEVFLOW_RESULT` marker JSON that
-/// [`parse_marker_lines`] deserializes. A traversal would make a `session_id`
-/// the agent planted in its own marker reachable, handing it the ability to
-/// name the session DevFlow later resumes into (T-30-11). Regression test:
+/// `json_find_key`/`json_scan` traversal (the recursive scan removed in #272)
+/// must not come back here. It descended into nested objects, and a stream
+/// carries agent-authored text in every `result` event — including the
+/// `DEVFLOW_RESULT` marker JSON that [`parse_marker_lines`] deserializes. A
+/// traversal would make a `session_id` the agent planted in its own marker
+/// reachable, handing it the ability to name the session DevFlow later
+/// resumes into (T-30-11). Regression test:
 /// `claude_stream_session_id_ignores_agent_planted_value`.
 ///
 /// The LAST `init` event wins, consistent with the last-`result`-wins
@@ -505,63 +541,6 @@ fn strip_corruption_padding(s: &str) -> &str {
     s.trim_matches(|c: char| c.is_whitespace() || c == '\u{FFFD}')
 }
 
-// WR-12 (13-REVIEW.md), revised: these traversal helpers run on the coding
-// agent's raw stdout (via detect_claude_rate_limit, which every `devflow
-// advance` invocation runs through evaluate_layer1), so deeply nested JSON —
-// accidental or adversarial — must not stack-overflow the process. The
-// traversal is iterative (an explicit worklist), so nesting depth never
-// consumes call stack and no depth cap is needed. The first WR-12 fix capped
-// recursion at 64, which silently missed keys at depths 64–128 — nesting
-// serde_json's default 128-level parse recursion limit (the only producer of
-// these `Value`s) accepts just fine.
-
-/// Depth-first pre-order scan over every JSON object in `value`, returning
-/// the first `Some` produced by `visit` on an object's map.
-fn json_scan<'a, T>(
-    value: &'a serde_json::Value,
-    visit: impl Fn(&'a serde_json::Map<String, serde_json::Value>) -> Option<T>,
-) -> Option<T> {
-    let mut stack = vec![value];
-    while let Some(current) = stack.pop() {
-        match current {
-            serde_json::Value::Object(map) => {
-                if let Some(found) = visit(map) {
-                    return Some(found);
-                }
-                // Push in reverse so pop order preserves document order.
-                for child in map.values().rev() {
-                    stack.push(child);
-                }
-            }
-            serde_json::Value::Array(values) => {
-                for child in values.iter().rev() {
-                    stack.push(child);
-                }
-            }
-            _ => {}
-        }
-    }
-    None
-}
-
-fn json_has_str(value: &serde_json::Value, key: &str, expected: &str) -> bool {
-    json_scan(value, |map| {
-        (map.get(key)?.as_str()? == expected).then_some(())
-    })
-    .is_some()
-}
-
-fn json_has_i64(value: &serde_json::Value, key: &str, expected: i64) -> bool {
-    json_scan(value, |map| {
-        (map.get(key)?.as_i64()? == expected).then_some(())
-    })
-    .is_some()
-}
-
-fn json_find_key<'a>(value: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
-    json_scan(value, |map| map.get(key))
-}
-
 fn json_scalar_to_string(value: &serde_json::Value) -> Option<String> {
     match value {
         serde_json::Value::String(s) => Some(s.clone()),
@@ -650,31 +629,116 @@ fn detect_claude_envelope_failure(stdout: &str) -> Option<AgentResult> {
 /// ([`AgentResult::declares_blocking_human_checkpoint`], D-13).
 const HUMAN_GATE_VALUE: &str = "blocking-human";
 
-/// Determine whether a set of parsed JSONL lines look like a Codex `--json`
-/// event stream (as opposed to a single-document Claude envelope or plain
-/// text) — i.e. at least one line is a `thread.started` or `turn.*` event.
-pub(crate) fn is_codex_event_stream(events: &[serde_json::Value]) -> bool {
-    events.iter().any(|v| {
-        v.get("type")
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(|t| t == "thread.started" || t.starts_with("turn."))
-    })
+/// One Codex `--json` stream event (as opposed to a single-document Claude
+/// envelope or plain text): a `thread.started` or `turn.*` event.
+fn is_codex_stream_event(event: &serde_json::Value) -> bool {
+    event
+        .get("type")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|t| t == "thread.started" || t.starts_with("turn."))
+}
+
+/// Whether a capture is Codex's alone: it holds a Codex stream event
+/// ([`is_codex_stream_event`]) and no other agent's stream marker anywhere
+/// ([`is_claude_typed_event`], [`is_antigravity_event_stream`],
+/// [`is_opencode_event_stream`]) (#592). Claude's marker is any `system`, `user` or
+/// `assistant` event, not only `system/init`, so a
+/// Claude capture cut off before its init, with only `system/hook_started` lines,
+/// is still Claude's (round 15). A capture can carry another agent's raw
+/// lines (a hook, a nested CLI sharing stdout), and order proves nothing: a live
+/// Claude stream opens with `system/hook_started` lines before `system/init`, so a
+/// hook's stray line comes before init (round 14). A mixed capture is therefore
+/// not read as Codex: its Codex denial is missed, by the verdict and the idle check
+/// alike, rather than a stray Codex line discarding another agent's finished work.
+fn codex_owns_capture(events: &[serde_json::Value]) -> bool {
+    events.iter().any(is_codex_stream_event)
+        && !events.iter().any(is_claude_typed_event)
+        && !is_antigravity_event_stream(events)
+        && !is_opencode_event_stream(events)
+}
+
+/// The starts of the Codex CLI's own quota-denial messages, matched against a
+/// final `turn.failed`'s `error.message` by [`codex_quota_retry`] (D-07b).
+///
+/// The usage-limit sentence appears with both apostrophes: the CLI renders
+/// U+2019, and the straight form is kept so a re-encoded capture still
+/// matches. The 429 is matched only inside codex's own retry-exhausted error
+/// (`exceeded retry limit, last status: 429 Too Many Requests`); a bare
+/// `Too Many Requests` is not a prefix, because no Codex render of it alone
+/// is known.
+const CODEX_QUOTA_PREFIXES: &[&str] = &[
+    "You\u{2019}ve hit your usage limit",
+    "You've hit your usage limit",
+    "Your workspace is out of credits",
+    "Quota exceeded. Check your plan and billing details.",
+    "exceeded retry limit, last status: 429",
+];
+
+/// The retry text for a Codex quota denial, or `None` when `message` is not
+/// one (D-07b).
+///
+/// `message` is a final top-level `turn.failed`'s `error.message`, a field the
+/// Codex CLI sets; the caller never passes agent-authored `item.*` text or an
+/// earlier `error` event (T-30-12, T-55-06). A match is a PREFIX match after
+/// leading whitespace, so a sentence that only quotes a quota phrase
+/// mid-message stays an ordinary failure.
+///
+/// The retry text is whatever follows a case-insensitive `try again at `, up
+/// to the end of that line, trimmed of trailing `.`, `,` and `;`. It is used
+/// only when non-empty (the same guard [`detect_codex_rate_limit`] applies);
+/// otherwise the text is `usage limit`. A Codex reset is a local time with no
+/// zone (`3:36 PM`, `Mar 20th, 2027 3:36 PM`), so
+/// `reset_time::parse_reset_time` reads nothing from it and the gate carries
+/// no `not_before`: nothing is guessed.
+///
+/// Assumption (RESEARCH A1): the five message strings were found in the
+/// installed `codex-cli 0.177.4` binary (planner scan, 2026-12-15), but the
+/// JSONL envelope they travel in (an `error` event, then `turn.failed` with
+/// `error.message`) and the exact retry-limit render (`429 Too Many
+/// Requests`, from the HTTP status type's `Display`) were not observed live.
+fn codex_quota_retry(message: &str) -> Option<String> {
+    const TRY_AGAIN_AT: &str = "try again at ";
+    let message = message.trim_start();
+    if !CODEX_QUOTA_PREFIXES
+        .iter()
+        .any(|prefix| message.starts_with(prefix))
+    {
+        return None;
+    }
+    // `to_ascii_lowercase` changes only ASCII bytes, so an index into the
+    // lowered copy is a valid byte offset into `message`.
+    let retry = message
+        .to_ascii_lowercase()
+        .find(TRY_AGAIN_AT)
+        .map(|idx| {
+            message[idx + TRY_AGAIN_AT.len()..]
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .trim_end_matches(['.', ',', ';'])
+                .trim()
+        })
+        .filter(|retry| !retry.is_empty())
+        .unwrap_or("usage limit");
+    Some(retry.to_string())
 }
 
 /// Parse a Codex `--json` JSONL event stream (one JSON object per line) and
 /// look at the LAST terminal event (`turn.completed` / `turn.failed`).
 ///
-/// Only decisive when the captured stdout is actually a Codex event stream
-/// (per [`is_codex_event_stream`]) — a single-document Claude envelope
+/// Only decisive when the captured stdout is Codex's alone
+/// (per [`codex_owns_capture`]) — a single-document Claude envelope
 /// (`type: "result"`, no `turn.*` lines) is not consumed here and returns
 /// `None`, so the Claude envelope/marker paths handle it instead.
 ///
 /// `turn.failed` is decisive: returns `AgentStatus::Failed` with `reason`
-/// from `error.message`. A final `turn.completed` with no `DEVFLOW_RESULT`
-/// marker returns `None` (defers to Layer 2) rather than an unconditional
-/// Success — a marker-less turn must not silently advance a stage (this is
-/// the composition fix that keeps a marker-less Validate run from
-/// false-passing to Ship).
+/// from `error.message`, or `AgentStatus::RateLimited` when that message is
+/// one of the CLI's quota denials ([`codex_quota_retry`], D-07b). A final
+/// `turn.completed` with no `DEVFLOW_RESULT` marker returns `None` (defers to
+/// Layer 2) rather than an unconditional Success — a marker-less turn must
+/// not silently advance a stage (this is the composition fix that keeps a
+/// marker-less Validate run from false-passing to Ship).
 ///
 /// NOTE: written against the documented `--json` event schema (thread.started
 /// / turn.started / item.* / turn.completed with usage / turn.failed with
@@ -685,7 +749,7 @@ pub(crate) fn parse_codex_event_result(stdout: &str) -> Option<AgentResult> {
     let capture = ParsedCapture::parse(stdout);
     let events = &capture.events;
 
-    if !is_codex_event_stream(events) {
+    if !codex_owns_capture(events) {
         return None;
     }
 
@@ -738,6 +802,14 @@ pub(crate) fn parse_codex_event_result(stdout: &str) -> Option<AgentResult> {
             .and_then(serde_json::Value::as_str)
             .map(str::to_string)
             .unwrap_or_else(|| "codex turn failed".to_string());
+
+        // D-07b: a quota denial the CLI reports in this field is a rate
+        // limit, so a rotation can leave Codex. Only this field on the final
+        // top-level terminal event is read (each event is one whole JSONL
+        // line): never `item.*` text, never the earlier `error` event.
+        if let Some(retry) = codex_quota_retry(&reason) {
+            return Some(rate_limited_result(retry));
+        }
 
         // The failure direction is safe, but keep whatever the agent did
         // self-report (commits/summary/verdict/exit_code) so the gate context
@@ -802,17 +874,21 @@ pub(crate) fn parse_codex_event_result(stdout: &str) -> Option<AgentResult> {
 /// `type:"turn.failed"`, not `type:"error"`; Claude's is `is_error: true`
 /// inside `type:"result"`), so T-43-07's collision concern still holds.
 pub(crate) fn is_opencode_event_stream(events: &[serde_json::Value]) -> bool {
-    events.iter().any(|v| {
-        let t = v.get("type").and_then(serde_json::Value::as_str);
-        if t.is_some_and(|t| t == "step_start" || t == "step_finish") {
-            return true;
-        }
-        t == Some("error")
-            && v.get("error")
-                .and_then(|e| e.get("name"))
-                .and_then(serde_json::Value::as_str)
-                .is_some()
-    })
+    events.iter().any(is_opencode_stream_event)
+}
+
+/// One event of the shape [`is_opencode_event_stream`] looks for.
+fn is_opencode_stream_event(event: &serde_json::Value) -> bool {
+    let t = event.get("type").and_then(serde_json::Value::as_str);
+    if t.is_some_and(|t| t == "step_start" || t == "step_finish") {
+        return true;
+    }
+    t == Some("error")
+        && event
+            .get("error")
+            .and_then(|e| e.get("name"))
+            .and_then(serde_json::Value::as_str)
+            .is_some()
 }
 
 /// Parse an OpenCode `--auto --format json` JSONL event stream (one JSON
@@ -949,10 +1025,22 @@ pub(crate) fn parse_opencode_event_result(stdout: &str) -> Option<AgentResult> {
 /// `single_doc_envelope_not_consumed_by_claude_stream_parser` is the test that
 /// fails if this gate is widened.
 fn is_claude_event_stream(events: &[serde_json::Value]) -> bool {
-    events.iter().any(|v| {
-        v.get("type").and_then(serde_json::Value::as_str) == Some("system")
-            && v.get("subtype").and_then(serde_json::Value::as_str) == Some("init")
-    })
+    events.iter().any(is_claude_init_event)
+}
+
+/// A Claude-only event type: `system`, `user` or `assistant`. Real Codex captures
+/// never carry these types ([`classify`] rule 2).
+fn is_claude_typed_event(event: &serde_json::Value) -> bool {
+    matches!(
+        event.get("type").and_then(serde_json::Value::as_str),
+        Some("system" | "user" | "assistant")
+    )
+}
+
+/// The Claude `system/init` event [`is_claude_event_stream`] looks for.
+fn is_claude_init_event(event: &serde_json::Value) -> bool {
+    event.get("type").and_then(serde_json::Value::as_str) == Some("system")
+        && event.get("subtype").and_then(serde_json::Value::as_str) == Some("init")
 }
 
 /// The shape of one non-empty capture line after a parse attempt.
@@ -1139,12 +1227,7 @@ fn classify(capture: &ParsedCapture) -> CaptureKind {
         return CaptureKind::PlainText;
     }
 
-    if capture.events.iter().any(|v| {
-        matches!(
-            v.get("type").and_then(serde_json::Value::as_str),
-            Some("system" | "user" | "assistant")
-        )
-    }) {
+    if capture.events.iter().any(is_claude_typed_event) {
         return CaptureKind::ClaudeStream;
     }
     if capture.events.iter().any(|v| {
@@ -1219,8 +1302,9 @@ fn is_top_level(event: &serde_json::Value) -> bool {
 /// T-30-01: selection runs over TOP-LEVEL objects only — each value here is one
 /// whole JSONL line. A `result`-shaped structure the agent writes inside its own
 /// message text is inert string content and structurally unreachable from this
-/// scan. Never route this through [`json_scan`]/[`json_find_key`], which descend
-/// into nested objects; that is the same protection class as D-04/T-28-04's
+/// scan. Never route this through a nested traversal like `json_scan`/
+/// `json_find_key` (the recursive scan removed in #272), which descended into
+/// nested objects; that is the same protection class as D-04/T-28-04's
 /// top-level-only `session_id` read.
 ///
 /// Provenance is ENFORCED via [`is_top_level`], not merely documented — the
@@ -1385,10 +1469,11 @@ const STREAM_DENIAL_WITHOUT_RESET: &str = "a reset time the denial did not give"
 /// `overageStatus` is `rejected` one level below `status: "allowed"`, so any
 /// nested search for the token also false-positives. Hence every field here is
 /// read with a direct [`serde_json::Value::get`] on the top-level event and its
-/// `rate_limit_info` child — never [`json_find_key`]/[`json_scan`], which
-/// descend into nested (and, elsewhere in the stream, agent-authored) content
-/// and would let the agent supply the retry hint that drives the resume cron's
-/// scheduling (T-30-12).
+/// `rate_limit_info` child — never a nested traversal like `json_find_key`/
+/// `json_scan` (the recursive scan removed in #272), which would descend into
+/// nested (and, elsewhere in the stream, agent-authored) content and would let
+/// the agent supply the retry hint that drives the resume cron's scheduling
+/// (T-30-12).
 ///
 /// Two independent guards, both required, neither a substitute for the other:
 ///
@@ -1493,7 +1578,8 @@ fn rate_limit_event_denial(
 /// final eligible top-level `result` has `subtype` exactly `error_rate_limit`
 /// (D-09). Its top-level `retry_after`, else `"usage limit"`, the
 /// single-document path's last rung. Both fields are read with a direct
-/// [`serde_json::Value::get`] on that one event, never [`json_find_key`]: the
+/// [`serde_json::Value::get`] on that one event, never a nested lookup like
+/// `json_find_key` (the recursive scan removed in #272): the
 /// event's `result` text is agent-authored and may nest arbitrary JSON
 /// (T-30-12).
 fn error_rate_limit_result_retry(eligible: &[serde_json::Value]) -> Option<String> {
@@ -1710,15 +1796,18 @@ fn latest_earlier_stated_failure(events: &[serde_json::Value]) -> Option<AgentRe
 ///
 /// **Why this cannot collide with the other adapters' gates:** Claude's gate
 /// ([`is_claude_event_stream`]) is `type: "system"` + `subtype: "init"`,
-/// Codex's ([`is_codex_event_stream`]) is `type: "thread.started"` /
+/// Codex's ([`is_codex_stream_event`]) is `type: "thread.started"` /
 /// `turn.*`, and the single-document envelope is a bare `type: "result"`
 /// line. Antigravity events carry `event`, not `type`/`subtype` — the two key
 /// namespaces are disjoint, so an Antigravity capture can never satisfy a
 /// Claude or Codex gate and vice versa (41-CONTEXT D-03, round 3).
 fn is_antigravity_event_stream(events: &[serde_json::Value]) -> bool {
-    events
-        .iter()
-        .any(|v| v.get("event").and_then(serde_json::Value::as_str) == Some("init"))
+    events.iter().any(is_antigravity_init_event)
+}
+
+/// The Antigravity `event: "init"` event [`is_antigravity_event_stream`] looks for.
+fn is_antigravity_init_event(event: &serde_json::Value) -> bool {
+    event.get("event").and_then(serde_json::Value::as_str) == Some("init")
 }
 
 /// The LAST top-level `event: "result"` object in an Antigravity stream
@@ -2347,6 +2436,9 @@ fn idle_timeout_clause(segments: &[String]) -> Option<String> {
 /// re-implementing the check. Two independent notions of "is this a rate limit"
 /// would be free to disagree, and the disagreement would be invisible.
 #[must_use]
+#[deprecated(
+    note = "hides a torn final line, a third answer the crate's own classifier distinguishes (#274); scheduled for removal"
+)]
 pub fn capture_shows_rate_limit_denial(project_root: &Path, phase: PhaseId) -> bool {
     matches!(
         capture_rate_limit_denial(project_root, phase),
@@ -2367,7 +2459,8 @@ pub fn capture_shows_rate_limit_denial(project_root: &Path, phase: PhaseId) -> b
 /// replaced it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CaptureDenial {
-    /// [`detect_claude_stream_rate_limit`] finds an explicit denial, and no
+    /// [`detect_claude_stream_rate_limit`] finds an explicit denial (or the
+    /// capture's final Codex `turn.failed` is a quota denial, #584), and no
     /// torn JSON line follows the last top-level `result` (or sits anywhere,
     /// when there is none).
     Denied,
@@ -2387,9 +2480,9 @@ pub(crate) enum CaptureDenial {
 /// idle-timeout record (`Denied`), writing it flagged (`Torn`)
 /// and writing it as before (`NotDenied`); [`parse_idle_timeout_side_channel`]
 /// calls it again at read time, because the partial line of a killed child
-/// reaches the capture only at EOF, after the monitor's check. That re-check
-/// runs only when the monitor wrote a record, so it does not cover a monitor
-/// that answered `Denied` (backlog 999.207).
+/// reaches the capture only at EOF, after the monitor's check. A monitor that
+/// answered `Denied` asks again once the capture is final and writes the
+/// torn-flagged record when the answer became `Torn` (FAIL-04 order 1, #255).
 pub(crate) fn capture_rate_limit_denial(project_root: &Path, phase: PhaseId) -> CaptureDenial {
     let Some(raw) = read_capture(&stdout_path(project_root, phase)) else {
         return CaptureDenial::NotDenied;
@@ -2397,15 +2490,78 @@ pub(crate) fn capture_rate_limit_denial(project_root: &Path, phase: PhaseId) -> 
     classify_capture_denial(&ParsedCapture::parse(&raw)).0
 }
 
+/// The highest live quota utilization a finished stage capture reports, or
+/// `None` when it reports none (D-08, Phase 55; operator answer Q3).
+///
+/// Reads the LAST top-level `rate_limit_event` only, through [`is_top_level`]:
+/// a subagent's event (one carrying `parent_tool_use_id`) never supplies the
+/// figure, and an earlier event is history (T-55-20). Its candidates are
+/// `rate_limit_info.utilization` with `rate_limit_info.resetsAt`, and each
+/// `rate_limit_info.unifiedWindows.<name>.utilization` with that window's
+/// `resetsAt`. Windows that disagree route on the highest (D-08): the phase 44
+/// live line (0.77 top-level, `five_hour` 0.11, `seven_day` 0.77) reads 0.77.
+///
+/// A candidate counts only when its utilization is a JSON number, finite and
+/// within `0.0..=1.0`; anything else is skipped, never clamped. A candidate
+/// whose `resetsAt` is at or before `now_epoch` has reset and is skipped
+/// (operator answer Q3). `resetsAt` is read as a JSON number, integer or float
+/// ([`serde_json::Value::as_f64`]), so a float reset still expires; a
+/// `resetsAt` that is present but not a number drops its candidate rather
+/// than reading as absent, which would never expire.
+///
+/// `None` when no candidate survives: no `rate_limit_event`, an older event
+/// without `utilization` or `unifiedWindows`, or a Codex JSONL capture. Such a
+/// capture never routes early. Every field is a direct
+/// [`serde_json::Value::get`] on the one event, never a nested search like
+/// `json_find_key`, so agent-authored JSON elsewhere in the capture cannot
+/// supply a figure. `now_epoch` is a parameter so the answer is deterministic.
+pub fn capture_utilization(capture: &str, now_epoch: i64) -> Option<f64> {
+    let parsed = ParsedCapture::parse(capture);
+    let event = parsed.events.iter().rev().find(|v| {
+        v.get("type").and_then(serde_json::Value::as_str) == Some("rate_limit_event")
+            && is_top_level(v)
+    })?;
+    let info = event.get("rate_limit_info")?;
+    let windows = info
+        .get("unifiedWindows")
+        .and_then(serde_json::Value::as_object)
+        .into_iter()
+        .flat_map(|windows| windows.values());
+    std::iter::once(info)
+        .chain(windows)
+        .filter_map(|candidate| live_utilization(candidate, now_epoch as f64))
+        .reduce(f64::max)
+}
+
+/// One [`capture_utilization`] candidate's figure, when it is a finite JSON
+/// number in `0.0..=1.0` and its `resetsAt` is absent or a JSON number after
+/// `now`.
+fn live_utilization(candidate: &serde_json::Value, now: f64) -> Option<f64> {
+    let utilization = candidate.get("utilization")?.as_f64()?;
+    if !utilization.is_finite() || !(0.0..=1.0).contains(&utilization) {
+        return None;
+    }
+    match candidate.get("resetsAt") {
+        None => Some(utilization),
+        Some(resets_at) => (resets_at.as_f64()? > now).then_some(utilization),
+    }
+}
+
+/// [`capture_utilization`] of the phase's stage capture,
+/// `stdout_path(project_root, phase)` (D-08, operator answer Q3). A missing or
+/// unreadable capture has no utilization.
+pub fn stage_utilization(project_root: &Path, phase: PhaseId, now_epoch: i64) -> Option<f64> {
+    capture_utilization(&read_capture(&stdout_path(project_root, phase))?, now_epoch)
+}
+
 /// The one precedence rule for a capture's denial answer, shared by the
 /// monitor ([`capture_rate_limit_denial`]) and the verdict
 /// ([`parse_claude_event_result`]) so the two answer alike for the same
-/// capture bytes (D-16). They can still disagree when the bytes differ: a
-/// killed child's partial line reaches the capture only at EOF, after the
-/// monitor already answered `Denied`, logged rate-limited and wrote no
-/// idle-timeout record, so the verdict sees the torn line and returns an
-/// indeterminate `Failed` (a gate, no failover, no cron; known residual,
-/// backlog 999.207). The rule itself: a torn
+/// capture bytes (D-16). The bytes can differ between the monitor's idle
+/// check and the verdict: a killed child's partial line reaches the capture
+/// only at EOF, after the monitor answered `Denied`; the monitor then asks
+/// again on the final capture and records the torn idle timeout (#255), so
+/// the two still agree. The rule itself: a torn
 /// JSON line after the last parsed event, or anywhere after the last top-level
 /// `result` when a denial was parsed (the verdict's own torn check, #384),
 /// wins over a parsed denial, because
@@ -2424,8 +2580,40 @@ fn classify_capture_denial(capture: &ParsedCapture) -> (CaptureDenial, Option<St
             (CaptureDenial::Torn, None)
         }
         Some(retry) => (CaptureDenial::Denied, Some(retry)),
-        None => (CaptureDenial::NotDenied, None),
+        // #584 item 4: Codex is the agent with an idle window, so the idle
+        // check must read its quota denial too, or the idle record outranks it.
+        // #592: only in a capture that is Codex's alone ([`codex_owns_capture`]).
+        None => match codex_final_quota_denial(&capture.events) {
+            Some(retry) => (CaptureDenial::Denied, Some(retry)),
+            None => (CaptureDenial::NotDenied, None),
+        },
     }
+}
+
+/// The retry text of a Codex quota denial carried by the capture's final
+/// terminal event, when that event is a `turn.failed` whose `error.message`
+/// [`codex_quota_retry`] accepts; `None` for a capture that is not Codex's alone
+/// ([`codex_owns_capture`], #592). The same field and the same terminal event
+/// [`parse_codex_event_result`] reads, so the idle check and the verdict agree.
+fn codex_final_quota_denial(events: &[serde_json::Value]) -> Option<String> {
+    if !codex_owns_capture(events) {
+        return None;
+    }
+    let terminal = events.iter().rev().find(|v| {
+        matches!(
+            v.get("type").and_then(serde_json::Value::as_str),
+            Some("turn.completed") | Some("turn.failed")
+        )
+    })?;
+    if terminal.get("type").and_then(serde_json::Value::as_str) != Some("turn.failed") {
+        return None;
+    }
+    codex_quota_retry(
+        terminal
+            .get("error")
+            .and_then(|e| e.get("message"))
+            .and_then(serde_json::Value::as_str)?,
+    )
 }
 
 /// The torn-final-line segment of the idle-timeout reason's clause (D-16). It
@@ -2433,7 +2621,8 @@ fn classify_capture_denial(capture: &ParsedCapture) -> (CaptureDenial, Option<St
 /// the clause's FIRST segment, so the clause cap can never cut it.
 ///
 /// Agent-neutral on purpose: a torn line is flagged for any agent's capture,
-/// but only Claude's `rate_limit_event` is a denial the classifier can read, so
+/// but only Claude's `rate_limit_event` and Codex's quota `turn.failed` are
+/// denials the classifier can read (#584 item 4), so
 /// "a quota denial cannot be ruled out" would claim a gap that an Antigravity
 /// capture has whether or not its last line is torn.
 const TORN_FINAL_LINE_SEGMENT: &str = "torn JSON line with no parsed result after it";
@@ -3446,6 +3635,265 @@ pub fn history_dir(project_root: &Path, phase: PhaseId) -> PathBuf {
         .join(format!("phase-{}", phase.padded()))
 }
 
+/// The directory each stage capture's first denial `rate_limit_event` is
+/// archived in (D-13): `.devflow/history/rate-limit-events/`.
+///
+/// It sits beside the per-phase `history/phase-NN/` directories, never inside
+/// one: [`prune_history`] trims those, and parses every file name there as a
+/// generation stamp.
+pub(crate) fn rate_limit_events_dir(project_root: &Path) -> PathBuf {
+    devflow_dir(project_root)
+        .join("history")
+        .join("rate-limit-events")
+}
+
+/// The `rate_limit_info.status` values that are not a denial for the archive
+/// (D-13). Every other string status is archived, which is wider than
+/// [`CLAUDE_STREAM_RATE_LIMIT_DENIAL_STATUSES`]: an unknown status is kept as
+/// evidence although the classifier defers on it.
+const RATE_LIMIT_ALLOWED_STATUSES: &[&str] = &["allowed", "allowed_warning"];
+
+/// The longest `uuid` used verbatim as an archive key.
+const ARCHIVE_UUID_MAX_LEN: usize = 64;
+
+/// The longest capture line, without its newline, the denial archive reads (round 12).
+/// A `rate_limit_event` is about 1 KiB; an agent's tool result can be any length, and
+/// growing a buffer for one aborts the process when the allocation fails.
+const ARCHIVE_LINE_MAX_LEN: usize = 1 << 20;
+
+/// Archive the first denial `rate_limit_event` of one stage capture, verbatim,
+/// where capture pruning cannot reach it (D-13, FAIL-05).
+///
+/// The first line of `capture` that parses as a top-level ([`is_top_level`])
+/// `rate_limit_event` whose `rate_limit_info.status` is a string other than
+/// `allowed` and `allowed_warning` is written, as its raw bytes plus `\n`, to
+/// [`rate_limit_events_dir`]` / phase-{NN}-{stage}-{capture_started_ms}-{key}.json`.
+/// `stage` is the stage's `Display` form, or `unstaged` for `None`. `key` is
+/// the event's `uuid` when that is 1-64 ASCII hex digits and dashes, else a
+/// 64-bit FNV-1a hash of the line bytes as 16 hex digits, so no capture text
+/// other than a validated uuid reaches the file name (T-55-14).
+///
+/// Dedup is per capture: `capture_started_ms` names the capture, so a second
+/// call for the same capture finds its own file and returns `Ok(None)`, while
+/// another capture with byte-identical denial bytes gets its own file. The
+/// file is written to a dot-prefixed temporary name and renamed into place.
+///
+/// Returns the archive's path when one was written, `Ok(None)` when the
+/// capture is absent, holds no such event, or was already archived.
+///
+/// # Errors
+/// The capture could not be read, the archive could not be written, or something other
+/// than a regular file is at its name; the capture is then left unmarked.
+pub(crate) fn archive_first_denial_event(
+    project_root: &Path,
+    phase: PhaseId,
+    stage: Option<Stage>,
+    capture: &Path,
+    capture_started_ms: u64,
+) -> std::io::Result<Option<PathBuf>> {
+    let Some((capture_file, _)) = open_regular_capture(capture)? else {
+        return Ok(None);
+    };
+    let Some((line, key)) = first_archivable_denial(capture_file)? else {
+        return Ok(None);
+    };
+    let label = stage.map_or_else(|| "unstaged".to_owned(), |stage| stage.to_string());
+    let name = format!(
+        "phase-{}-{label}-{capture_started_ms}-{key}.json",
+        phase.padded()
+    );
+    let path = rate_limit_events_dir(project_root).join(&name);
+    // Only a regular file is this capture's archive. Anything else at its name holds no
+    // denial, so the capture stays unmarked and the rollover keeps its own copy.
+    match std::fs::symlink_metadata(&path) {
+        Ok(meta) if meta.is_file() => {
+            mark_capture_denial_archived(capture);
+            return Ok(None);
+        }
+        Ok(_) => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!("{} is not a regular file", path.display()),
+            ));
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+    let written = write_denial_archive(project_root, &name, &line)?;
+    mark_capture_denial_archived(capture);
+    Ok(Some(written))
+}
+
+/// The marker beside a capture that says its first denial is archived (#584 item 9,
+/// re-review): rollover then skips it. Exact per capture, where a key match is not:
+/// two captures with byte-identical uuid-less denials share a key.
+pub(crate) fn denial_archived_marker(capture: &Path) -> PathBuf {
+    let mut marker = capture.as_os_str().to_owned();
+    marker.push(".denial-archived");
+    PathBuf::from(marker)
+}
+
+/// Write [`denial_archived_marker`] for `capture`; best effort, like the archive.
+fn mark_capture_denial_archived(capture: &Path) {
+    if let Err(err) = std::fs::write(denial_archived_marker(capture), b"") {
+        tracing::warn!("could not mark the capture's denial as archived: {err}");
+    }
+}
+
+/// The first archivable denial line of `capture` ([`is_archivable_denial`]), without its
+/// newline, and its archive key: the event's `uuid` when [`is_safe_archive_uuid`], else
+/// the FNV-1a hash of the line bytes (T-55-14). Reads one line at a time and stops at
+/// that denial, so a capture's size costs no memory (round 11). A line longer than
+/// [`ARCHIVE_LINE_MAX_LEN`] is skipped without being held (round 12).
+fn first_archivable_denial(
+    capture: impl std::io::Read,
+) -> std::io::Result<Option<(Vec<u8>, String)>> {
+    use std::io::{BufRead, Read};
+
+    let mut capture = std::io::BufReader::new(capture);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        // Two bytes over the limit, for the CRLF of a line exactly that long (round 13).
+        let limit = ARCHIVE_LINE_MAX_LEN as u64 + 2;
+        if capture.by_ref().take(limit).read_until(b'\n', &mut line)? == 0 {
+            return Ok(None);
+        }
+        let terminated = line.last() == Some(&b'\n');
+        if terminated {
+            line.pop();
+        }
+        let crlf = terminated && line.last() == Some(&b'\r');
+        if line.len() - usize::from(crlf) > ARCHIVE_LINE_MAX_LEN {
+            if !terminated {
+                capture.skip_until(b'\n')?;
+            }
+            continue;
+        }
+        let Ok(event) = serde_json::from_slice::<serde_json::Value>(&line) else {
+            continue;
+        };
+        if is_archivable_denial(&event) {
+            let key = event
+                .get("uuid")
+                .and_then(serde_json::Value::as_str)
+                .filter(|uuid| is_safe_archive_uuid(uuid))
+                .map_or_else(|| format!("{:016x}", fnv1a_64(&line)), str::to_owned);
+            return Ok(Some((line, key)));
+        }
+    }
+}
+
+/// Write `line` plus `\n` to [`rate_limit_events_dir`]` / name` through a
+/// dot-prefixed temporary file renamed into place. The directory is made with
+/// [`crate::workflow::ensure_devflow_dir`], and the temporary file is removed when
+/// the write or the rename fails, so none is left behind (IN-03).
+fn write_denial_archive(project_root: &Path, name: &str, line: &[u8]) -> std::io::Result<PathBuf> {
+    let dir = rate_limit_events_dir(project_root);
+    crate::workflow::ensure_devflow_dir(&dir)?;
+    let path = dir.join(name);
+    let temp = dir.join(format!(".{name}.tmp"));
+    let mut content = line.to_vec();
+    content.push(b'\n');
+    let written = std::fs::write(&temp, content).and_then(|()| std::fs::rename(&temp, &path));
+    if let Err(err) = written {
+        let _ = std::fs::remove_file(&temp);
+        return Err(err);
+    }
+    Ok(path)
+}
+
+/// Archive the first denial event of the phase's stage capture before it rolls over
+/// into history (D-13, #584 item 9): the runner archives it when the stage ends, but
+/// a runner that crashed first leaves it to the next launch's rollover, which
+/// [`prune_history`] would otherwise age out. Skipped when the stage end already
+/// archived this capture ([`denial_archived_marker`]). Named `unstaged`, with the
+/// capture's modification time in place of its start.
+fn archive_denial_before_rollover(
+    project_root: &Path,
+    phase: PhaseId,
+    capture: &Path,
+) -> std::io::Result<Option<PathBuf>> {
+    // Re-review 5: the marker first, and only a regular file is read, so a capture
+    // already kept, or a path that is not a file, costs no read on the launch path.
+    if denial_archived_marker(capture).try_exists()? {
+        return Ok(None);
+    }
+    let Some((capture_file, meta)) = open_regular_capture(capture)? else {
+        return Ok(None);
+    };
+    let Some((line, key)) = first_archivable_denial(capture_file)? else {
+        return Ok(None);
+    };
+    let prefix = format!("phase-{}-", phase.padded());
+    let suffix = format!("-{key}.json");
+    let modified_ms = meta
+        .modified()
+        .ok()
+        .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |since| {
+            u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+        });
+    // Two captures can share a modification millisecond and a key; a numbered name
+    // keeps both, where the rename would replace the first.
+    let dir = rate_limit_events_dir(project_root);
+    let mut name = format!("{prefix}unstaged-{modified_ms}{suffix}");
+    let mut copy = 1;
+    while dir.join(&name).try_exists()? {
+        copy += 1;
+        name = format!("{prefix}unstaged-{modified_ms}-{copy}{suffix}");
+    }
+    let archived = write_denial_archive(project_root, &name, &line)?;
+    // A rollover that fails after this keeps the capture in place; the marker keeps
+    // its retry from archiving the same denial again (re-review 2).
+    mark_capture_denial_archived(capture);
+    Ok(Some(archived))
+}
+
+/// `capture` opened for reading, and its metadata, when it is a regular file; `None` when it is
+/// absent or anything else (a directory, a symlink, a FIFO), so an archive read never
+/// follows a link out of `.devflow/` or waits on a pipe (#584 item 9, re-reviews 5
+/// and 6). A path swapped between the check and the read is not guarded against.
+fn open_regular_capture(
+    capture: &Path,
+) -> std::io::Result<Option<(std::fs::File, std::fs::Metadata)>> {
+    match std::fs::symlink_metadata(capture) {
+        Ok(meta) if meta.is_file() => Ok(Some((std::fs::File::open(capture)?, meta))),
+        Ok(_) => Ok(None),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+/// A top-level `rate_limit_event` whose `rate_limit_info.status` is a string
+/// other than `allowed` and `allowed_warning` (D-13).
+fn is_archivable_denial(event: &serde_json::Value) -> bool {
+    is_top_level(event)
+        && event.get("type").and_then(serde_json::Value::as_str) == Some("rate_limit_event")
+        && event
+            .get("rate_limit_info")
+            .and_then(|info| info.get("status"))
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|status| !RATE_LIMIT_ALLOWED_STATUSES.contains(&status))
+}
+
+/// A `uuid` safe to use as an archive file-name key: 1-64 characters, each
+/// an ASCII hex digit or `-` (T-55-14).
+fn is_safe_archive_uuid(uuid: &str) -> bool {
+    (1..=ARCHIVE_UUID_MAX_LEN).contains(&uuid.len())
+        && uuid.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
+}
+
+/// 64-bit FNV-1a over `bytes`: the archive key of a denial line without a
+/// safe `uuid`. No new dependency for one stable, non-cryptographic hash.
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    bytes.iter().fold(OFFSET_BASIS, |hash, byte| {
+        (hash ^ u64::from(*byte)).wrapping_mul(PRIME)
+    })
+}
+
 /// Monotonically increasing tie-breaker appended to the nanosecond timestamp
 /// used to stamp archived generations, so two archives issued within the
 /// same nanosecond (possible in a tight test loop) never collide.
@@ -3515,10 +3963,19 @@ fn archive_phase_files_with_stamp(
     let _ = std::fs::remove_file(idle_timeout_path(project_root, phase));
 
     let stdout_src = stdout_path(project_root, phase);
+    // #584 item 9: the capture's first denial survives a crash before its stage ended.
+    // Evidence only: a failure never stops the rollover.
+    if let Err(err) = archive_denial_before_rollover(project_root, phase, &stdout_src) {
+        tracing::warn!(
+            "could not archive the capture's first rate-limit denial event before rollover: {err}"
+        );
+    }
     let exit_src = exit_code_path(project_root, phase);
     let stdout_exists = stdout_src.exists();
     let exit_exists = exit_src.exists();
     if !stdout_exists && !exit_exists {
+        // No capture, so any marker left is stale.
+        let _ = std::fs::remove_file(denial_archived_marker(&stdout_src));
         return Ok(None); // Nothing to archive — first launch.
     }
 
@@ -3605,6 +4062,10 @@ fn archive_phase_files_with_stamp(
     }
 
     let _ = std::fs::remove_dir(&staging_dir);
+    // The marker belongs to the capture just rolled over; the next capture starts
+    // unmarked. Only now: a failed rollover leaves the capture, and its marker, in
+    // place for the retry (re-review 2).
+    let _ = std::fs::remove_file(denial_archived_marker(&stdout_src));
 
     prune_history(&history_dir, retain);
     Ok(Some(stamp.to_string()))
@@ -4024,24 +4485,81 @@ mod tests {
         );
     }
 
+    /// #272 / D-15 / T-55-07: the single-document classifier decides a rate
+    /// limit on top-level fields only, as OPERATIONS.md promises ("Only
+    /// top-level events decide a rate limit"). A 429 nested in a tool result
+    /// and a subagent's quota result (non-null `parent_tool_use_id`) decide
+    /// nothing; a top-level `error_rate_limit` result and a top-level
+    /// `api_error_status` 429 still do.
+    #[test]
+    fn the_single_document_classifier_reads_top_level_fields_only() {
+        for nested in [
+            r#"{"type":"result","subtype":"success","tool_result":{"status_code":429}}"#,
+            r#"{"type":"result","subtype":"error_rate_limit","is_error":true,"parent_tool_use_id":"toolu_1"}"#,
+        ] {
+            assert_eq!(
+                detect_rate_limit(nested),
+                None,
+                "{nested}: a nested or subagent field decided a rate limit"
+            );
+        }
+        for top_level in [
+            r#"{"type":"result","subtype":"error_rate_limit","is_error":true}"#,
+            r#"{"type":"result","api_error_status":429}"#,
+        ] {
+            assert!(
+                detect_rate_limit(top_level).is_some(),
+                "{top_level}: a top-level rate limit was missed"
+            );
+        }
+    }
+
+    /// #272, review round 1 item 11, T-55-29: the single-document retry text
+    /// becomes the reason's `rate limited until {retry}`, which
+    /// `pipeline_outcomes` passes to `reset_time::parse_reset_time` for the
+    /// gate's `not_before` and the auto-relaunch timer. A nested `retry_after`
+    /// must never set it; the top-level field and the exact `error.message`
+    /// path still do.
+    #[test]
+    fn the_single_document_retry_text_is_read_from_top_level_fields_only() {
+        let nested_only = r#"{"type":"result","subtype":"error_rate_limit","is_error":true,"tool_result":{"retry_after":"1700000000"}}"#;
+        let retry = detect_rate_limit(nested_only);
+        assert_eq!(retry.as_deref(), Some("usage limit"));
+        assert_eq!(
+            crate::reset_time::parse_reset_time(retry.as_deref().unwrap()),
+            None,
+            "a nested retry_after must not yield a relaunch time"
+        );
+
+        let both = r#"{"type":"result","subtype":"error_rate_limit","retry_after":"2099-06-18T15:45:30Z","tool_result":{"retry_after":"1700000000"}}"#;
+        assert_eq!(
+            detect_rate_limit(both).as_deref(),
+            Some("2099-06-18T15:45:30Z")
+        );
+
+        let error_message = r#"{"type":"result","api_error_status":429,"error":{"message":"Too many requests. Try later."}}"#;
+        assert_eq!(
+            detect_rate_limit(error_message).as_deref(),
+            Some("Too many requests. Try later.")
+        );
+    }
+
     #[test]
     fn detect_codex_try_again_rate_limit() {
         let stdout = "Usage limit reached. Try again at 3:45 PM.\n";
         assert_eq!(detect_rate_limit(stdout).as_deref(), Some("3:45 PM"));
     }
 
-    /// WR-12 (13-REVIEW.md), revised: `json_has_str`/`json_has_i64`/
-    /// `json_find_key` run on the coding agent's raw stdout via
-    /// `detect_claude_rate_limit`, which every `devflow advance` invocation
-    /// goes through. Deeply nested JSON — accidental or adversarial — must
-    /// not stack-overflow the process, and a real marker at any depth
-    /// serde_json will parse (its default recursion limit is exactly 128)
-    /// must still be FOUND — the first WR-12 fix capped traversal at 64 and
-    /// silently misclassified rate-limit markers at depths 64–128.
+    /// WR-12 (13-REVIEW.md), revised for #272: `detect_claude_rate_limit` runs
+    /// on the coding agent's raw stdout, which every `devflow advance`
+    /// invocation goes through, so deeply nested JSON — accidental or
+    /// adversarial — must not stack-overflow the process. Since #272 the
+    /// classifier reads top-level fields only (the recursive scan removed in
+    /// #272 used to FIND this marker), so a marker buried 100 levels deep is
+    /// not a rate limit; the call must still return without overflow.
     #[test]
-    fn detect_rate_limit_finds_marker_in_deeply_nested_json_without_overflow() {
-        // 100 levels: parseable by serde_json (limit 128), deeper than the
-        // removed 64-level traversal cap that used to hide the marker.
+    fn detect_rate_limit_ignores_a_deeply_nested_marker_without_overflow() {
+        // 100 levels: parseable by serde_json (limit 128).
         const DEPTH: usize = 100;
         let mut stdout = String::new();
         for _ in 0..DEPTH {
@@ -4052,9 +4570,9 @@ mod tests {
             stdout.push('}');
         }
 
-        // Must return promptly without crashing AND find the buried marker —
-        // the iterative worklist traversal has no silent-miss window.
-        assert_eq!(detect_rate_limit(&stdout).as_deref(), Some("deep"));
+        // Must return promptly without crashing, and the buried marker is not
+        // a top-level field, so it decides nothing.
+        assert_eq!(detect_rate_limit(&stdout), None);
     }
 
     #[test]
@@ -4932,6 +5450,356 @@ mod tests {
         assert!(parse_codex_event_result(stdout).is_none());
     }
 
+    /// A Codex `--json` capture that ends in a quota denial: the CLI's
+    /// `error` event and the final top-level `turn.failed`, both carrying
+    /// `message` (RESEARCH "Codex quota payload", A1).
+    fn codex_quota_capture(message: &str) -> String {
+        [
+            serde_json::json!({"type": "thread.started", "thread_id": "t1"}),
+            serde_json::json!({"type": "turn.started"}),
+            serde_json::json!({"type": "error", "message": message}),
+            serde_json::json!({"type": "turn.failed", "error": {"message": message}}),
+        ]
+        .iter()
+        .map(|event| format!("{event}\n"))
+        .collect()
+    }
+
+    /// D-07b: a Codex quota denial is `RateLimited`, so a hop can leave Codex.
+    /// The U+2019 apostrophe is spelled `\u{2019}` so a matcher that only
+    /// knows the straight apostrophe fails the first case.
+    #[test]
+    fn a_codex_usage_limit_turn_failed_is_rate_limited() {
+        let cases = [
+            (
+                "You\u{2019}ve hit your usage limit. Try again at 3:36 PM.",
+                "rate limited until 3:36 PM",
+            ),
+            (
+                "You've hit your usage limit. Try again at 3:36 PM.",
+                "rate limited until 3:36 PM",
+            ),
+            (
+                "You\u{2019}ve hit your usage limit. Try again later.",
+                "rate limited until usage limit",
+            ),
+            (
+                "You\u{2019}ve hit your usage limit for gpt-6. Switch to another model now, \
+                 or try again at Mar 20th, 2027 3:36 PM.",
+                "rate limited until Mar 20th, 2027 3:36 PM",
+            ),
+            (
+                "Quota exceeded. Check your plan and billing details.",
+                "rate limited until usage limit",
+            ),
+            (
+                "Your workspace is out of credits. Add credits to continue using Codex.",
+                "rate limited until usage limit",
+            ),
+            (
+                "exceeded retry limit, last status: 429 Too Many Requests",
+                "rate limited until usage limit",
+            ),
+            // An empty `try again at` clause falls back to `usage limit`,
+            // never `rate limited until ` with nothing after it.
+            (
+                "You\u{2019}ve hit your usage limit. Try again at .",
+                "rate limited until usage limit",
+            ),
+        ];
+        for (message, reason) in cases {
+            let result = parse_codex_event_result(&codex_quota_capture(message));
+            assert_eq!(
+                result.as_ref().map(|r| r.status),
+                Some(AgentStatus::RateLimited),
+                "{message:?}: want RateLimited, got {result:?}"
+            );
+            assert_eq!(
+                result.as_ref().and_then(|r| r.reason.as_deref()),
+                Some(reason),
+                "{message:?}: wrong reason, got {result:?}"
+            );
+            assert_eq!(
+                result.as_ref().and_then(|r| r.decided_by_layer),
+                Some(1),
+                "{message:?}: Layer 1 decides a quota denial"
+            );
+        }
+    }
+
+    /// Control for D-07b: an ordinary turn failure, a retry-limit failure on a
+    /// status other than 429, and a message that only mentions a quota phrase
+    /// mid-sentence all stay `Failed` with the message as the reason.
+    #[test]
+    fn an_ordinary_codex_turn_failed_stays_failed() {
+        for message in [
+            "sandbox denied write",
+            "exceeded retry limit, last status: 500 Internal Server Error",
+            "the build said: Your workspace is out of credits",
+        ] {
+            let result = parse_codex_event_result(&codex_quota_capture(message));
+            assert_eq!(
+                result.as_ref().map(|r| r.status),
+                Some(AgentStatus::Failed),
+                "{message:?}: want Failed, got {result:?}"
+            );
+            assert_eq!(
+                result.as_ref().and_then(|r| r.reason.as_deref()),
+                Some(message),
+                "{message:?}: the reason is the message"
+            );
+        }
+    }
+
+    /// T-30-12 / T-55-06: only the final top-level `turn.failed.error.message`
+    /// classifies a quota. The agent's own `item.*` text and an earlier
+    /// `error` event never do.
+    #[test]
+    fn agent_authored_codex_item_text_never_classifies_a_quota() {
+        let quota = "You\u{2019}ve hit your usage limit. Try again at 3:36 PM.";
+        let item_then_completed: String = [
+            serde_json::json!({"type": "thread.started", "thread_id": "t1"}),
+            serde_json::json!({"type": "turn.started"}),
+            serde_json::json!({"type": "item.completed",
+                "item": {"type": "agent_message", "text": quota}}),
+            serde_json::json!({"type": "turn.completed",
+                "usage": {"input_tokens": 10, "output_tokens": 5}}),
+        ]
+        .iter()
+        .map(|event| format!("{event}\n"))
+        .collect();
+        let result = parse_codex_event_result(&item_then_completed);
+        assert!(
+            result.as_ref().map(|r| r.status) != Some(AgentStatus::RateLimited),
+            "agent-authored item text classified a quota: {result:?}"
+        );
+
+        let phase = PhaseId::new(7);
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".devflow")).unwrap();
+        std::fs::write(stdout_path(dir.path(), phase), &item_then_completed).unwrap();
+        let layer1 = evaluate_layer1(dir.path(), phase);
+        assert!(
+            layer1.as_ref().map(|r| r.status) != Some(AgentStatus::RateLimited),
+            "agent-authored item text classified a quota through Layer 1: {layer1:?}"
+        );
+
+        let quota_item_and_error_then_ordinary_failure: String = [
+            serde_json::json!({"type": "thread.started", "thread_id": "t1"}),
+            serde_json::json!({"type": "turn.started"}),
+            serde_json::json!({"type": "item.completed",
+                "item": {"type": "agent_message", "text": quota}}),
+            serde_json::json!({"type": "error", "message": quota}),
+            serde_json::json!({"type": "turn.failed",
+                "error": {"message": "sandbox denied write"}}),
+        ]
+        .iter()
+        .map(|event| format!("{event}\n"))
+        .collect();
+        let result = parse_codex_event_result(&quota_item_and_error_then_ordinary_failure);
+        assert_eq!(
+            result.as_ref().map(|r| r.status),
+            Some(AgentStatus::Failed),
+            "only the final turn.failed message decides: {result:?}"
+        );
+        assert_eq!(
+            result.as_ref().and_then(|r| r.reason.as_deref()),
+            Some("sandbox denied write")
+        );
+    }
+
+    /// D-07b through the real entry point: a Codex quota capture at the
+    /// phase capture path is `RateLimited` from `evaluate_layer1`.
+    #[test]
+    fn evaluate_layer1_reports_a_codex_jsonl_quota_denial_as_rate_limited() {
+        let phase = PhaseId::new(7);
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".devflow")).unwrap();
+        std::fs::write(
+            stdout_path(dir.path(), phase),
+            codex_quota_capture("You\u{2019}ve hit your usage limit. Try again at 3:36 PM."),
+        )
+        .unwrap();
+
+        let result = evaluate_layer1(dir.path(), phase);
+
+        assert_eq!(
+            result.as_ref().map(|r| r.status),
+            Some(AgentStatus::RateLimited),
+            "want RateLimited, got {result:?}"
+        );
+        assert_eq!(
+            result.as_ref().and_then(|r| r.reason.as_deref()),
+            Some("rate limited until 3:36 PM")
+        );
+    }
+
+    /// #584 item 4: the idle check's denial answer reads a Codex quota denial, so
+    /// the monitor suppresses the idle-timeout record for Codex as it does for
+    /// Claude and the denial, not the idle timeout, decides the stage. Control: an
+    /// ordinary Codex `turn.failed` stays `NotDenied`.
+    #[test]
+    fn a_codex_quota_denial_reads_denied_for_the_idle_check() {
+        let phase = PhaseId::new(7);
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".devflow")).unwrap();
+        std::fs::write(
+            stdout_path(dir.path(), phase),
+            codex_quota_capture("You\u{2019}ve hit your usage limit. Try again at 3:36 PM."),
+        )
+        .unwrap();
+        assert_eq!(
+            capture_rate_limit_denial(dir.path(), phase),
+            CaptureDenial::Denied,
+            "a Codex quota denial is a denial for the idle check"
+        );
+
+        std::fs::write(
+            stdout_path(dir.path(), phase),
+            codex_quota_capture("sandbox denied write"),
+        )
+        .unwrap();
+        assert_eq!(
+            capture_rate_limit_denial(dir.path(), phase),
+            CaptureDenial::NotDenied,
+            "control: an ordinary Codex turn.failed is not a denial"
+        );
+    }
+
+    /// #592: a Codex quota `turn.failed` counts only in a capture with no other agent's
+    /// stream marker. A raw one inside a Claude stream does not overturn the stage,
+    /// wherever it sits and whether the final `result` carries a success marker,
+    /// carries none, or has not arrived; the verdict and the idle check agree (D-16).
+    /// The same holds inside OpenCode and Antigravity streams. Control: a Codex quota
+    /// capture is still a denial for both.
+    #[test]
+    fn a_codex_turn_failed_counts_only_in_a_codex_capture() {
+        let stray = serde_json::json!({
+            "type": "turn.failed",
+            "error": {"message": "You've hit your usage limit. Try again at 3:36 PM."}
+        })
+        .to_string();
+        let phase = PhaseId::new(7);
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".devflow")).unwrap();
+        let read = |capture: &str| {
+            std::fs::write(stdout_path(dir.path(), phase), capture).unwrap();
+            (
+                evaluate_layer1(dir.path(), phase).map(|r| r.status),
+                capture_rate_limit_denial(dir.path(), phase),
+            )
+        };
+
+        let marked = stream_capture_of(&[
+            V3_RATE_LIMIT_EVENT_ALLOWED,
+            &stray,
+            &v3_result_event(V3_RESULT_TURN1, MARKER_SUCCESS),
+        ]);
+        assert_eq!(
+            read(&marked),
+            (Some(AgentStatus::Success), CaptureDenial::NotDenied),
+            "a stray Codex line does not overturn the Claude stage's success"
+        );
+        let unmarked = stream_capture_of(&[&stray, &v3_result_event(V3_RESULT_TURN1, NO_MARKER)]);
+        let no_result = stream_capture_of(&[&stray]);
+        for (capture, case) in [(unmarked, "an unmarked result"), (no_result, "no result")] {
+            let (verdict, denial) = read(&capture);
+            assert_ne!(verdict, Some(AgentStatus::RateLimited), "{case}");
+            assert_eq!(denial, CaptureDenial::NotDenied, "{case}");
+        }
+
+        let opencode = format!("{{\"type\":\"step_start\"}}\n{stray}\n");
+        assert_eq!(
+            parse_codex_event_result(&opencode).map(|r| r.status),
+            None,
+            "an OpenCode stream"
+        );
+        assert_eq!(
+            read(&opencode).1,
+            CaptureDenial::NotDenied,
+            "an OpenCode stream"
+        );
+
+        let antigravity = format!("{{\"event\":\"init\"}}\n{stray}\n");
+        assert_eq!(
+            read(&antigravity).1,
+            CaptureDenial::NotDenied,
+            "an Antigravity stream"
+        );
+
+        // Round 14: a live Claude stream opens with `system/hook_started` lines before
+        // `system/init`, so a hook's stray line comes before init; order does not matter.
+        let hook =
+            r#"{"type":"system","subtype":"hook_started","hook_name":"SessionStart:startup"}"#;
+        let hook_first = format!(
+            "{hook}\n{stray}\n{V3_INIT_EVENT}\n{}\n",
+            v3_result_event(V3_RESULT_TURN1, MARKER_SUCCESS)
+        );
+        assert_eq!(
+            read(&hook_first),
+            (Some(AgentStatus::Success), CaptureDenial::NotDenied),
+            "a stray Codex line before Claude's init"
+        );
+
+        // Round 15: a Claude capture cut off before its init (a hook that printed the
+        // stray line and stalled) holds only hook events, and is still Claude's.
+        let before_init = format!("{hook}\n{stray}\n");
+        assert_eq!(
+            read(&before_init).1,
+            CaptureDenial::NotDenied,
+            "cut off before init"
+        );
+        assert_ne!(
+            read(&before_init).0,
+            Some(AgentStatus::RateLimited),
+            "cut off before init"
+        );
+
+        let quota = codex_quota_capture("You've hit your usage limit. Try again at 3:36 PM.");
+        assert_eq!(
+            read(&quota),
+            (Some(AgentStatus::RateLimited), CaptureDenial::Denied),
+            "control: a Codex quota capture is still a denial"
+        );
+        // The accepted cost: a Codex capture holding another agent's stream marker is
+        // not read as Codex, so its denial is missed, by the verdict and the idle check
+        // alike (D-16), rather than a stray Codex line discarding another agent's work.
+        let (first, rest) = quota.split_once('\n').unwrap();
+        let with_init = format!("{first}\n{V3_INIT_EVENT}\n{rest}");
+        let (verdict, denial) = read(&with_init);
+        assert_ne!(verdict, Some(AgentStatus::RateLimited), "stray init");
+        assert_eq!(denial, CaptureDenial::NotDenied, "stray init");
+    }
+
+    /// #584 torn JSON: a torn JSON event line is not prose, so the Codex
+    /// plain-text heuristic must not read rate-limit words in it. Before the fix a
+    /// torn `item.completed` quoting "try again at 17:00" was `RateLimited`.
+    /// Control: genuine plain-text output is still detected.
+    #[test]
+    fn a_torn_json_line_is_not_read_as_codex_prose() {
+        let torn =
+            "{\"type\":\"item.completed\",\"item\":{\"text\":\"docs say try again at 17:00 when";
+        assert_eq!(
+            detect_codex_rate_limit(torn),
+            None,
+            "a torn JSON line is not prose"
+        );
+        let phase = PhaseId::new(7);
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".devflow")).unwrap();
+        std::fs::write(stdout_path(dir.path(), phase), format!("{torn}\n")).unwrap();
+        let result = evaluate_layer1(dir.path(), phase);
+        assert_ne!(
+            result.as_ref().map(|r| r.status),
+            Some(AgentStatus::RateLimited),
+            "a torn JSON line is not a rate limit: {result:?}"
+        );
+        assert!(
+            detect_codex_rate_limit("Rate limit exceeded. Try again at 17:00.").is_some(),
+            "control: real plain-text rate-limit output is still detected"
+        );
+    }
+
     /// 13-06 dogfood regression: Codex delivers the DEVFLOW_RESULT marker
     /// inside an `agent_message` item's text, never as a raw stdout line. A
     /// self-reported failure followed by a bare `turn.completed` must parse
@@ -5535,26 +6403,244 @@ mod tests {
     /// whether the run was blocked.
     ///
     /// Note the second trap one level down: `overageStatus` is `rejected`. Any
-    /// nested search for the token `rejected` (e.g. via [`json_find_key`]) also
+    /// nested search for the token `rejected` (e.g. via `json_find_key`, the
+    /// recursive scan removed in #272) also
     /// misclassifies this healthy event, which is why the classifier reads
     /// `rate_limit_info.status` and nothing else, by direct `.get()`.
     const V3_RATE_LIMIT_EVENT_ALLOWED: &str = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","resetsAt":1785645600,"rateLimitType":"five_hour","overageStatus":"rejected","overageDisabledReason":"out_of_credits","isUsingOverage":false},"uuid":"e73e6774-a79d-4cdf-90bd-53a695f44f5a","session_id":"559fef4d-2053-459e-b7a7-f3200c3b3790"}"#;
 
-    /// A `rate_limit_event` with the given `rate_limit_info.status`, built by
-    /// substituting one field of the real archived event above.
+    /// A `rate_limit_event` in the live shape (D-14) with the given
+    /// `rate_limit_info.status`: the committed phase 44 line
+    /// ([`crate::test_support::LIVE_RATE_LIMIT_EVENT_PHASE44`]) with that one
+    /// field set through `serde_json::Value`, never a string replace, so a
+    /// nested `unifiedWindows.*.status` is never touched.
     ///
-    /// **SYNTHETIC for every status except `allowed`.** No archived capture
-    /// contains a blocked stream — the denial fixtures below are constructed,
-    /// not observed, and are labelled as such at each use. Every other field
-    /// (including `resetsAt`, which supplies the retry hint) is exactly as
-    /// captured.
+    /// **SYNTHETIC in its status.** No local capture contains a real
+    /// `rejected` event, so the denial fixtures below are the live shape with
+    /// a constructed status, labelled as such at each use; the shape of a real
+    /// denial is unverified. Every other field (including `resetsAt`, which
+    /// supplies the retry hint) is exactly as captured.
     fn v3_rate_limit_event(status: &str) -> String {
-        assert!(
-            V3_RATE_LIMIT_EVENT_ALLOWED.contains(r#""status":"allowed""#),
-            "fixture lost its status field"
+        let mut event: serde_json::Value =
+            serde_json::from_str(crate::test_support::LIVE_RATE_LIMIT_EVENT_PHASE44)
+                .expect("the live fixture is JSON");
+        let info = event["rate_limit_info"]
+            .as_object_mut()
+            .expect("the live fixture carries rate_limit_info");
+        assert!(info.contains_key("status"), "fixture lost its status field");
+        info.insert("status".to_owned(), serde_json::json!(status));
+        serde_json::to_string(&event).expect("a JSON value serializes")
+    }
+
+    /// Why `candidate` does not carry the live `rate_limit_event` field set of
+    /// `live` (D-14): the `rate_limit_info` keys, the `unifiedWindows` window
+    /// names, and each window's keys must match. The error names every missing
+    /// and extra key.
+    fn rate_limit_field_set_mismatch(live: &str, candidate: &str) -> Result<(), String> {
+        fn keys(value: Option<&serde_json::Value>) -> Vec<String> {
+            value
+                .and_then(serde_json::Value::as_object)
+                .map(|object| object.keys().cloned().collect())
+                .unwrap_or_default()
+        }
+        fn compare(scope: &str, live: &[String], candidate: &[String], wrong: &mut Vec<String>) {
+            let missing: Vec<&str> = live
+                .iter()
+                .filter(|key| !candidate.contains(key))
+                .map(String::as_str)
+                .collect();
+            let extra: Vec<&str> = candidate
+                .iter()
+                .filter(|key| !live.contains(key))
+                .map(String::as_str)
+                .collect();
+            if !missing.is_empty() {
+                wrong.push(format!("{scope} lacks {}", missing.join(", ")));
+            }
+            if !extra.is_empty() {
+                wrong.push(format!("{scope} adds {}", extra.join(", ")));
+            }
+        }
+        let live: serde_json::Value =
+            serde_json::from_str(live).map_err(|e| format!("live line: {e}"))?;
+        let candidate: serde_json::Value =
+            serde_json::from_str(candidate).map_err(|e| format!("candidate: {e}"))?;
+        let mut wrong = Vec::new();
+        let live_info = live.get("rate_limit_info");
+        let candidate_info = candidate.get("rate_limit_info");
+        compare(
+            "rate_limit_info",
+            &keys(live_info),
+            &keys(candidate_info),
+            &mut wrong,
         );
-        V3_RATE_LIMIT_EVENT_ALLOWED
-            .replace(r#""status":"allowed""#, &format!(r#""status":"{status}""#))
+        let live_windows = live_info.and_then(|info| info.get("unifiedWindows"));
+        let candidate_windows = candidate_info.and_then(|info| info.get("unifiedWindows"));
+        let live_window_names = keys(live_windows);
+        compare(
+            "unifiedWindows",
+            &live_window_names,
+            &keys(candidate_windows),
+            &mut wrong,
+        );
+        for window in &live_window_names {
+            if let Some(candidate_window) = candidate_windows.and_then(|w| w.get(window)) {
+                compare(
+                    &format!("unifiedWindows.{window}"),
+                    &keys(live_windows.and_then(|w| w.get(window))),
+                    &keys(Some(candidate_window)),
+                    &mut wrong,
+                );
+            }
+        }
+        if wrong.is_empty() {
+            Ok(())
+        } else {
+            Err(wrong.join("; "))
+        }
+    }
+
+    /// D-14: a denial built from each committed live line keeps the live field
+    /// set and differs from it only in `rate_limit_info.status`, which becomes
+    /// `rejected`; nested `unifiedWindows.*.status` is left as captured. The
+    /// planted control: the old-shape fixture fails the same check, naming
+    /// what the live shape has and it lacks.
+    #[test]
+    fn denial_fixtures_carry_the_live_rate_limit_event_field_set() {
+        use crate::test_support::{
+            LIVE_RATE_LIMIT_EVENT_PHASE44, LIVE_RATE_LIMIT_EVENT_WINDOW_STATUS,
+            live_shape_denial_event,
+        };
+        let without_status = |line: &str| -> serde_json::Value {
+            let mut event: serde_json::Value = serde_json::from_str(line).unwrap();
+            event["rate_limit_info"]
+                .as_object_mut()
+                .expect("rate_limit_info is an object")
+                .shift_remove("status");
+            event
+        };
+        for live in [
+            LIVE_RATE_LIMIT_EVENT_PHASE44,
+            LIVE_RATE_LIMIT_EVENT_WINDOW_STATUS,
+        ] {
+            let denial = live_shape_denial_event(live, None);
+            assert!(!denial.contains('\n'), "a denial is one line: {denial}");
+            rate_limit_field_set_mismatch(live, &denial)
+                .unwrap_or_else(|e| panic!("the denial lost the live field set: {e}"));
+            let parsed: serde_json::Value = serde_json::from_str(&denial).unwrap();
+            assert_eq!(
+                parsed["rate_limit_info"]["status"], "rejected",
+                "the denial's status must be flipped to rejected: {denial}"
+            );
+            assert_eq!(
+                without_status(&denial),
+                without_status(live),
+                "only rate_limit_info.status may change (nested window status included)"
+            );
+
+            let with_reset = live_shape_denial_event(live, Some(42));
+            let parsed: serde_json::Value = serde_json::from_str(&with_reset).unwrap();
+            assert_eq!(parsed["rate_limit_info"]["resetsAt"], 42, "{with_reset}");
+            assert_eq!(parsed["rate_limit_info"]["status"], "rejected");
+        }
+
+        // The newer shape's windows keep their own captured status.
+        let windows: serde_json::Value = serde_json::from_str(&live_shape_denial_event(
+            LIVE_RATE_LIMIT_EVENT_WINDOW_STATUS,
+            None,
+        ))
+        .unwrap();
+        for window in ["five_hour", "seven_day"] {
+            assert_eq!(
+                windows["rate_limit_info"]["unifiedWindows"][window]["status"], "allowed",
+                "unifiedWindows.{window}.status must be left as captured"
+            );
+        }
+
+        // Planted control: the old shape fails the same check.
+        let control = rate_limit_field_set_mismatch(
+            LIVE_RATE_LIMIT_EVENT_PHASE44,
+            V3_RATE_LIMIT_EVENT_ALLOWED,
+        )
+        .expect_err("the old-shape fixture must fail the live field-set check");
+        assert!(
+            control.contains("utilization") && control.contains("unifiedWindows"),
+            "the control's failure must name utilization and unifiedWindows: {control}"
+        );
+    }
+
+    /// Why a committed live line is not exactly one `rate_limit_event` line
+    /// with the phase 44 line's top-level keys (`type`, `rate_limit_info`,
+    /// `uuid`, `session_id`). The error names each extra and missing key.
+    fn only_rate_limit_fields(content: &str) -> Result<(), String> {
+        const KEYS: [&str; 4] = ["type", "rate_limit_info", "uuid", "session_id"];
+        let line = content.strip_suffix('\n').unwrap_or(content);
+        if line.contains('\n') {
+            return Err("more than one line".to_owned());
+        }
+        let event: serde_json::Value =
+            serde_json::from_str(line).map_err(|e| format!("not JSON: {e}"))?;
+        let object = event.as_object().ok_or("not a JSON object")?;
+        if object.get("type").and_then(serde_json::Value::as_str) != Some("rate_limit_event") {
+            return Err("type is not rate_limit_event".to_owned());
+        }
+        let extra: Vec<&str> = object
+            .keys()
+            .map(String::as_str)
+            .filter(|key| !KEYS.contains(key))
+            .collect();
+        let missing: Vec<&str> = KEYS
+            .iter()
+            .copied()
+            .filter(|key| !object.contains_key(*key))
+            .collect();
+        let mut wrong = Vec::new();
+        if !extra.is_empty() {
+            wrong.push(format!("extra top-level keys: {}", extra.join(", ")));
+        }
+        if !missing.is_empty() {
+            wrong.push(format!("missing top-level keys: {}", missing.join(", ")));
+        }
+        if wrong.is_empty() {
+            Ok(())
+        } else {
+            Err(wrong.join("; "))
+        }
+    }
+
+    /// Operator condition on the D-14 second-fixture answer (55-RUN-NOTES.md):
+    /// the copied lines carry only rate-limit fields. Planted control: the
+    /// window-status line with a top-level `written_at` added fails, naming it.
+    #[test]
+    fn the_committed_live_lines_carry_only_rate_limit_fields() {
+        use crate::test_support::{
+            LIVE_RATE_LIMIT_EVENT_PHASE44, LIVE_RATE_LIMIT_EVENT_WINDOW_STATUS,
+        };
+        for (name, content) in [
+            (
+                "phase44-allowed-warning.jsonl",
+                LIVE_RATE_LIMIT_EVENT_PHASE44,
+            ),
+            (
+                "windows-with-status.jsonl",
+                LIVE_RATE_LIMIT_EVENT_WINDOW_STATUS,
+            ),
+        ] {
+            only_rate_limit_fields(content).unwrap_or_else(|e| panic!("{name}: {e}"));
+        }
+
+        let mut planted: serde_json::Value =
+            serde_json::from_str(LIVE_RATE_LIMIT_EVENT_WINDOW_STATUS).unwrap();
+        planted.as_object_mut().unwrap().insert(
+            "written_at".to_owned(),
+            serde_json::json!("2026-12-15T00:00:00Z"),
+        );
+        let control = only_rate_limit_fields(&serde_json::to_string(&planted).unwrap())
+            .expect_err("a line with a top-level written_at must fail the check");
+        assert!(
+            control.contains("written_at"),
+            "the control's failure must name written_at: {control}"
+        );
     }
 
     /// One real `result` envelope with its captured `is_error":false` flipped
@@ -5655,9 +6741,14 @@ mod tests {
         let result = parse_claude_event_result(&capture)
             .expect("a final-turn quota denial must produce a Layer-1 verdict");
         assert_eq!(result.status, AgentStatus::RateLimited);
+        let live: serde_json::Value =
+            serde_json::from_str(crate::test_support::LIVE_RATE_LIMIT_EVENT_PHASE44).unwrap();
+        let reset = live["rate_limit_info"]["resetsAt"]
+            .as_i64()
+            .expect("the live line carries an integer resetsAt");
         assert_eq!(
             result.reason.as_deref(),
-            Some("rate limited until 1785645600")
+            Some(format!("rate limited until {reset}").as_str())
         );
         assert_eq!(result.decided_by_layer, Some(1));
 
@@ -5676,12 +6767,14 @@ mod tests {
     /// not echo the status word as if it were a time.
     #[test]
     fn claude_stream_denial_without_resets_at_says_no_reset_time_was_given() {
-        let denial = v3_rate_limit_event("rejected");
-        assert!(
-            denial.contains(r#""resetsAt":1785645600,"#),
-            "fixture lost resetsAt"
-        );
-        let denial = denial.replace(r#""resetsAt":1785645600,"#, "");
+        let mut denial: serde_json::Value =
+            serde_json::from_str(&v3_rate_limit_event("rejected")).unwrap();
+        let info = denial["rate_limit_info"]
+            .as_object_mut()
+            .expect("rate_limit_info is an object");
+        assert!(info.contains_key("resetsAt"), "fixture lost resetsAt");
+        info.remove("resetsAt");
+        let denial = serde_json::to_string(&denial).unwrap();
         let capture = stream_capture_of(&[&denial, &v3_result_event(V3_RESULT_TURN1, NO_MARKER)]);
 
         let result = parse_claude_event_result(&capture).expect("a quota denial is a verdict");
@@ -5872,7 +6965,8 @@ mod tests {
     /// same contract for the single-document envelope.
     ///
     /// The fixture defeats BOTH plausible wrong implementations at once: a
-    /// nested traversal (`json_find_key`/`json_scan`) would reach the
+    /// nested traversal (`json_find_key`/`json_scan`, the recursive scan removed
+    /// in #272) would reach the
     /// `session_id` the agent planted inside its own `DEVFLOW_RESULT` marker
     /// text, and a "last event carrying a `session_id`" scan would return the
     /// final `result` event's own key. Both are wrong; only the `init` event's
@@ -7967,6 +9061,7 @@ mod tests {
     /// / `out_of_credits` denial silenced the agent, the idle timer fired, and
     /// the resulting record shadowed the classifier that had the right answer.
     #[test]
+    #[allow(deprecated)] // #274: pinned until removal
     fn a_quota_denial_in_the_capture_is_visible_to_the_monitor() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -7993,6 +9088,7 @@ mod tests {
     /// routinely while healthy, and `overageStatus: "rejected"` sits one level
     /// below `status: "allowed"`, so any loose nested search matches it.
     #[test]
+    #[allow(deprecated)] // #274: pinned until removal
     fn an_ordinary_capture_is_not_mistaken_for_a_quota_denial() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -8022,6 +9118,860 @@ mod tests {
             !capture_shows_rate_limit_denial(root, absent),
             "a missing capture must read as no denial, never as one"
         );
+    }
+
+    // ---- first-denial archive (D-13, plan 55-07) ---------------------------
+
+    /// A live-shape event with `status` and `uuid` set (`None` drops `uuid`).
+    fn rate_limit_line(status: &str, uuid: Option<&str>) -> String {
+        let mut event: serde_json::Value =
+            serde_json::from_str(crate::test_support::LIVE_RATE_LIMIT_EVENT_PHASE44).unwrap();
+        event["rate_limit_info"]["status"] = serde_json::json!(status);
+        let object = event.as_object_mut().unwrap();
+        match uuid {
+            Some(uuid) => {
+                object.insert("uuid".to_owned(), serde_json::json!(uuid));
+            }
+            None => {
+                object.shift_remove("uuid");
+            }
+        }
+        serde_json::to_string(&event).unwrap()
+    }
+
+    /// Every file under the archive directory, sorted; none when it is absent.
+    fn archived_denials(root: &Path) -> Vec<PathBuf> {
+        let Ok(entries) = std::fs::read_dir(rate_limit_events_dir(root)) else {
+            return Vec::new();
+        };
+        let mut files: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
+        files.sort();
+        files
+    }
+
+    /// #584 item 9: a capture whose stage never ended (the runner crashed before its
+    /// stage-end archive) still has its first denial archived when the next launch
+    /// rolls it into history, as `unstaged`. Control: a capture the stage end already
+    /// archived gets no second file at rollover.
+    #[test]
+    fn a_denial_left_by_a_crashed_stage_is_archived_at_rollover() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(82);
+        let line = rate_limit_line("rejected", Some("dddddddd-0000-4000-8000-00000000000d"));
+        write_capture_lines(root, phase, &[V3_INIT_EVENT.to_string(), line.clone()]);
+
+        archive_phase_files(root, root, phase, 5).unwrap();
+
+        let archived = archived_denials(root);
+        let [only] = archived.as_slice() else {
+            panic!("one archive at rollover: {archived:?}");
+        };
+        let name = only.file_name().unwrap().to_str().unwrap().to_owned();
+        assert!(
+            name.starts_with("phase-82-unstaged-")
+                && name.ends_with("-dddddddd-0000-4000-8000-00000000000d.json"),
+            "{name}"
+        );
+        assert_eq!(std::fs::read_to_string(only).unwrap(), format!("{line}\n"));
+
+        // Control: the stage end archived this capture, so rollover adds nothing.
+        let phase = PhaseId::new(83);
+        let line = rate_limit_line("rejected", Some("eeeeeeee-0000-4000-8000-00000000000e"));
+        write_capture_lines(root, phase, &[V3_INIT_EVENT.to_string(), line]);
+        let capture = stdout_path(root, phase);
+        archive_first_denial_event(root, phase, Some(Stage::Code), &capture, 1000)
+            .unwrap()
+            .expect("the stage end archives the denial");
+        archive_phase_files(root, root, phase, 5).unwrap();
+        assert_eq!(
+            archived_denials(root).len(),
+            2,
+            "{:?}",
+            archived_denials(root)
+        );
+    }
+
+    /// #584 item 9 re-review: two successive captures with byte-identical uuid-less
+    /// denials (one key) each keep their denial at rollover; a key match across the
+    /// phase is not "this capture is archived". Control: the stage end's archive of
+    /// the second capture leaves rollover nothing to add.
+    #[test]
+    fn identical_uuidless_denials_in_two_captures_are_both_archived() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(85);
+        let line = rate_limit_line("rejected", None);
+        write_capture_lines(root, phase, &[V3_INIT_EVENT.to_string(), line.clone()]);
+        archive_phase_files(root, root, phase, 5).unwrap();
+        write_capture_lines(root, phase, &[V3_INIT_EVENT.to_string(), line.clone()]);
+        archive_phase_files(root, root, phase, 5).unwrap();
+        assert_eq!(
+            archived_denials(root).len(),
+            2,
+            "{:?}",
+            archived_denials(root)
+        );
+
+        write_capture_lines(root, phase, &[V3_INIT_EVENT.to_string(), line]);
+        let capture = stdout_path(root, phase);
+        archive_first_denial_event(root, phase, Some(Stage::Code), &capture, 3000)
+            .unwrap()
+            .expect("the stage end archives the third capture's denial");
+        archive_phase_files(root, root, phase, 5).unwrap();
+        assert_eq!(
+            archived_denials(root).len(),
+            3,
+            "{:?}",
+            archived_denials(root)
+        );
+        assert!(
+            !denial_archived_marker(&capture).exists(),
+            "the marker rolls over too"
+        );
+    }
+
+    /// #584 item 9, re-review 2: a rollover that fails after archiving the capture's
+    /// denial, retried once the failure is gone, archives that denial once, not twice.
+    /// The history directory is a regular file for the first attempt. Control: the
+    /// retry rolls the capture over and leaves no marker.
+    #[test]
+    fn a_retried_failed_rollover_archives_the_denial_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(86);
+        write_capture_lines(
+            root,
+            phase,
+            &[V3_INIT_EVENT.to_string(), rate_limit_line("rejected", None)],
+        );
+        let history = history_dir(root, phase);
+        std::fs::create_dir_all(history.parent().unwrap()).unwrap();
+        std::fs::write(&history, b"in the way").unwrap();
+        assert!(
+            archive_phase_files(root, root, phase, 5).is_err(),
+            "the rollover fails while its history directory is a file"
+        );
+        assert_eq!(
+            archived_denials(root).len(),
+            1,
+            "{:?}",
+            archived_denials(root)
+        );
+
+        std::fs::remove_file(&history).unwrap();
+        archive_phase_files(root, root, phase, 5).unwrap();
+        assert_eq!(
+            archived_denials(root).len(),
+            1,
+            "the retry adds no second copy: {:?}",
+            archived_denials(root)
+        );
+        let capture = stdout_path(root, phase);
+        assert!(
+            !capture.exists(),
+            "control: the retry rolled the capture over"
+        );
+        assert!(
+            !denial_archived_marker(&capture).exists(),
+            "control: no marker left"
+        );
+    }
+
+    /// #584 item 9, re-review 6: neither archive reads a capture path that is not a
+    /// regular file, and the rollover checks its marker before reading at all. A
+    /// directory at the capture path, which a read would fail on: with a marker, and
+    /// alone, the rollover archive returns nothing; so does the stage-end archive.
+    /// Control: the other rollover tests archive a regular capture.
+    #[test]
+    fn a_capture_path_that_is_not_a_file_is_not_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(87);
+        let capture = stdout_path(root, phase);
+        std::fs::create_dir_all(capture.join("occupied")).unwrap();
+        let marker = denial_archived_marker(&capture);
+        std::fs::write(&marker, b"").unwrap();
+        assert!(
+            matches!(
+                archive_denial_before_rollover(root, phase, &capture),
+                Ok(None)
+            ),
+            "a marked capture is not read"
+        );
+        std::fs::remove_file(&marker).unwrap();
+        assert!(
+            matches!(
+                archive_denial_before_rollover(root, phase, &capture),
+                Ok(None)
+            ),
+            "a directory is not read at rollover"
+        );
+        assert!(
+            matches!(
+                archive_first_denial_event(root, phase, Some(Stage::Code), &capture, 1),
+                Ok(None)
+            ),
+            "a directory is not read at the stage end"
+        );
+        assert!(
+            archived_denials(root).is_empty(),
+            "{:?}",
+            archived_denials(root)
+        );
+        // The marker is checked before any read: a marked regular file that cannot be
+        // read is skipped, not an error. Control: unmarked, the read fails.
+        std::fs::remove_dir_all(&capture).unwrap();
+        write_capture_lines(
+            root,
+            phase,
+            &[V3_INIT_EVENT.to_string(), rate_limit_line("rejected", None)],
+        );
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&capture, std::fs::Permissions::from_mode(0o000)).unwrap();
+        }
+        // Root reads a mode-000 file: on Linux, a root run (CI, the container gate) reads
+        // as nobody until the guard drops, so the half always runs there (re-review 7).
+        #[cfg(target_os = "linux")]
+        // Only a root that reads the mode-000 file needs the guard.
+        let _unprivileged = if std::fs::read(&capture).is_ok() {
+            FsuidNobody::engage(
+                &[root, capture.parent().unwrap(), &capture],
+                capture.parent().unwrap(),
+            )
+        } else {
+            None
+        };
+        let unreadable = std::fs::read(&capture).is_err();
+        #[cfg(target_os = "linux")]
+        {
+            // SAFETY: geteuid has no preconditions and cannot fail.
+            let root_unguarded = unsafe { libc::geteuid() } == 0 && _unprivileged.is_none();
+            assert!(
+                unreadable || root_unguarded,
+                "the mode-000 capture is unreadable"
+            );
+        }
+        if unreadable {
+            std::fs::write(&marker, b"").unwrap();
+            assert!(
+                matches!(
+                    archive_denial_before_rollover(root, phase, &capture),
+                    Ok(None)
+                ),
+                "a marked capture is not read"
+            );
+            std::fs::remove_file(&marker).unwrap();
+            assert!(
+                archive_denial_before_rollover(root, phase, &capture).is_err(),
+                "control: unmarked, the unreadable capture is read and fails"
+            );
+        }
+    }
+
+    /// Root reads through any mode bits: as root on Linux, hand `owned` to nobody and
+    /// read as nobody on this thread until the guard drops, which hands `owned` back; as
+    /// anyone else, as a root that cannot chown to nobody, or where nobody cannot write
+    /// in `dir` (a private `TMPDIR` above it, round 11), nothing.
+    #[cfg(target_os = "linux")]
+    struct FsuidNobody {
+        owned: Vec<PathBuf>,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl FsuidNobody {
+        fn engage(owned: &[&Path], dir: &Path) -> Option<Self> {
+            const NOBODY: u32 = 65534;
+            // SAFETY: geteuid has no preconditions and cannot fail.
+            if unsafe { libc::geteuid() } != 0 {
+                return None;
+            }
+            // Probe before touching the tree (re-review 10): setfsuid reports the previous
+            // fsuid, not failure, so set it, read it back with an invalid id (which changes
+            // nothing), and restore it. A root without CAP_SETUID skips here.
+            // SAFETY: setfsuid changes only this test thread's filesystem uid, and it is
+            // restored to 0 before this block ends.
+            let took = unsafe {
+                libc::setfsuid(NOBODY);
+                let now = libc::setfsuid(u32::MAX);
+                libc::setfsuid(0);
+                now == NOBODY as libc::c_int
+            };
+            if !took {
+                return None;
+            }
+            // From here `Drop` undoes whatever was done, on an early return or a panic too.
+            let mut guard = Self { owned: Vec::new() };
+            for path in owned {
+                // Root without CAP_CHOWN, or in a namespace with no nobody, cannot hand
+                // the tree over: the caller skips.
+                std::os::unix::fs::chown(path, Some(NOBODY), Some(NOBODY)).ok()?;
+                guard.owned.push(path.to_path_buf());
+            }
+            // SAFETY: as above.
+            unsafe { libc::setfsuid(NOBODY) };
+            let probe = dir.join("nobody-can-write");
+            std::fs::write(&probe, b"").ok()?;
+            std::fs::remove_file(&probe).ok()?;
+            Some(guard)
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Drop for FsuidNobody {
+        fn drop(&mut self) {
+            // SAFETY: restores the filesystem uid `engage` changed.
+            unsafe { libc::setfsuid(0) };
+            // Root needs the tree back to delete it without CAP_DAC_OVERRIDE (round 11).
+            for path in &self.owned {
+                let _ = std::os::unix::fs::chown(path, Some(0), Some(0));
+            }
+        }
+    }
+
+    /// Re-review 7: a capture path that is a symlink to a regular file holding a
+    /// denial is not followed by either archive. Control: the target itself, passed as
+    /// the capture, archives the denial.
+    #[test]
+    fn a_capture_symlink_is_not_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(88);
+        let capture = stdout_path(root, phase);
+        write_capture_lines(
+            root,
+            phase,
+            &[V3_INIT_EVENT.to_string(), rate_limit_line("rejected", None)],
+        );
+        let target = root.join("outside-stdout");
+        std::fs::rename(&capture, &target).unwrap();
+        std::os::unix::fs::symlink(&target, &capture).unwrap();
+        assert!(
+            matches!(
+                archive_denial_before_rollover(root, phase, &capture),
+                Ok(None)
+            ),
+            "the rollover does not follow the link"
+        );
+        assert!(
+            matches!(
+                archive_first_denial_event(root, phase, Some(Stage::Code), &capture, 1),
+                Ok(None)
+            ),
+            "the stage end does not follow the link"
+        );
+        assert!(
+            archived_denials(root).is_empty(),
+            "{:?}",
+            archived_denials(root)
+        );
+        assert!(
+            matches!(
+                archive_denial_before_rollover(root, phase, &target),
+                Ok(Some(_))
+            ),
+            "control: the regular target archives at rollover"
+        );
+        assert!(
+            matches!(
+                archive_first_denial_event(root, phase, Some(Stage::Code), &target, 1),
+                Ok(Some(_))
+            ),
+            "control: the regular target archives at the stage end"
+        );
+    }
+
+    /// Round 12: a line over the length limit is skipped, not held, and both archives still
+    /// keep the denial after it. The same event padded to the limit is read: the control
+    /// for the limit itself.
+    #[test]
+    fn an_overlong_capture_line_is_skipped_by_the_denial_archive() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(89);
+        let skipped = rate_limit_line("rejected", Some("aaaaaaaa-0000-4000-8000-000000000089"));
+        // Trailing spaces keep it the same JSON event at any length.
+        let padded = |len: usize| format!("{skipped}{}", " ".repeat(len - skipped.len()));
+        let overlong = padded(ARCHIVE_LINE_MAX_LEN + 1);
+        let line = rate_limit_line("rejected", Some("bbbbbbbb-0000-4000-8000-000000000089"));
+        write_capture_lines(root, phase, &[overlong.clone(), line.clone()]);
+        let capture = stdout_path(root, phase);
+
+        let at_rollover = archive_denial_before_rollover(root, phase, &capture)
+            .unwrap()
+            .expect("the rollover archives the denial after the overlong line");
+        let at_stage_end =
+            archive_first_denial_event(root, phase, Some(Stage::Code), &capture, 1000)
+                .unwrap()
+                .expect("the stage end archives the denial after the overlong line");
+        for archived in [at_rollover, at_stage_end] {
+            assert_eq!(
+                std::fs::read_to_string(archived).unwrap(),
+                format!("{line}\n")
+            );
+        }
+
+        assert_eq!(
+            first_archivable_denial(overlong.as_bytes()).unwrap(),
+            None,
+            "an overlong last line with no newline"
+        );
+        let longest = padded(ARCHIVE_LINE_MAX_LEN);
+        for capture in [longest.clone(), format!("{longest}\n")] {
+            let (found, _) = first_archivable_denial(capture.as_bytes())
+                .unwrap()
+                .expect("control: a line of exactly the limit is read");
+            assert_eq!(found, longest.as_bytes());
+        }
+        // Round 13: the limit leaves out a CRLF newline too.
+        let (found, _) = first_archivable_denial(format!("{longest}\r\n").as_bytes())
+            .unwrap()
+            .expect("a CRLF line of exactly the limit is read");
+        assert_eq!(found, format!("{longest}\r").as_bytes());
+        assert!(
+            first_archivable_denial(format!("{longest}\r").as_bytes())
+                .unwrap()
+                .is_none(),
+            "a lone CR at the end is a byte of the line, not a newline"
+        );
+        let after_crlf = format!("{overlong}\r\n{line}\n");
+        let (found, _) = first_archivable_denial(after_crlf.as_bytes())
+            .unwrap()
+            .expect("the denial after an overlong CRLF line is read");
+        assert_eq!(found, line.as_bytes());
+    }
+
+    /// Round 11: the scan returns the first of two denials and reads nothing after them,
+    /// and a denial on a last line with no newline is found whole. Control: with no denial
+    /// before it, the failing read is reached and returned.
+    #[test]
+    fn the_denial_scan_stops_at_the_first_denial() {
+        use std::io::Read;
+
+        struct FailingRead;
+        impl Read for FailingRead {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("read past the denial"))
+            }
+        }
+        let denial = rate_limit_line("rejected", None);
+        let key = format!("{:016x}", fnv1a_64(denial.as_bytes()));
+        let expected = Some((denial.clone().into_bytes(), key));
+
+        let later = rate_limit_line("rejected", Some("cccccccc-0000-4000-8000-00000000000c"));
+        let terminated = format!("{V3_INIT_EVENT}\n{denial}\n{later}\n");
+        let found = first_archivable_denial(terminated.as_bytes().chain(FailingRead))
+            .expect("nothing after the first denial is read");
+        assert_eq!(found, expected);
+
+        let unterminated = format!("{V3_INIT_EVENT}\n{denial}");
+        let found = first_archivable_denial(unterminated.as_bytes()).unwrap();
+        assert_eq!(found, expected, "a last line with no newline");
+
+        let none = format!("{V3_INIT_EVENT}\n");
+        assert_eq!(first_archivable_denial(none.as_bytes()).unwrap(), None);
+        assert!(
+            first_archivable_denial(none.as_bytes().chain(FailingRead)).is_err(),
+            "control: the failing read is reached when no denial comes before it"
+        );
+    }
+
+    /// Round 11: something other than a regular file at the stage-end archive's name is
+    /// not a saved denial: the archive fails and leaves the capture unmarked, so the
+    /// rollover keeps the denial as `unstaged`. A directory, then a symlink to a regular
+    /// file. Control: a regular archive at that name dedups and marks the capture.
+    #[test]
+    fn an_occupied_archive_name_is_not_a_saved_denial() {
+        for symlink in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let phase = PhaseId::new(90);
+            let line = rate_limit_line("rejected", Some("ffffffff-0000-4000-8000-00000000000f"));
+            write_capture_lines(root, phase, std::slice::from_ref(&line));
+            let capture = stdout_path(root, phase);
+            let marker = denial_archived_marker(&capture);
+            let name = "phase-90-code-1000-ffffffff-0000-4000-8000-00000000000f.json";
+            let occupied = rate_limit_events_dir(root).join(name);
+            if symlink {
+                let target = root.join("elsewhere.json");
+                std::fs::write(&target, b"not the denial").unwrap();
+                std::fs::create_dir_all(rate_limit_events_dir(root)).unwrap();
+                std::os::unix::fs::symlink(&target, &occupied).unwrap();
+            } else {
+                std::fs::create_dir_all(&occupied).unwrap();
+            }
+
+            let archived =
+                archive_first_denial_event(root, phase, Some(Stage::Code), &capture, 1000);
+            assert!(archived.is_err(), "symlink {symlink}: {archived:?}");
+            assert!(
+                !marker.exists(),
+                "symlink {symlink}: the capture is left unmarked"
+            );
+
+            archive_phase_files(root, root, phase, 5).unwrap();
+            let kept: Vec<PathBuf> = archived_denials(root)
+                .into_iter()
+                .filter(|path| *path != occupied)
+                .collect();
+            let [only] = kept.as_slice() else {
+                panic!("symlink {symlink}: the rollover keeps one copy: {kept:?}");
+            };
+            let kept_name = only.file_name().unwrap().to_str().unwrap();
+            assert!(kept_name.starts_with("phase-90-unstaged-"), "{kept_name}");
+            assert_eq!(std::fs::read_to_string(only).unwrap(), format!("{line}\n"));
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(90);
+        write_capture_lines(root, phase, &[rate_limit_line("rejected", None)]);
+        let capture = stdout_path(root, phase);
+        let marker = denial_archived_marker(&capture);
+        archive_first_denial_event(root, phase, Some(Stage::Code), &capture, 1000)
+            .unwrap()
+            .expect("control: the first call archives");
+        std::fs::remove_file(&marker).unwrap();
+        assert_eq!(
+            archive_first_denial_event(root, phase, Some(Stage::Code), &capture, 1000).unwrap(),
+            None,
+            "control: a regular archive dedups"
+        );
+        assert!(marker.exists(), "control: and marks the capture");
+    }
+
+    /// IN-03: a denial archive whose rename fails leaves no temporary file behind.
+    #[test]
+    fn a_failed_denial_archive_leaves_no_temporary_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let name = "phase-84-code-1000-ffff.json";
+        let blocker = rate_limit_events_dir(root).join(name);
+        std::fs::create_dir_all(blocker.join("occupied")).unwrap();
+
+        let written = write_denial_archive(root, name, b"{}");
+
+        assert!(
+            written.is_err(),
+            "renaming onto a non-empty directory fails"
+        );
+        let leftovers: Vec<String> = std::fs::read_dir(rate_limit_events_dir(root))
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+    }
+
+    /// The first non-allowed top-level event of one capture is archived,
+    /// verbatim, once; re-reading that capture adds nothing, and a second
+    /// capture's first denial is its own file.
+    #[test]
+    fn the_first_denial_event_of_a_capture_is_archived_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(81);
+        let line_a = rate_limit_line("rejected", Some("aaaaaaaa-0000-4000-8000-00000000000a"));
+        let lines = [
+            V3_INIT_EVENT.to_string(),
+            rate_limit_line("allowed", Some("00000000-0000-4000-8000-000000000001")),
+            rate_limit_line(
+                "allowed_warning",
+                Some("00000000-0000-4000-8000-000000000002"),
+            ),
+            line_a.clone(),
+            rate_limit_line("rejected", Some("bbbbbbbb-0000-4000-8000-00000000000b")),
+        ];
+        write_capture_lines(root, phase, &lines);
+        let capture = stdout_path(root, phase);
+
+        let first = archive_first_denial_event(root, phase, Some(Stage::Code), &capture, 1000)
+            .unwrap()
+            .expect("the capture's first denial is archived");
+        assert_eq!(archived_denials(root), vec![first.clone()]);
+        assert_eq!(
+            first.file_name().unwrap().to_str().unwrap(),
+            "phase-81-code-1000-aaaaaaaa-0000-4000-8000-00000000000a.json"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&first).unwrap(),
+            format!("{line_a}\n")
+        );
+
+        let again =
+            archive_first_denial_event(root, phase, Some(Stage::Code), &capture, 1000).unwrap();
+        assert_eq!(
+            again, None,
+            "re-reading the same capture wrote a second file"
+        );
+        assert_eq!(archived_denials(root).len(), 1);
+
+        let line_c = rate_limit_line("rejected", Some("cccccccc-0000-4000-8000-00000000000c"));
+        write_capture_lines(root, phase, &[V3_INIT_EVENT.to_string(), line_c.clone()]);
+        let second = archive_first_denial_event(root, phase, Some(Stage::Code), &capture, 2000)
+            .unwrap()
+            .expect("a second capture's first denial is archived");
+        assert_eq!(archived_denials(root).len(), 2);
+        assert_eq!(
+            std::fs::read_to_string(second).unwrap(),
+            format!("{line_c}\n")
+        );
+    }
+
+    /// Dedup is per capture (D-13): the same denial bytes, with no uuid, in
+    /// two captures make two files; re-reading either capture adds nothing.
+    #[test]
+    fn two_captures_with_identical_denial_bytes_each_archive_their_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(82);
+        let denial = rate_limit_line("rejected", None);
+        write_capture_lines(root, phase, &[V3_INIT_EVENT.to_string(), denial.clone()]);
+        let capture = stdout_path(root, phase);
+
+        for started in [1000, 2000] {
+            archive_first_denial_event(root, phase, Some(Stage::Plan), &capture, started)
+                .unwrap()
+                .unwrap_or_else(|| panic!("capture {started} archives its own denial"));
+        }
+        let files = archived_denials(root);
+        assert_eq!(files.len(), 2, "{files:?}");
+        for file in &files {
+            assert_eq!(
+                std::fs::read_to_string(file).unwrap(),
+                format!("{denial}\n")
+            );
+        }
+        for started in [1000, 2000] {
+            assert_eq!(
+                archive_first_denial_event(root, phase, Some(Stage::Plan), &capture, started)
+                    .unwrap(),
+                None
+            );
+        }
+        assert_eq!(archived_denials(root).len(), 2);
+    }
+
+    /// A spec with no stage still archives, under the label `unstaged`.
+    #[test]
+    fn a_denial_with_no_stage_is_archived_as_unstaged() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(83);
+        write_capture_lines(
+            root,
+            phase,
+            &[V3_INIT_EVENT.to_string(), v3_rate_limit_event("rejected")],
+        );
+
+        let archived =
+            archive_first_denial_event(root, phase, None, &stdout_path(root, phase), 1000)
+                .unwrap()
+                .expect("a stageless capture's denial is archived");
+        let name = archived.file_name().unwrap().to_str().unwrap().to_owned();
+        assert!(name.contains("-unstaged-"), "{name}");
+        assert_eq!(archived_denials(root), vec![archived]);
+    }
+
+    /// Control: `allowed` and `allowed_warning` are not denials to archive.
+    #[test]
+    fn allowed_and_allowed_warning_events_are_not_archived() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(84);
+        write_capture_lines(
+            root,
+            phase,
+            &[
+                V3_INIT_EVENT.to_string(),
+                rate_limit_line("allowed", Some("00000000-0000-4000-8000-000000000001")),
+                rate_limit_line(
+                    "allowed_warning",
+                    Some("00000000-0000-4000-8000-000000000002"),
+                ),
+                crate::test_support::LIVE_RATE_LIMIT_EVENT_WINDOW_STATUS
+                    .trim_end()
+                    .to_owned(),
+            ],
+        );
+        let archived = archive_first_denial_event(
+            root,
+            phase,
+            Some(Stage::Code),
+            &stdout_path(root, phase),
+            1000,
+        )
+        .unwrap();
+        assert_eq!(archived, None);
+        assert!(archived_denials(root).is_empty());
+    }
+
+    /// D-13 is wider than the classifier's denial list: an unknown
+    /// non-allowed status is archived although it is not `Denied`.
+    #[test]
+    fn an_unknown_non_allowed_status_is_archived_but_not_classified() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(85);
+        let throttled = v3_rate_limit_event("throttled");
+        write_capture_lines(root, phase, &[V3_INIT_EVENT.to_string(), throttled.clone()]);
+
+        let archived = archive_first_denial_event(
+            root,
+            phase,
+            Some(Stage::Code),
+            &stdout_path(root, phase),
+            1000,
+        )
+        .unwrap()
+        .expect("an unknown non-allowed status is archived");
+        assert_eq!(
+            std::fs::read_to_string(archived).unwrap(),
+            format!("{throttled}\n")
+        );
+        assert_ne!(
+            capture_rate_limit_denial(root, phase),
+            CaptureDenial::Denied,
+            "the classifier must not read an unknown status as a denial"
+        );
+    }
+
+    /// A subagent's denial event (`parent_tool_use_id` set) is not the run's.
+    #[test]
+    fn a_subagent_denial_event_is_not_archived() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(86);
+        let mut subagent: serde_json::Value =
+            serde_json::from_str(&v3_rate_limit_event("rejected")).unwrap();
+        subagent["parent_tool_use_id"] = serde_json::json!("toolu_1");
+        write_capture_lines(
+            root,
+            phase,
+            &[
+                V3_INIT_EVENT.to_string(),
+                serde_json::to_string(&subagent).unwrap(),
+            ],
+        );
+        let archived = archive_first_denial_event(
+            root,
+            phase,
+            Some(Stage::Code),
+            &stdout_path(root, phase),
+            1000,
+        )
+        .unwrap();
+        assert_eq!(archived, None);
+        assert!(archived_denials(root).is_empty());
+    }
+
+    /// T-55-14: a uuid that is not 1-64 hex digits and dashes never reaches
+    /// the file name; the line's hash does.
+    #[test]
+    fn an_unsafe_uuid_falls_back_to_the_line_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(87);
+        write_capture_lines(
+            root,
+            phase,
+            &[
+                V3_INIT_EVENT.to_string(),
+                rate_limit_line("rejected", Some("../../x")),
+            ],
+        );
+
+        let archived = archive_first_denial_event(
+            root,
+            phase,
+            Some(Stage::Code),
+            &stdout_path(root, phase),
+            1000,
+        )
+        .unwrap()
+        .expect("a denial with an unsafe uuid is still archived");
+        assert_eq!(
+            archived.parent(),
+            Some(rate_limit_events_dir(root).as_path())
+        );
+        let name = archived.file_name().unwrap().to_str().unwrap();
+        let key = name
+            .strip_prefix("phase-87-code-1000-")
+            .and_then(|rest| rest.strip_suffix(".json"))
+            .unwrap_or_else(|| panic!("unexpected archive name {name}"));
+        assert!(
+            !key.is_empty() && key.chars().all(|c| c.is_ascii_hexdigit() || c == '-'),
+            "the key must be hex and dashes only: {key}"
+        );
+        assert_eq!(archived_denials(root), vec![archived.clone()]);
+    }
+
+    /// D-13: the archive survives capture-retention pruning. Three captures
+    /// roll into history with `retain = 1`, so pruning removes capture A's
+    /// generation; both archives remain, outside `history/phase-NN/`.
+    #[test]
+    fn capture_pruning_keeps_archived_denial_events() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(88);
+        let capture = stdout_path(root, phase);
+
+        write_capture_lines(
+            root,
+            phase,
+            &[
+                V3_INIT_EVENT.to_string(),
+                rate_limit_line("rejected", Some("aaaaaaaa-0000-4000-8000-00000000000a")),
+            ],
+        );
+        let archive_a = archive_first_denial_event(root, phase, Some(Stage::Code), &capture, 1000)
+            .unwrap()
+            .expect("capture A's denial is archived");
+        let stamp_a = archive_phase_files(root, root, phase, 1)
+            .unwrap()
+            .expect("capture A rolls into history");
+
+        write_capture_lines(
+            root,
+            phase,
+            &[
+                V3_INIT_EVENT.to_string(),
+                rate_limit_line("rejected", Some("bbbbbbbb-0000-4000-8000-00000000000b")),
+            ],
+        );
+        let archive_b = archive_first_denial_event(root, phase, Some(Stage::Code), &capture, 2000)
+            .unwrap()
+            .expect("capture B's denial is archived");
+        archive_phase_files(root, root, phase, 1)
+            .unwrap()
+            .expect("capture B rolls into history");
+
+        write_capture_lines(root, phase, &[V3_INIT_EVENT.to_string()]);
+        archive_phase_files(root, root, phase, 1)
+            .unwrap()
+            .expect("capture C rolls into history");
+
+        let history = history_dir(root, phase);
+        for archive in [&archive_a, &archive_b] {
+            assert!(archive.exists(), "pruning removed {}", archive.display());
+            assert_eq!(
+                archive.parent(),
+                Some(rate_limit_events_dir(root).as_path())
+            );
+            assert_ne!(archive.parent(), Some(history.as_path()));
+        }
+        assert!(
+            !history.join(format!("{stamp_a}-stdout")).exists(),
+            "pruning did not run: capture A's generation is still in history"
+        );
+        let stdouts = std::fs::read_dir(&history)
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with("-stdout"))
+            .count();
+        assert_eq!(stdouts, 1, "retain = 1 keeps exactly one generation");
     }
 
     /// T-30-12 provenance (review R2-3): only TOP-LEVEL events decide a quota
@@ -9771,5 +11721,263 @@ mod tests {
         );
         assert_eq!(got.status, AgentStatus::Failed);
         assert_eq!(got.decided_by_layer, Some(1));
+    }
+
+    /// One top-level `rate_limit_event` line carrying `info` as its
+    /// `rate_limit_info`.
+    fn utilization_event(info: serde_json::Value) -> String {
+        serde_json::json!({"type": "rate_limit_event", "rate_limit_info": info}).to_string()
+    }
+
+    /// A `rate_limit_info` whose only live figures are the `unifiedWindows`
+    /// entries given as `(name, utilization, resetsAt)`.
+    fn windows_only(windows: &[(&str, serde_json::Value, serde_json::Value)]) -> serde_json::Value {
+        let mut map = serde_json::Map::new();
+        for (name, utilization, resets_at) in windows {
+            map.insert(
+                (*name).to_string(),
+                serde_json::json!({"utilization": utilization, "resetsAt": resets_at}),
+            );
+        }
+        serde_json::json!({"status": "allowed", "unifiedWindows": map})
+    }
+
+    /// The phase 44 live line's earlier reset (`five_hour`), so a `now` before
+    /// it is before both of its resets.
+    const PHASE44_FIVE_HOUR_RESET: i64 = 1_787_838_600;
+
+    #[test]
+    fn stage_utilization_takes_the_highest_window() {
+        // D-08's exemplar: 0.77 top-level, five_hour 0.11, seven_day 0.77.
+        assert_eq!(
+            capture_utilization(
+                crate::test_support::LIVE_RATE_LIMIT_EVENT_PHASE44,
+                PHASE44_FIVE_HOUR_RESET - 600
+            ),
+            Some(0.77),
+            "windows that disagree route on the highest"
+        );
+
+        let now = 1_800_000_000_i64;
+        let line = utilization_event(serde_json::json!({
+            "status": "allowed_warning",
+            "utilization": 0.2,
+            "resetsAt": now + 3600,
+            "unifiedWindows": {
+                "five_hour": {"utilization": 0.95, "resetsAt": now + 3600},
+                "seven_day": {"utilization": 0.4, "resetsAt": now + 86_400},
+            },
+        }));
+        assert_eq!(
+            capture_utilization(&line, now),
+            Some(0.95),
+            "a window above the top-level figure wins"
+        );
+    }
+
+    #[test]
+    fn stage_utilization_ignores_windows_that_have_reset() {
+        let now = 1_800_000_000_i64;
+        let line = utilization_event(serde_json::json!({
+            "status": "allowed",
+            "utilization": 0.99,
+            "resetsAt": now,
+            "unifiedWindows": {
+                "five_hour": {"utilization": 0.95, "resetsAt": now},
+                "seven_day": {"utilization": 0.5, "resetsAt": now + 1},
+            },
+        }));
+        assert_eq!(
+            capture_utilization(&line, now),
+            Some(0.5),
+            "a figure whose reset is at now is spent; the next highest live one counts"
+        );
+
+        let all_reset = utilization_event(windows_only(&[
+            ("five_hour", 0.95.into(), (now - 1).into()),
+            ("seven_day", 0.5.into(), now.into()),
+        ]));
+        assert_eq!(
+            capture_utilization(&all_reset, now),
+            None,
+            "every window reset leaves no utilization"
+        );
+
+        // The phase 44 line after its five_hour reset still reads seven_day.
+        assert_eq!(
+            capture_utilization(
+                crate::test_support::LIVE_RATE_LIMIT_EVENT_PHASE44,
+                PHASE44_FIVE_HOUR_RESET
+            ),
+            Some(0.77)
+        );
+    }
+
+    #[test]
+    fn stage_utilization_reads_only_the_last_top_level_event() {
+        let now = 1_800_000_000_i64;
+        let at = |utilization: f64| {
+            utilization_event(windows_only(&[(
+                "five_hour",
+                utilization.into(),
+                (now + 3600).into(),
+            )]))
+        };
+        let earlier_high = format!("{}\n{}\n", at(0.99), at(0.3));
+        assert_eq!(
+            capture_utilization(&earlier_high, now),
+            Some(0.3),
+            "the last top-level event is the current reading"
+        );
+
+        let mut subagent: serde_json::Value = serde_json::from_str(&at(0.99)).unwrap();
+        subagent["parent_tool_use_id"] = serde_json::json!("toolu_01");
+        let with_subagent = format!("{}\n{}\n{subagent}\n", at(0.1), at(0.3));
+        assert_eq!(
+            capture_utilization(&with_subagent, now),
+            Some(0.3),
+            "a subagent's later event never supplies utilization"
+        );
+
+        let mut explicit_null: serde_json::Value = serde_json::from_str(&at(0.6)).unwrap();
+        explicit_null["parent_tool_use_id"] = serde_json::Value::Null;
+        let with_null = format!("{}\n{explicit_null}\n", at(0.3));
+        assert_eq!(
+            capture_utilization(&with_null, now),
+            Some(0.6),
+            "a null parent_tool_use_id is top-level"
+        );
+    }
+
+    #[test]
+    fn a_capture_without_telemetry_has_no_utilization() {
+        let now = 1_700_000_000_i64;
+        assert_eq!(capture_utilization("", now), None, "an empty capture");
+
+        let no_event = concat!(
+            "{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s1\"}\n",
+            "{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"done\"}\n",
+        );
+        assert_eq!(
+            capture_utilization(no_event, now),
+            None,
+            "a stream with no rate_limit_event"
+        );
+
+        assert_eq!(
+            capture_utilization(V3_RATE_LIMIT_EVENT_ALLOWED, now),
+            None,
+            "the older event shape carries no utilization fields"
+        );
+
+        // The last top-level event decides: an older-shape event after a
+        // windowed one leaves no current reading.
+        let older_last = format!(
+            "{}\n{V3_RATE_LIMIT_EVENT_ALLOWED}\n",
+            crate::test_support::LIVE_RATE_LIMIT_EVENT_PHASE44
+        );
+        assert_eq!(capture_utilization(&older_last, now), None);
+
+        let codex = concat!(
+            "{\"type\":\"thread.started\",\"thread_id\":\"t1\"}\n",
+            "{\"type\":\"turn.started\"}\n",
+            "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"utilization 0.99\"}}\n",
+            "{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":10,\"output_tokens\":5}}\n",
+        );
+        assert_eq!(
+            capture_utilization(codex, now),
+            None,
+            "a Codex JSONL capture has no utilization"
+        );
+    }
+
+    #[test]
+    fn utilization_values_outside_zero_to_one_are_ignored() {
+        let now = 1_800_000_000_i64;
+        let later: serde_json::Value = (now + 3600).into();
+        let only = |utilization: serde_json::Value| {
+            capture_utilization(
+                &utilization_event(windows_only(&[("five_hour", utilization, later.clone())])),
+                now,
+            )
+        };
+        assert_eq!(only(1.5.into()), None, "above 1 is skipped");
+        assert_eq!(only((-0.1).into()), None, "below 0 is skipped");
+        assert_eq!(only("0.9".into()), None, "a string is skipped");
+        assert_eq!(only(serde_json::Value::Null), None, "null is skipped");
+        assert_eq!(only(0.0.into()), Some(0.0), "0.0 counts");
+        assert_eq!(only(1.0.into()), Some(1.0), "1.0 counts");
+
+        // Skipped, never clamped: a clamped 1.5 would read 1.0.
+        let mixed = utilization_event(windows_only(&[
+            ("five_hour", 1.5.into(), later.clone()),
+            ("seven_day", 0.4.into(), later.clone()),
+        ]));
+        assert_eq!(capture_utilization(&mixed, now), Some(0.4));
+    }
+
+    #[test]
+    fn stage_utilization_reads_the_phase_capture() {
+        let dir = tempfile::tempdir().unwrap();
+        let phase = PhaseId::new(55);
+        let now = PHASE44_FIVE_HOUR_RESET - 600;
+        assert_eq!(
+            stage_utilization(dir.path(), phase, now),
+            None,
+            "no capture, no utilization"
+        );
+
+        let capture = format!(
+            "{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s1\"}}\n{}\n\
+             {{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"done\"}}\n",
+            crate::test_support::LIVE_RATE_LIMIT_EVENT_PHASE44
+        );
+        std::fs::create_dir_all(dir.path().join(".devflow")).unwrap();
+        std::fs::write(stdout_path(dir.path(), phase), &capture).unwrap();
+        assert_eq!(
+            stage_utilization(dir.path(), phase, now),
+            capture_utilization(&capture, now)
+        );
+        assert_eq!(stage_utilization(dir.path(), phase, now), Some(0.77));
+    }
+
+    #[test]
+    fn a_float_reset_expires_and_a_malformed_reset_drops_its_window() {
+        let now = 1_800_000_000_i64;
+        let future: serde_json::Value = (now + 3600).into();
+        let with_five_hour_reset = |reset: serde_json::Value, seven_day: bool| {
+            let mut windows = vec![("five_hour", serde_json::Value::from(0.95), reset)];
+            if seven_day {
+                windows.push(("seven_day", 0.4.into(), future.clone()));
+            }
+            capture_utilization(&utilization_event(windows_only(&windows)), now)
+        };
+
+        assert_eq!(
+            with_five_hour_reset((now as f64 + 0.5).into(), false),
+            Some(0.95),
+            "a float reset half a second ahead is still live"
+        );
+        assert_eq!(
+            with_five_hour_reset((now as f64 - 0.5).into(), true),
+            Some(0.4),
+            "a float reset half a second past has expired"
+        );
+        assert_eq!(with_five_hour_reset((now as f64 - 0.5).into(), false), None);
+        assert_eq!(
+            with_five_hour_reset("9999999999".into(), true),
+            Some(0.4),
+            "a string reset drops its window"
+        );
+        assert_eq!(
+            with_five_hour_reset(true.into(), true),
+            Some(0.4),
+            "a boolean reset drops its window"
+        );
+        assert_eq!(
+            with_five_hour_reset(serde_json::Value::Null, false),
+            None,
+            "a null reset drops its window"
+        );
     }
 }

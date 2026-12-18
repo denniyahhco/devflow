@@ -954,50 +954,187 @@ fn validate_fallback_reason(state: &State, fallback: AgentKind) -> Result<(), St
     ensure_ask_registration(fallback).map_err(|err| format!("is not ready: {err}"))?;
     let mut candidate = state.clone();
     candidate.agent = fallback;
+    // D-17 (#287): a health check that timed out keeps its own text, which starts
+    // with `HEALTH_CHECK_TIMED_OUT` and names the command and the bound, so the
+    // refusal reads as a timeout and stays recognisable; any other error is `not ready`.
     agents::driver_for(fallback)
         .health(&candidate)
-        .map_err(|err| format!("is not ready: {err}"))
+        .map_err(|err| {
+            if agents::health_check_timed_out(&err) {
+                err
+            } else {
+                format!("is not ready: {err}")
+            }
+        })
 }
 
-pub(crate) fn validate_fallback_agent(state: &State, fallback: AgentKind) -> Result<(), CliError> {
-    validate_fallback_reason(state, fallback)
-        .map_err(|reason| CliError::Message(format!("--fallback-agent {fallback} {reason}")))
+pub(crate) fn validate_fallback_agent(
+    state: &State,
+    fallback: AgentKind,
+) -> Result<(), RotationRefusal> {
+    validate_fallback_reason(state, fallback).map_err(|reason| {
+        RotationRefusal::of_member(
+            fallback,
+            &reason,
+            format!("--fallback-agent {fallback} {reason}"),
+        )
+    })
 }
 
-/// Validate a fallback supplied by `devflow.toml`'s `fallback_agent` key:
+/// Validate a member supplied by `devflow.toml`'s `fallback_agents` key:
 /// applies the same checks as [`validate_fallback_agent`] while naming the
 /// config key rather than the `--fallback-agent` flag in the refusal reason.
 pub(crate) fn validate_fallback_agent_from_config(
     state: &State,
     fallback: AgentKind,
-) -> Result<(), CliError> {
+) -> Result<(), RotationRefusal> {
     validate_fallback_reason(state, fallback).map_err(|reason| {
-        CliError::Message(format!(
-            "devflow.toml's fallback_agent ({fallback}) is refused: {fallback} {reason}\npass \
-             --fallback-agent <other> to choose another fallback, or remove \
-             fallback_agent from devflow.toml"
-        ))
+        RotationRefusal::of_member(
+            fallback,
+            &reason,
+            format!(
+                "devflow.toml's fallback_agents ({fallback}) is refused: {fallback} {reason}\npass \
+                 --fallback-agent <other> to choose another fallback, or remove \
+                 {fallback} from fallback_agents in devflow.toml"
+            ),
+        )
     })
 }
 
-/// Print the line `start` and `resume` show when they arm a fallback (T-51-11): it
-/// names the fallback and the agent it stands behind.
+/// A fallback rotation refused by [`validate_fallback_rotation`] (FAIL-01, D-17):
+/// the refusal `start` and `resume` report, and the member whose health check timed
+/// out when that was the refusal (#287). `resume`, which has the run's event log,
+/// records a timeout as `agent_health_check_timed_out`; `start` refuses before the
+/// run exists, so its refusal text alone names the timeout.
+#[derive(Debug)]
+pub(crate) struct RotationRefusal {
+    /// The refusal as the command reports it.
+    pub(crate) error: CliError,
+    /// The member whose health check timed out, when that refused the rotation.
+    pub(crate) timed_out: Option<AgentKind>,
+}
+
+impl RotationRefusal {
+    /// The refusal of `member` for `reason` ([`validate_fallback_reason`]'s text),
+    /// reported as `message`: a timed-out health check names `member` in `timed_out`.
+    fn of_member(member: AgentKind, reason: &str, message: String) -> Self {
+        RotationRefusal {
+            error: CliError::Message(message),
+            timed_out: agents::health_check_timed_out(reason).then_some(member),
+        }
+    }
+}
+
+impl From<CliError> for RotationRefusal {
+    fn from(error: CliError) -> Self {
+        RotationRefusal {
+            error,
+            timed_out: None,
+        }
+    }
+}
+
+impl From<RotationRefusal> for CliError {
+    fn from(refusal: RotationRefusal) -> Self {
+        refusal.error
+    }
+}
+
+impl std::fmt::Display for RotationRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.error.fmt(f)
+    }
+}
+
+/// Where a fallback rotation came from, so a refusal names the flag or the config key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RotationSource {
+    /// The repeated `--fallback-agent` flag of `start` or `resume`.
+    Flag,
+    /// `devflow.toml`'s fallback key (`start` only).
+    Config,
+}
+
+/// The refusal of a rotation that names a member twice, for its `source`. Checked
+/// by [`validate_fallback_rotation`], and by `start` on `devflow.toml`'s list
+/// before it skips the run's own agent, so that skip cannot hide a duplicate
+/// (#584 item 5, re-review).
+pub(crate) fn refuse_listed_twice(
+    members: &[AgentKind],
+    source: RotationSource,
+) -> Result<(), RotationRefusal> {
+    for (index, &member) in members.iter().enumerate() {
+        if members[..index].contains(&member) {
+            return Err(RotationRefusal::from(CliError::Message(match source {
+                RotationSource::Flag => format!(
+                    "--fallback-agent {member} is listed twice; the fallback rotation is walked \
+                     once, so name each agent at most once"
+                ),
+                RotationSource::Config => format!(
+                    "devflow.toml's fallback_agents lists {member} twice; the rotation is \
+                     walked once, so name each agent at most once"
+                ),
+            })));
+        }
+    }
+    Ok(())
+}
+
+/// The launch-time checks on a fallback rotation (FAIL-01, D-02), shared by `start`
+/// and `resume`. `state` is the run as it would launch: its `agent` is the agent the
+/// rotation follows.
+///
+/// Before any per-member check, it refuses a member listed twice (naming it) and a
+/// member equal to the run's own agent: a rotation is walked once in order, so a
+/// repeat could never be used and the run's agent is never in its own rotation. Then
+/// each member, in order, gets [`validate_fallback_agent`] (`source` the flag) or
+/// [`validate_fallback_agent_from_config`] (`source` the config key). Reads nothing
+/// from disk and writes nothing, so a refusal leaves the run as it was.
+pub(crate) fn validate_fallback_rotation(
+    state: &State,
+    members: &[AgentKind],
+    source: RotationSource,
+) -> Result<(), RotationRefusal> {
+    let check = |member: AgentKind| match source {
+        RotationSource::Flag => validate_fallback_agent(state, member),
+        RotationSource::Config => validate_fallback_agent_from_config(state, member),
+    };
+    refuse_listed_twice(members, source)?;
+    // The run's own agent: the per-member check reports it before any other check.
+    if let Some(&own) = members.iter().find(|member| **member == state.agent) {
+        return check(own);
+    }
+    members.iter().try_for_each(|&member| check(member))
+}
+
+/// Print the one line `start` and `resume` show for a fallback rotation (T-51-11,
+/// FAIL-01 D-04): the agent the rotation follows and its unused members in order, or
+/// `none left` for an empty rotation.
 ///
 /// Written to `out`, a stream the caller picks (D-04 as confirmed by operator decision
 /// 4): stderr for a `start` that launches and follows and for `resume`, stdout for
 /// `start --dry-run`. Written to the stream directly, not through `println!` or
 /// `eprintln!`: libtest captures those from a test thread, and the tests that pin this
 /// line read it from a child test process's output. A failed write is ignored: the
-/// fallback is already in the run state, which is the record that counts.
-pub(crate) fn print_fallback_notice_to(
+/// rotation is already in the run state, which is the record that counts.
+pub(crate) fn print_rotation_notice_to(
     out: &mut dyn std::io::Write,
-    fallback: AgentKind,
+    members: &[AgentKind],
     agent: AgentKind,
 ) {
-    let _ = writeln!(
-        out,
-        "fallback agent: {fallback} takes over the Code stage once if {agent} is rate-limited"
-    );
+    let _ = if members.is_empty() {
+        writeln!(out, "fallback rotation after {agent}: none left")
+    } else {
+        let members = members
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        writeln!(
+            out,
+            "fallback rotation after {agent}: {members} (in order, on a rate limit at any stage)"
+        )
+    };
 }
 
 /// C3: no plan for this phase declares a checkpoint GSD never auto-approves.
@@ -1345,15 +1482,54 @@ pub(crate) enum PreflightOutcome {
 /// writing another gate, so reaching it aborts with a logged
 /// `preflight_retry_ceiling_reached` event instead of polling a second
 /// 7-day gate timeout nobody will ever answer (T-18-27, T-18-30).
+#[cfg(test)]
 pub(crate) fn run_preflight(
     project_root: &Path,
     state: &mut State,
     driver: &dyn agents::AgentDriver,
 ) -> Result<PreflightOutcome, CliError> {
+    run_preflight_with(project_root, state, driver, &|_| {})
+}
+
+/// Set in a test process to make every preflight's checks refuse, so a test can
+/// drive the real refusal path (its event, its gate) from any thread.
+#[cfg(test)]
+pub(crate) static PREFLIGHT_REFUSES: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// [`run_preflight`], calling `on_refused` with the failing check's reason once the
+/// checks refuse the launch, before the ceiling abort or the gate (#584 item 11:
+/// a relaunch after a handoff records its failure while the gate waits).
+pub(crate) fn run_preflight_with(
+    project_root: &Path,
+    state: &mut State,
+    driver: &dyn agents::AgentDriver,
+    on_refused: &dyn Fn(&str),
+) -> Result<PreflightOutcome, CliError> {
     let stage = state.stage;
-    if let Err(reason) =
-        generic_preflight_checks(project_root, state).and_then(|()| driver.health(state))
-    {
+    let checked = generic_preflight_checks(project_root, state).and_then(|()| driver.health(state));
+    #[cfg(test)]
+    let checked = if PREFLIGHT_REFUSES.load(std::sync::atomic::Ordering::SeqCst) {
+        Err("test fault: the preflight refused".to_string())
+    } else {
+        checked
+    };
+    if let Err(reason) = checked {
+        // D-17 (#287): a health check that timed out is named by its own event before
+        // the refusal path below, which it then takes like any failed check.
+        if agents::health_check_timed_out(&reason) {
+            events::emit(
+                project_root,
+                state.phase,
+                "agent_health_check_timed_out",
+                serde_json::json!({
+                    "stage": stage.to_string(),
+                    "agent": state.agent.to_string(),
+                    "during": "preflight",
+                }),
+            );
+        }
+        on_refused(&reason);
         // Check the ceiling BEFORE writing another gate — writing the gate
         // first would let the ceiling case open yet another gate nobody
         // will answer (T-18-27).
@@ -3754,6 +3930,129 @@ mod tests {
         dir
     }
 
+    /// A `pi` stub whose `pi auth check` hangs (60 s) and every other call exits 0,
+    /// with `sleep` linked beside it: the bounded probe (#287) must time it out.
+    const PI_HUNG_STUB: &str =
+        "#!/bin/sh\ncase \"$1\" in\n  auth) exec sleep 60 ;;\nesac\nexit 0\n";
+
+    /// A PATH dir holding git, sh, `sleep` and a `pi` whose health check hangs.
+    fn path_dir_with_a_hung_pi() -> tempfile::TempDir {
+        let dir = agent_free_dir_with_agent_stub("pi");
+        devflow_core::test_support::write_executable(&dir.path().join("pi"), PI_HUNG_STUB);
+        let real_sleep = ["/usr/bin/sleep", "/bin/sleep"]
+            .into_iter()
+            .map(Path::new)
+            .find(|path| path.is_file())
+            .expect("sleep must exist to run this test");
+        std::os::unix::fs::symlink(real_sleep, dir.path().join("sleep")).unwrap();
+        dir
+    }
+
+    /// D-17 (#287): a rotation member whose health check hangs is refused within the
+    /// probe bound and named as a timeout, not as `is not ready`, and the refusal
+    /// carries the timed-out member so `resume` can record it. 10 s is plan 55-04's
+    /// 5 s bound plus margin.
+    #[test]
+    fn a_hung_rotation_member_is_refused_as_a_timeout() {
+        const NAME: &str = "preflight::tests::a_hung_rotation_member_is_refused_as_a_timeout";
+        enter_path_isolated_child!(NAME, path_dir_with_a_hung_pi());
+        let dir = tempfile::tempdir().unwrap();
+        let state = State::new(
+            PhaseId::new(5808),
+            AgentKind::Claude,
+            Mode::Supervise,
+            dir.path().to_path_buf(),
+        );
+
+        let started = std::time::Instant::now();
+        let refusal = validate_fallback_rotation(&state, &[AgentKind::Pi], RotationSource::Flag)
+            .expect_err("a hung member is refused");
+        let took = started.elapsed();
+
+        assert!(
+            took < Duration::from_secs(10),
+            "the refusal came within the bound plus margin: {took:?}"
+        );
+        assert_eq!(refusal.timed_out, Some(AgentKind::Pi), "{refusal}");
+        let message = refusal.to_string();
+        assert!(message.contains("--fallback-agent pi"), "{message}");
+        assert!(
+            message.contains(agents::HEALTH_CHECK_TIMED_OUT),
+            "named as a timeout: {message}"
+        );
+        assert!(
+            !message.contains("is not ready"),
+            "a timeout is not `is not ready`: {message}"
+        );
+    }
+
+    /// D-17 (#287): a health check that times out in the launch preflight emits its
+    /// own `agent_health_check_timed_out` event (`during: preflight`) naming the agent
+    /// and the stage, then takes the existing refusal path: the preflight gate, here
+    /// answered with abort.
+    #[test]
+    fn a_hung_health_check_in_preflight_emits_its_own_event() {
+        const NAME: &str = "preflight::tests::a_hung_health_check_in_preflight_emits_its_own_event";
+        enter_path_isolated_child!(NAME, path_dir_with_a_hung_pi());
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        init_repo(root);
+        let phase = PhaseId::new(5809);
+        let mut state = State::new(phase, AgentKind::Pi, Mode::Supervise, root.to_path_buf());
+        state.stage = Stage::Validate;
+        workflow::save_state(&state).unwrap();
+        preanswer_gate(
+            root,
+            phase,
+            Stage::Validate,
+            &serde_json::from_str(
+                r#"{"approved":false,"abort":true,"note":"abort: test cleanup","responded_by":"test"}"#,
+            )
+            .unwrap(),
+        );
+
+        let driver = agents::driver_for(AgentKind::Pi);
+        let outcome = run_preflight(root, &mut state, driver.as_ref()).unwrap();
+
+        assert_eq!(outcome, PreflightOutcome::Stop, "the abort ends the launch");
+        let events: Vec<serde_json::Value> =
+            std::fs::read_to_string(devflow_core::events::events_path(root))
+                .unwrap()
+                .lines()
+                .filter_map(|line| serde_json::from_str(line).ok())
+                .collect();
+        let named = |name: &str| -> Vec<&serde_json::Value> {
+            events
+                .iter()
+                .filter(|event| event["event"] == name)
+                .collect()
+        };
+        let timed_out = named("agent_health_check_timed_out");
+        assert_eq!(timed_out.len(), 1, "one timeout event: {events:?}");
+        assert_eq!(timed_out[0]["stage"], "validate", "{}", timed_out[0]);
+        assert_eq!(timed_out[0]["agent"], "pi", "{}", timed_out[0]);
+        assert_eq!(timed_out[0]["during"], "preflight", "{}", timed_out[0]);
+        let fired = named("gate_fired");
+        assert_eq!(fired.len(), 1, "the preflight gate opened: {events:?}");
+        assert!(
+            fired[0]["context"]
+                .as_str()
+                .is_some_and(|context| context.contains(agents::HEALTH_CHECK_TIMED_OUT)),
+            "the gate names the timeout: {}",
+            fired[0]
+        );
+        let position = |name: &str| {
+            events
+                .iter()
+                .position(|event| event["event"] == name)
+                .unwrap()
+        };
+        assert!(
+            position("agent_health_check_timed_out") < position("gate_fired"),
+            "the timeout is recorded before the refusal path: {events:?}"
+        );
+    }
+
     /// The fallback check for a claude auto run with `fallback`.
     fn auto_fallback_check(fallback: AgentKind) -> Result<(), CliError> {
         let dir = tempfile::tempdir().unwrap();
@@ -3763,7 +4062,79 @@ mod tests {
             Mode::Auto,
             dir.path().to_path_buf(),
         );
-        validate_fallback_agent(&state, fallback)
+        validate_fallback_agent(&state, fallback).map_err(CliError::from)
+    }
+
+    /// FAIL-01 (D-02): a rotation that lists an agent twice is refused naming it, and
+    /// one that names the run's own agent is refused naming that agent, both before any
+    /// per-member check. Control: a rotation of two different installed, healthy
+    /// agents is accepted, so the refusals are the duplicate's and the self member's.
+    #[test]
+    fn a_rotation_listing_an_agent_twice_is_refused_naming_it() {
+        const NAME: &str =
+            "preflight::tests::a_rotation_listing_an_agent_twice_is_refused_naming_it";
+        enter_path_isolated_child!(NAME, {
+            let dir = path_dir_with_a_ready_pi();
+            add_agent_stub(dir.path(), "codex");
+            dir
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let state = State::new(
+            PhaseId::new(92),
+            AgentKind::Claude,
+            Mode::Auto,
+            dir.path().to_path_buf(),
+        );
+
+        let twice = validate_fallback_rotation(
+            &state,
+            &[AgentKind::Codex, AgentKind::Codex],
+            RotationSource::Flag,
+        )
+        .expect_err("a member listed twice is refused")
+        .to_string();
+        assert!(twice.contains("codex"), "names the member: {twice}");
+        assert!(twice.contains("twice"), "says it is listed twice: {twice}");
+
+        let own = validate_fallback_rotation(&state, &[AgentKind::Claude], RotationSource::Flag)
+            .expect_err("the run's own agent is refused")
+            .to_string();
+        assert!(
+            own.contains("run's own agent (claude)"),
+            "names the run's own agent: {own}"
+        );
+
+        let accepted = validate_fallback_rotation(
+            &state,
+            &[AgentKind::Codex, AgentKind::Pi],
+            RotationSource::Flag,
+        );
+        assert!(
+            accepted.is_ok(),
+            "two different ready agents are accepted: {accepted:?}"
+        );
+    }
+
+    /// FAIL-01 (D-01, D-04): the rotation notice is exactly one line, naming the
+    /// members in order, or `none left` for an empty rotation.
+    #[test]
+    fn the_rotation_notice_names_the_members_in_order_or_none_left() {
+        let mut out = Vec::new();
+        print_rotation_notice_to(
+            &mut out,
+            &[AgentKind::Codex, AgentKind::Pi],
+            AgentKind::Claude,
+        );
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "fallback rotation after claude: codex, pi (in order, on a rate limit at any stage)\n"
+        );
+        let mut out = Vec::new();
+        print_rotation_notice_to(&mut out, &[], AgentKind::Codex);
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "fallback rotation after codex: none left\n"
+        );
     }
 
     /// #393: pi, installed and healthy, can stand behind an auto run.

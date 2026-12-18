@@ -331,11 +331,17 @@ For each stage the runner:
    hold that stdout open after the agent exits. The runner then waits up to
    `READER_DRAIN_WAIT` (3 s) for its pipe threads, then takes the capture file
    from the reader, within one more `READER_DRAIN_WAIT` when a capture write is
-   blocked, so at most 6 s in all (plus a poll interval per wait). A write
+   blocked, so at most 6 s in all (plus a poll interval per wait). When it
+   takes the capture, it first appends the bytes of a line the reader has
+   read but not seen end, with no newline, so a partial line held back by
+   such a process reaches the capture as a torn tail (the event's
+   `pending_bytes_appended`). A write
    still blocked after that keeps the capture file. It detaches the unfinished
    threads, records a `stream_wait_bounded` event, and signals nothing. The
-   detached reader keeps draining the pipe, discarding what it reads, until
-   the runner exits.
+   detached reader keeps draining the pipe until the runner exits: once the
+   close took the capture it discards what it reads; when a blocked write kept
+   the capture, it keeps writing whole lines to it, and a line that never ends
+   is held in memory (#585).
 3. Hands the exit back to the runner loop, which judges the stage and then
    opens a gate, launches the next stage in the same process, or ends the run.
    The phase is threaded in at launch, so a stage's identity never depends on
