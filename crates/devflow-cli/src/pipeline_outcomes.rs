@@ -8466,12 +8466,19 @@ mod tests {
     /// `DEVFLOW_REVIEW_DIR` and a D-04 result with two `clean` lanes into
     /// `DEVFLOW_REVIEW_RESULT`, blocking when `blocking` is set.
     fn stub_review_command(blocking: bool) -> (tempfile::TempDir, PathBuf) {
+        stub_review_command_then(blocking, "")
+    }
+
+    /// [`stub_review_command`], running `extra` (more shell lines, printf
+    /// builtins only) after it writes the result.
+    fn stub_review_command_then(blocking: bool, extra: &str) -> (tempfile::TempDir, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("review-stub");
         let script = format!(
             "#!/bin/sh\n\
              printf '# External review\\n' > \"$DEVFLOW_REVIEW_DIR/report.md\"\n\
-             printf '%s\\n' '{{\"blocking\": {blocking}, \"lanes\": [{{\"name\": \"codex\", \"outcome\": \"clean\"}}, {{\"name\": \"antigravity\", \"outcome\": \"clean\"}}], \"report\": \"report.md\"}}' > \"$DEVFLOW_REVIEW_RESULT\"\n"
+             printf '%s\\n' '{{\"blocking\": {blocking}, \"lanes\": [{{\"name\": \"codex\", \"outcome\": \"clean\"}}, {{\"name\": \"antigravity\", \"outcome\": \"clean\"}}], \"report\": \"report.md\"}}' > \"$DEVFLOW_REVIEW_RESULT\"\n\
+             {extra}"
         );
         devflow_core::test_support::write_executable(&path, &script);
         (dir, path)
@@ -8482,20 +8489,28 @@ mod tests {
     /// run's base branch the repo's own branch, and a `[review]` command naming
     /// `command`.
     fn reviewed_validate_run(root: &Path, phase: PhaseId, command: &Path) -> (GsdStub, State) {
-        let passed = gsd_says(GsdStatus::Passed);
-        let gsd = validate_evidence(root, phase, &[passed, passed, passed]);
+        validate_run_with_review(root, phase, GsdStatus::Passed, Some(command))
+    }
+
+    /// An Auto run at Validate whose GSD reads `status` on every read, with the
+    /// verifier's report committed and the run's base branch the repo's own
+    /// branch; a `[review]` command naming `command` when it is set. A gate
+    /// that opens is answered with an abort, so a wrong route ends at once.
+    fn validate_run_with_review(
+        root: &Path,
+        phase: PhaseId,
+        status: GsdStatus,
+        command: Option<&Path>,
+    ) -> (GsdStub, State) {
+        let says = gsd_says(status);
+        let gsd = validate_evidence(root, phase, &[says, says, says]);
         verifier_tail_report(root, phase);
-        std::fs::write(
-            root.join("devflow.toml"),
-            format!(
-                "[review]\ncommand = [{:?}]\n",
-                command.display().to_string()
-            ),
-        )
-        .unwrap();
-        // devflow.toml is ignored in the real repo; the D-46 tree read lists
-        // untracked files, so the fixture's config must not dirty the tree.
-        std::fs::write(root.join(".git/info/exclude"), "devflow.toml\n").unwrap();
+        if let Some(command) = command {
+            write_review_config(
+                root,
+                &format!("command = [{:?}]\n", command.display().to_string()),
+            );
+        }
         let mut state = validate_state(root, phase, Mode::Auto);
         state.base_branch = Some(git_in(root, &["rev-parse", "--abbrev-ref", "HEAD"]));
         workflow::save_state(&state).unwrap();
@@ -8618,6 +8633,156 @@ mod tests {
         );
         assert!(!state.review_running, "the round has ended: {state:?}");
         assert!(state.review_required, "D-30: the round sets it: {state:?}");
+    }
+
+    /// 55.1 (D-02, D-07): no review runs without a `[review]` command, or when
+    /// the Validate did not pass with the PASS on HEAD over a clean tree.
+    /// Control: configured, passed, PASS on HEAD, clean tree runs one round.
+    #[test]
+    fn no_review_runs_unless_configured_and_passed() {
+        if !in_bounded_child(
+            "pipeline_outcomes::tests::no_review_runs_unless_configured_and_passed",
+        ) {
+            return;
+        }
+        let (_stub_dir, stub) = stub_review_command(false);
+
+        // (a) No [review]: passed finishes as before, with no round (D-02).
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5520);
+        let (_gsd, mut state) = validate_run_with_review(root, phase, GsdStatus::Passed, None);
+        let outcome = handle_validate_outcome(root, &mut state, ValidateOutcome::Passed);
+        assert!(outcome.is_ok(), "{outcome:?}");
+        assert!(state.finished, "(a) finishes: {state:?}");
+        assert!(
+            events_named(root, phase, "review_started").is_empty(),
+            "(a) no review without [review]: {:?}",
+            phase_events(root, phase)
+        );
+
+        // (b) Configured, GSD reads gaps_found: the gap loop, no round (D-07).
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5521);
+        let (_gsd, mut state) =
+            validate_run_with_review(root, phase, GsdStatus::GapsFound, Some(&stub));
+        let _ = handle_validate_outcome(root, &mut state, ValidateOutcome::Passed);
+        assert!(
+            events_named(root, phase, "transition")
+                .iter()
+                .any(|event| event["from"] == "validate" && event["to"] == "plan"),
+            "(b) gaps_found takes the gap loop: {:?}",
+            phase_events(root, phase)
+        );
+        assert!(
+            events_named(root, phase, "review_started").is_empty(),
+            "(b) no review over gaps_found: {:?}",
+            phase_events(root, phase)
+        );
+
+        // (c) Configured, passed, but an untracked file in the evidence root:
+        // the PASS does not count, so no round runs (D-07, D-46).
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5522);
+        let (_gsd, mut state) =
+            validate_run_with_review(root, phase, GsdStatus::Passed, Some(&stub));
+        std::fs::write(root.join("untracked.txt"), "left behind\n").unwrap();
+        let _ = handle_validate_outcome(root, &mut state, ValidateOutcome::Passed);
+        assert!(!state.finished, "(c) {state:?}");
+        assert!(
+            events_named(root, phase, "review_started").is_empty(),
+            "(c) no review over a dirty tree: {:?}",
+            phase_events(root, phase)
+        );
+
+        // Control: configured, passed, PASS on HEAD, clean tree: one round.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5523);
+        let (_gsd, mut state) =
+            validate_run_with_review(root, phase, GsdStatus::Passed, Some(&stub));
+        let _ = handle_validate_outcome(root, &mut state, ValidateOutcome::Passed);
+        assert_eq!(
+            events_named(root, phase, "review_started").len(),
+            1,
+            "control: one round: {:?}",
+            phase_events(root, phase)
+        );
+    }
+
+    /// 55.1 (D-21, review residual risk 2): the round's files, in the production
+    /// layout under `.devflow/reviews`, leave the D-46 tree read clean, so a
+    /// clean round finishes. Control: a stray untracked file the command writes
+    /// outside `.devflow` withholds the finish after a clean round.
+    #[test]
+    fn the_round_files_under_devflow_leave_the_finish_permit_intact() {
+        if !in_bounded_child(
+            "pipeline_outcomes::tests::the_round_files_under_devflow_leave_the_finish_permit_intact",
+        ) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5530);
+        let (_stub_dir, stub) = stub_review_command(false);
+        let (_gsd, mut state) = reviewed_validate_run(root, phase, &stub);
+        let outcome = handle_validate_outcome(root, &mut state, ValidateOutcome::Passed);
+        assert!(outcome.is_ok(), "{outcome:?}");
+        let round_dir = root.join(format!(".devflow/reviews/phase-{}/round-1", phase.padded()));
+        for file in ["result.json", "report.md", "command.log"] {
+            assert!(
+                round_dir.join(file).is_file(),
+                "premise: the round wrote {file} under .devflow"
+            );
+        }
+        assert!(state.finished, "a clean round finishes: {state:?}");
+        assert_eq!(
+            events_named(root, phase, "workflow_finished").len(),
+            1,
+            "{:?}",
+            phase_events(root, phase)
+        );
+        let tree = read_tree(&evidence_root(root, &state));
+        assert_eq!(
+            tree,
+            TreeRead::Clean,
+            "the round files leave the tree clean"
+        );
+
+        // Control: the command also writes a stray file outside .devflow.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5531);
+        let (_stub_dir, stub) = stub_review_command_then(false, "printf 'stray\\n' > stray.txt\n");
+        let (_gsd, mut state) = reviewed_validate_run(root, phase, &stub);
+        let _ = handle_validate_outcome(root, &mut state, ValidateOutcome::Passed);
+        let finished = events_named(root, phase, "review_finished");
+        assert_eq!(finished.len(), 1, "{:?}", phase_events(root, phase));
+        assert_eq!(
+            finished[0]["outcome"], "clean",
+            "control premise: the round itself was clean: {finished:?}"
+        );
+        assert!(
+            events_named(root, phase, "workflow_finished").is_empty(),
+            "a stray file withholds the finish: {:?}",
+            phase_events(root, phase)
+        );
+        // The gate the dirty tree opens is answered with the fixture's abort,
+        // which ends the run, so the state read is the runner's own copy.
+        assert!(
+            events_named(root, phase, "gate_fired")
+                .iter()
+                .any(|event| event["stage"] == "validate"),
+            "the dirty tree gates instead of finishing: {:?}",
+            phase_events(root, phase)
+        );
+        assert!(!state.finished, "{state:?}");
+        assert!(
+            matches!(read_tree(&evidence_root(root, &state)), TreeRead::Dirty(paths) if paths.iter().any(|path| path == "stray.txt")),
+            "the D-46 read lists the stray file"
+        );
     }
 
     /// #484 (D-15): the way-on sentence that leads every gate context names the
