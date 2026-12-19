@@ -704,10 +704,13 @@ pub(crate) fn prepare_loop_back_to_code(
         // 55.1 (review item 7): the run leaves Validate, so no review
         // continuation survives the loop-back.
         s.review_running = false;
-        // 55.1 (review item 10): a loop-back for the review's findings makes the
-        // next round due in the same commit, so a fix pass that commits nothing
-        // cannot re-read the same saved result.
-        if reason == LoopBackReason::ReviewFindings {
+        // 55.1 (D-24, D-14; review item 10): every loop-back from Validate (a
+        // failure, a gate reject, the review's findings) starts a fix, and a fix
+        // at Validate must be reviewed before the run can finish even when it
+        // commits nothing and HEAD does not move. Marking it pending in this
+        // commit makes the next review round due and counts it toward the cap. A
+        // Code-gate loop-back fixes no Validate result and leaves the flag as is.
+        if gate_stage == Stage::Validate {
             s.review_fix_pending = true;
         }
         // GATE-03: another fix route replaces a gap-closure pass, in the same
@@ -757,10 +760,7 @@ pub(crate) fn prepare_loop_back_to_code(
             phase = state.phase
         );
     } else {
-        println!(
-            "looping back to Code ({} validate failure(s) this phase, {} in the current streak)",
-            state.phase_validate_failures, state.consecutive_failures
-        );
+        println!("{}", loop_back_line(state, reason));
     }
     Ok(devflow_core::agents::driver_for(state.agent).render_prompt(
         &devflow_core::prompt::StageIntent::Code {
@@ -771,6 +771,25 @@ pub(crate) fn prepare_loop_back_to_code(
             reverify_report,
         },
     ))
+}
+
+/// The line a loop-back to Code prints when no pause halts it. A loop-back for the
+/// external review's blocking findings names the review round it answers (the round
+/// count is the number of recorded reports), never a Validate failure count; every
+/// other reason names the Validate failure counts.
+fn loop_back_line(state: &State, reason: LoopBackReason) -> String {
+    match reason {
+        LoopBackReason::ReviewFindings => format!(
+            "looping back to Code: `/gsd-quick` for the blocking findings of external review round {}",
+            state.review_reports.len()
+        ),
+        LoopBackReason::ValidateFailure
+        | LoopBackReason::ValidateFailureNoBaseline
+        | LoopBackReason::GateResponse => format!(
+            "looping back to Code ({} validate failure(s) this phase, {} in the current streak)",
+            state.phase_validate_failures, state.consecutive_failures
+        ),
+    }
 }
 
 // A gate wait is a plain call in a normal build. The test build routes it through
