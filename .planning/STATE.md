@@ -6,10 +6,10 @@ current_phase: "55.1"
 current_phase_name: Review loop before a run finishes
 status: executing
 stopped_at: Completed 55.1-07-PLAN.md
-last_updated: "2026-12-19T14:14:17.636Z"
+last_updated: "2026-12-19T14:23:32.933Z"
 last_activity: 2026-12-19
 last_activity_desc: Phase 55.1 execution started
-state_head: 344ebe00fa11470ee27213e6093f4ed95696d73e
+state_head: c3b326d50c0d1fd623819dff67c6274d6691a677
 progress:
   total_phases: 20
   completed_phases: 1
@@ -1412,6 +1412,7 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 55.1]: [auto] 55.1-04: review_cap_approved is emitted whenever cap_approved holds (report null if none), so a cap approval is never silent
 - [Phase 55.1]: [auto] 55.1-04: RED evidence for assertion tests taken from a nextest JUnit report via a scratch --tool-config-file profile, classified RED_EVIDENCE_OK
 - [Phase 55.1]: [auto] Route the Pi lane through LiteLLM because its configured DeepSeek alias is available on this host
+- [Phase 55.1]: [auto] Use a loopback-capable test process with isolated Git settings and the C locale because focused controls reproduced all three host-environment failures
 
 ## Roadmap Evolution
 
