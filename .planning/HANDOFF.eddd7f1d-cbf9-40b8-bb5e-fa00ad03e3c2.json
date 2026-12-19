@@ -1,0 +1,108 @@
+{
+  "version": "1.0",
+  "timestamp": "2026-12-19T11:13:05.055Z",
+  "session_id": "eddd7f1d-cbf9-40b8-bb5e-fa00ad03e3c2",
+  "role": null,
+  "role_id": null,
+  "phase": "55.1",
+  "phase_name": "Review loop before a run finishes",
+  "phase_dir": ".planning/phases/55.1-review-loop-before-a-run-finishes",
+  "plan": null,
+  "task": null,
+  "total_tasks": null,
+  "status": "paused",
+  "completed_tasks": [
+    {
+      "id": 1,
+      "name": "Discuss (interactive): 55.1-CONTEXT.md D-01..D-19",
+      "status": "done",
+      "commit": "0e485bf"
+    },
+    {
+      "id": 2,
+      "name": "Self-review of CONTEXT against code: D-20..D-26",
+      "status": "done",
+      "commit": "2c5a202"
+    },
+    {
+      "id": 3,
+      "name": "devflow start --phase 55.1 --mode auto --until plan; Plan wrote 55.1-01..11",
+      "status": "done",
+      "commit": "b6b6ee0 (feature/phase-55.1)"
+    },
+    {
+      "id": 4,
+      "name": "Plan gate answers recorded as D-27, D-28",
+      "status": "done",
+      "commit": "f67a32d (feature/phase-55.1)"
+    },
+    {
+      "id": 5,
+      "name": "Challenge-lens plan review (codex, Antigravity; DeepSeek skipped, peak hours) → 55.1-REVIEWS.md; operator decision D-29",
+      "status": "done",
+      "commit": "e856670 (feature/phase-55.1)"
+    },
+    {
+      "id": 6,
+      "name": "devflow resume --phase 55.1 --reviews (replan); gate 18f39e8c209c7879 answered round-start",
+      "status": "in_progress",
+      "progress": "Plan stage running in the systemd unit, rewriting 55.1-01..11 in .worktrees/phase-55.1 (uncommitted there while the planner works)"
+    }
+  ],
+  "remaining_tasks": [
+    {
+      "id": 7,
+      "name": "Wait for the replan to halt at the --until plan cap; answer any plan question gates (operator's call while calibration is at 19/20)",
+      "status": "not_started"
+    },
+    {
+      "id": 8,
+      "name": "Check the revised plans against 55.1-REVIEWS.md must-fix items 1-12 and D-29 (and the round-start answer)",
+      "status": "not_started"
+    },
+    {
+      "id": 9,
+      "name": "Record D-30 (review_required also set at round start) in 55.1-CONTEXT.md on feature/phase-55.1, after Plan halts",
+      "status": "not_started"
+    },
+    {
+      "id": 10,
+      "name": "Tier B: one external review round only; report residual issues to the operator, then devflow resume --phase 55.1 (Code, Validate in auto mode)",
+      "status": "not_started"
+    }
+  ],
+  "blockers": [],
+  "async_jobs": [],
+  "human_actions_pending": [
+    {
+      "action": "Answer any further Plan question gates (devflow gate answer 55.1 ...)",
+      "context": "auto-answer calibration 19/20: every question goes to the operator",
+      "blocking": true
+    },
+    {
+      "action": "Approve starting Code after the replan (devflow resume --phase 55.1)",
+      "context": "run convention: --until plan halts before Code",
+      "blocking": true
+    }
+  ],
+  "decisions": [
+    {
+      "decision": "Run in auto mode with --until plan",
+      "rationale": "operator asked for auto; --until plan keeps the plan review before Code",
+      "phase": "55.1"
+    },
+    {
+      "decision": "D-29: a configured review cannot be dropped by editing devflow.toml mid-run (review_required flag in state)",
+      "rationale": "devflow.toml is shared and agent-writable; NotConfigured hatch broke D-13",
+      "phase": "55.1"
+    },
+    {
+      "decision": "review_required is also set at each round start (Plan gate 18f39e8c209c7879, option a)",
+      "rationale": "closes the case where [review] is added mid-run, a round runs, then the table is removed",
+      "phase": "55.1"
+    }
+  ],
+  "uncommitted_files": [],
+  "next_action": "Run `devflow wait --phase 55.1 --for 540` until Plan halts (exit 0) or a gate opens; then verify the revised plans against 55.1-REVIEWS.md and record D-30 in CONTEXT.md on feature/phase-55.1.",
+  "context_notes": "Main checkout (workspace/denniyahh) is clean. The phase worktree .worktrees/phase-55.1 has the planner's uncommitted plan rewrites; do not touch it until Plan halts. Raw plan reviews: .planning/reviews/2026-12-18-phase-55.1-plans/ on feature/phase-55.1."
+}
