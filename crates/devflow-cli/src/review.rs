@@ -23,8 +23,10 @@ use crate::pipeline_launch::commit;
 use crate::pipeline_outcomes::{evidence_root, truncate_reason};
 use devflow_core::events;
 use devflow_core::gates::{GATE_CONTEXT_DISPLAY_CHARS, render_gate_context};
+use devflow_core::phase_id::PhaseId;
 use devflow_core::state::State;
 use serde_json::Value;
+use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
@@ -64,6 +66,8 @@ pub(crate) const DEFAULT_ROUNDS: u32 = 3;
 pub(crate) const MAX_FINDING_TITLES: usize = 10;
 /// Each kept title is one sanitized line of at most this many characters.
 pub(crate) const FINDING_TITLE_CHARS: usize = 200;
+/// A lane or reviewer name is 1 to this many characters of `[A-Za-z0-9_-]`.
+pub(crate) const MAX_NAME_CHARS: usize = 64;
 
 /// How often a running review command is polled for its exit and a stop.
 const REVIEW_POLL: Duration = Duration::from_millis(100);
@@ -215,18 +219,53 @@ pub(crate) struct ReviewResult {
     pub(crate) blocking: bool,
     /// Every lane, counted or not.
     pub(crate) lanes: Vec<Lane>,
-    /// The report, an existing file, absolute.
+    /// The report, an existing file inside the round directory: the round
+    /// directory as given joined with [`ReviewResult::report_in_round`].
     pub(crate) report: PathBuf,
+    /// The report's canonical path relative to the canonical round directory
+    /// (review item 12): what [`project_relative_report`] joins.
+    pub(crate) report_in_round: PathBuf,
     /// The bounded titles of the blocking findings, display only.
     pub(crate) blocking_findings: Vec<String>,
 }
 
-/// Read the D-04 result at `result_path`. A relative `report` resolves against
-/// `round_dir`, and must name an existing file inside it. Fewer than
-/// `min_lanes` returned lanes is a failure even when the result blocks
-/// (D-04a). `blocking_findings` is optional and display-only: anything but an
-/// array of strings is dropped, and the kept titles are bounded here, the one
-/// place they are (operator Q1).
+/// Whether `name` is a plain lane or reviewer name: 1 to [`MAX_NAME_CHARS`]
+/// bytes of `[A-Za-z0-9_-]`. [auto] Names reach events and the close-out
+/// note's `--lanes`, so they stay plain (research A7); a byte loop, so no
+/// regex crate is needed.
+pub(crate) fn is_plain_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_NAME_CHARS
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+}
+
+/// The report's path relative to the project root, as State and the events
+/// record it: the fixed `.devflow/reviews/phase-<padded>/round-<round>/`
+/// prefix joined with [`ReviewResult::report_in_round`]. It never strips the
+/// project root, which may be a symlinked, non-canonical path while the report
+/// is canonical (review item 12).
+pub(crate) fn project_relative_report(phase: PhaseId, round: u32, result: &ReviewResult) -> String {
+    Path::new(".devflow/reviews")
+        .join(format!("phase-{}", phase.padded()))
+        .join(format!("round-{round}"))
+        .join(&result.report_in_round)
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// Read the D-04 result at `result_path`, by hand from a [`Value`] (review
+/// item 1). Unknown top-level and lane fields are ignored: commands may add
+/// fields. Every lane name must be plain ([`is_plain_name`]). A relative
+/// `report` resolves against `round_dir`; canonicalized, it must be a regular
+/// file under the canonical `round_dir`, so a `..` or a symlink out is
+/// [`ReviewFailure::NoReport`] ([auto] research A4). Fewer than `min_lanes`
+/// distinct lane names that returned a review is a failure even when the
+/// result blocks (D-04a, D-20): a repeated name counts once. `citations` is
+/// recorded and never compared (D-04). `blocking_findings` is optional and
+/// display-only: anything but an array of strings is an empty list, and the
+/// kept titles are bounded here, the one place they are (operator Q1).
 pub(crate) fn parse_result(
     result_path: &Path,
     round_dir: &Path,
@@ -256,12 +295,13 @@ pub(crate) fn parse_result(
         .get("report")
         .and_then(Value::as_str)
         .ok_or_else(|| ReviewFailure::BadResult("`report` must be a string".to_string()))?;
-    let report = round_dir.join(report);
-    if !report.starts_with(round_dir) || !report.is_file() {
-        return Err(ReviewFailure::NoReport);
-    }
-    let returned = u32::try_from(lanes.iter().filter(|lane| lane.outcome.returned()).count())
-        .unwrap_or(u32::MAX);
+    let report_in_round = report_in_round(round_dir, Path::new(report))?;
+    let returned_names: BTreeSet<&str> = lanes
+        .iter()
+        .filter(|lane| lane.outcome.returned())
+        .map(|lane| lane.name.as_str())
+        .collect();
+    let returned = u32::try_from(returned_names.len()).unwrap_or(u32::MAX);
     if returned < min_lanes {
         return Err(ReviewFailure::TooFewLanes {
             returned,
@@ -271,10 +311,15 @@ pub(crate) fn parse_result(
     let blocking_findings = object
         .get("blocking_findings")
         .and_then(Value::as_array)
-        .map(|titles| {
+        .and_then(|titles| {
             titles
                 .iter()
-                .filter_map(Value::as_str)
+                .map(Value::as_str)
+                .collect::<Option<Vec<&str>>>()
+        })
+        .map(|titles| {
+            titles
+                .into_iter()
                 .take(MAX_FINDING_TITLES)
                 .map(|title| render_gate_context(title, FINDING_TITLE_CHARS))
                 .collect()
@@ -283,9 +328,27 @@ pub(crate) fn parse_result(
     Ok(ReviewResult {
         blocking,
         lanes,
-        report,
+        report: round_dir.join(&report_in_round),
+        report_in_round,
         blocking_findings,
     })
+}
+
+/// `report`, resolved against `round_dir` when relative and canonicalized,
+/// relative to the canonical `round_dir`. A report that does not exist, is no
+/// regular file, or resolves outside the round directory is
+/// [`ReviewFailure::NoReport`].
+fn report_in_round(round_dir: &Path, report: &Path) -> Result<PathBuf, ReviewFailure> {
+    let canonical_round = std::fs::canonicalize(round_dir).map_err(|_| ReviewFailure::NoReport)?;
+    let canonical_report =
+        std::fs::canonicalize(round_dir.join(report)).map_err(|_| ReviewFailure::NoReport)?;
+    let inside = canonical_report
+        .strip_prefix(&canonical_round)
+        .map_err(|_| ReviewFailure::NoReport)?;
+    if inside.as_os_str().is_empty() || !canonical_report.is_file() {
+        return Err(ReviewFailure::NoReport);
+    }
+    Ok(inside.to_path_buf())
 }
 
 /// The lane at `index` of a D-04 result.
@@ -295,6 +358,12 @@ fn parse_lane(index: usize, lane: &Value) -> Result<Lane, ReviewFailure> {
         .get("name")
         .and_then(Value::as_str)
         .ok_or_else(|| ReviewFailure::BadResult(format!("{} must be a string", field("name"))))?;
+    if !is_plain_name(name) {
+        return Err(ReviewFailure::BadResult(format!(
+            "{} must be 1 to {MAX_NAME_CHARS} characters of A-Z, a-z, 0-9, _ and -",
+            field("name")
+        )));
+    }
     let outcome = lane
         .get("outcome")
         .and_then(Value::as_str)
@@ -906,12 +975,7 @@ fn record_valid(
     head: &str,
     result: ReviewResult,
 ) -> Result<RoundEnd, CliError> {
-    let report = result
-        .report
-        .strip_prefix(project_root)
-        .unwrap_or(&result.report)
-        .to_string_lossy()
-        .into_owned();
+    let report = project_relative_report(state.phase, round, &result);
     commit(state, |s| {
         s.review_reports.push(report.clone());
         s.review_head = Some(head.to_string());
