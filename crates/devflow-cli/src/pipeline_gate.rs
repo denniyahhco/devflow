@@ -4774,6 +4774,117 @@ mod tests {
         assert_eq!(review_record(&finished), expected, "finish_run");
     }
 
+    /// `state` finished over its third review round, `blocking` as recorded, with two
+    /// open titles.
+    fn with_three_rounds(mut state: State, blocking: bool) -> State {
+        state.review_reports = (1..=3)
+            .map(|round| format!(".devflow/reviews/phase-07/round-{round}/report.md"))
+            .collect();
+        state.review_head = Some("a".repeat(40));
+        state.review_blocking = Some(blocking);
+        state.review_findings = vec!["first title".to_string(), "second title".to_string()];
+        state
+    }
+
+    /// D-15, D-16, D-17, D-21: the finish line lists every round's report; with the
+    /// cap approval flag it names the open titles and says close-out records the
+    /// review note by hand. The line follows the flag, not the stored result.
+    #[test]
+    fn the_finish_line_lists_the_review_reports() {
+        let mut state = State::new(
+            PhaseId::new(7),
+            AgentKind::Claude,
+            Mode::Auto,
+            std::path::PathBuf::from("/nonexistent"),
+        );
+        let plain = finish_line(&state, false, false);
+        assert_eq!(
+            plain, "phase 7 finished — Validate passed; the worktree and branch are kept",
+            "control: no reports, the existing finish text"
+        );
+
+        state.review_reports = vec![
+            ".devflow/reviews/phase-07/round-1/report.md".to_string(),
+            ".devflow/reviews/phase-07/round-2/report.md".to_string(),
+        ];
+        state.review_blocking = Some(false);
+        let clean = finish_line(&state, false, false);
+        assert!(clean.starts_with(&plain), "{clean}");
+        assert!(clean.contains("external review: 2 round(s)"), "{clean}");
+        assert!(
+            clean.contains(".devflow/reviews/phase-07/round-1/report.md"),
+            "{clean}"
+        );
+        assert!(
+            clean.contains(".devflow/reviews/phase-07/round-2/report.md"),
+            "{clean}"
+        );
+        assert!(!clean.contains("approved at the cap"), "{clean}");
+
+        state.review_blocking = Some(true);
+        state.review_findings = vec!["first title".to_string(), "second title".to_string()];
+        let capped = finish_line(&state, false, true);
+        assert!(capped.contains("approved at the cap"), "{capped}");
+        assert!(capped.contains("first title"), "{capped}");
+        assert!(capped.contains("second title"), "{capped}");
+        assert!(
+            capped.contains("records the review note by hand"),
+            "{capped}"
+        );
+        assert!(capped.contains("external review: 2 round(s)"), "{capped}");
+
+        let unflagged = finish_line(&state, false, false);
+        assert!(
+            !unflagged.contains("approved at the cap"),
+            "control: the line follows the flag, not the stored result: {unflagged}"
+        );
+    }
+
+    /// D-15, 289-R3: a finish over a blocking review result (the approve at the cap)
+    /// records `review_cap_approved` before `workflow_finished`, naming the round, its
+    /// report and the open titles. Control: a finish over a clean round records none.
+    #[test]
+    fn a_finish_over_a_blocking_review_records_the_open_findings() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5519);
+        let mut state = with_three_rounds(noted_state(root, phase, Stage::Validate), true);
+        workflow::save_state(&state).unwrap();
+        finish_run(root, &mut state, test_permit()).unwrap();
+
+        let approved = events_named(root, "review_cap_approved");
+        assert_eq!(approved.len(), 1, "{approved:#?}");
+        assert_eq!(approved[0]["round"], 3, "{}", approved[0]);
+        assert_eq!(
+            approved[0]["report"], ".devflow/reviews/phase-07/round-3/report.md",
+            "{}",
+            approved[0]
+        );
+        assert_eq!(
+            approved[0]["blocking_findings"],
+            serde_json::json!(["first title", "second title"]),
+            "{}",
+            approved[0]
+        );
+        assert!(
+            last_event_position(root, "review_cap_approved")
+                < last_event_position(root, "workflow_finished"),
+            "review_cap_approved comes before workflow_finished"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5520);
+        let mut state = with_three_rounds(noted_state(root, phase, Stage::Validate), false);
+        workflow::save_state(&state).unwrap();
+        finish_run(root, &mut state, test_permit()).unwrap();
+        assert!(workflow::load_state(root, phase).unwrap().finished);
+        assert!(
+            events_named(root, "review_cap_approved").is_empty(),
+            "control: a finish over a clean round records no cap approval"
+        );
+    }
+
     /// A review loop-back names the external review round; every other reason keeps
     /// the Validate failure counts.
     #[test]
