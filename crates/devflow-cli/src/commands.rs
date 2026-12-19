@@ -373,6 +373,62 @@ fn skipped_config_member_note(agent: AgentKind) -> String {
     )
 }
 
+/// The refusal of `--reviewers`/`--review-rounds`, or of the `[review]` table itself.
+/// RED stub: refuses nothing yet.
+pub(crate) fn review_flag_refusal(
+    verb: LaunchVerb,
+    project_root: &Path,
+    flags: &crate::review::ReviewFlags,
+) -> Option<String> {
+    let _ = (verb, project_root, flags);
+    None
+}
+
+/// Record the run's review settings on its fresh state. RED stub: records nothing yet.
+pub(crate) fn apply_review_start(
+    state: &mut State,
+    config: Option<&crate::review::ReviewConfig>,
+    flags: &crate::review::ReviewFlags,
+) {
+    let _ = (state, config, flags);
+}
+
+/// The note naming the configured review. RED stub: says nothing yet.
+fn review_start_note(config: &crate::review::ReviewConfig, state: &State) -> String {
+    let _ = (config, state);
+    String::new()
+}
+
+/// [`start`] with the review flags. RED stub: ignores them.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn start_with_review(
+    project_root: &Path,
+    phase: PhaseId,
+    agent: AgentKind,
+    mode: Mode,
+    worktree: bool,
+    dry_run: bool,
+    until: Option<Stage>,
+    reviews: bool,
+    fallback: FallbackSource,
+    no_auto_answer: bool,
+    review: crate::review::ReviewFlags,
+) -> Result<Option<crate::wait::WaitFrom>, CliError> {
+    let _ = review;
+    start(
+        project_root,
+        phase,
+        agent,
+        mode,
+        worktree,
+        dry_run,
+        until,
+        reviews,
+        fallback,
+        no_auto_answer,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn start(
     project_root: &Path,
@@ -21715,8 +21771,9 @@ mod tests {
         let preflight = include_str!("preflight.rs");
         let pipeline_launch = include_str!("pipeline_launch.rs");
         let staleness = include_str!("staleness.rs");
-        let scans: [(&str, &str, &[&str]); 7] = [
+        let scans: [(&str, &str, &[&str]); 8] = [
             (commands, "fn start(", &[PRINTLN]),
+            (commands, "fn start_with_review(", &[PRINTLN]),
             (commands, "fn start_reserved(", &[PRINTLN, STDOUT]),
             (
                 commands,
@@ -22076,6 +22133,351 @@ mod tests {
             err.contains("rotate_at_utilization"),
             "names the key: {err}"
         );
+        assert!(
+            !workflow::state_path(root, phase).exists(),
+            "no state was written"
+        );
+        assert!(
+            !root.join(".devflow").exists(),
+            "nothing was written under .devflow"
+        );
+    }
+
+    /// What the start note begins with (D-31).
+    const REVIEW_NOTE: &str = "note: an external review runs";
+
+    /// A Codex `start_with_review` in Supervise with no worktree, no `--until`, no
+    /// fallback and `review` as the review flags.
+    fn start_with_review_for_test(
+        root: &Path,
+        phase: PhaseId,
+        dry_run: bool,
+        review: crate::review::ReviewFlags,
+    ) -> Result<Option<crate::wait::WaitFrom>, CliError> {
+        start_with_review(
+            root,
+            phase,
+            AgentKind::Codex,
+            Mode::Supervise,
+            false,
+            dry_run,
+            None,
+            false,
+            FallbackSource::FlagOrConfig(vec![]),
+            false,
+            review,
+        )
+    }
+
+    /// Review flags naming `reviewers`, with `rounds`.
+    fn review_flags(reviewers: &[&str], rounds: Option<u32>) -> crate::review::ReviewFlags {
+        crate::review::ReviewFlags {
+            reviewers: reviewers.iter().map(ToString::to_string).collect(),
+            rounds,
+        }
+    }
+
+    /// Run `name` in a hermetic child on `path_dir` with libtest's capture off, assert
+    /// piecewise that it ran and passed alone, and return its stdout and stderr.
+    fn run_uncaptured_child(name: &str, path_dir: &Path) -> (String, String) {
+        let output = crate::test_support::run_hermetic_test_in_child(
+            name,
+            path_dir,
+            &[("RUST_TEST_NOCAPTURE", std::ffi::OsStr::new("1"))],
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        let context = format!("\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}");
+        // The capture is off, so the test's output sits between `test NAME ...` and its
+        // `ok`: assert the run piecewise instead of on one `... ok` line.
+        assert!(output.status.success(), "the child failed{context}");
+        assert!(
+            stdout.contains(&format!("test {name} ...")),
+            "the child did not run {name}{context}"
+        );
+        assert!(
+            stdout.contains("1 passed"),
+            "not exactly one test passed{context}"
+        );
+        assert!(
+            stdout.contains("filtered out"),
+            "no test was filtered out{context}"
+        );
+        (stdout, stderr)
+    }
+
+    /// D-20 (289-R2 boundary): with `min_lanes` 2, `--reviewers codex` refuses a start
+    /// before anything is written, naming the minimum. Control: two reviewers pass the
+    /// same check, called directly because a dry run that passes needs a user manager
+    /// and an agent binary.
+    #[test]
+    fn start_refuses_reviewers_below_the_minimum_lanes() {
+        const NAME: &str = "commands::tests::start_refuses_reviewers_below_the_minimum_lanes";
+        if run_in_an_agent_free_child(NAME) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5511);
+        crate::test_support::write_review_config(root, "command = [\"x\"]\nmin_lanes = 2\n");
+
+        let err = start_with_review_for_test(root, phase, true, review_flags(&["codex"], None))
+            .expect_err("one reviewer is below the minimum")
+            .to_string();
+
+        assert!(err.contains("min_lanes (2)"), "names the minimum: {err}");
+        assert!(
+            !workflow::state_path(root, phase).exists(),
+            "no state was written"
+        );
+        assert!(
+            !root.join(".devflow").exists(),
+            "nothing was written under .devflow"
+        );
+        assert_eq!(
+            review_flag_refusal(
+                LaunchVerb::Start,
+                root,
+                &review_flags(&["codex", "agy"], None)
+            ),
+            None,
+            "two reviewers meet min_lanes 2"
+        );
+    }
+
+    /// D-29: a start under a `[review] command` records that the run requires a review,
+    /// so a later devflow.toml edit cannot drop it; the flags are stored as given.
+    #[test]
+    fn start_records_that_a_configured_review_is_required() {
+        let config = crate::review::ReviewConfig {
+            command: vec!["x".to_string()],
+            reviewers: Vec::new(),
+            min_lanes: 2,
+            timeout_secs: 2700,
+            rounds: 3,
+        };
+        let fresh = || {
+            State::new(
+                PhaseId::new(5512),
+                AgentKind::Codex,
+                Mode::Supervise,
+                PathBuf::from("/nonexistent"),
+            )
+        };
+
+        let mut state = fresh();
+        apply_review_start(
+            &mut state,
+            Some(&config),
+            &crate::review::ReviewFlags::default(),
+        );
+        assert!(state.review_required, "a configured review is required");
+        assert!(state.review_reviewers.is_empty(), "no flag, no list");
+        assert_eq!(state.review_round_cap, None, "no flag, no cap");
+
+        let mut flagged = fresh();
+        apply_review_start(
+            &mut flagged,
+            Some(&config),
+            &review_flags(&["codex", "agy"], Some(1)),
+        );
+        assert!(flagged.review_required);
+        assert_eq!(flagged.review_reviewers, vec!["codex", "agy"]);
+        assert_eq!(flagged.review_round_cap, Some(1));
+
+        let mut unconfigured = fresh();
+        apply_review_start(
+            &mut unconfigured,
+            None,
+            &crate::review::ReviewFlags::default(),
+        );
+        assert!(
+            !unconfigured.review_required,
+            "no `[review] command`, no required review"
+        );
+    }
+
+    /// D-31: the start note follows every start refusal. A dry run and a live start under
+    /// a valid `[review]`, each refused at its late agent-binary check, write no note on
+    /// either stream. A note written anywhere before those checks fails this test; its
+    /// control is `a_started_run_names_its_configured_review`.
+    #[test]
+    fn the_review_start_note_follows_every_refusal() {
+        const NAME: &str = "commands::tests::the_review_start_note_follows_every_refusal";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            let path_dir = crate::test_support::agent_free_git_only_path_dir();
+            let (stdout, stderr) = run_uncaptured_child(NAME, path_dir.path());
+            assert!(
+                !stdout.contains(REVIEW_NOTE),
+                "a refused start wrote the note on stdout: {stdout}"
+            );
+            assert!(
+                !stderr.contains(REVIEW_NOTE),
+                "a refused start wrote the note on stderr: {stderr}"
+            );
+            return;
+        }
+        for (phase, dry_run) in [(PhaseId::new(5513), true), (PhaseId::new(5514), false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            init_start_repo(root, phase);
+            crate::test_support::write_review_config(root, "command = [\"x\"]\n");
+
+            let err = start_with_review_for_test(
+                root,
+                phase,
+                dry_run,
+                crate::review::ReviewFlags::default(),
+            )
+            .expect_err("no codex binary is on the PATH")
+            .to_string();
+
+            assert!(
+                err.contains("agent binary"),
+                "the refusal is the late agent-binary check (dry run {dry_run}): {err}"
+            );
+        }
+    }
+
+    /// D-31: a started run names its configured review, its min lanes, round cap and
+    /// timeout, and the reviewers the run was given. A dry run writes the note once on
+    /// stdout after its report, and a live start once on stderr, leaving its stdout to
+    /// the follow's line. D-29: the live start's state records the required review.
+    #[test]
+    fn a_started_run_names_its_configured_review() {
+        const NAME: &str = "commands::tests::a_started_run_names_its_configured_review";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            let config = crate::review::ReviewConfig {
+                command: vec!["review".to_string(), "--x".to_string()],
+                reviewers: Vec::new(),
+                min_lanes: crate::review::DEFAULT_MIN_LANES,
+                timeout_secs: crate::review::DEFAULT_TIMEOUT_SECS,
+                rounds: crate::review::DEFAULT_ROUNDS,
+            };
+            let mut state = State::new(
+                PhaseId::new(5515),
+                AgentKind::Codex,
+                Mode::Supervise,
+                PathBuf::from("/nonexistent"),
+            );
+            let note = review_start_note(&config, &state);
+            for part in [
+                REVIEW_NOTE,
+                "review --x",
+                "min lanes 2",
+                "round cap 3",
+                "timeout 2700s",
+            ] {
+                assert!(note.contains(part), "`{part}` is not in {note:?}");
+            }
+            assert!(!note.contains("reviewers"), "no reviewers given: {note:?}");
+            state.review_reviewers = vec!["codex".to_string(), "agy".to_string()];
+            state.review_round_cap = Some(1);
+            let note = review_start_note(&config, &state);
+            assert!(note.contains("reviewers codex,agy"), "{note:?}");
+            assert!(note.contains("round cap 1"), "the run's cap wins: {note:?}");
+
+            let path_dir = crate::test_support::go_waiting_agent_dir("codex");
+            let (stdout, stderr) = run_uncaptured_child(NAME, path_dir.path());
+            assert_eq!(
+                stdout.matches(REVIEW_NOTE).count(),
+                1,
+                "the dry run's note, once, on stdout: {stdout}"
+            );
+            assert_eq!(
+                stderr.matches(REVIEW_NOTE).count(),
+                1,
+                "the live start's note, once, on stderr: {stderr}"
+            );
+            return;
+        }
+        let review = "command = [\"review\", \"--x\"]\n";
+
+        let dry = tempfile::tempdir().unwrap();
+        let dry_phase = PhaseId::new(5516);
+        init_start_repo(dry.path(), dry_phase);
+        crate::test_support::write_review_config(dry.path(), review);
+        let follow = start_with_review_for_test(
+            dry.path(),
+            dry_phase,
+            true,
+            crate::review::ReviewFlags::default(),
+        )
+        .expect("the dry run succeeds");
+        assert_eq!(follow, None, "a dry run follows nothing");
+
+        let live = tempfile::tempdir().unwrap();
+        let live_phase = PhaseId::new(5517);
+        init_start_repo(live.path(), live_phase);
+        crate::test_support::write_review_config(live.path(), review);
+        let result = start_with_review_for_test(
+            live.path(),
+            live_phase,
+            false,
+            crate::review::ReviewFlags::default(),
+        );
+        let _runners = crate::service::double::LaunchedRunners;
+        assert!(
+            result.expect("the start launches").is_some(),
+            "a live start follows"
+        );
+        assert!(
+            workflow::load_state(live.path(), live_phase)
+                .unwrap()
+                .review_required,
+            "D-29: the start recorded the required review"
+        );
+    }
+
+    /// [auto] Restrictive verbs: `--reviewers` or `--review-rounds` with no `[review]
+    /// command` to act on refuses a start, naming the key, before anything is written.
+    #[test]
+    fn start_refuses_review_flags_without_a_review_command() {
+        const NAME: &str = "commands::tests::start_refuses_review_flags_without_a_review_command";
+        if run_in_an_agent_free_child(NAME) {
+            return;
+        }
+        for (phase, flags) in [
+            (PhaseId::new(5518), review_flags(&["codex", "agy"], None)),
+            (PhaseId::new(5519), review_flags(&[], Some(2))),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+
+            let err = start_with_review_for_test(root, phase, false, flags.clone())
+                .expect_err("a flag with no review command is refused")
+                .to_string();
+
+            assert!(err.contains("[review] command"), "names the key: {err}");
+            assert!(
+                !workflow::state_path(root, phase).exists(),
+                "no state was written for {flags:?}"
+            );
+            assert!(
+                !root.join(".devflow").exists(),
+                "nothing was written under .devflow for {flags:?}"
+            );
+        }
+    }
+
+    /// D-20: an invalid `[review]` table refuses a start even with no flag, naming the
+    /// key, before anything is written.
+    #[test]
+    fn start_refuses_an_invalid_review_table() {
+        const NAME: &str = "commands::tests::start_refuses_an_invalid_review_table";
+        if run_in_an_agent_free_child(NAME) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5520);
+        crate::test_support::write_review_config(root, "command = [\"x\"]\nmin_lanes = 0\n");
+
+        let err = start_with_review_for_test(root, phase, false, Default::default())
+            .expect_err("min_lanes 0 is invalid")
+            .to_string();
+
+        assert!(err.contains("review.min_lanes"), "names the key: {err}");
         assert!(
             !workflow::state_path(root, phase).exists(),
             "no state was written"
