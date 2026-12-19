@@ -23,6 +23,10 @@ const PHASE_BRANCH: &str = "feature/phase-7.1";
 const PR_BRANCH: &str = "feature/phase-7.1-pr";
 const VERIFICATION: &str = ".planning/phases/7.1-pause/7.1-VERIFICATION.md";
 const LEARNINGS: &str = ".planning/phases/7.1-pause/7.1-LEARNINGS.md";
+const REVIEW_R1: &str = ".planning/phases/7.1-pause/7.1-REVIEW-R1.md";
+const REVIEW_R2: &str = ".planning/phases/7.1-pause/7.1-REVIEW-R2.md";
+const RUNTIME_R1: &str = ".devflow/reviews/phase-07.1/round-1/report.md";
+const RUNTIME_R2: &str = ".devflow/reviews/phase-07.1/round-2/report.md";
 const ROADMAP: &str = ".planning/ROADMAP.md";
 const ROADMAP_TEXT: &str =
     "# Roadmap\n\n### Phase 7.1: Pause thing\n\n**Goal**: Do the thing\n\n### Phase 8: Other\n";
@@ -324,6 +328,19 @@ impl Fixture {
         std::fs::write(path, text).expect("write file");
     }
 
+    fn write_review_state(&self, finished: bool, reports: &[&str]) {
+        self.write(
+            ".devflow/state-07.1.json",
+            &serde_json::json!({"finished": finished, "review_reports": reports}).to_string(),
+        );
+    }
+
+    fn write_review_round(&self, round: usize, text: &str) {
+        let dir = format!(".devflow/reviews/phase-07.1/round-{round}");
+        self.write(&format!("{dir}/report.md"), text);
+        self.write(&format!("{dir}/result.json"), r#"{"blocking":true}"#);
+    }
+
     /// A command that reads no config or repository state from outside the scratch directory.
     fn hermetic(&self, program: &str, cwd: &Path) -> Command {
         let home = self.root.join("home");
@@ -477,6 +494,185 @@ fn pr_runs_the_cutter_for_the_phase_when_verification_passed() {
     assert!(
         cutter_log.contains(".worktrees/phase-7.1|"),
         "the cutter runs in the phase worktree: {cutter_log:?}"
+    );
+}
+
+#[test]
+fn pr_copies_round_reports_into_the_phase_directory_before_the_cut() {
+    let fixture = Fixture::new("passed");
+    fixture.write_review_round(1, "first\n");
+    fixture.write_review_round(2, "second\n");
+    fixture.write_review_state(true, &[RUNTIME_R1, RUNTIME_R2]);
+    std::fs::write(fixture.worktree().join("unrelated"), "staged\n").unwrap();
+    fixture.git_in(&fixture.worktree(), &["add", "unrelated"]);
+
+    let out = fixture.run("pr");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("these are the report paths the rounds' review notes name"),
+        "{}",
+        describe(&out)
+    );
+    for (path, expected) in [(REVIEW_R1, "first"), (REVIEW_R2, "second")] {
+        assert!(stdout.contains(path), "{stdout}");
+        assert_eq!(
+            fixture.git(&["show", &format!("{PHASE_BRANCH}:{path}")]),
+            expected
+        );
+    }
+    assert_eq!(
+        fixture.git(&["log", "-1", "--format=%s", PHASE_BRANCH]),
+        "docs(7.1): add external review round reports"
+    );
+    assert_eq!(
+        fixture.git(&[
+            "diff-tree",
+            "--no-commit-id",
+            "--name-only",
+            "-r",
+            PHASE_BRANCH
+        ]),
+        format!("{REVIEW_R1}\n{REVIEW_R2}")
+    );
+    assert_eq!(
+        fixture.git_in(&fixture.worktree(), &["diff", "--cached", "--name-only"]),
+        "unrelated"
+    );
+    let source = fixture.git(&["rev-parse", PHASE_BRANCH]);
+    let cut = std::fs::read_to_string(fixture.state_dir().join("cut.ok")).expect("cut recorded");
+    assert!(
+        cut.lines().any(|line| line == format!("source={source}")),
+        "{cut}"
+    );
+}
+
+#[test]
+fn pr_copies_only_the_rounds_the_finished_run_accepted() {
+    let fixture = Fixture::new("passed");
+    for round in [1, 2, 3, 10] {
+        fixture.write_review_round(round, &format!("round {round}\n"));
+    }
+    fixture.write_review_state(true, &[RUNTIME_R1, RUNTIME_R2]);
+    let out = fixture.run("pr");
+    assert!(
+        fixture.worktree().join(REVIEW_R1).is_file()
+            && fixture.worktree().join(REVIEW_R2).is_file(),
+        "accepted reports missing: {}",
+        describe(&out)
+    );
+    for round in [3, 10] {
+        assert!(
+            !fixture
+                .worktree()
+                .join(REVIEW_R1.replace("R1.md", &format!("R{round}.md")))
+                .exists(),
+            "unaccepted round {round} copied"
+        );
+    }
+
+    let fixture = Fixture::new("passed");
+    fixture.write_review_round(2, "wrong position\n");
+    fixture.write_review_round(3, "placeholder\n");
+    fixture.write("outside.md", "outside\n");
+    let report = ".devflow/reviews/phase-07.1/round-3/report.md";
+    std::fs::remove_file(fixture.repo().join(report)).unwrap();
+    std::os::unix::fs::symlink(
+        fixture.repo().join("outside.md"),
+        fixture.repo().join(report),
+    )
+    .unwrap();
+    fixture.write_review_state(
+        true,
+        &[
+            RUNTIME_R2,
+            ".devflow/reviews/phase-07.1/round-2/../../../outside.md",
+            report,
+        ],
+    );
+    let before = fixture.git(&["rev-parse", PHASE_BRANCH]);
+    let out = fixture.run("pr");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    for round in 1..=3 {
+        assert!(
+            stdout.lines().any(|line| line
+                .contains(&format!("Review reports: round {round} report"))
+                && line.ends_with("skipped")),
+            "{stdout}"
+        );
+    }
+    assert_eq!(fixture.git(&["rev-parse", PHASE_BRANCH]), before);
+
+    for (finished, message) in [
+        (
+            Some(false),
+            "Review reports: the phase's run has not finished",
+        ),
+        (None, "Review reports: no run state"),
+    ] {
+        let fixture = Fixture::new("passed");
+        fixture.write_review_round(1, "unused\n");
+        if let Some(finished) = finished {
+            fixture.write_review_state(finished, &[RUNTIME_R1]);
+        }
+        let before = fixture.git(&["rev-parse", PHASE_BRANCH]);
+        let out = fixture.run("pr");
+        assert!(out.status.success(), "{}", describe(&out));
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains(message),
+            "{}",
+            describe(&out)
+        );
+        assert_eq!(fixture.git(&["rev-parse", PHASE_BRANCH]), before);
+    }
+}
+
+#[test]
+fn pr_with_no_round_reports_copies_nothing_and_says_so() {
+    let fixture = Fixture::new("passed");
+    write_executable(
+        &fixture.root.join("fakes/jq"),
+        "#!/bin/sh\nprintf 'called\\n' >> \"$FAKE_DIR/jq-calls\"\nexit 1\n",
+    );
+    let before = fixture.git(&["rev-parse", PHASE_BRANCH]);
+    let out = fixture.run("pr");
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("Review reports: none"),
+        "{}",
+        describe(&out)
+    );
+    assert_eq!(fixture.git(&["rev-parse", PHASE_BRANCH]), before);
+    assert!(fixture.ctl_log("cutter.log").contains("--phase 7.1"));
+    assert!(fixture.ctl_log("jq-calls").is_empty());
+    let script = read_repo_file(SCRIPT);
+    let (_, body) = script.split_once("require_prerequisites() {").unwrap();
+    let (body, _) = body.split_once("\n}").unwrap();
+    assert!(
+        !body
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .any(|word| word == "jq")
+    );
+}
+
+#[test]
+fn a_rerun_of_pr_makes_no_second_reports_commit() {
+    let fixture = Fixture::new("passed");
+    fixture.write_review_round(1, "first\n");
+    fixture.write_review_state(true, &[RUNTIME_R1]);
+    let first = fixture.run("pr");
+    assert!(
+        fixture.worktree().join(REVIEW_R1).exists(),
+        "{}",
+        describe(&first)
+    );
+    let second = fixture.run("pr");
+    assert!(
+        String::from_utf8_lossy(&second.stdout).contains("Review reports: already committed"),
+        "{}",
+        describe(&second)
+    );
+    assert_eq!(
+        fixture.git(&["rev-list", "--count", PHASE_BRANCH, "--", REVIEW_R1]),
+        "1"
     );
 }
 
