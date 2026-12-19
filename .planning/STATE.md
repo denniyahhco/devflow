@@ -5,16 +5,16 @@ milestone_name: milestone (ACTIVE — Session Continuity)
 current_phase: "55.1"
 current_phase_name: Review loop before a run finishes
 status: executing
-stopped_at: Completed 55.1-03-PLAN.md
-last_updated: "2026-12-19T13:29:13.526Z"
+stopped_at: Completed 55.1-04-PLAN.md
+last_updated: "2026-12-19T13:48:40.194Z"
 last_activity: 2026-12-19
 last_activity_desc: Phase 55.1 execution started
-state_head: bb83820a7d26561ada04a5cdc086ea29e43b83e7
+state_head: 23daa0593ccf5cd203b18d5f788e2e9d7e445ca3
 progress:
   total_phases: 20
   completed_phases: 1
   total_plans: 298
-  completed_plans: 290
+  completed_plans: 291
   percent: 5
 last_gate_trip: 54.8-43/1
 ---
@@ -180,7 +180,7 @@ change earns 2.0.
 ## Current Position
 
 Phase: 55.1 (Review loop before a run finishes) — EXECUTING
-Plan: 4 of 11
+Plan: 5 of 11
 Status: Ready to execute
 Last activity: 2026-12-19 — Phase 55.1 execution started
 ## Recently Shipped
@@ -1409,6 +1409,8 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 55.1]: [auto] 55.1-03: review_row takes the Evidence, not only the ReviewFact, because its finish rows call can_finish and can_finish_at_cap on the whole evidence
 - [Phase 55.1]: [auto] 55.1-03: the rule-6 strategy weights passed, a recorded head on HEAD and a clean tree, and runs 4096 cases; at uniform weights about 1 input in 108 reached the review rows and the cap-approve finish was missed in 1 of 5 runs
 - [Phase 55.1]: [auto] 55.1-03: Task 2 is test-only (routes built in Task 1), so one test commit; its red was the extended property failing on the old rule_six
+- [Phase 55.1]: [auto] 55.1-04: review_cap_approved is emitted whenever cap_approved holds (report null if none), so a cap approval is never silent
+- [Phase 55.1]: [auto] 55.1-04: RED evidence for assertion tests taken from a nextest JUnit report via a scratch --tool-config-file profile, classified RED_EVIDENCE_OK
 
 ## Roadmap Evolution
 
@@ -1808,11 +1810,12 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 55.1 P01 | 31 min | 2 tasks | 7 files |
 | Phase 55.1 P02 | 26 min | 3 tasks | 1 files |
 | Phase 55.1 P03 | 31min | 3 tasks | 1 files |
+| Phase 55.1 P04 | 17min | 2 tasks | 1 files |
 
 ## Session
 
-**Last session:** 2026-12-19T13:29:07.641Z
-**Stopped at:** Completed 55.1-03-PLAN.md
+**Last session:** 2026-12-19T13:48:34.008Z
+**Stopped at:** Completed 55.1-04-PLAN.md
 **Resume file:** None
 
 ## Operator Next Steps
