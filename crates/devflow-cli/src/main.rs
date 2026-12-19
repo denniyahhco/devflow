@@ -31,7 +31,7 @@ mod wait;
 mod preflight;
 
 mod pipeline_launch;
-use pipeline_launch::resume_with_fallback;
+use pipeline_launch::resume_with_review;
 
 mod pipeline_outcomes;
 
@@ -54,7 +54,7 @@ mod log_collapse;
 mod commands;
 use commands::{
     GateAnswerKind, cleanup, discard, doctor, gate_list, gate_respond, gate_show, gate_sweep,
-    history_cmd, logs, pause, start, status, stop,
+    history_cmd, logs, pause, start_with_review, status, stop,
 };
 use devflow_core::phase_id::PhaseId;
 
@@ -147,11 +147,15 @@ enum Command {
         /// reviewers` in devflow.toml); comma-separated or repeated. Refused
         /// without a `[review] command`, and when it names fewer reviewers than
         /// `[review] min_lanes`.
-        #[arg(long = "reviewers", value_name = "NAME")]
+        #[arg(long = "reviewers", value_name = "NAME", value_delimiter = ',')]
         reviewers: Vec<String>,
         /// Review rounds before the cap gate (overrides `[review] rounds`); at
         /// least 1. Refused without a `[review] command`.
-        #[arg(long = "review-rounds", value_name = "N")]
+        #[arg(
+            long = "review-rounds",
+            value_name = "N",
+            value_parser = clap::value_parser!(u32).range(1..)
+        )]
         review_rounds: Option<u32>,
         /// Project root.
         #[arg(default_value = ".")]
@@ -263,11 +267,15 @@ enum Command {
         /// `[review] reviewers` in devflow.toml); comma-separated or repeated.
         /// Omit it to keep the list set at start, which is checked again against
         /// `[review] min_lanes`.
-        #[arg(long = "reviewers", value_name = "NAME")]
+        #[arg(long = "reviewers", value_name = "NAME", value_delimiter = ',')]
         reviewers: Vec<String>,
         /// Review rounds before the cap gate (overrides `[review] rounds`); at
         /// least 1. Omit it to keep the run's cap.
-        #[arg(long = "review-rounds", value_name = "N")]
+        #[arg(
+            long = "review-rounds",
+            value_name = "N",
+            value_parser = clap::value_parser!(u32).range(1..)
+        )]
         review_rounds: Option<u32>,
         /// Project root.
         #[arg(default_value = ".")]
@@ -796,14 +804,14 @@ fn run() -> Result<(), CliError> {
             reviews,
             fallback_agents,
             no_auto_answer,
-            reviewers: _,
-            review_rounds: _,
+            reviewers,
+            review_rounds,
             project,
         } => {
             // Worktree is the default; `--no-worktree` is the only switch.
             let worktree = !no_worktree;
             let root = project_root(project)?;
-            let follow = start(
+            let follow = start_with_review(
                 &root,
                 phase,
                 agent,
@@ -814,6 +822,10 @@ fn run() -> Result<(), CliError> {
                 reviews,
                 commands::FallbackSource::FlagOrConfig(fallback_agents),
                 no_auto_answer,
+                review::ReviewFlags {
+                    reviewers,
+                    rounds: review_rounds,
+                },
             )?;
             follow_and_exit(&root, phase, follow, wait::WAIT_BOUND)
         }
@@ -862,18 +874,22 @@ fn run() -> Result<(), CliError> {
             fallback_agents,
             reviews,
             no_auto_answer,
-            reviewers: _,
-            review_rounds: _,
+            reviewers,
+            review_rounds,
             project,
         } => {
             let root = project_root(project)?;
-            let follow = resume_with_fallback(
+            let follow = resume_with_review(
                 &root,
                 phase,
                 agent,
                 fallback_agents,
                 reviews,
                 no_auto_answer,
+                review::ReviewFlags {
+                    reviewers,
+                    rounds: review_rounds,
+                },
             )?;
             follow_and_exit(&root, phase, follow, wait::WAIT_BOUND)
         }

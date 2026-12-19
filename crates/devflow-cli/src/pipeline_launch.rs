@@ -354,7 +354,7 @@ fn resolve_launch_shape(
 /// `auto_chain_record_refused` payloads by
 /// [`commands::start`](crate::commands::start).
 pub(crate) const AUTO_CHAIN_REPAIR_FROM_START: &str = "start";
-/// Entry-point name recorded by [`resume_with_fallback`].
+/// Entry-point name recorded by [`resume_with_review`].
 pub(crate) const AUTO_CHAIN_REPAIR_FROM_RESUME: &str = "resume";
 
 /// Repair a leaked `workflow._auto_chain_active` before this launch spawns
@@ -2908,6 +2908,27 @@ pub(crate) fn resume(
     resume_with_fallback(project_root, phase, agent, Vec::new(), false, false).map(|_| ())
 }
 
+/// [`resume_with_review`] with no `--reviewers` or `--review-rounds`: the entry the tests use.
+#[cfg(test)]
+pub(crate) fn resume_with_fallback(
+    project_root: &Path,
+    phase: PhaseId,
+    agent: Option<AgentKind>,
+    fallback_agents: Vec<AgentKind>,
+    reviews: bool,
+    no_auto_answer: bool,
+) -> Result<Option<crate::wait::WaitFrom>, CliError> {
+    resume_with_review(
+        project_root,
+        phase,
+        agent,
+        fallback_agents,
+        reviews,
+        no_auto_answer,
+        crate::review::ReviewFlags::default(),
+    )
+}
+
 /// Resume a rate-limited or infra-paused phase from its saved stage (review
 /// consensus #5). Loads the persisted `.devflow/state-{NN}.json` and
 /// relaunches its saved stage via [`launch_stage`] — unlike `start`, this
@@ -2951,13 +2972,17 @@ pub(crate) fn resume(
 /// halted as a reviews pass, `/gsd-plan-phase N --reviews`, with the cap kept, instead
 /// of advancing; see [`resume_loaded`]. It combines with `--agent` and
 /// `--fallback-agent` as a plain resume does.
-pub(crate) fn resume_with_fallback(
+///
+/// D-03, D-14: `review`, the `--reviewers` and `--review-rounds` flags, is judged with
+/// the other refusals in [`resume_loaded_with_review`] before any write.
+pub(crate) fn resume_with_review(
     project_root: &Path,
     phase: PhaseId,
     agent: Option<AgentKind>,
     fallback_agents: Vec<AgentKind>,
     reviews: bool,
     no_auto_answer: bool,
+    review: crate::review::ReviewFlags,
 ) -> Result<Option<crate::wait::WaitFrom>, CliError> {
     // 999.229: said first, so it prints even when the resume then refuses.
     if let Some(warning) = devflow_core::config::external_verify_env_warning_now() {
@@ -3001,7 +3026,7 @@ pub(crate) fn resume_with_fallback(
         .canary
         .clone()
         .map(|outcome| (reserved.state.agent, outcome));
-    let mut state = resume_loaded(
+    let mut state = resume_loaded_with_review(
         project_root,
         phase,
         reserved.state,
@@ -3009,6 +3034,7 @@ pub(crate) fn resume_with_fallback(
         fallback_agents,
         reviews,
         no_auto_answer,
+        review,
     )?;
     // #338 WR-01, F05: the state resume committed (`commit` replaced `state` with it), as
     // start keeps `written`; not reloaded, so a runner's write cannot pass for resume's.
@@ -3451,28 +3477,30 @@ fn set_after_handoff(effect: impl FnOnce() + 'static) {
     AFTER_HANDOFF.with_borrow_mut(|slot| *slot = Some(Box::new(effect)));
 }
 
-/// [`resume_loaded`] with the review flags. RED stub: ignores them.
-#[allow(clippy::too_many_arguments)]
-fn resume_loaded_with_review(
-    project_root: &Path,
-    phase: PhaseId,
-    state: State,
-    agent: Option<AgentKind>,
-    fallback_agents: Vec<AgentKind>,
-    reviews: bool,
-    no_auto_answer: bool,
-    review: crate::review::ReviewFlags,
-) -> Result<State, CliError> {
-    let _ = review;
-    resume_loaded(
-        project_root,
-        phase,
-        state,
-        agent,
-        fallback_agents,
-        reviews,
-        no_auto_answer,
-    )
+/// A resume with no `--reviewers` keeps the list saved at start, so that list is
+/// checked again against the current `[review]`: a `min_lanes` raised since start must
+/// not leave a run whose rounds can never be clean. Only a configured review is checked
+/// here; an empty saved list uses `[review] reviewers`, which [`crate::review::review_config`]
+/// already holds to `min_lanes`.
+fn refuse_saved_reviewers(project_root: &Path, state: &State) -> Result<(), CliError> {
+    if state.review_reviewers.is_empty() {
+        return Ok(());
+    }
+    let Ok(Some(config)) = crate::review::review_config(project_root) else {
+        return Ok(());
+    };
+    let saved = crate::review::ReviewFlags {
+        reviewers: state.review_reviewers.clone(),
+        rounds: None,
+    };
+    match crate::review::check_flags(Some(&config), &saved) {
+        Ok(()) => Ok(()),
+        Err(why) => Err(CliError::Message(format!(
+            "resume: the run's reviewers ({}), set at start, no longer pass the [review] \
+             config: {why}; pass --reviewers to choose this run's reviewers",
+            state.review_reviewers.join(",")
+        ))),
+    }
 }
 
 /// [`resume_with_fallback`] after its reservation, up to the launch: every refusal and
@@ -3489,7 +3517,36 @@ fn resume_loaded_with_review(
 /// `reviews` (`resume --reviews`, D-04) reruns the halted Plan instead of advancing:
 /// the final commit sets [`State::reviews_pass`] and keeps the `--until plan` cap, so
 /// the reviews Plan halts again and a plain `resume` then advances.
+///
+/// This is [`resume_loaded_with_review`] with no `--reviewers` or `--review-rounds`.
+#[cfg(test)]
 fn resume_loaded(
+    project_root: &Path,
+    phase: PhaseId,
+    state: State,
+    agent: Option<AgentKind>,
+    fallback_agents: Vec<AgentKind>,
+    reviews: bool,
+    no_auto_answer: bool,
+) -> Result<State, CliError> {
+    resume_loaded_with_review(
+        project_root,
+        phase,
+        state,
+        agent,
+        fallback_agents,
+        reviews,
+        no_auto_answer,
+        crate::review::ReviewFlags::default(),
+    )
+}
+
+/// [`resume_loaded`] with `review`, the `--reviewers` and `--review-rounds` flags
+/// (D-03, D-14, D-20): judged, with the `[review]` table and the reviewer list saved at
+/// start, before any write; the final commit stores each flag that was given and
+/// leaves the run's value alone for one that was not.
+#[allow(clippy::too_many_arguments)]
+fn resume_loaded_with_review(
     project_root: &Path,
     phase: PhaseId,
     mut state: State,
@@ -3497,6 +3554,7 @@ fn resume_loaded(
     fallback_agents: Vec<AgentKind>,
     reviews: bool,
     no_auto_answer: bool,
+    review: crate::review::ReviewFlags,
 ) -> Result<State, CliError> {
     crate::commands::refuse_unprepared_run(&state)?;
     // D-04, restrictive verbs: `--reviews` is judged before any write, the state first,
@@ -3520,6 +3578,18 @@ fn resume_loaded(
         )
     {
         return Err(refusal);
+    }
+    // D-03, D-14, D-20: the review flags and the `[review]` table are judged beside
+    // `--reviews`, before any write.
+    if let Some(refusal) = crate::commands::review_flag_refusal(
+        crate::commands::LaunchVerb::Resume,
+        project_root,
+        &review,
+    ) {
+        return Err(CliError::Message(refusal));
+    }
+    if review.reviewers.is_empty() {
+        refuse_saved_reviewers(project_root, &state)?;
     }
     // FAIL-02: a `rotate_at_utilization` this resume cannot read refuses it before any
     // write, as it refuses `start`, so a bad value never reaches a run's boundary.
@@ -3807,6 +3877,13 @@ fn resume_loaded(
         // refuses every later launch, so nothing loops (T-55-22).
         if rerun_canary {
             s.canary = None;
+        }
+        // D-03, D-14: each review flag replaces the run's value only when given.
+        if !review.reviewers.is_empty() {
+            s.review_reviewers = review.reviewers.clone();
+        }
+        if let Some(rounds) = review.rounds {
+            s.review_round_cap = Some(rounds);
         }
     })?;
     if rerun_canary {

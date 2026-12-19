@@ -373,33 +373,92 @@ fn skipped_config_member_note(agent: AgentKind) -> String {
     )
 }
 
-/// The refusal of `--reviewers`/`--review-rounds`, or of the `[review]` table itself.
-/// RED stub: refuses nothing yet.
+/// D-03, D-14, D-20 ([auto] restrictive verbs): the refusal of `verb`'s `--reviewers`
+/// and `--review-rounds`, or of the `[review]` table itself, prefixed as
+/// [`no_auto_answer_refusal`] prefixes its own; `None` when both pass. An invalid
+/// `[review]` table refuses even with no flag, and a flag with no `[review] command`
+/// to act on is refused, not ignored ([`crate::review::check_flags`]).
 pub(crate) fn review_flag_refusal(
     verb: LaunchVerb,
     project_root: &Path,
     flags: &crate::review::ReviewFlags,
 ) -> Option<String> {
-    let _ = (verb, project_root, flags);
-    None
+    let verb = verb.label();
+    let refusal = match crate::review::review_config(project_root) {
+        Err(error) => error,
+        Ok(config) => crate::review::check_flags(config.as_ref(), flags).err()?,
+    };
+    Some(format!("{verb}: {refusal}"))
 }
 
-/// Record the run's review settings on its fresh state. RED stub: records nothing yet.
+/// D-03, D-14, D-29: record the run's review settings on the fresh state `start` is
+/// about to write: the `--reviewers` list and `--review-rounds` cap as given, and
+/// [`State::review_required`] when a `[review] command` is configured, so a later
+/// devflow.toml edit makes the review fail instead of vanishing.
 pub(crate) fn apply_review_start(
     state: &mut State,
     config: Option<&crate::review::ReviewConfig>,
     flags: &crate::review::ReviewFlags,
 ) {
-    let _ = (state, config, flags);
+    state.review_reviewers = flags.reviewers.clone();
+    state.review_round_cap = flags.rounds;
+    state.review_required = config.is_some();
 }
 
-/// The note naming the configured review. RED stub: says nothing yet.
+/// D-31: the note a started run writes naming its configured review: the command,
+/// its min lanes, the run's round cap and the timeout, and the run's reviewers when
+/// `--reviewers` named them.
 fn review_start_note(config: &crate::review::ReviewConfig, state: &State) -> String {
-    let _ = (config, state);
-    String::new()
+    let reviewers = if state.review_reviewers.is_empty() {
+        String::new()
+    } else {
+        format!(", reviewers {}", state.review_reviewers.join(","))
+    };
+    format!(
+        "note: an external review runs after Validate passes: `{}` (min lanes {}, round cap \
+         {}, timeout {}s{reviewers})",
+        config.command.join(" "),
+        config.min_lanes,
+        crate::review::round_cap(state, Some(config)),
+        config.timeout_secs,
+    )
 }
 
-/// [`start`] with the review flags. RED stub: ignores them.
+/// [`start_with_review`] with no `--reviewers` or `--review-rounds`: the entry the tests use.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn start(
+    project_root: &Path,
+    phase: PhaseId,
+    agent: AgentKind,
+    mode: Mode,
+    worktree: bool,
+    dry_run: bool,
+    until: Option<Stage>,
+    reviews: bool,
+    fallback: FallbackSource,
+    no_auto_answer: bool,
+) -> Result<Option<crate::wait::WaitFrom>, CliError> {
+    start_with_review(
+        project_root,
+        phase,
+        agent,
+        mode,
+        worktree,
+        dry_run,
+        until,
+        reviews,
+        fallback,
+        no_auto_answer,
+        crate::review::ReviewFlags::default(),
+    )
+}
+
+/// `devflow start`. D-03, D-14, D-20: `review`, the `--reviewers` and
+/// `--review-rounds` flags, and the `[review]` table are judged with the other
+/// refusals, before the dry-run return and any write. D-29: the fresh state records
+/// the required review before it is first written. D-31: a configured review is named
+/// through the pre-follow stream after every start refusal.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn start_with_review(
     project_root: &Path,
@@ -413,34 +472,6 @@ pub(crate) fn start_with_review(
     fallback: FallbackSource,
     no_auto_answer: bool,
     review: crate::review::ReviewFlags,
-) -> Result<Option<crate::wait::WaitFrom>, CliError> {
-    let _ = review;
-    start(
-        project_root,
-        phase,
-        agent,
-        mode,
-        worktree,
-        dry_run,
-        until,
-        reviews,
-        fallback,
-        no_auto_answer,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn start(
-    project_root: &Path,
-    phase: PhaseId,
-    agent: AgentKind,
-    mode: Mode,
-    worktree: bool,
-    dry_run: bool,
-    until: Option<Stage>,
-    reviews: bool,
-    fallback: FallbackSource,
-    no_auto_answer: bool,
 ) -> Result<Option<crate::wait::WaitFrom>, CliError> {
     // 999.229: said first, before any other output, a refusal or the dry-run
     // return. The detached supervisor that reads the value has no foreground.
@@ -533,8 +564,29 @@ pub(crate) fn start(
     // `dry_run` and any write, so a bad value never reaches a run's boundary.
     devflow_core::config::rotate_at_utilization(project_root).map_err(CliError::Message)?;
 
+    // D-03, D-14, D-20: the review flags and the `[review]` table are judged with the
+    // other refusals, before `dry_run` and any write; an invalid table refuses with no
+    // flag given.
+    if let Some(refusal) = review_flag_refusal(LaunchVerb::Start, project_root, &review) {
+        return Err(CliError::Message(refusal));
+    }
+    // Judged just above, so this read is Ok unless devflow.toml changed in between.
+    let review_config = crate::review::review_config(project_root).ok().flatten();
+    // D-29: recorded on the fresh state before it is first written.
+    apply_review_start(&mut state, review_config.as_ref(), &review);
+    // D-31: built now, while `state` is still here, and written only after every
+    // refusal: a dry run's once `start_dry_run` returns Ok, a live start's once the
+    // launch succeeded. Building it writes nothing.
+    let review_note = review_config
+        .as_ref()
+        .map(|config| review_start_note(config, &state));
+
     if dry_run {
-        return start_dry_run(project_root, &state).map(|()| None);
+        start_dry_run(project_root, &state)?;
+        if let Some(note) = &review_note {
+            let _ = writeln!(out, "{note}");
+        }
+        return Ok(None);
     }
 
     // D-03: no launch without an answering user manager, and no fallback launch.
@@ -586,6 +638,9 @@ pub(crate) fn start(
         Ok(_unit) => {
             drop(phase_holder);
             warn_if_lingering_is_off();
+            if let Some(note) = &review_note {
+                let _ = writeln!(out, "{note}");
+            }
             Ok(Some(follow))
         }
         Err(crate::service::LaunchError::Failed(why)) => Err(clear_after_failed_launch(
@@ -603,6 +658,9 @@ pub(crate) fn start(
                     drop(phase_holder);
                     warn_if_lingering_is_off();
                     print_timed_out_live_note(&why);
+                    if let Some(note) = &review_note {
+                        let _ = writeln!(out, "{note}");
+                    }
                     Ok(Some(follow))
                 }
                 TimedOutLaunch::NotLive => Err(not_live_after_timed_out_launch(
