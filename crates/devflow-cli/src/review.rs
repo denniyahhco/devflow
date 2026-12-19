@@ -27,8 +27,8 @@ use devflow_core::phase_id::PhaseId;
 use devflow_core::state::State;
 use serde_json::Value;
 use std::collections::BTreeSet;
-use std::ffi::OsString;
-use std::path::{Path, PathBuf};
+use std::ffi::{OsStr, OsString};
+use std::path::{Component, Path, PathBuf};
 use std::process::ExitStatus;
 use std::time::{Duration, Instant};
 
@@ -679,8 +679,9 @@ pub(crate) enum ReviewFact {
     /// A round is owed: none has run on this HEAD, or a fix pass ran since.
     Due,
     /// A reviewer file changed and is not acknowledged (D-25). `changes` holds
-    /// every changed file as a sorted `<project-relative path> <blob or
-    /// "deleted">` entry, the shape of [`State::review_command_ack`].
+    /// every changed file as a sorted `<worktree-relative path> <blob or
+    /// "deleted">` entry, the shape of [`State::review_command_ack`]
+    /// ([`reviewer_change`]).
     ReviewerChanged {
         /// The changed reviewer files.
         changes: Vec<String>,
@@ -723,13 +724,15 @@ pub(crate) fn round_cap(state: &State, config: Option<&ReviewConfig>) -> u32 {
 /// the requirement, or an invalid config, is `Failed{Config}`; an
 /// unacknowledged reviewer change gates; a failed HEAD read is `Failed{Git}`;
 /// a round is `Due` until a valid one ran on this HEAD with no fix pass since;
-/// then the last round's result, against the cap.
+/// then the last round's result, against the cap. `changed` is the
+/// [`reviewer_change`] read: a failed read is `Failed{Git}`, and any entry
+/// [`State::review_command_ack`] does not hold is `ReviewerChanged` (D-25).
 pub(crate) fn fact_from(
     config: Result<Option<&ReviewConfig>, &str>,
     state: &State,
     project_root: &Path,
     head: Result<&str, &str>,
-    changed: &[String],
+    changed: Result<&[String], &str>,
 ) -> ReviewFact {
     let round = next_round(state);
     let config = match config {
@@ -751,6 +754,16 @@ pub(crate) fn fact_from(
         }
     };
     let cap = round_cap(state, Some(config));
+    let changed = match changed {
+        Ok(changed) => changed,
+        Err(error) => {
+            return ReviewFact::Failed {
+                round,
+                cap,
+                failure: ReviewFailure::Git(error.to_string()),
+            };
+        }
+    };
     if changed
         .iter()
         .any(|change| !state.review_command_ack.contains(change))
@@ -794,21 +807,173 @@ pub(crate) fn fact_from(
     }
 }
 
-/// [`fact_from`] over this checkout's `devflow.toml`. Plan 02 wires the D-25
-/// reviewer-change read; until then no change is read.
+/// [`fact_from`] over this checkout's `devflow.toml`, with the D-25
+/// [`reviewer_change`] read when a review is configured and HEAD was read.
 pub(crate) fn review_fact(
     project_root: &Path,
     state: &State,
     head: Result<&str, &str>,
 ) -> ReviewFact {
     let config = review_config(project_root);
+    let changed = match (&config, head) {
+        (Ok(Some(config)), Ok(head)) => reviewer_change(project_root, state, config, head),
+        _ => Ok(Vec::new()),
+    };
     fact_from(
         config.as_ref().map(Option::as_ref).map_err(String::as_str),
         state,
         project_root,
         head,
-        &[],
+        changed.as_deref().map_err(String::as_str),
     )
+}
+
+/// The base the review is measured from: [`State::review_base`] once round 1
+/// recorded it, else `git merge-base <base branch> HEAD` in `worktree`
+/// ([auto] research A6: the review covers the phase's own commits). The base
+/// branch is the run's, else the project's configured one.
+pub(crate) fn review_base_for(
+    project_root: &Path,
+    state: &State,
+    worktree: &Path,
+) -> Result<String, String> {
+    if let Some(base) = &state.review_base {
+        return Ok(base.clone());
+    }
+    let branch = match &state.base_branch {
+        Some(branch) => branch.clone(),
+        None => devflow_core::config::base_branch(project_root)?.value,
+    };
+    git_line(worktree, &["merge-base", &branch, "HEAD"])
+}
+
+/// The reviewer files the phase diff changed (D-25, review item 3): for every
+/// argv entry of `config.command` that names a file inside the worktree
+/// ([`worktree_relative`], decided lexically before any filesystem call),
+/// `git diff --quiet <review base> <head> -- <path>`; a changed path is
+/// `<path> <blob at head>`, or `<path> deleted` when `head` has none. Git
+/// records a symlink as its own blob, so a reviewer replaced by a symlink is
+/// a change. Sorted and deduplicated, so the ack in State is a set; empty when
+/// no reviewer file changed. `devflow.toml` is per-checkout and untracked, and
+/// never in the argv, so it is never checked. A git read that fails is an
+/// `Err` naming the command.
+pub(crate) fn reviewer_change(
+    project_root: &Path,
+    state: &State,
+    config: &ReviewConfig,
+    head: &str,
+) -> Result<Vec<String>, String> {
+    let worktree = evidence_root(project_root, state);
+    let paths: BTreeSet<String> = config
+        .command
+        .iter()
+        .filter_map(|entry| worktree_relative(&worktree, entry))
+        .collect();
+    if paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    let base = review_base_for(project_root, state, &worktree)?;
+    let mut changes = BTreeSet::new();
+    for path in &paths {
+        if path_changed(&worktree, &base, head, path)? {
+            let blob = blob_at(&worktree, head, path)?;
+            changes.insert(format!("{path} {}", blob.as_deref().unwrap_or("deleted")));
+        }
+    }
+    Ok(changes.into_iter().collect())
+}
+
+/// `entry`'s path relative to `worktree`, decided lexically: a relative entry
+/// containing `/` is taken relative to the worktree; an absolute one only when
+/// it starts with the worktree as given or canonicalized, which is stripped; a
+/// bare name resolves through `PATH` and is `None`. `.` is dropped and `..`
+/// pops; a path that would leave the worktree, or names the worktree itself,
+/// is `None`. The entry is never canonicalized: that would skip a reviewer
+/// replaced by a symlink pointing out and fail on a deleted one.
+fn worktree_relative(worktree: &Path, entry: &str) -> Option<String> {
+    let path = Path::new(entry);
+    let relative = if path.is_absolute() {
+        match path.strip_prefix(worktree) {
+            Ok(rest) => rest.to_path_buf(),
+            Err(_) => {
+                let canonical = std::fs::canonicalize(worktree).ok()?;
+                path.strip_prefix(&canonical).ok()?.to_path_buf()
+            }
+        }
+    } else if entry.contains('/') {
+        path.to_path_buf()
+    } else {
+        return None;
+    };
+    let mut parts: Vec<&OsStr> = Vec::new();
+    for component in relative.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                parts.pop()?;
+            }
+            Component::Normal(part) => parts.push(part),
+            Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    let parts: Option<Vec<&str>> = parts.into_iter().map(OsStr::to_str).collect();
+    Some(parts?.join("/"))
+}
+
+/// One git command in `dir` for the reviewer read, pathspecs literal.
+fn reviewer_git(dir: &Path, args: &[&str]) -> Result<std::process::Output, String> {
+    devflow_core::git::hermetic_command("git", dir)
+        .arg("--literal-pathspecs")
+        .args(args)
+        .output()
+        .map_err(|error| format!("git {} could not run: {error}", args.join(" ")))
+}
+
+/// Whether `path` differs between `base` and `head`: `git diff --quiet` exits
+/// 1 when it does and 0 when it does not; anything else is an `Err`.
+fn path_changed(worktree: &Path, base: &str, head: &str, path: &str) -> Result<bool, String> {
+    let args = [
+        "diff",
+        "--quiet",
+        "--no-ext-diff",
+        "--no-textconv",
+        base,
+        head,
+        "--",
+        path,
+    ];
+    let output = reviewer_git(worktree, &args)?;
+    match output.status.code() {
+        Some(0) => Ok(false),
+        Some(1) => Ok(true),
+        _ => Err(format!(
+            "git {} exited {}: {}",
+            args.join(" "),
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        )),
+    }
+}
+
+/// The blob `head` holds at `path`, or `None` when it holds none (deleted).
+fn blob_at(worktree: &Path, head: &str, path: &str) -> Result<Option<String>, String> {
+    let object = format!("{head}:{path}");
+    let args = ["rev-parse", "--verify", "--quiet", object.as_str()];
+    let output = reviewer_git(worktree, &args)?;
+    let blob = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    match output.status.code() {
+        Some(0) if !blob.is_empty() => Ok(Some(blob)),
+        Some(1) if blob.is_empty() => Ok(None),
+        _ => Err(format!(
+            "git {} exited {}: {}",
+            args.join(" "),
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        )),
+    }
 }
 
 /// One review command run.
@@ -1008,28 +1173,11 @@ pub(crate) fn run_round(
             ));
         }
     };
-    let base = match &state.review_base {
-        Some(base) => base.clone(),
-        None => {
-            // [auto] research A6: the merge-base of the run's base branch and
-            // HEAD, so the review covers the phase's own commits.
-            let branch = match &state.base_branch {
-                Some(branch) => branch.clone(),
-                None => match devflow_core::config::base_branch(project_root) {
-                    Ok(resolved) => resolved.value,
-                    Err(error) => {
-                        let failure = ReviewFailure::Config(error);
-                        return Ok(round_failed(project_root, state, (round, cap), failure));
-                    }
-                },
-            };
-            match git_line(&worktree, &["merge-base", &branch, "HEAD"]) {
-                Ok(base) => base,
-                Err(error) => {
-                    let failure = ReviewFailure::Git(error);
-                    return Ok(round_failed(project_root, state, (round, cap), failure));
-                }
-            }
+    let base = match review_base_for(project_root, state, &worktree) {
+        Ok(base) => base,
+        Err(error) => {
+            let failure = ReviewFailure::Git(error);
+            return Ok(round_failed(project_root, state, (round, cap), failure));
         }
     };
     let from = state.review_head.clone().unwrap_or_else(|| base.clone());
