@@ -1002,8 +1002,9 @@ pub(crate) enum RunEnd {
 /// 100 ms; a cancel or the bound kills the whole group and reaps the leader.
 /// When the leader exits on its own, whatever it left running in its group is
 /// killed before the leader is reaped, so no review process outlives its
-/// round. The shape copies the gate notify hook's runner (`gates.rs`
-/// `await_hook`, `kill_hook_group`) and the leader probe of `opencode.rs`.
+/// round; a cancel that reads true after that reap still ends `Cancelled`.
+/// The shape copies the gate notify hook's runner (`gates.rs` `await_hook`,
+/// `kill_hook_group`) and the leader probe of `opencode.rs`.
 pub(crate) fn run_command(spec: &CommandSpec, cancel: &dyn Fn() -> bool) -> RunEnd {
     use std::os::unix::process::CommandExt;
     let log = match std::fs::File::create(&spec.log) {
@@ -1045,10 +1046,19 @@ pub(crate) fn run_command(spec: &CommandSpec, cancel: &dyn Fn() -> bool) -> RunE
                 // and this kill reaches only what the command left running (the
                 // same rule as `gates.rs` and `opencode.rs`). Then reap it.
                 signal_group(&child);
-                return match child.wait() {
-                    Ok(status) => RunEnd::Exited(status),
-                    Err(error) => RunEnd::WaitFailed(error.to_string()),
+                let status = match child.wait() {
+                    Ok(status) => status,
+                    Err(error) => return RunEnd::WaitFailed(error.to_string()),
                 };
+                // Review item 9: `devflow stop` signals the runner and the
+                // command's group at the same moment (systemd's control-group
+                // kill), and the command can die first. Read the stop once
+                // more after the reap, so a stopped run ends Cancelled, never
+                // as an exit that would open a failure gate.
+                if cancel() {
+                    return RunEnd::Cancelled;
+                }
+                return RunEnd::Exited(status);
             }
             Ok(false) => {}
             Err(error) => {
@@ -1111,6 +1121,22 @@ fn kill_group(child: &mut std::process::Child) {
     let _ = child.wait();
 }
 
+/// The program to spawn for the review command's `argv0` (D-01): a relative
+/// path containing `/` is joined onto `worktree`; an absolute path, or a bare
+/// name resolved through `PATH`, is kept as it is. [auto] Where a relative
+/// program resolves when the child's working directory differs from DevFlow's
+/// is platform-specific in `std::process::Command`, so DevFlow joins it
+/// itself and it always names a file in the worktree. Nothing is interpreted:
+/// no shell, no expansion.
+fn resolve_program(argv0: &str, worktree: &Path) -> PathBuf {
+    let path = Path::new(argv0);
+    if path.is_relative() && argv0.contains('/') {
+        worktree.join(path)
+    } else {
+        path.to_path_buf()
+    }
+}
+
 /// How a review round ended.
 #[derive(Debug)]
 pub(crate) enum RoundEnd {
@@ -1157,7 +1183,8 @@ fn git_line(dir: &Path, args: &[&str]) -> Result<String, String> {
 ///    rerun from the start and no earlier `result.json` survives the spawn.
 /// 2. Commits `review_running`, `review_required` (D-30) and, at round 1,
 ///    `review_base`, before the spawn, and emits `review_started`.
-/// 3. Runs the command with the round contract in its environment.
+/// 3. Runs the command with the round contract in its environment; a
+///    relative command path is joined onto the worktree ([`resolve_program`]).
 /// 4. A stop returns [`RoundEnd::Stopped`] with no commit, so `review_running`
 ///    stays set and the round count is unchanged.
 /// 5. A valid result is recorded in one commit, the only place the round
@@ -1195,6 +1222,14 @@ pub(crate) fn run_round(
         return Ok(round_failed(project_root, state, (round, cap), failure));
     };
     let worktree = evidence_root(project_root, state);
+    let resolved = resolve_program(program, &worktree);
+    let Some(program) = resolved.to_str().map(str::to_string) else {
+        let failure = ReviewFailure::Spawn(format!(
+            "the review command {} is not a UTF-8 path",
+            resolved.display()
+        ));
+        return Ok(round_failed(project_root, state, (round, cap), failure));
+    };
     let head = match git_line(&worktree, &["rev-parse", "HEAD"]) {
         Ok(head) => head,
         Err(error) => {
@@ -1287,7 +1322,7 @@ pub(crate) fn run_round(
         ));
     }
     let spec = CommandSpec {
-        program: program.clone(),
+        program,
         args: args.to_vec(),
         cwd: worktree,
         env,
