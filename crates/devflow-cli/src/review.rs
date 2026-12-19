@@ -1012,8 +1012,10 @@ pub(crate) enum RunEnd {
 /// [`devflow_core::git::hermetic_command`] with no shell, in its own process
 /// group, stdin `/dev/null`, stdout and stderr in `spec.log`. Polled every
 /// 100 ms; a cancel or the bound kills the whole group and reaps the leader.
-/// The shape copies the gate notify hook's runner (`gates.rs` `await_hook`,
-/// `kill_hook_group`); plan 08 adds the leftover sweep after a normal exit.
+/// When the leader exits on its own, whatever it left running in its group is
+/// killed before the leader is reaped, so no review process outlives its
+/// round. The shape copies the gate notify hook's runner (`gates.rs`
+/// `await_hook`, `kill_hook_group`) and the leader probe of `opencode.rs`.
 pub(crate) fn run_command(spec: &CommandSpec, cancel: &dyn Fn() -> bool) -> RunEnd {
     use std::os::unix::process::CommandExt;
     let log = match std::fs::File::create(&spec.log) {
@@ -1046,9 +1048,21 @@ pub(crate) fn run_command(spec: &CommandSpec, cancel: &dyn Fn() -> bool) -> RunE
     };
     let started = Instant::now();
     loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return RunEnd::Exited(status),
-            Ok(None) => {}
+        // The probe never reaps: a `try_wait` here would free the leader's pid,
+        // and with it the group id, before the sweep below could use it.
+        match leader_exited_unreaped(child.id()) {
+            Ok(true) => {
+                // The leader exited and is a zombie. A zombie still holds its pid
+                // and its process-group id, so the group cannot have been reused
+                // and this kill reaches only what the command left running (the
+                // same rule as `gates.rs` and `opencode.rs`). Then reap it.
+                signal_group(&child);
+                return match child.wait() {
+                    Ok(status) => RunEnd::Exited(status),
+                    Err(error) => RunEnd::WaitFailed(error.to_string()),
+                };
+            }
+            Ok(false) => {}
             Err(error) => {
                 kill_group(&mut child);
                 return RunEnd::WaitFailed(error.to_string());
@@ -1067,14 +1081,45 @@ pub(crate) fn run_command(spec: &CommandSpec, cancel: &dyn Fn() -> bool) -> RunE
     }
 }
 
-/// Kill a review command's whole process group and reap its leader.
-fn kill_group(child: &mut std::process::Child) {
+/// Whether the leader `pid` has exited and is not reaped yet. `waitid` with
+/// `WNOWAIT` reads the exit without reaping, so the zombie keeps its pid and
+/// its process-group id (the probe `opencode.rs` uses).
+fn leader_exited_unreaped(pid: u32) -> std::io::Result<bool> {
+    // SAFETY: `siginfo_t` is plain data, so all-zero is a valid value, and
+    // `waitid` only writes into it. With `WNOHANG` and no exited child it
+    // leaves `si_pid` at the zero set here.
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    // SAFETY: `info` is a valid, writable `siginfo_t` for the whole call.
+    let rc = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            pid,
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        )
+    };
+    if rc == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `waitid` returned 0, so `info` is either still zeroed or filled
+    // for a `SIGCHLD` child-state change, whose union member `si_pid` reads.
+    Ok(unsafe { info.si_pid() } != 0)
+}
+
+/// Send SIGKILL to a review command's whole process group, leaving the leader
+/// unreaped. A group with no member left (`ESRCH`) is fine.
+fn signal_group(child: &std::process::Child) {
     if let Ok(pgid) = libc::pid_t::try_from(child.id()) {
         // SAFETY: killpg has no memory preconditions. The group is the review
         // command's own (`process_group(0)` made it the leader), and the leader
         // is not reaped yet, so the id cannot name another group.
         unsafe { libc::killpg(pgid, libc::SIGKILL) };
     }
+}
+
+/// Kill a review command's whole process group and reap its leader.
+fn kill_group(child: &mut std::process::Child) {
+    signal_group(child);
     let _ = child.wait();
 }
 
