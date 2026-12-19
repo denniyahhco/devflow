@@ -4698,6 +4698,24 @@ fn pending_gate_word(gate: &PendingGate) -> &'static str {
     }
 }
 
+/// What a running review round reads as. RED stub: nothing yet.
+pub(crate) fn review_progress(event: &serde_json::Value) -> Option<String> {
+    let _ = event;
+    None
+}
+
+/// Whether `event` marks a review round's start or end. RED stub: none yet.
+pub(crate) fn is_review_marker(event: &serde_json::Value) -> bool {
+    let _ = event;
+    false
+}
+
+/// The phrase `status` adds while a review round runs. RED stub: none yet.
+fn review_phrase(project_root: &Path, phase: PhaseId, state: Option<&State>) -> Option<String> {
+    let _ = (project_root, phase, state);
+    None
+}
+
 /// #513 (D-16): `phase`'s headline, `phase N · <Stage> · <what it is doing or waiting
 /// on> (<for how long>) · <mode> · <agent> · started <ago>`, and the look it is
 /// painted with. A row with no loaded state names its row line after `phase N · `.
@@ -27318,6 +27336,107 @@ mod tests {
             );
         }
         registration.finish();
+    }
+
+    /// A live run of `phase` at `stage` under `root` whose event log holds `events`, in
+    /// order: its saved state and the held runner lock.
+    fn a_live_run_with_events(
+        root: &Path,
+        phase: PhaseId,
+        stage: Stage,
+        logged: &[(&str, serde_json::Value)],
+    ) -> liveness::Hold {
+        let mut state = State::new(phase, AgentKind::Claude, Mode::Supervise, root.into());
+        state.stage = stage;
+        state.verification_baseline_captured = true;
+        workflow::save_state(&state).unwrap();
+        for (event, fields) in logged {
+            events::emit(root, phase, event, fields.clone());
+        }
+        liveness::claim_runner_lock(root, phase).expect("hold the runner lock")
+    }
+
+    /// [auto] Research open question 4, in a process of its own (the runner lock is held
+    /// here): while a round runs at Validate, `status` (brief and `--verbose`) says
+    /// `reviewing, round n of cap`, read from the phase's last review marker, so a later
+    /// `pause_requested` does not hide it. Controls: a finished round, and the same log
+    /// with the run at Code, say nothing; a non-review event and a non-integer round have
+    /// no phrase.
+    #[test]
+    fn status_says_reviewing_with_the_round_and_cap() {
+        const NAME: &str = "commands::tests::status_says_reviewing_with_the_round_and_cap";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            run_runner_liveness_child(NAME, &[]);
+            return;
+        }
+        let phase = PhaseId::new(5531);
+        let launched = ("stage_launched", serde_json::json!({"stage": "validate"}));
+        let started = (
+            "review_started",
+            serde_json::json!({"round": 2, "cap": 3}),
+        );
+        let paused = ("pause_requested", serde_json::json!({}));
+        let finished = ("review_finished", serde_json::json!({"round": 2}));
+        let phrase = "reviewing, round 2 of 3";
+
+        let running = tempfile::tempdir().unwrap();
+        let hold = a_live_run_with_events(
+            running.path(),
+            phase,
+            Stage::Validate,
+            &[launched.clone(), started.clone(), paused.clone()],
+        );
+        let brief = status_report(running.path(), false, false).unwrap();
+        assert!(brief.contains("running"), "{brief}");
+        assert!(brief.contains(phrase), "brief: {brief}");
+        let verbose = status_report(running.path(), true, false).unwrap();
+        assert!(verbose.contains(phrase), "verbose: {verbose}");
+        drop(hold);
+
+        let done = tempfile::tempdir().unwrap();
+        let hold = a_live_run_with_events(
+            done.path(),
+            phase,
+            Stage::Validate,
+            &[launched.clone(), started.clone(), finished],
+        );
+        for verbose in [false, true] {
+            let text = status_report(done.path(), verbose, false).unwrap();
+            assert!(!text.contains("reviewing"), "a finished round: {text}");
+        }
+        drop(hold);
+
+        let code = tempfile::tempdir().unwrap();
+        let hold = a_live_run_with_events(
+            code.path(),
+            phase,
+            Stage::Code,
+            &[launched, started.clone(), paused.clone()],
+        );
+        for verbose in [false, true] {
+            let text = status_report(code.path(), verbose, false).unwrap();
+            assert!(!text.contains("reviewing"), "a run at Code: {text}");
+        }
+        drop(hold);
+
+        let event = |name: &str, fields: serde_json::Value| {
+            let mut event = fields;
+            event["event"] = serde_json::json!(name);
+            event
+        };
+        assert_eq!(
+            review_progress(&event(started.0, started.1)).as_deref(),
+            Some(phrase)
+        );
+        assert_eq!(review_progress(&event(paused.0, paused.1)), None);
+        assert_eq!(
+            review_progress(&event(
+                "review_started",
+                serde_json::json!({"round": "2", "cap": 3})
+            )),
+            None,
+            "a non-integer round has no phrase"
+        );
     }
 
     /// The labels of the lines `status` printed before #513, each a fact `--verbose`
