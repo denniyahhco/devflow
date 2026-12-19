@@ -268,10 +268,6 @@ fn first_repeat(names: &[String]) -> Option<&str> {
 /// The `--reviewers` and `--review-rounds` overrides of `devflow start` and
 /// `devflow resume` (D-03, D-14).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-#[allow(
-    dead_code,
-    reason = "55.1 plan 05 parses the flags on start and resume and records them in State"
-)]
 pub(crate) struct ReviewFlags {
     /// The reviewer lanes for this run, replacing `review.reviewers`.
     pub(crate) reviewers: Vec<String>,
@@ -285,10 +281,6 @@ pub(crate) struct ReviewFlags {
 /// name rule with no repeats, a list shorter than `min_lanes` is refused, and
 /// `--review-rounds 0` is refused. Messages carry no verb prefix: the caller
 /// adds `start:` or `resume:`.
-#[allow(
-    dead_code,
-    reason = "55.1 plan 05 calls it from start and resume before the run is recorded"
-)]
 pub(crate) fn check_flags(
     config: Option<&ReviewConfig>,
     flags: &ReviewFlags,
@@ -571,10 +563,6 @@ fn parse_lane(index: usize, lane: &Value) -> Result<Lane, ReviewFailure> {
 /// The one joiner every display of the blocking titles uses (the quick note,
 /// a gate context, the finish line): the titles joined with "; ", cut to the
 /// display bound.
-#[allow(
-    dead_code,
-    reason = "55.1 plans 03, 04 and 09 join the titles into the quick note, the finish line and the review gates"
-)]
 pub(crate) fn findings_line(titles: &[String]) -> String {
     render_gate_context(&titles.join("; "), GATE_CONTEXT_DISPLAY_CHARS)
 }
