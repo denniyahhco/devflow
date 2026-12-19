@@ -328,7 +328,7 @@ impl Carried {
         if let Some(error) = self.load_error.as_deref().filter(|_| self.failed_loads > 0) {
             return unloadable(phase, error);
         }
-        still_running(phase, self.last_stage, self.slow)
+        still_running(phase, self.last_stage, self.slow, None)
     }
 }
 
@@ -906,6 +906,16 @@ fn recorded_outcome(phase: PhaseId, event: &serde_json::Value) -> WaitOutcome {
     }
 }
 
+/// The review round running now. RED stub: none yet.
+fn reviewing_now(
+    project_root: &Path,
+    phase: PhaseId,
+    reads: &mut Reads<'_>,
+) -> Result<Option<String>, Late> {
+    let _ = (project_root, phase, reads);
+    Ok(None)
+}
+
 /// How much of the event log one read takes before the deadline is checked again.
 const EVENT_LOG_CHUNK: usize = 64 * 1024;
 
@@ -1198,7 +1208,13 @@ fn first_after(
 
 /// The line and code of a run still running at the deadline (D-03, D-04); `slow` when
 /// the user manager did not answer within the bound (C3).
-fn still_running(phase: PhaseId, stage: Option<Stage>, slow: bool) -> WaitOutcome {
+fn still_running(
+    phase: PhaseId,
+    stage: Option<Stage>,
+    slow: bool,
+    reviewing: Option<&str>,
+) -> WaitOutcome {
+    let _ = reviewing;
     let at = stage
         .map(|stage| format!(" in {stage}"))
         .unwrap_or_default();
@@ -1330,6 +1346,60 @@ mod tests {
         assert!(
             line.contains(&format!("devflow gate reject {target}")),
             "{line}"
+        );
+    }
+
+    /// [auto] Research open question 4: a wait that times out during a review round
+    /// names the round and the cap, read from the phase's last review marker; a finished
+    /// round, or a stage launched after the round started, names none.
+    #[test]
+    fn a_running_review_is_named_in_the_still_running_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5530);
+        let mut on_read = |_: ReadPhase| {};
+        let mut reads = Reads {
+            deadline: Instant::now() + Duration::from_secs(60),
+            first_poll: true,
+            on_read: &mut on_read,
+        };
+        let mut now = || match reviewing_now(root, phase, &mut reads) {
+            Ok(reviewing) => reviewing,
+            Err(Late) => panic!("the first poll is never late"),
+        };
+        let running = Some("reviewing, round 2 of 3".to_string());
+
+        events::emit(root, phase, "stage_launched", serde_json::json!({"stage": "validate"}));
+        events::emit(root, phase, "review_started", serde_json::json!({"round": 2, "cap": 3}));
+        assert_eq!(now(), running, "round 2 of 3 is running");
+        events::emit(root, phase, "pause_requested", serde_json::json!({}));
+        assert_eq!(now(), running, "an unrelated later event does not hide it");
+        events::emit(root, phase, "review_finished", serde_json::json!({"round": 2}));
+        assert_eq!(now(), None, "the round finished");
+        events::emit(root, phase, "review_started", serde_json::json!({"round": 3, "cap": 3}));
+        events::emit(root, phase, "stage_launched", serde_json::json!({"stage": "code"}));
+        assert_eq!(now(), None, "a stage launched after the round started");
+
+        assert_eq!(
+            still_running(
+                phase,
+                Some(Stage::Validate),
+                false,
+                Some("reviewing, round 2 of 3")
+            )
+            .line,
+            format!(
+                "phase {phase}: still running in validate (reviewing, round 2 of 3) — call \
+                 `devflow wait --phase {phase}` again"
+            )
+        );
+        assert_eq!(
+            still_running(phase, Some(Stage::Validate), false, None).line,
+            format!(
+                "phase {phase}: still running in validate — call `devflow wait --phase {phase}` \
+                 again"
+            ),
+            "no review, today's line"
         );
     }
 
