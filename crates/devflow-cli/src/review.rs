@@ -1572,6 +1572,105 @@ mod tests {
     }
 
     #[test]
+    fn config_refuses_invalid_values_naming_the_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let read = |body: &str| {
+            std::fs::write(root.join("devflow.toml"), format!("[review]\n{body}")).unwrap();
+            review_config(root)
+        };
+        let refused = |body: &str, key: &str| match read(body) {
+            Err(error) => assert!(
+                error.contains(&format!("review.{key}")),
+                "{body:?} names review.{key}: {error}"
+            ),
+            Ok(config) => panic!("{body:?} is refused, not read as {config:?}"),
+        };
+        refused("command = []\n", "command");
+        refused("command = \"x\"\n", "command");
+        refused("command = [\"\"]\n", "command");
+        refused("command = [\"x\", \"\"]\n", "command");
+        refused("command = [\"x\", 1]\n", "command");
+        let with_command = |rest: &str| format!("command = [\"x\"]\n{rest}");
+        refused(&with_command("reviewers = [\"a b\"]\n"), "reviewers");
+        refused(&with_command("reviewers = [\"a/b\", \"c\"]\n"), "reviewers");
+        refused(
+            &with_command("reviewers = [\"codex\", \"codex\"]\n"),
+            "reviewers",
+        );
+        refused(&with_command("reviewers = \"codex\"\n"), "reviewers");
+        refused(&with_command("min_lanes = 0\n"), "min_lanes");
+        refused(&with_command("min_lanes = \"2\"\n"), "min_lanes");
+        refused(&with_command("min_lanes = 4294967296\n"), "min_lanes");
+        refused(&with_command("timeout_secs = 0\n"), "timeout_secs");
+        refused(&with_command("timeout_secs = -5\n"), "timeout_secs");
+        refused(&with_command("rounds = 0\n"), "rounds");
+        refused(&with_command("rounds = 1.5\n"), "rounds");
+        refused(&with_command("colour = 1\n"), "colour");
+        // A table without command is checked key by key all the same.
+        refused("colour = 1\n", "colour");
+        refused("min_lanes = 0\n", "min_lanes");
+        refused("reviewers = [\"a b\"]\n", "reviewers");
+        // D-20: a reviewer list that can never meet the minimum.
+        let error = read(&with_command("reviewers = [\"codex\"]\nmin_lanes = 2\n"))
+            .expect_err("one reviewer under a minimum of two is refused");
+        assert!(
+            error.contains("review.reviewers") && error.contains("min_lanes"),
+            "names both keys: {error}"
+        );
+        // Control: every key valid.
+        assert_eq!(
+            read(
+                "command = [\"x\"]\nreviewers = [\"codex\", \"agy\"]\nmin_lanes = 2\n\
+                 timeout_secs = 60\nrounds = 1\n"
+            ),
+            Ok(Some(ReviewConfig {
+                command: vec!["x".to_string()],
+                reviewers: vec!["codex".to_string(), "agy".to_string()],
+                min_lanes: 2,
+                timeout_secs: 60,
+                rounds: 1,
+            }))
+        );
+    }
+
+    #[test]
+    fn review_flags_are_judged_against_the_config() {
+        let config = ReviewConfig {
+            min_lanes: 2,
+            ..configured()
+        };
+        let flags = |reviewers: &[&str], rounds: Option<u32>| ReviewFlags {
+            reviewers: reviewers.iter().map(|name| (*name).to_string()).collect(),
+            rounds,
+        };
+        let refused =
+            |config: Option<&ReviewConfig>, flags: &ReviewFlags, needle: &str| match check_flags(
+                config, flags,
+            ) {
+                Err(error) => assert!(error.contains(needle), "{flags:?} names {needle}: {error}"),
+                Ok(()) => panic!("{flags:?} is refused"),
+            };
+        refused(None, &flags(&["codex"], None), "[review] command");
+        refused(None, &flags(&[], Some(2)), "[review] command");
+        refused(Some(&config), &flags(&["codex"], None), "min_lanes (2)");
+        refused(Some(&config), &flags(&["codex", "codex"], None), "codex");
+        refused(Some(&config), &flags(&["a/b", "c"], None), "a/b");
+        refused(Some(&config), &flags(&[], Some(0)), "--review-rounds");
+        assert_eq!(
+            check_flags(Some(&config), &flags(&["codex", "agy"], None)),
+            Ok(())
+        );
+        assert_eq!(check_flags(Some(&config), &flags(&[], Some(2))), Ok(()));
+        // Empty flags are always fine, with a config or without one.
+        assert_eq!(check_flags(None, &ReviewFlags::default()), Ok(()));
+        assert_eq!(check_flags(Some(&config), &ReviewFlags::default()), Ok(()));
+        // Messages carry no verb prefix: plan 05 adds `start:` or `resume:`.
+        let error = check_flags(None, &flags(&["codex"], None)).unwrap_err();
+        assert!(error.starts_with("--reviewers"), "{error}");
+    }
+
+    #[test]
     fn the_project_relative_report_survives_a_symlinked_root() {
         let phase: PhaseId = "55.1".parse().expect("a decimal phase");
         // The round directory as run_round builds it, from `root`; the report
