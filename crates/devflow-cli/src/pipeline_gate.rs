@@ -4620,6 +4620,167 @@ mod tests {
         assert_eq!(after.code_fix, Some(FixType::GapsOnly));
     }
 
+    // ---- 55.1: the review record across stage moves ----
+
+    /// The saved state of `phase` at `stage` after a quick loop-back for `reason`,
+    /// from a state that had no review fix pending.
+    fn looped_back_from(stage: Stage, number: u32, reason: LoopBackReason) -> State {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(number);
+        let mut state = State::new(phase, AgentKind::Claude, Mode::Auto, root.to_path_buf());
+        state.stage = stage;
+        state.review_fix_pending = false;
+        workflow::save_state(&state).unwrap();
+        prepare_loop_back_to_code(
+            root,
+            &mut state,
+            FixType::Quick,
+            Some("fix the finding".to_string()),
+            None,
+            reason,
+            false,
+        )
+        .unwrap();
+        workflow::load_state(root, phase).unwrap()
+    }
+
+    /// D-24, D-14: every loop-back from Validate makes the next review due in the
+    /// commit that moves the run to Code, so a fix that commits nothing is still
+    /// reviewed and still counts toward the cap. A Code-gate loop-back is no fix of a
+    /// Validate result and leaves the flag as it was.
+    #[test]
+    fn a_validate_loop_back_marks_the_review_fix_pending() {
+        for (number, reason) in [
+            (5511, LoopBackReason::GateResponse),
+            (5512, LoopBackReason::ReviewFindings),
+            (5513, LoopBackReason::ValidateFailure),
+        ] {
+            let looped = looped_back_from(Stage::Validate, number, reason);
+            assert_eq!(looped.stage, Stage::Code, "{reason:?}");
+            assert!(
+                looped.review_fix_pending,
+                "{reason:?}: a Validate loop-back marks the review fix pending"
+            );
+        }
+
+        let looped = looped_back_from(Stage::Code, 5514, LoopBackReason::GateResponse);
+        assert_eq!(looped.stage, Stage::Code);
+        assert!(
+            !looped.review_fix_pending,
+            "control: a Code-gate loop-back leaves the review fix pending unset"
+        );
+    }
+
+    /// The five review values a run carries to its finish line and close-out.
+    type ReviewRecord = (
+        Vec<String>,
+        Option<String>,
+        Option<bool>,
+        Vec<String>,
+        Option<String>,
+    );
+
+    /// `state`'s review record: reports, head, blocking, findings, base.
+    fn review_record(state: &State) -> ReviewRecord {
+        (
+            state.review_reports.clone(),
+            state.review_head.clone(),
+            state.review_blocking,
+            state.review_findings.clone(),
+            state.review_base.clone(),
+        )
+    }
+
+    /// `state` with two recorded rounds, the last one clean.
+    fn with_review_record(mut state: State) -> State {
+        state.review_reports = vec![
+            ".devflow/reviews/phase-07/round-1/report.md".to_string(),
+            ".devflow/reviews/phase-07/round-2/report.md".to_string(),
+        ];
+        state.review_head = Some("a".repeat(40));
+        state.review_blocking = Some(false);
+        state.review_findings = vec!["first title".to_string(), "second title".to_string()];
+        state.review_base = Some("b".repeat(40));
+        state
+    }
+
+    /// D-16, D-21: no stage move clears the review record, so it reaches the finish
+    /// line and close-out: `transition` into Code, the loop-back from Validate and
+    /// `finish_run`.
+    #[test]
+    fn stage_moves_keep_the_review_record() {
+        const NAME: &str = "pipeline_gate::tests::stage_moves_keep_the_review_record";
+        enter_path_isolated_child!(NAME, waiting_codex_dir());
+
+        // `transition` from Plan into Code, launching Code.
+        let dir = tempfile::tempdir().unwrap();
+        let phase = PhaseId::new(5515);
+        let mut state = with_review_record(noted_state(dir.path(), phase, Stage::Plan));
+        let expected = review_record(&state);
+        workflow::save_state(&state).unwrap();
+        let result = transition(dir.path(), &mut state, Stage::Code);
+        let moved = workflow::load_state(dir.path(), phase).unwrap();
+        result.unwrap();
+        assert_eq!(moved.stage, Stage::Code);
+        assert_eq!(review_record(&moved), expected, "transition into Code");
+
+        // The loop-back from Validate to Code.
+        let dir = tempfile::tempdir().unwrap();
+        let phase = PhaseId::new(5516);
+        let mut state = with_review_record(noted_state(dir.path(), phase, Stage::Validate));
+        workflow::save_state(&state).unwrap();
+        prepare_loop_back_to_code(
+            dir.path(),
+            &mut state,
+            FixType::Quick,
+            Some("fix the finding".to_string()),
+            None,
+            LoopBackReason::ReviewFindings,
+            false,
+        )
+        .unwrap();
+        let looped = workflow::load_state(dir.path(), phase).unwrap();
+        assert_eq!(looped.stage, Stage::Code);
+        assert_eq!(review_record(&looped), expected, "the loop-back to Code");
+
+        // `finish_run` from Validate.
+        let dir = tempfile::tempdir().unwrap();
+        let phase = PhaseId::new(5517);
+        let mut state = with_review_record(noted_state(dir.path(), phase, Stage::Validate));
+        workflow::save_state(&state).unwrap();
+        finish_run(dir.path(), &mut state, test_permit()).unwrap();
+        let finished = workflow::load_state(dir.path(), phase).unwrap();
+        assert!(finished.finished, "the run finished");
+        assert_eq!(review_record(&finished), expected, "finish_run");
+    }
+
+    /// A review loop-back names the external review round; every other reason keeps
+    /// the Validate failure counts.
+    #[test]
+    fn the_review_loop_back_line_names_the_review() {
+        let mut state = State::new(
+            PhaseId::new(5518),
+            AgentKind::Claude,
+            Mode::Auto,
+            std::path::PathBuf::from("/nonexistent"),
+        );
+        state.review_reports = vec![".devflow/reviews/phase-5518/round-1/report.md".to_string()];
+        state.phase_validate_failures = 2;
+        state.consecutive_failures = 1;
+
+        let review = loop_back_line(&state, LoopBackReason::ReviewFindings);
+        assert!(review.contains("external review round 1"), "{review}");
+        assert!(review.contains("/gsd-quick"), "{review}");
+        assert!(!review.contains("validate failure"), "{review}");
+
+        assert_eq!(
+            loop_back_line(&state, LoopBackReason::ValidateFailure),
+            "looping back to Code (2 validate failure(s) this phase, 1 in the current streak)",
+            "control: a Validate failure keeps its counts"
+        );
+    }
+
     // ---- GATE-01 / U7: the relaunch note leaves with its stage ----
 
     /// The relaunch note the rows below seed: a newline and a tab, so a clear
