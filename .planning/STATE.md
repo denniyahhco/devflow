@@ -1801,7 +1801,7 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 
 ### Pending Todos
 
-None pending in `.planning/todos/pending/` (the two phase-48 merge-back todos closed 2026-09-23).
+- [2026-12-19] [planning] Review the CLI flag audit and decide findings 1-5 — [todo file](.planning/todos/pending/2026-12-19-review-the-cli-flag-audit-and-decide-findings-1-5.md)
 
 ### Roadmap Evolution
 
