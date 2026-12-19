@@ -18,8 +18,10 @@ use crate::pipeline_gate::{
     run_gate, run_gate_with_event_context, transition,
 };
 use crate::pipeline_launch::{
-    StageLaunch, close_gate, commit, launch_stage, record_relaunch_note, recorded_canary_refusal,
+    StageLaunch, close_gate, commit, launch_stage, record_advance_stop, record_relaunch_note,
+    recorded_canary_refusal, with_stop_token,
 };
+use crate::review::{ReviewFact, ReviewSummary, RoundEnd};
 pub(crate) use devflow_core::gates::render_gate_context;
 use devflow_core::gates::{GateAction, GateDecision, GateFile, GateKind, GateLabel, GateResponse};
 use devflow_core::gsd_reader::{self, GsdStatus, ReaderFailure, StatusReport};
@@ -28,6 +30,7 @@ use devflow_core::phase_id::PhaseId;
 use devflow_core::prompt::{FixType, ReverifyReport};
 use devflow_core::stage::Stage;
 use devflow_core::state::{AgentKind, State};
+use devflow_core::stop::StopToken;
 use devflow_core::{
     agent_result,
     agent_result::{AgentStatus, Verdict},
@@ -919,6 +922,16 @@ pub(crate) enum Step {
     /// `/gsd-verify-work` with the operator's note as the sign-off results,
     /// then Validate: a `gate signoff` at a `human_needed` gate (#409, #484).
     VerifyWork(String),
+    /// Run the external review round, then route on its result (55.1, D-08).
+    /// `acknowledge` is the reviewer-change entries the round's start commits
+    /// as acknowledged; empty acknowledges nothing.
+    Review {
+        /// The `<path> <blob>` entries to acknowledge (D-25).
+        acknowledge: Vec<String>,
+    },
+    /// `/gsd-quick` with the review's blocking findings, then Validate, then
+    /// the next review round (55.1, D-08).
+    ReviewFix(String),
     /// End the run (D-13).
     End,
 }
@@ -935,6 +948,8 @@ impl Step {
             Step::Reopen => "reopen",
             Step::Quick(_) => "quick",
             Step::VerifyWork(_) => "verify_work",
+            Step::Review { .. } => "review",
+            Step::ReviewFix(_) => "review_fix",
             Step::End => "end",
         }
     }
@@ -956,6 +971,21 @@ pub(crate) fn next_step(trigger: Trigger<'_>) -> Step {
             mode: Mode::Auto,
             evidence,
         } => match evidence.status() {
+            // 55.1 (D-08, D-22): with the PASS on HEAD, the review fact routes.
+            Some(Passed) if evidence.agent_pass_on_head => match &evidence.review {
+                ReviewFact::NotConfigured | ReviewFact::Clean(_) => {
+                    can_finish(evidence).map_or(Step::Gate, Step::Finish)
+                }
+                ReviewFact::Due => Step::Review {
+                    acknowledge: Vec::new(),
+                },
+                ReviewFact::BlockingUnderCap(summary) => {
+                    Step::ReviewFix(review_quick_note(summary))
+                }
+                ReviewFact::ReviewerChanged { .. }
+                | ReviewFact::BlockingAtCap(_)
+                | ReviewFact::Failed { .. } => Step::Gate,
+            },
             Some(Passed) => can_finish(evidence).map_or(Step::Gate, Step::Finish),
             Some(GapsFound) => Step::GapLoop,
             Some(Stale) => Step::Reverify,
@@ -964,6 +994,14 @@ pub(crate) fn next_step(trigger: Trigger<'_>) -> Step {
             None => Step::Gate,
         },
         Trigger::Approve(evidence) => match evidence.status() {
+            Some(Passed) if evidence.agent_pass_on_head => match &evidence.review {
+                ReviewFact::NotConfigured | ReviewFact::Clean(_) => {
+                    can_finish(evidence).map_or(Step::ValidateAgain, Step::Finish)
+                }
+                _ => Step::Review {
+                    acknowledge: Vec::new(),
+                },
+            },
             Some(Passed) => can_finish(evidence).map_or(Step::ValidateAgain, Step::Finish),
             Some(GapsFound) => Step::GapLoop,
             Some(Stale) => Step::Reverify,
@@ -1300,6 +1338,11 @@ pub(crate) fn step_phrase(step: &Step) -> &'static str {
         Step::VerifyWork(_) => {
             "runs `/gsd-verify-work` with the note as the sign-off results, then Validate"
         }
+        Step::Review { .. } => "runs the external review round, then routes on its result",
+        Step::ReviewFix(_) => {
+            "runs `/gsd-quick` with the review's blocking findings, then Validate, then the next \
+             review round"
+        }
         Step::End => "ends the run",
     }
 }
@@ -1435,6 +1478,8 @@ pub(crate) fn unread_evidence() -> Evidence {
         )),
         agent_pass_on_head: false,
         no_pass_cause: None,
+        // No PASS counts here, so no review row is read.
+        review: ReviewFact::NotConfigured,
     }
 }
 
@@ -1588,11 +1633,7 @@ pub(crate) fn route_answer(
         }
         GateAction::Advance => {
             Answer::Approve(approve_route(gate, canary_refusal.as_deref(), || {
-                read_evidence(
-                    &evidence_root(project_root, state),
-                    state.phase,
-                    state.validate_pass_head.as_deref(),
-                )
+                read_evidence(project_root, state)
             }))
         }
         GateAction::LoopBack { note, .. } => Answer::Reject(reject_route(
@@ -1699,6 +1740,8 @@ pub(crate) struct Evidence {
     /// Why no PASS counts: a failed HEAD read, a failed tree read, or the
     /// dirty paths. `None` when a PASS counts or simply none is recorded.
     pub(crate) no_pass_cause: Option<String>,
+    /// The external review's fact on the same HEAD read (55.1, D-22).
+    pub(crate) review: ReviewFact,
 }
 
 impl Evidence {
@@ -1708,14 +1751,16 @@ impl Evidence {
     }
 }
 
-/// `read_evidence`'s pure part: the evidence from its three reads' results.
+/// `read_evidence`'s pure part: the evidence from its reads' results.
 /// `recorded_head` is the run's recorded Validate PASS head, `current_head` the
-/// evidence root's HEAD read (or git's error), `tree` the D-46 read.
+/// evidence root's HEAD read (or git's error), `tree` the D-46 read, `review`
+/// the review fact on that HEAD read (55.1, D-22).
 pub(crate) fn evidence_from_reads(
     read: ValidateRead,
     recorded_head: Option<&str>,
     current_head: Result<&str, &str>,
     tree: &TreeRead,
+    review: ReviewFact,
 ) -> Evidence {
     let head_cause = |error: &str| {
         format!(
@@ -1746,6 +1791,7 @@ pub(crate) fn evidence_from_reads(
         read,
         agent_pass_on_head,
         no_pass_cause,
+        review,
     }
 }
 
@@ -1753,20 +1799,22 @@ pub(crate) fn evidence_from_reads(
 /// up, never what a gate recorded (D-45 rule 2): GSD's status under the
 /// evidence root, then the D-46 tree read, then the root's HEAD (tree before
 /// HEAD, so a commit landing between the two reads shows as a HEAD change),
-/// compared with `recorded_head`.
-pub(crate) fn read_evidence(
-    evidence_root: &Path,
-    phase: PhaseId,
-    recorded_head: Option<&str>,
-) -> Evidence {
-    let read = read_verification_status(evidence_root, phase).map_err(EvidenceFailure::Reader);
-    let tree = read_tree(evidence_root);
-    let head = read_evidence_head(evidence_root);
+/// compared with the run's recorded Validate PASS head. The one HEAD read also
+/// feeds the review fact (55.1, D-22), so the two cannot disagree on HEAD.
+pub(crate) fn read_evidence(project_root: &Path, state: &State) -> Evidence {
+    let evidence_root = evidence_root(project_root, state);
+    let read =
+        read_verification_status(&evidence_root, state.phase).map_err(EvidenceFailure::Reader);
+    let tree = read_tree(&evidence_root);
+    let head = read_evidence_head(&evidence_root);
+    let head = head.as_deref().map_err(String::as_str);
+    let review = crate::review::review_fact(project_root, state, head);
     evidence_from_reads(
         read,
-        recorded_head,
-        head.as_deref().map_err(String::as_str),
+        state.validate_pass_head.as_deref(),
+        head,
         &tree,
+        review,
     )
 }
 
@@ -1775,6 +1823,7 @@ pub(crate) fn read_evidence(
 /// its field is private here.
 mod finish_permit {
     use super::Evidence;
+    use crate::review::ReviewFact;
     use devflow_core::gsd_reader::GsdStatus;
 
     /// Proof that [`can_finish`] held. Taken by value by
@@ -1785,11 +1834,18 @@ mod finish_permit {
         _sealed: (),
     }
 
-    /// A permit only when GSD's fresh status is `passed` and the run's Validate
-    /// agent PASS is on the current HEAD over a clean tree (D-45 rule 1, D-46).
+    /// A permit only when GSD's fresh status is `passed`, the run's Validate
+    /// agent PASS is on the current HEAD over a clean tree (D-45 rule 1, D-46),
+    /// and the external review is not configured or clean on that HEAD (55.1,
+    /// D-22).
     pub(crate) fn can_finish(evidence: &Evidence) -> Option<FinishPermit> {
-        (evidence.status() == Some(GsdStatus::Passed) && evidence.agent_pass_on_head)
-            .then_some(FinishPermit { _sealed: () })
+        (evidence.status() == Some(GsdStatus::Passed)
+            && evidence.agent_pass_on_head
+            && matches!(
+                evidence.review,
+                ReviewFact::NotConfigured | ReviewFact::Clean(_)
+            ))
+        .then_some(FinishPermit { _sealed: () })
     }
 }
 pub(crate) use finish_permit::{FinishPermit, can_finish};
@@ -2050,11 +2106,16 @@ pub(crate) fn handle_validate_outcome(
         None => TreeRead::Clean,
     };
     let evidence = match &pass_head {
-        Some(head) => evidence_from_reads(read, Some(head), Ok(head), &tree),
+        Some(head) => {
+            let review = crate::review::review_fact(project_root, state, Ok(head));
+            evidence_from_reads(read, Some(head), Ok(head), &tree, review)
+        }
         None => Evidence {
             read,
             agent_pass_on_head: false,
             no_pass_cause: None,
+            // No PASS counts here, so no review row is read.
+            review: ReviewFact::NotConfigured,
         },
     };
     let pass_head = pass_head.filter(|_| evidence.agent_pass_on_head);
@@ -2403,11 +2464,128 @@ fn run_step(
                 arm,
             )
         }
+        Step::Review { acknowledge } => run_review_step(
+            project_root,
+            state,
+            stage,
+            acknowledge,
+            reason,
+            rejected_kind,
+        ),
+        // 55.1 (D-08): the review's blocking findings run `/gsd-quick`; the
+        // loop-back commit makes the next round due (review item 10).
+        Step::ReviewFix(note) => loop_back_to_code(
+            project_root,
+            state,
+            FixType::Quick,
+            Some(note),
+            None,
+            LoopBackReason::ReviewFindings,
+            false,
+        ),
         Step::Gate | Step::End => Err(CliError::Message(format!(
             "phase {}: the {} step has no route at {stage}",
             state.phase,
             step.name()
         ))),
+    }
+}
+
+/// The `/gsd-quick` note for a blocking review round under the cap (55.1,
+/// D-08, D-12). It names its source first, since the quick prompt's lead speaks
+/// of the operator, and names no severity: the review command decides what
+/// blocks (D-04, review item 5). [auto] Research open question 2: the existing
+/// quick prompt is reused unchanged.
+pub(crate) fn review_quick_note(summary: &ReviewSummary) -> String {
+    format!(
+        "External review round {} of {} (DevFlow's review command, not the operator) found \
+         blocking findings. Read the full report at {} and fix each finding the report marks \
+         as blocking; change nothing else.",
+        summary.round,
+        summary.cap,
+        summary.report_path.display()
+    )
+}
+
+/// Run the external review round at Validate and route on its result (55.1,
+/// D-08, D-11). A stop during the round is advance safe point 5: the round's
+/// command group is killed, no result is read and the round count is unchanged,
+/// so a resume reruns the round from the start.
+fn run_review_step(
+    project_root: &Path,
+    state: &mut State,
+    stage: Stage,
+    acknowledge: Vec<String>,
+    reason: LoopBackReason,
+    rejected_kind: Option<GateKind>,
+) -> Result<Option<StageLaunch>, CliError> {
+    if stage != Stage::Validate {
+        return Err(CliError::Message(format!(
+            "phase {}: the external review runs only at Validate, not at {stage}",
+            state.phase
+        )));
+    }
+    let _ = close_gate(project_root, state.phase, stage);
+    commit(state, |s| {
+        s.gate_pending = false;
+        if !acknowledge.is_empty() {
+            s.review_command_ack = acknowledge.clone();
+        }
+    })?;
+    let token = with_stop_token(StopToken::clone);
+    let cancel = || token.as_ref().is_some_and(StopToken::stop_requested);
+    let failure = match crate::review::run_round(project_root, state, &cancel)? {
+        RoundEnd::Stopped => {
+            record_advance_stop(state, 5)?;
+            return Ok(None);
+        }
+        RoundEnd::Valid(_) => None,
+        RoundEnd::Failed(failure) => Some(failure),
+    };
+    let mut fresh = read_evidence(project_root, state);
+    if let Some(failure) = failure {
+        let config = crate::review::review_config(project_root).ok().flatten();
+        fresh.review = ReviewFact::Failed {
+            round: crate::review::next_round(state),
+            cap: crate::review::round_cap(state, config.as_ref()),
+            failure,
+        };
+    }
+    match next_step(Trigger::AfterValidate {
+        mode: state.mode,
+        evidence: &fresh,
+    }) {
+        Step::Review { .. } => Err(CliError::Message(format!(
+            "phase {}: the external review is due again straight after its round: HEAD moved \
+             during the round, so DevFlow stops rather than loop",
+            state.phase
+        ))),
+        Step::Gate => {
+            let kind = validate_gate_kind(AgentVerdict::Pass, &fresh.read, false);
+            let (context, event_context) =
+                validate_gate_context(kind, (AgentVerdict::Pass, &fresh), None, state, false);
+            let label = GateLabel {
+                kind,
+                gsd_status: fresh.status(),
+                not_before: None,
+            };
+            open_verification_gate(
+                project_root,
+                state,
+                (Stage::Validate, label),
+                (&context, &event_context),
+                false,
+            )
+        }
+        step => run_step(
+            project_root,
+            state,
+            stage,
+            step,
+            Some(&fresh),
+            reason,
+            rejected_kind,
+        ),
     }
 }
 
@@ -8399,8 +8577,9 @@ mod tests {
         let phase = PhaseId::new(5511);
         let (_stub_dir, stub) = stub_review_command(true);
         let (_gsd, mut state) = reviewed_validate_run(root, phase, &stub);
-        let outcome = handle_validate_outcome(root, &mut state, ValidateOutcome::Passed);
-        assert!(outcome.is_ok(), "{outcome:?}");
+        // The loop-back's Code launch fails in the agent-free child, after the
+        // loop-back's commit and event, which are what this control reads.
+        let _ = handle_validate_outcome(root, &mut state, ValidateOutcome::Passed);
         let events = phase_events(root, phase);
         assert!(
             events_named(root, phase, "workflow_finished").is_empty(),
@@ -10536,7 +10715,9 @@ mod tests {
                 Recorded::Other => Some("0".repeat(40)),
                 Recorded::None => None,
             };
-            let evidence = read_evidence(root, phase, recorded_head.as_deref());
+            let mut run = State::new(phase, AgentKind::Claude, Mode::Auto, root.to_path_buf());
+            run.validate_pass_head = recorded_head.clone();
+            let evidence = read_evidence(root, &run);
             assert_eq!(
                 can_finish(&evidence).is_some(),
                 permit,
@@ -12523,6 +12704,9 @@ mod tests {
                 self.recorded.as_deref(),
                 self.current.as_deref().ok_or("a planted HEAD failure"),
                 &tree,
+                // 55.1: no review is configured, so the property's routes are
+                // the D-45 table's as before.
+                ReviewFact::NotConfigured,
             )
         }
 
@@ -12791,6 +12975,8 @@ mod tests {
                 Some("abc123"),
                 Ok("abc123"),
                 &TreeRead::Clean,
+                // Review item 11: no review, so this test's routes stay as they are.
+                ReviewFact::NotConfigured,
             )
         };
 

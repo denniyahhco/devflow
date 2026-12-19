@@ -529,6 +529,87 @@ pub struct State {
     /// `None` also means "the state was written by a binary predating this field".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launch_failure: Option<String>,
+    /// The run's `--reviewers` override for the external review (55.1, D-03):
+    /// the lane names passed to the review command. Empty means the
+    /// `[review] reviewers` default from `devflow.toml`.
+    ///
+    /// Lifecycle: written at `start` and `resume`; no stage move clears it.
+    /// Empty also means "the state was written by a binary predating this field".
+    #[serde(default)]
+    pub review_reviewers: Vec<String>,
+    /// The run's `--review-rounds` override of the review round cap (55.1,
+    /// D-14). `None` means the `[review] rounds` value, else 3.
+    ///
+    /// Lifecycle: written at `start` and `resume`; no stage move clears it.
+    #[serde(default)]
+    pub review_round_cap: Option<u32>,
+    /// The base the first review round reviewed from: `git merge-base` of the
+    /// run's base branch and HEAD (55.1, D-10).
+    ///
+    /// Lifecycle: recorded once, in the start commit of round 1; fixed for the
+    /// rest of the run.
+    #[serde(default)]
+    pub review_base: Option<String>,
+    /// The project-relative report path of each valid review round, in order
+    /// (55.1, D-21). Its length is the number of rounds done; the next round's
+    /// number is that length plus one.
+    ///
+    /// Lifecycle: grows by exactly one in the commit that records a valid round;
+    /// a failed or stopped round adds nothing (D-11, D-13).
+    #[serde(default)]
+    pub review_reports: Vec<String>,
+    /// The HEAD the last valid review round reviewed (55.1, D-10).
+    ///
+    /// Lifecycle: set in the commit that records a valid round.
+    #[serde(default)]
+    pub review_head: Option<String>,
+    /// Whether the last valid review round blocked (55.1, D-04). `None` means
+    /// no valid round has run.
+    ///
+    /// Lifecycle: set in the commit that records a valid round.
+    #[serde(default)]
+    pub review_blocking: Option<bool>,
+    /// The bounded `blocking_findings` titles of the last valid round, for
+    /// display only: they never route (55.1, operator 2026-12-18).
+    ///
+    /// Lifecycle: replaced in the commit that records a valid round.
+    #[serde(default)]
+    pub review_findings: Vec<String>,
+    /// A fix pass ran at Validate since the last valid review round, so the next
+    /// round is due even on the same HEAD (55.1, D-08, review item 10).
+    ///
+    /// Lifecycle: set in the commit of a loop-back to Code for the review's
+    /// findings; cleared in the commit that records the next valid round.
+    /// `false` also means "the state was written by a binary predating this field".
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub review_fix_pending: bool,
+    /// The reviewer files acknowledged at a reviewer-changed gate (55.1, D-25,
+    /// review item 3): sorted `<project-relative path> <blob or "deleted">`
+    /// entries, one per changed reviewer file.
+    ///
+    /// Lifecycle: replaced by the approve of a reviewer-changed gate; no stage
+    /// move clears it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub review_command_ack: Vec<String>,
+    /// This run requires an external review (55.1, D-29, D-30): with it set, a
+    /// missing `[review]` table, a missing `command` or an invalid config is a
+    /// review failure, never "not configured", so editing `devflow.toml` cannot
+    /// drop the review silently.
+    ///
+    /// Lifecycle: set at `start` when `[review] command` is configured, and in
+    /// the start commit of every review round; never cleared during the run.
+    /// `false` also means "the state was written by a binary predating this field".
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub review_required: bool,
+    /// A review round is under way or unfinished (55.1, review item 7).
+    ///
+    /// Lifecycle: set in the commit before the review command is spawned;
+    /// cleared in the commit that records a valid round or loops the run back to
+    /// Code. A stop, a crash or a failed round leaves it set, so a resume knows a
+    /// round is still owed. `false` also means "the state was written by a
+    /// binary predating this field".
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub review_running: bool,
 }
 
 /// Supported coding agents.
@@ -653,6 +734,17 @@ impl State {
             validate_reject_quick_pass: false,
             launch_id: None,
             launch_failure: None,
+            review_reviewers: Vec::new(),
+            review_round_cap: None,
+            review_base: None,
+            review_reports: Vec::new(),
+            review_head: None,
+            review_blocking: None,
+            review_findings: Vec::new(),
+            review_fix_pending: false,
+            review_command_ack: Vec::new(),
+            review_required: false,
+            review_running: false,
         }
     }
 }

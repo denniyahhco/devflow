@@ -1,4 +1,985 @@
 //! The external review round before a run finishes (Phase 55.1, issue #289).
+//!
+//! After an Auto Validate reads GSD's `passed` with the agent PASS on HEAD, a
+//! run whose `devflow.toml` names a `[review] command` runs that one command in
+//! the phase worktree before it can finish (D-01, D-07, D-08). DevFlow launches
+//! no agent for it and never uses `/gsd-code-review`. The command is exec'd as
+//! an argv vector, bounded by `timeout_secs` and run in its own process group
+//! (D-05); DevFlow passes the round contract as `DEVFLOW_REVIEW_*` variables
+//! (D-03, D-10) and reads the D-04 result back from `DEVFLOW_REVIEW_RESULT`.
+//! The round's files live under `.devflow/reviews/phase-<padded>/round-<n>/`,
+//! outside the tracked tree (D-21). The review's outcome joins the D-45
+//! evidence as a [`ReviewFact`] (D-22); a valid round is recorded in one state
+//! commit, and only there does the round count rise (D-11, D-14).
+//!
+//! Decisions D-01..D-25 of the phase's CONTEXT shape this module; D-29 and D-30
+//! add [`State::review_required`]. The D-04 result type is CLI-local on purpose:
+//! it is read by hand from a [`serde_json::Value`] (this crate has no `serde`
+//! derive dependency), and keeping it out of `devflow-core` costs no semver
+//! surface (D-04).
+
+use crate::CliError;
+use crate::pipeline_launch::commit;
+use crate::pipeline_outcomes::{evidence_root, truncate_reason};
+use devflow_core::events;
+use devflow_core::gates::{GATE_CONTEXT_DISPLAY_CHARS, render_gate_context};
+use devflow_core::state::State;
+use serde_json::Value;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::process::ExitStatus;
+use std::time::{Duration, Instant};
+
+/// Where the review command writes its D-04 result (a file path).
+pub(crate) const REVIEW_RESULT_ENV: &str = "DEVFLOW_REVIEW_RESULT";
+/// The round's directory, for the report and anything else the command keeps.
+pub(crate) const REVIEW_DIR_ENV: &str = "DEVFLOW_REVIEW_DIR";
+/// The base the review is measured from: the merge-base recorded at round 1.
+pub(crate) const REVIEW_BASE_ENV: &str = "DEVFLOW_REVIEW_BASE";
+/// The commit this round reviews from: the last reviewed HEAD, else the base.
+pub(crate) const REVIEW_FROM_ENV: &str = "DEVFLOW_REVIEW_FROM";
+/// The HEAD this round reviews.
+pub(crate) const REVIEW_HEAD_ENV: &str = "DEVFLOW_REVIEW_HEAD";
+/// This round's number, from 1.
+pub(crate) const REVIEW_ROUND_ENV: &str = "DEVFLOW_REVIEW_ROUND";
+/// The round cap.
+pub(crate) const REVIEW_CAP_ENV: &str = "DEVFLOW_REVIEW_CAP";
+/// How many lanes must return a review for the result to count.
+pub(crate) const REVIEW_MIN_LANES_ENV: &str = "DEVFLOW_REVIEW_MIN_LANES";
+/// The phase, as DevFlow displays it.
+pub(crate) const REVIEW_PHASE_ENV: &str = "DEVFLOW_REVIEW_PHASE";
+/// The absolute path of the previous round's report, from round 2 on.
+pub(crate) const REVIEW_PREVIOUS_REPORT_ENV: &str = "DEVFLOW_REVIEW_PREVIOUS_REPORT";
+/// The reviewer lanes to run, comma-separated.
+pub(crate) const REVIEWERS_ENV: &str = "DEVFLOW_REVIEWERS";
+
+/// Lanes that must return a review (`findings` or `clean`) for a result to
+/// count (D-20).
+pub(crate) const DEFAULT_MIN_LANES: u32 = 2;
+/// The bound on one review command run, in seconds: 45 minutes (D-05).
+pub(crate) const DEFAULT_TIMEOUT_SECS: u64 = 2700;
+/// The round cap (D-14).
+pub(crate) const DEFAULT_ROUNDS: u32 = 3;
+/// At most this many `blocking_findings` titles are kept (operator Q1).
+pub(crate) const MAX_FINDING_TITLES: usize = 10;
+/// Each kept title is one sanitized line of at most this many characters.
+pub(crate) const FINDING_TITLE_CHARS: usize = 200;
+
+/// How often a running review command is polled for its exit and a stop.
+const REVIEW_POLL: Duration = Duration::from_millis(100);
+
+/// What a required review with no command says (D-29, review item 2).
+const REQUIRED_REVIEW_HAS_NO_COMMAND: &str = "devflow.toml has no [review] command, and this run \
+     requires a review (D-29); restore it, or abort the run";
+
+/// The `[review]` table of `devflow.toml`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ReviewConfig {
+    /// The command, as an argv vector: run with no shell.
+    pub(crate) command: Vec<String>,
+    /// The default reviewer lanes, passed in [`REVIEWERS_ENV`].
+    pub(crate) reviewers: Vec<String>,
+    /// [`DEFAULT_MIN_LANES`] unless set.
+    pub(crate) min_lanes: u32,
+    /// [`DEFAULT_TIMEOUT_SECS`] unless set.
+    pub(crate) timeout_secs: u64,
+    /// [`DEFAULT_ROUNDS`] unless set.
+    pub(crate) rounds: u32,
+}
+
+/// The `[review]` table of `project_root/devflow.toml`. A missing file, no
+/// `[review]` table, or a table without `command` is `Ok(None)`: no review
+/// (D-02). A file that does not parse is `Err("devflow.toml: <error>")`, and
+/// any other read error is an `Err` naming the file. [auto] Unlike
+/// `rotate_at_utilization` this never warns and defaults: a configured review
+/// is never silently skipped. Missing keys take the defaults; a key of the
+/// wrong type is refused naming it.
+pub(crate) fn review_config(project_root: &Path) -> Result<Option<ReviewConfig>, String> {
+    let path = project_root.join("devflow.toml");
+    let contents = match std::fs::read_to_string(&path) {
+        Ok(contents) => contents,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(format!(
+                "devflow.toml: {} could not be read ({error})",
+                path.display()
+            ));
+        }
+    };
+    let table = toml::from_str::<toml::Table>(&contents)
+        .map_err(|error| format!("devflow.toml: {error}"))?;
+    let Some(review) = table.get("review") else {
+        return Ok(None);
+    };
+    let toml::Value::Table(review) = review else {
+        return Err("devflow.toml: `review` must be a table ([review])".to_string());
+    };
+    let Some(command) = review.get("command") else {
+        return Ok(None);
+    };
+    let strings = |key: &str, value: &toml::Value| -> Result<Vec<String>, String> {
+        let refused = || format!("devflow.toml: review.{key} must be an array of strings");
+        value
+            .as_array()
+            .ok_or_else(refused)?
+            .iter()
+            .map(|item| item.as_str().map(str::to_string).ok_or_else(refused))
+            .collect()
+    };
+    let positive = |key: &str, default: u64| -> Result<u64, String> {
+        match review.get(key) {
+            None => Ok(default),
+            Some(toml::Value::Integer(value)) if *value > 0 => Ok(u64::try_from(*value)
+                .map_err(|_| format!("devflow.toml: review.{key} is out of range"))?),
+            Some(other) => Err(format!(
+                "devflow.toml: review.{key} must be a whole number above 0 (got {other})"
+            )),
+        }
+    };
+    let small = |key: &str, default: u32| -> Result<u32, String> {
+        u32::try_from(positive(key, u64::from(default))?)
+            .map_err(|_| format!("devflow.toml: review.{key} is out of range"))
+    };
+    let reviewers = match review.get("reviewers") {
+        Some(value) => strings("reviewers", value)?,
+        None => Vec::new(),
+    };
+    Ok(Some(ReviewConfig {
+        command: strings("command", command)?,
+        reviewers,
+        min_lanes: small("min_lanes", DEFAULT_MIN_LANES)?,
+        timeout_secs: positive("timeout_secs", DEFAULT_TIMEOUT_SECS)?,
+        rounds: small("rounds", DEFAULT_ROUNDS)?,
+    }))
+}
+
+/// What one reviewer lane did (D-04).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LaneOutcome {
+    /// The lane reviewed and found something.
+    Findings,
+    /// The lane reviewed and found nothing.
+    Clean,
+    /// The lane ran and returned no review.
+    Dropped,
+    /// The lane did not run.
+    Skipped,
+}
+
+impl LaneOutcome {
+    /// The outcome named `name` in the D-04 result, lowercase.
+    pub(crate) fn from_name(name: &str) -> Option<LaneOutcome> {
+        match name {
+            "findings" => Some(LaneOutcome::Findings),
+            "clean" => Some(LaneOutcome::Clean),
+            "dropped" => Some(LaneOutcome::Dropped),
+            "skipped" => Some(LaneOutcome::Skipped),
+            _ => None,
+        }
+    }
+
+    /// The outcome's name, as the result and the events spell it.
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            LaneOutcome::Findings => "findings",
+            LaneOutcome::Clean => "clean",
+            LaneOutcome::Dropped => "dropped",
+            LaneOutcome::Skipped => "skipped",
+        }
+    }
+
+    /// Whether the lane returned a review, the only lanes that count toward
+    /// the minimum (D-04a, D-20).
+    pub(crate) fn returned(self) -> bool {
+        matches!(self, LaneOutcome::Findings | LaneOutcome::Clean)
+    }
+}
+
+/// One lane of a D-04 result.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Lane {
+    /// The lane's name.
+    pub(crate) name: String,
+    /// What it did.
+    pub(crate) outcome: LaneOutcome,
+    /// Why it dropped or skipped, when the command says.
+    pub(crate) reason: Option<String>,
+    /// How many citations it made, recorded and never judged.
+    pub(crate) citations: Option<u64>,
+}
+
+/// A D-04 result that DevFlow accepted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ReviewResult {
+    /// Whether the review blocks the finish. The only field that routes.
+    pub(crate) blocking: bool,
+    /// Every lane, counted or not.
+    pub(crate) lanes: Vec<Lane>,
+    /// The report, an existing file, absolute.
+    pub(crate) report: PathBuf,
+    /// The bounded titles of the blocking findings, display only.
+    pub(crate) blocking_findings: Vec<String>,
+}
+
+/// Read the D-04 result at `result_path`. A relative `report` resolves against
+/// `round_dir`, and must name an existing file inside it. Fewer than
+/// `min_lanes` returned lanes is a failure even when the result blocks
+/// (D-04a). `blocking_findings` is optional and display-only: anything but an
+/// array of strings is dropped, and the kept titles are bounded here, the one
+/// place they are (operator Q1).
+pub(crate) fn parse_result(
+    result_path: &Path,
+    round_dir: &Path,
+    min_lanes: u32,
+) -> Result<ReviewResult, ReviewFailure> {
+    let text = std::fs::read_to_string(result_path).map_err(|_| ReviewFailure::NoResult)?;
+    let value = serde_json::from_str::<Value>(&text)
+        .map_err(|error| ReviewFailure::BadResult(format!("the result is not JSON: {error}")))?;
+    let Some(object) = value.as_object() else {
+        return Err(ReviewFailure::BadResult(
+            "the result is not a JSON object".to_string(),
+        ));
+    };
+    let blocking = object
+        .get("blocking")
+        .and_then(Value::as_bool)
+        .ok_or_else(|| ReviewFailure::BadResult("`blocking` must be true or false".to_string()))?;
+    let lanes = object
+        .get("lanes")
+        .and_then(Value::as_array)
+        .ok_or_else(|| ReviewFailure::BadResult("`lanes` must be an array".to_string()))?
+        .iter()
+        .enumerate()
+        .map(|(index, lane)| parse_lane(index, lane))
+        .collect::<Result<Vec<Lane>, ReviewFailure>>()?;
+    let report = object
+        .get("report")
+        .and_then(Value::as_str)
+        .ok_or_else(|| ReviewFailure::BadResult("`report` must be a string".to_string()))?;
+    let report = round_dir.join(report);
+    if !report.starts_with(round_dir) || !report.is_file() {
+        return Err(ReviewFailure::NoReport);
+    }
+    let returned = u32::try_from(lanes.iter().filter(|lane| lane.outcome.returned()).count())
+        .unwrap_or(u32::MAX);
+    if returned < min_lanes {
+        return Err(ReviewFailure::TooFewLanes {
+            returned,
+            min: min_lanes,
+        });
+    }
+    let blocking_findings = object
+        .get("blocking_findings")
+        .and_then(Value::as_array)
+        .map(|titles| {
+            titles
+                .iter()
+                .filter_map(Value::as_str)
+                .take(MAX_FINDING_TITLES)
+                .map(|title| render_gate_context(title, FINDING_TITLE_CHARS))
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(ReviewResult {
+        blocking,
+        lanes,
+        report,
+        blocking_findings,
+    })
+}
+
+/// The lane at `index` of a D-04 result.
+fn parse_lane(index: usize, lane: &Value) -> Result<Lane, ReviewFailure> {
+    let field = |name: &str| format!("`lanes[{index}].{name}`");
+    let name = lane
+        .get("name")
+        .and_then(Value::as_str)
+        .ok_or_else(|| ReviewFailure::BadResult(format!("{} must be a string", field("name"))))?;
+    let outcome = lane
+        .get("outcome")
+        .and_then(Value::as_str)
+        .and_then(LaneOutcome::from_name)
+        .ok_or_else(|| {
+            ReviewFailure::BadResult(format!(
+                "{} must be findings, clean, dropped or skipped",
+                field("outcome")
+            ))
+        })?;
+    let reason = match lane.get("reason") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(reason)) => Some(reason.clone()),
+        Some(_) => {
+            return Err(ReviewFailure::BadResult(format!(
+                "{} must be a string",
+                field("reason")
+            )));
+        }
+    };
+    let citations = match lane.get("citations") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(value.as_u64().ok_or_else(|| {
+            ReviewFailure::BadResult(format!("{} must be a whole number", field("citations")))
+        })?),
+    };
+    Ok(Lane {
+        name: name.to_string(),
+        outcome,
+        reason,
+        citations,
+    })
+}
+
+/// The one joiner every display of the blocking titles uses (the quick note,
+/// a gate context, the finish line): the titles joined with "; ", cut to the
+/// display bound.
+#[allow(
+    dead_code,
+    reason = "55.1 plans 03, 04 and 09 join the titles into the quick note, the finish line and the review gates"
+)]
+pub(crate) fn findings_line(titles: &[String]) -> String {
+    render_gate_context(&titles.join("; "), GATE_CONTEXT_DISPLAY_CHARS)
+}
+
+/// Why a review round produced no valid result. Never persisted: a failed
+/// round counts no round (D-13).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ReviewFailure {
+    /// The command ran past `timeout_secs`; its group was killed (D-05).
+    Timeout,
+    /// The command exited non-zero, or by a signal (`None`).
+    Exit(Option<i32>),
+    /// The command could not be started.
+    Spawn(String),
+    /// Waiting for the command failed; its group was killed.
+    Wait(String),
+    /// The command exited 0 and wrote no result.
+    NoResult,
+    /// The result is not the D-04 shape; names the field.
+    BadResult(String),
+    /// The result's `report` names no file inside the round directory.
+    NoReport,
+    /// Fewer lanes returned a review than the minimum (D-04a).
+    TooFewLanes {
+        /// Lanes that returned `findings` or `clean`.
+        returned: u32,
+        /// The minimum.
+        min: u32,
+    },
+    /// The `[review]` config is missing where a review is required, or invalid.
+    Config(String),
+    /// A git read the round needs failed.
+    Git(String),
+}
+
+impl ReviewFailure {
+    /// The failure's name in events: no path, no tool text (Pitfall 11).
+    pub(crate) fn label(&self) -> &'static str {
+        match self {
+            ReviewFailure::Timeout => "timeout",
+            ReviewFailure::Exit(_) => "exit",
+            ReviewFailure::Spawn(_) => "spawn",
+            ReviewFailure::Wait(_) => "wait",
+            ReviewFailure::NoResult => "no_result",
+            ReviewFailure::BadResult(_) => "bad_result",
+            ReviewFailure::NoReport => "no_report",
+            ReviewFailure::TooFewLanes { .. } => "too_few_lanes",
+            ReviewFailure::Config(_) => "config",
+            ReviewFailure::Git(_) => "git",
+        }
+    }
+
+    /// The failure in full, for the operator.
+    pub(crate) fn detail(&self) -> String {
+        match self {
+            ReviewFailure::Timeout => {
+                "the review command ran past its timeout_secs; its process group was killed"
+                    .to_string()
+            }
+            ReviewFailure::Exit(Some(code)) => format!("the review command exited {code}"),
+            ReviewFailure::Exit(None) => "the review command was ended by a signal".to_string(),
+            ReviewFailure::Spawn(error) => format!("the review command could not start: {error}"),
+            ReviewFailure::Wait(error) => {
+                format!("the review command could not be waited for: {error}")
+            }
+            ReviewFailure::NoResult => {
+                format!("the review command exited 0 and wrote no result to {REVIEW_RESULT_ENV}")
+            }
+            ReviewFailure::BadResult(error) => format!("the review result is invalid: {error}"),
+            ReviewFailure::NoReport => {
+                "the review result's report names no file inside the round directory".to_string()
+            }
+            ReviewFailure::TooFewLanes { returned, min } => {
+                format!("only {returned} review lane(s) returned a review; at least {min} must")
+            }
+            ReviewFailure::Config(error) | ReviewFailure::Git(error) => error.clone(),
+        }
+    }
+}
+
+/// The last valid round, as the routes and the displays read it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ReviewSummary {
+    /// The round's number, from 1.
+    pub(crate) round: u32,
+    /// The round cap.
+    pub(crate) cap: u32,
+    /// The report, relative to the project root.
+    pub(crate) report: String,
+    /// The report's absolute path.
+    pub(crate) report_path: PathBuf,
+    /// The round's bounded blocking titles.
+    pub(crate) findings: Vec<String>,
+}
+
+/// The review's part of the D-45 evidence (D-22): what the finish check and
+/// the table read. Nothing here reads a gate kind.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ReviewFact {
+    /// No `[review] command`, and the run requires no review (D-02).
+    NotConfigured,
+    /// A round is owed: none has run on this HEAD, or a fix pass ran since.
+    Due,
+    /// A reviewer file changed and is not acknowledged (D-25). `changes` holds
+    /// every changed file as a sorted `<project-relative path> <blob or
+    /// "deleted">` entry, the shape of [`State::review_command_ack`].
+    ReviewerChanged {
+        /// The changed reviewer files.
+        changes: Vec<String>,
+    },
+    /// The last valid round on this HEAD does not block.
+    Clean(ReviewSummary),
+    /// The last valid round on this HEAD blocks, below the cap.
+    BlockingUnderCap(ReviewSummary),
+    /// The last valid round on this HEAD blocks, at the cap.
+    BlockingAtCap(ReviewSummary),
+    /// The round just run, or the review's config or HEAD, failed.
+    Failed {
+        /// The round that failed.
+        round: u32,
+        /// The round cap.
+        cap: u32,
+        /// Why.
+        failure: ReviewFailure,
+    },
+}
+
+/// The number of the next review round: the valid rounds recorded, plus one.
+pub(crate) fn next_round(state: &State) -> u32 {
+    u32::try_from(state.review_reports.len())
+        .unwrap_or(u32::MAX)
+        .saturating_add(1)
+}
+
+/// The run's round cap: its `--review-rounds` override, else the config's
+/// `rounds`, else [`DEFAULT_ROUNDS`].
+pub(crate) fn round_cap(state: &State, config: Option<&ReviewConfig>) -> u32 {
+    state
+        .review_round_cap
+        .unwrap_or_else(|| config.map_or(DEFAULT_ROUNDS, |config| config.rounds))
+}
+
+/// The review fact, from the config read, the run's state, the evidence root's
+/// HEAD read and the changed reviewer files (D-22, D-29). Pure. The rows, in
+/// order: no command and no requirement is `NotConfigured`; no command with
+/// the requirement, or an invalid config, is `Failed{Config}`; an
+/// unacknowledged reviewer change gates; a failed HEAD read is `Failed{Git}`;
+/// a round is `Due` until a valid one ran on this HEAD with no fix pass since;
+/// then the last round's result, against the cap.
+pub(crate) fn fact_from(
+    config: Result<Option<&ReviewConfig>, &str>,
+    state: &State,
+    project_root: &Path,
+    head: Result<&str, &str>,
+    changed: &[String],
+) -> ReviewFact {
+    let round = next_round(state);
+    let config = match config {
+        Ok(Some(config)) => config,
+        Ok(None) if !state.review_required => return ReviewFact::NotConfigured,
+        Ok(None) => {
+            return ReviewFact::Failed {
+                round,
+                cap: round_cap(state, None),
+                failure: ReviewFailure::Config(REQUIRED_REVIEW_HAS_NO_COMMAND.to_string()),
+            };
+        }
+        Err(error) => {
+            return ReviewFact::Failed {
+                round,
+                cap: round_cap(state, None),
+                failure: ReviewFailure::Config(error.to_string()),
+            };
+        }
+    };
+    let cap = round_cap(state, Some(config));
+    if changed
+        .iter()
+        .any(|change| !state.review_command_ack.contains(change))
+    {
+        return ReviewFact::ReviewerChanged {
+            changes: changed.to_vec(),
+        };
+    }
+    let head = match head {
+        Ok(head) => head,
+        Err(error) => {
+            return ReviewFact::Failed {
+                round,
+                cap,
+                failure: ReviewFailure::Git(error.to_string()),
+            };
+        }
+    };
+    let blocking = match state.review_blocking {
+        Some(blocking)
+            if state.review_head.as_deref() == Some(head) && !state.review_fix_pending =>
+        {
+            blocking
+        }
+        _ => return ReviewFact::Due,
+    };
+    let report = state.review_reports.last().cloned().unwrap_or_default();
+    let summary = ReviewSummary {
+        round: round.saturating_sub(1),
+        cap,
+        report_path: project_root.join(&report),
+        report,
+        findings: state.review_findings.clone(),
+    };
+    if !blocking {
+        ReviewFact::Clean(summary)
+    } else if summary.round >= cap {
+        ReviewFact::BlockingAtCap(summary)
+    } else {
+        ReviewFact::BlockingUnderCap(summary)
+    }
+}
+
+/// [`fact_from`] over this checkout's `devflow.toml`. Plan 02 wires the D-25
+/// reviewer-change read; until then no change is read.
+pub(crate) fn review_fact(
+    project_root: &Path,
+    state: &State,
+    head: Result<&str, &str>,
+) -> ReviewFact {
+    let config = review_config(project_root);
+    fact_from(
+        config.as_ref().map(Option::as_ref).map_err(String::as_str),
+        state,
+        project_root,
+        head,
+        &[],
+    )
+}
+
+/// One review command run.
+#[derive(Debug, Clone)]
+pub(crate) struct CommandSpec {
+    /// The program, argv[0].
+    pub(crate) program: String,
+    /// The rest of argv.
+    pub(crate) args: Vec<String>,
+    /// The working directory: the evidence root.
+    pub(crate) cwd: PathBuf,
+    /// The round contract's variables.
+    pub(crate) env: Vec<(&'static str, OsString)>,
+    /// Where stdout and stderr go.
+    pub(crate) log: PathBuf,
+    /// The bound.
+    pub(crate) timeout: Duration,
+}
+
+/// How a review command run ended.
+#[derive(Debug)]
+pub(crate) enum RunEnd {
+    /// The command exited.
+    Exited(ExitStatus),
+    /// The bound ran out; the group was killed.
+    TimedOut,
+    /// The cancel answered `true`; the group was killed.
+    Cancelled,
+    /// The command could not be started.
+    SpawnFailed(String),
+    /// Waiting for it failed; the group was killed.
+    WaitFailed(String),
+}
+
+/// Run `spec` bounded and cancellable (D-05, D-11): exec'd through
+/// [`devflow_core::git::hermetic_command`] with no shell, in its own process
+/// group, stdin `/dev/null`, stdout and stderr in `spec.log`. Polled every
+/// 100 ms; a cancel or the bound kills the whole group and reaps the leader.
+/// The shape copies the gate notify hook's runner (`gates.rs` `await_hook`,
+/// `kill_hook_group`); plan 08 adds the leftover sweep after a normal exit.
+pub(crate) fn run_command(spec: &CommandSpec, cancel: &dyn Fn() -> bool) -> RunEnd {
+    use std::os::unix::process::CommandExt;
+    let log = match std::fs::File::create(&spec.log) {
+        Ok(log) => log,
+        Err(error) => {
+            return RunEnd::SpawnFailed(format!(
+                "the round's command.log could not be created: {error}"
+            ));
+        }
+    };
+    let log_err = match log.try_clone() {
+        Ok(log_err) => log_err,
+        Err(error) => {
+            return RunEnd::SpawnFailed(format!(
+                "the round's command.log could not be shared: {error}"
+            ));
+        }
+    };
+    let mut command = devflow_core::git::hermetic_command(&spec.program, &spec.cwd);
+    command
+        .args(&spec.args)
+        .envs(spec.env.iter().map(|(name, value)| (name, value)))
+        .stdin(std::process::Stdio::null())
+        .stdout(log)
+        .stderr(log_err)
+        .process_group(0);
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) => return RunEnd::SpawnFailed(error.to_string()),
+    };
+    let started = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return RunEnd::Exited(status),
+            Ok(None) => {}
+            Err(error) => {
+                kill_group(&mut child);
+                return RunEnd::WaitFailed(error.to_string());
+            }
+        }
+        if cancel() {
+            kill_group(&mut child);
+            return RunEnd::Cancelled;
+        }
+        let waited = started.elapsed();
+        if waited >= spec.timeout {
+            kill_group(&mut child);
+            return RunEnd::TimedOut;
+        }
+        std::thread::sleep(REVIEW_POLL.min(spec.timeout - waited));
+    }
+}
+
+/// Kill a review command's whole process group and reap its leader.
+fn kill_group(child: &mut std::process::Child) {
+    if let Ok(pgid) = libc::pid_t::try_from(child.id()) {
+        // SAFETY: killpg has no memory preconditions. The group is the review
+        // command's own (`process_group(0)` made it the leader), and the leader
+        // is not reaped yet, so the id cannot name another group.
+        unsafe { libc::killpg(pgid, libc::SIGKILL) };
+    }
+    let _ = child.wait();
+}
+
+/// How a review round ended.
+#[derive(Debug)]
+pub(crate) enum RoundEnd {
+    /// A valid result, recorded in one state commit.
+    Valid(
+        #[allow(
+            dead_code,
+            reason = "the caller routes on the recorded state; the result is kept for later readers"
+        )]
+        ReviewResult,
+    ),
+    /// No valid result; nothing recorded, no round counted (D-13).
+    Failed(ReviewFailure),
+    /// A stop ended the round; no result read, no round counted (D-11).
+    Stopped,
+}
+
+/// One git read in `dir`, its trimmed first line, or git's error.
+fn git_line(dir: &Path, args: &[&str]) -> Result<String, String> {
+    let output = devflow_core::git::hermetic_command("git", dir)
+        .args(args)
+        .output()
+        .map_err(|error| format!("git {} could not run: {error}", args.join(" ")))?;
+    if !output.status.success() {
+        return Err(format!(
+            "git {} exited {}: {}",
+            args.join(" "),
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let line = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if line.is_empty() {
+        return Err(format!("git {} printed nothing", args.join(" ")));
+    }
+    Ok(line)
+}
+
+/// Run one review round of `state`'s run (D-01, D-05, D-10, D-11, D-21).
+///
+/// 1. Reads the config (a required review with none, or an invalid one, fails
+///    the round with nothing spawned), the HEAD of the evidence root and the
+///    base, and prepares a fresh round directory, so an unfinished attempt is
+///    rerun from the start and no earlier `result.json` survives the spawn.
+/// 2. Commits `review_running`, `review_required` (D-30) and, at round 1,
+///    `review_base`, before the spawn, and emits `review_started`.
+/// 3. Runs the command with the round contract in its environment.
+/// 4. A stop returns [`RoundEnd::Stopped`] with no commit, so `review_running`
+///    stays set and the round count is unchanged.
+/// 5. A valid result is recorded in one commit, the only place the round
+///    count rises.
+/// 6. A failure records nothing, so `review_running` stays set and a resume
+///    reruns the round.
+///
+/// Events carry no absolute path and no failure detail (Pitfall 11).
+pub(crate) fn run_round(
+    project_root: &Path,
+    state: &mut State,
+    cancel: &dyn Fn() -> bool,
+) -> Result<RoundEnd, CliError> {
+    let round = next_round(state);
+    let config = match review_config(project_root) {
+        Ok(Some(config)) => config,
+        Ok(None) => {
+            let cap = round_cap(state, None);
+            let failure = ReviewFailure::Config(REQUIRED_REVIEW_HAS_NO_COMMAND.to_string());
+            return Ok(round_failed(project_root, state, (round, cap), failure));
+        }
+        Err(error) => {
+            let cap = round_cap(state, None);
+            return Ok(round_failed(
+                project_root,
+                state,
+                (round, cap),
+                ReviewFailure::Config(error),
+            ));
+        }
+    };
+    let cap = round_cap(state, Some(&config));
+    let Some((program, args)) = config.command.split_first() else {
+        let failure = ReviewFailure::Config("devflow.toml: review.command is empty".to_string());
+        return Ok(round_failed(project_root, state, (round, cap), failure));
+    };
+    let worktree = evidence_root(project_root, state);
+    let head = match git_line(&worktree, &["rev-parse", "HEAD"]) {
+        Ok(head) => head,
+        Err(error) => {
+            return Ok(round_failed(
+                project_root,
+                state,
+                (round, cap),
+                ReviewFailure::Git(error),
+            ));
+        }
+    };
+    let base = match &state.review_base {
+        Some(base) => base.clone(),
+        None => {
+            // [auto] research A6: the merge-base of the run's base branch and
+            // HEAD, so the review covers the phase's own commits.
+            let branch = match &state.base_branch {
+                Some(branch) => branch.clone(),
+                None => match devflow_core::config::base_branch(project_root) {
+                    Ok(resolved) => resolved.value,
+                    Err(error) => {
+                        let failure = ReviewFailure::Config(error);
+                        return Ok(round_failed(project_root, state, (round, cap), failure));
+                    }
+                },
+            };
+            match git_line(&worktree, &["merge-base", &branch, "HEAD"]) {
+                Ok(base) => base,
+                Err(error) => {
+                    let failure = ReviewFailure::Git(error);
+                    return Ok(round_failed(project_root, state, (round, cap), failure));
+                }
+            }
+        }
+    };
+    let from = state.review_head.clone().unwrap_or_else(|| base.clone());
+    let phase_dir = project_root
+        .join(".devflow/reviews")
+        .join(format!("phase-{}", state.phase.padded()));
+    let round_dir = phase_dir.join(format!("round-{round}"));
+    // D-11: an unfinished attempt reruns from the start. At round 1 no valid
+    // round exists yet, so the whole phase directory is an aborted earlier
+    // run's and goes too ([auto] hygiene only: close-out copies just the rounds
+    // the state lists).
+    let stale = if round == 1 { &phase_dir } else { &round_dir };
+    let prepared = match std::fs::remove_dir_all(stale) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+    .and_then(|()| devflow_core::workflow::ensure_devflow_dir(&round_dir));
+    if let Err(error) = prepared {
+        let failure = ReviewFailure::Spawn(format!(
+            "the round directory {} could not be prepared: {error}",
+            round_dir.display()
+        ));
+        return Ok(round_failed(project_root, state, (round, cap), failure));
+    }
+    let reviewers = if state.review_reviewers.is_empty() {
+        config.reviewers.clone()
+    } else {
+        state.review_reviewers.clone()
+    };
+
+    // Review item 7: committed before the spawn, so a stop, a crash or a reboot
+    // from here on leaves the continuation a resume reads.
+    commit(state, |s| {
+        s.review_running = true;
+        s.review_required = true;
+        if s.review_base.is_none() {
+            s.review_base = Some(base.clone());
+        }
+    })?;
+    events::emit(
+        project_root,
+        state.phase,
+        "review_started",
+        serde_json::json!({
+            "round": round,
+            "cap": cap,
+            "base": base,
+            "from": from,
+            "head": head,
+            "reviewers": reviewers,
+        }),
+    );
+
+    let result_path = round_dir.join("result.json");
+    let mut env: Vec<(&'static str, OsString)> = vec![
+        (REVIEW_RESULT_ENV, result_path.clone().into_os_string()),
+        (REVIEW_DIR_ENV, round_dir.clone().into_os_string()),
+        (REVIEW_BASE_ENV, base.clone().into()),
+        (REVIEW_FROM_ENV, from.into()),
+        (REVIEW_HEAD_ENV, head.clone().into()),
+        (REVIEW_ROUND_ENV, round.to_string().into()),
+        (REVIEW_CAP_ENV, cap.to_string().into()),
+        (REVIEW_MIN_LANES_ENV, config.min_lanes.to_string().into()),
+        (REVIEW_PHASE_ENV, state.phase.to_string().into()),
+        (REVIEWERS_ENV, reviewers.join(",").into()),
+    ];
+    if round > 1
+        && let Some(previous) = state.review_reports.last()
+    {
+        env.push((
+            REVIEW_PREVIOUS_REPORT_ENV,
+            project_root.join(previous).into_os_string(),
+        ));
+    }
+    let spec = CommandSpec {
+        program: program.clone(),
+        args: args.to_vec(),
+        cwd: worktree,
+        env,
+        log: round_dir.join("command.log"),
+        timeout: Duration::from_secs(config.timeout_secs),
+    };
+    let failure = match run_command(&spec, cancel) {
+        RunEnd::Cancelled => {
+            events::emit(
+                project_root,
+                state.phase,
+                "review_finished",
+                serde_json::json!({ "round": round, "cap": cap, "outcome": "stopped" }),
+            );
+            return Ok(RoundEnd::Stopped);
+        }
+        RunEnd::TimedOut => ReviewFailure::Timeout,
+        RunEnd::SpawnFailed(error) => ReviewFailure::Spawn(error),
+        RunEnd::WaitFailed(error) => ReviewFailure::Wait(error),
+        RunEnd::Exited(status) if !status.success() => ReviewFailure::Exit(status.code()),
+        RunEnd::Exited(_) => match parse_result(&result_path, &round_dir, config.min_lanes) {
+            Ok(result) => {
+                return record_valid(project_root, state, (round, cap), &head, result);
+            }
+            Err(failure) => failure,
+        },
+    };
+    Ok(round_failed(project_root, state, (round, cap), failure))
+}
+
+/// Record a valid round in one state commit and emit `review_finished`.
+fn record_valid(
+    project_root: &Path,
+    state: &mut State,
+    (round, cap): (u32, u32),
+    head: &str,
+    result: ReviewResult,
+) -> Result<RoundEnd, CliError> {
+    let report = result
+        .report
+        .strip_prefix(project_root)
+        .unwrap_or(&result.report)
+        .to_string_lossy()
+        .into_owned();
+    commit(state, |s| {
+        s.review_reports.push(report.clone());
+        s.review_head = Some(head.to_string());
+        s.review_blocking = Some(result.blocking);
+        s.review_findings = result.blocking_findings.clone();
+        s.review_fix_pending = false;
+        s.review_running = false;
+    })?;
+    let lanes: Vec<Value> = result
+        .lanes
+        .iter()
+        .map(|lane| {
+            let mut entry = serde_json::json!({
+                "name": truncate_reason(&lane.name),
+                "outcome": lane.outcome.as_str(),
+            });
+            if let Some(citations) = lane.citations {
+                entry["citations"] = citations.into();
+            }
+            if let Some(reason) = &lane.reason {
+                entry["reason"] = truncate_reason(reason).into();
+            }
+            entry
+        })
+        .collect();
+    events::emit(
+        project_root,
+        state.phase,
+        "review_finished",
+        serde_json::json!({
+            "round": round,
+            "cap": cap,
+            "outcome": if result.blocking { "blocking" } else { "clean" },
+            "lanes": lanes,
+            "report": report,
+            "blocking_findings": result.blocking_findings,
+        }),
+    );
+    Ok(RoundEnd::Valid(result))
+}
+
+/// A failed round: `review_finished` with the failure's label, the detail on
+/// stderr for the operator, and no state change, so no round is counted and
+/// `review_running` stays set (D-11, D-13).
+fn round_failed(
+    project_root: &Path,
+    state: &State,
+    (round, cap): (u32, u32),
+    failure: ReviewFailure,
+) -> RoundEnd {
+    events::emit(
+        project_root,
+        state.phase,
+        "review_finished",
+        serde_json::json!({
+            "round": round,
+            "cap": cap,
+            "outcome": "failed",
+            "failure": failure.label(),
+        }),
+    );
+    eprintln!(
+        "phase {}: external review round {round} of {cap} failed: {}",
+        state.phase,
+        failure.detail()
+    );
+    RoundEnd::Failed(failure)
+}
 
 #[cfg(test)]
 mod tests {
