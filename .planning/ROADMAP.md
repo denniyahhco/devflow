@@ -1150,7 +1150,7 @@ no new verb. Open for discuss: who launches the reviewers, the round cap (Phase 
 clean, and recording the review note the merge guard on `develop` needs.
 **Requirements**: GitHub issue #289, its post-execute boundary only (the CONTEXT and PLAN reviews stay operator-run)
 **Depends on:** Phase 55
-**Plans:** 2/11 plans executed
+**Plans:** 3/11 plans executed
 
 Plans:
 **Wave 1**
@@ -1158,7 +1158,7 @@ Plans:
 
 **Wave 2** *(blocked on Wave 1 completion)*
 - [x] 55.1-02-PLAN.md — strict result parse (min lanes, report in round dir, bounded titles), strict `[review]` config, reviewer-changed detection
-- [ ] 55.1-03-PLAN.md — full review routing table in `next_step`, `can_finish_at_cap`, Quick note, rule-6 proptest mutant
+- [x] 55.1-03-PLAN.md — full review routing table in `next_step`, `can_finish_at_cap`, Quick note, rule-6 proptest mutant
 - [ ] 55.1-04-PLAN.md — review due again after a Validate loop-back, finish line lists reports, cap-approval event
 - [ ] 55.1-06-PLAN.md — `scripts/review-diff.sh` wrapper (workspace-only) with fake-lane tests; note only after a non-blocking round
 - [ ] 55.1-07-PLAN.md — `close-phase.sh pr` copies round reports to `NN-REVIEW-R<n>.md` before the PR cut (operator Q2)
@@ -1390,7 +1390,7 @@ exists to fix, only the (unused-by-HYGIENE-03) plans-total figure.
 | 54.6. Auto-answer correctness and close-out tooling | 26/26 | Complete    | 2026-12-08 |
 | 54.7. Unattended dead ends | 14/14 | Complete    | 2026-12-09 |
 | 54.8. Stop, state and recovery integrity | 51/51 | Complete    | 2026-12-13 |
-| 55.1. Review loop before a run finishes | 2/11 | In Progress | - |
+| 55.1. Review loop before a run finishes | 3/11 | In Progress | - |
 | 55.2. Auto-answer reach and calibration on evidence | 0/0 | Not started | - |
 | 56. devflow init and run chaining | 0/0 | Not started | - |
 | 57. Multi-phase chaining | 0/0 | Not started | - |
