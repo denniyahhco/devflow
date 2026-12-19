@@ -9056,6 +9056,165 @@ mod tests {
         );
     }
 
+    /// A stub review command, outside the evidence root: `/bin/sh` with printf
+    /// builtins only. It writes `report.md` into `DEVFLOW_REVIEW_DIR` and a
+    /// blocking D-04 result from lanes `codex` and `agy`, with `findings` as
+    /// its `blocking_findings` when set (no key when `None`).
+    fn stub_blocking_review(findings: Option<&[&str]>) -> (tempfile::TempDir, PathBuf) {
+        let findings = findings.map_or_else(String::new, |titles| {
+            let titles: Vec<String> = titles.iter().map(|title| format!("{title:?}")).collect();
+            format!(", \"blocking_findings\": [{}]", titles.join(", "))
+        });
+        let result = format!(
+            "{{\"blocking\": true, \"lanes\": [{{\"name\": \"codex\", \"outcome\": \"findings\"}}, \
+             {{\"name\": \"agy\", \"outcome\": \"findings\"}}], \"report\": \"report.md\"{findings}}}"
+        );
+        assert!(
+            !result.contains('\''),
+            "premise: the result fits in single quotes"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("review-stub");
+        let script = format!(
+            "#!/bin/sh\n\
+             printf '# External review\\n' > \"$DEVFLOW_REVIEW_DIR/report.md\"\n\
+             printf '%s\\n' '{result}' > \"$DEVFLOW_REVIEW_RESULT\"\n"
+        );
+        devflow_core::test_support::write_executable(&path, &script);
+        (dir, path)
+    }
+
+    /// Run an Auto Validate that passes with the PASS on HEAD under `phase`,
+    /// whose review command is `stub`, and return the committed state. The
+    /// loop-back's Code launch fails in the agent-free child, after the
+    /// loop-back's commit and event, which are what the callers read.
+    fn blocking_round_state(root: &Path, phase: PhaseId, stub: &Path) -> State {
+        let (_gsd, mut state) = reviewed_validate_run(root, phase, stub);
+        let _ = handle_validate_outcome(root, &mut state, ValidateOutcome::Passed);
+        workflow::load_state(root, phase).unwrap()
+    }
+
+    /// 55.1 (D-08, operator Q1): an Auto blocking round under the cap runs
+    /// `/gsd-quick` with a note naming its source, the report's absolute path
+    /// and the round's titles after "Blocking: ". Control: the same round with
+    /// no `blocking_findings` names the report instead.
+    #[test]
+    fn an_auto_blocking_review_runs_quick_with_the_report() {
+        if !in_bounded_child(
+            "pipeline_outcomes::tests::an_auto_blocking_review_runs_quick_with_the_report",
+        ) {
+            return;
+        }
+        let titles = [
+            "codex: [MAJOR] unchecked unwrap in run_round",
+            "agy: [CRITICAL] result read before exit",
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5540);
+        let (_stub_dir, stub) = stub_blocking_review(Some(&titles));
+        let state = blocking_round_state(root, phase, &stub);
+        let events = phase_events(root, phase);
+        let loop_backs = events_named(root, phase, "loop_back");
+        assert_eq!(loop_backs.len(), 1, "{events:?}");
+        assert_eq!(loop_backs[0]["reason"], "review_findings", "{loop_backs:?}");
+        assert_eq!(loop_backs[0]["fix"], "Quick", "{loop_backs:?}");
+        assert!(
+            events_named(root, phase, "workflow_finished").is_empty(),
+            "a blocking round never finishes the run: {events:?}"
+        );
+        assert_eq!(state.stage, Stage::Code, "{state:?}");
+        assert_eq!(state.review_blocking, Some(true), "{state:?}");
+        let note = state.code_fix_note.clone().unwrap_or_default();
+        assert!(
+            note.contains("External review round 1 of 3"),
+            "the note names its source and round: {note}"
+        );
+        let report_path = root.join(format!(
+            ".devflow/reviews/phase-{}/round-1/report.md",
+            phase.padded()
+        ));
+        assert!(
+            note.contains(&report_path.display().to_string()),
+            "the note names the report's absolute path: {note}"
+        );
+        let (_, tail) = note
+            .split_once("Blocking: ")
+            .unwrap_or_else(|| panic!("the note has no titles tail: {note}"));
+        assert!(
+            titles.iter().all(|title| tail.contains(title)),
+            "both titles follow \"Blocking: \": {note}"
+        );
+
+        // Control: no `blocking_findings`, so the note names the report.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5541);
+        let (_stub_dir, stub) = stub_blocking_review(None);
+        let state = blocking_round_state(root, phase, &stub);
+        assert_eq!(
+            events_named(root, phase, "loop_back").len(),
+            1,
+            "{:?}",
+            phase_events(root, phase)
+        );
+        let note = state.code_fix_note.clone().unwrap_or_default();
+        assert!(
+            note.ends_with("Blocking: see the report"),
+            "control: no titles names the report: {note}"
+        );
+    }
+
+    /// 55.1 (review item 5, D-04, D-12): a report whose blocking titles carry
+    /// labels this repo's wrapper never uses is still fixed as blocking: the
+    /// note quotes both titles, asks for what the report marks as blocking
+    /// and names no severity, and the loop-back runs `/gsd-quick`. Failing
+    /// control in the same test: plan 01's old wording "marks critical or
+    /// major" fails the wording check.
+    #[test]
+    fn a_blocking_report_with_other_labels_is_fixed_as_blocking() {
+        if !in_bounded_child(
+            "pipeline_outcomes::tests::a_blocking_report_with_other_labels_is_fixed_as_blocking",
+        ) {
+            return;
+        }
+        let titles = [
+            "lane-x: [P0] data loss on resume",
+            "lane-y: [blocker] gate never opens",
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5542);
+        let (_stub_dir, stub) = stub_blocking_review(Some(&titles));
+        let state = blocking_round_state(root, phase, &stub);
+        let note = state.code_fix_note.clone().unwrap_or_default();
+        assert!(
+            titles.iter().all(|title| note.contains(title)),
+            "the note quotes both titles verbatim: {note}"
+        );
+        let fixed_as_blocking = |note: &str| {
+            let lower = note.to_lowercase();
+            note.contains("marks as blocking")
+                && !lower.contains("critical")
+                && !lower.contains("major")
+        };
+        assert!(
+            fixed_as_blocking(&note),
+            "the note asks for what the report marks as blocking, with no severity: {note}"
+        );
+        let loop_backs = events_named(root, phase, "loop_back");
+        assert_eq!(loop_backs.len(), 1, "{:?}", phase_events(root, phase));
+        assert_eq!(loop_backs[0]["fix"], "Quick", "{loop_backs:?}");
+
+        // Failing control: the old wording imposes a severity on the command.
+        let old = note.replace("marks as blocking", "marks critical or major");
+        assert_ne!(old, note, "control premise: the wording was replaced");
+        assert!(
+            !fixed_as_blocking(&old),
+            "control: the old wording must fail the check: {old}"
+        );
+    }
+
     /// #484 (D-15): the way-on sentence that leads every gate context names the
     /// sign-off answer and its verify-work route for both human_needed gate
     /// kinds. Control: a `gaps_found` gate's sentence does not name it.
