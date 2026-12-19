@@ -3328,6 +3328,7 @@ mod tests {
     // project (45-01), so the defaults survive here as fixture input only.
     use crate::pipeline_gate::transition;
     use crate::pipeline_launch::advance;
+    use crate::review::ReviewFailure;
     use crate::test_support::*;
     use devflow_core::config::GitFlowConfig;
     use devflow_core::mode::Mode;
@@ -8782,6 +8783,213 @@ mod tests {
         assert!(
             matches!(read_tree(&evidence_root(root, &state)), TreeRead::Dirty(paths) if paths.iter().any(|path| path == "stray.txt")),
             "the D-46 read lists the stray file"
+        );
+    }
+
+    /// A review round's summary for the table tests: round 2 of 3, an
+    /// absolute report path, and `titles` as the bounded blocking titles.
+    fn review_summary(titles: &[&str]) -> ReviewSummary {
+        ReviewSummary {
+            round: 2,
+            cap: 3,
+            report: ".devflow/reviews/phase-0551/round-2/report.md".to_string(),
+            report_path: PathBuf::from(
+                "/srv/project/.devflow/reviews/phase-0551/round-2/report.md",
+            ),
+            findings: titles.iter().map(|title| (*title).to_string()).collect(),
+        }
+    }
+
+    /// The evidence of a Validate whose GSD reads `status`, with the PASS on
+    /// HEAD over a clean tree when `on_head` is set, and `review` as the
+    /// review fact.
+    fn review_evidence(status: GsdStatus, on_head: bool, review: ReviewFact) -> Evidence {
+        evidence_from_reads(
+            Ok(StatusReport {
+                status,
+                route: String::new(),
+                next_action: None,
+                moved_files: Vec::new(),
+            }),
+            Some("abc123"),
+            Ok(if on_head { "abc123" } else { "def456" }),
+            &TreeRead::Clean,
+            review,
+        )
+    }
+
+    /// 55.1 (D-07, D-08, D-09, D-13, D-15, D-25, D-29): every review fact has
+    /// its row after an Auto Validate, after a Supervise Validate and on an
+    /// approve, over `passed` with the PASS on HEAD. A reviewer change on
+    /// approve acknowledges the whole set (review item 3); a `Failed{Config}`
+    /// routes like every failure (D-29). Rows where the PASS does not count,
+    /// or GSD does not read `passed`, keep their routes (D-07); a reject runs
+    /// `/gsd-quick` whatever the review says.
+    #[test]
+    fn next_step_routes_every_review_fact() {
+        let summary = review_summary(&["codex: unchecked unwrap"]);
+        let changes = vec![
+            "scripts/review.sh 0123456789abcdef0123456789abcdef01234567".to_string(),
+            "scripts/lanes.sh deleted".to_string(),
+        ];
+        let failed = |failure: ReviewFailure| ReviewFact::Failed {
+            round: 2,
+            cap: 3,
+            failure,
+        };
+        let facts = [
+            ReviewFact::NotConfigured,
+            ReviewFact::Due,
+            ReviewFact::ReviewerChanged {
+                changes: changes.clone(),
+            },
+            ReviewFact::Clean(summary.clone()),
+            ReviewFact::BlockingUnderCap(summary.clone()),
+            ReviewFact::BlockingAtCap(summary.clone()),
+            failed(ReviewFailure::Timeout),
+        ];
+        let auto = [
+            "finish",
+            "review",
+            "gate",
+            "finish",
+            "review_fix",
+            "gate",
+            "gate",
+        ];
+        let supervise = [
+            "gate",
+            "review",
+            "gate",
+            "gate",
+            "review_fix",
+            "gate",
+            "gate",
+        ];
+        let approve = [
+            "finish",
+            "review",
+            "review",
+            "finish",
+            "review_fix",
+            "finish",
+            "review",
+        ];
+        let after_validate =
+            |mode: Mode, evidence: &Evidence| next_step(Trigger::AfterValidate { mode, evidence });
+        for (index, fact) in facts.iter().enumerate() {
+            let evidence = review_evidence(GsdStatus::Passed, true, fact.clone());
+            assert_eq!(
+                after_validate(Mode::Auto, &evidence).name(),
+                auto[index],
+                "auto over {fact:?}"
+            );
+            assert_eq!(
+                after_validate(Mode::Supervise, &evidence).name(),
+                supervise[index],
+                "supervise over {fact:?}"
+            );
+            let step = next_step(Trigger::Approve(&evidence));
+            assert_eq!(step.name(), approve[index], "approve over {fact:?}");
+            match (fact, &step) {
+                (ReviewFact::ReviewerChanged { .. }, Step::Review { acknowledge }) => assert_eq!(
+                    acknowledge, &changes,
+                    "the approve acknowledges every changed reviewer file as one set"
+                ),
+                (_, Step::Review { acknowledge }) => assert!(
+                    acknowledge.is_empty(),
+                    "only a reviewer change acknowledges: {fact:?} {acknowledge:?}"
+                ),
+                (_, Step::ReviewFix(note)) => {
+                    assert_eq!(note, &review_quick_note(&summary), "{fact:?}");
+                }
+                _ => {}
+            }
+            assert_eq!(
+                next_step(Trigger::Reject("keep the smaller diff")).name(),
+                "quick",
+                "a reject keeps its row over {fact:?}"
+            );
+        }
+
+        // D-29: a `[review]` removed or made invalid mid-run routes like every
+        // other failure, and no row finishes over it.
+        let config = review_evidence(
+            GsdStatus::Passed,
+            true,
+            failed(ReviewFailure::Config(
+                "devflow.toml: the [review] table is gone".to_string(),
+            )),
+        );
+        assert_eq!(after_validate(Mode::Auto, &config).name(), "gate");
+        assert_eq!(after_validate(Mode::Supervise, &config).name(), "gate");
+        assert_eq!(next_step(Trigger::Approve(&config)).name(), "review");
+
+        // D-07: a PASS that does not count keeps its row over a due review.
+        let no_pass = review_evidence(GsdStatus::Passed, false, ReviewFact::Due);
+        assert_eq!(after_validate(Mode::Auto, &no_pass).name(), "gate");
+        assert_eq!(after_validate(Mode::Supervise, &no_pass).name(), "gate");
+        assert_eq!(
+            next_step(Trigger::Approve(&no_pass)).name(),
+            "validate_again"
+        );
+        let gaps = review_evidence(GsdStatus::GapsFound, true, ReviewFact::Due);
+        assert_eq!(after_validate(Mode::Auto, &gaps).name(), "gap_loop");
+        assert_eq!(next_step(Trigger::Approve(&gaps)).name(), "gap_loop");
+    }
+
+    /// 55.1 (D-08, D-12, D-27, review item 5, operator Q1): the quick note of a
+    /// blocking round names its source first, the full report's absolute path
+    /// and the rule "what the report marks as blocking", no severity, and ends
+    /// with the bounded titles, or "see the report" when there are none.
+    #[test]
+    fn review_quick_note_names_the_source_the_report_and_bounded_findings() {
+        let titles = [
+            "codex: unchecked unwrap in run_round",
+            "agy: race on resume",
+        ];
+        let summary = review_summary(&titles);
+        let note = review_quick_note(&summary);
+        let first = note.lines().next().unwrap_or_default();
+        assert!(
+            first.contains("External review round 2 of 3") && first.contains("not the operator"),
+            "the first line names the source: {note}"
+        );
+        assert!(
+            note.contains(&summary.report_path.display().to_string()),
+            "the note names the report's absolute path: {note}"
+        );
+        assert!(note.contains("marks as blocking"), "{note}");
+        let lower = note.to_lowercase();
+        assert!(
+            !lower.contains("critical") && !lower.contains("major"),
+            "the note names no severity: {note}"
+        );
+        let owned: Vec<String> = titles.iter().map(|title| (*title).to_string()).collect();
+        assert!(
+            note.ends_with(&format!(
+                "Blocking: {}",
+                crate::review::findings_line(&owned)
+            )),
+            "the note ends with the titles: {note}"
+        );
+
+        let none = review_quick_note(&review_summary(&[]));
+        assert!(
+            none.ends_with("Blocking: see the report"),
+            "no titles names the report: {none}"
+        );
+
+        let long = "x".repeat(200);
+        let ten: Vec<&str> = std::iter::repeat_n(long.as_str(), 10).collect();
+        let bounded = review_quick_note(&review_summary(&ten));
+        let (_, tail) = bounded
+            .split_once("Blocking: ")
+            .unwrap_or_else(|| panic!("no titles tail: {bounded}"));
+        assert!(
+            tail.chars().count() <= devflow_core::gates::GATE_CONTEXT_DISPLAY_CHARS,
+            "the titles are bounded: {} chars",
+            tail.chars().count()
         );
     }
 
