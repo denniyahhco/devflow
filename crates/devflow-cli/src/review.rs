@@ -1256,7 +1256,7 @@ mod tests {
 
     fn fact(state: &State, root: &Path, head: &str) -> ReviewFact {
         let config = configured();
-        fact_from(Ok(Some(&config)), state, root, Ok(head), &[])
+        fact_from(Ok(Some(&config)), state, root, Ok(head), Ok(&[]))
     }
 
     #[test]
@@ -1319,7 +1319,7 @@ mod tests {
             let config = review_config(root);
             assert!(matches!(config, Ok(None)), "{shape}: {config:?}");
             assert_eq!(
-                fact_from(Ok(None), &state, root, Ok("head"), &[]),
+                fact_from(Ok(None), &state, root, Ok("head"), Ok(&[])),
                 ReviewFact::NotConfigured,
                 "{shape}"
             );
@@ -1369,7 +1369,7 @@ mod tests {
             }
             let config = review_config(root);
             assert!(matches!(config, Ok(None)), "{shape}: {config:?}");
-            match fact_from(Ok(None), &required, root, Ok("head"), &[]) {
+            match fact_from(Ok(None), &required, root, Ok("head"), Ok(&[])) {
                 ReviewFact::Failed {
                     failure: ReviewFailure::Config(detail),
                     ..
@@ -1381,7 +1381,7 @@ mod tests {
             }
             // Control: the same shape without the flag is no review at all.
             assert_eq!(
-                fact_from(Ok(None), &optional, root, Ok("head"), &[]),
+                fact_from(Ok(None), &optional, root, Ok("head"), Ok(&[])),
                 ReviewFact::NotConfigured,
                 "control, {shape}"
             );
@@ -1393,7 +1393,7 @@ mod tests {
         for state in [&required, &optional] {
             assert!(
                 matches!(
-                    fact_from(Err(&error), state, root, Ok("head"), &[]),
+                    fact_from(Err(&error), state, root, Ok("head"), Ok(&[])),
                     ReviewFact::Failed {
                         failure: ReviewFailure::Config(_),
                         ..
@@ -1952,5 +1952,220 @@ mod tests {
             );
             assert!(result.blocking, "{label}: the result still routes");
         }
+    }
+
+    /// `git args` in `root`, its trimmed stdout.
+    fn git(root: &Path, args: &[&str]) -> String {
+        let output = devflow_core::test_support::git_command(root)
+            .args(args)
+            .output()
+            .expect("spawn git");
+        assert!(output.status.success(), "git {args:?}: {output:?}");
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    }
+
+    /// Commit everything in `root` (devflow.toml stays excluded) and return
+    /// the new HEAD.
+    fn commit_all(root: &Path, message: &str) -> String {
+        git(root, &["add", "-A"]);
+        git(root, &["commit", "-q", "--allow-empty", "-m", message]);
+        git(root, &["rev-parse", "HEAD"])
+    }
+
+    /// The entry a changed reviewer file at `path` makes at `head`.
+    fn changed_entry(root: &Path, head: &str, path: &str) -> String {
+        format!(
+            "{path} {}",
+            git(root, &["rev-parse", &format!("{head}:{path}")])
+        )
+    }
+
+    /// A repo at `root` whose base commit holds each of `scripts` (version 1)
+    /// and `README.md`, with a state whose review base is that commit.
+    fn reviewer_repo(root: &Path, scripts: &[&str]) -> (String, State) {
+        crate::test_support::repo_with_head(root);
+        std::fs::create_dir_all(root.join("scripts")).unwrap();
+        for script in scripts {
+            std::fs::write(root.join(script), "#!/bin/sh\necho v1\n").unwrap();
+        }
+        std::fs::write(root.join("README.md"), "v1\n").unwrap();
+        let base = commit_all(root, "base");
+        let mut state = state_at(root);
+        state.review_base = Some(base.clone());
+        (base, state)
+    }
+
+    #[test]
+    fn a_diff_touching_the_command_file_is_reviewer_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (_base, mut state) = reviewer_repo(root, &["scripts/review.sh"]);
+        crate::test_support::write_review_config(
+            root,
+            "command = [\"scripts/review.sh\", \"--fast\"]\n",
+        );
+        std::fs::write(root.join("scripts/review.sh"), "#!/bin/sh\necho v2\n").unwrap();
+        let head = commit_all(root, "rewrite the reviewer");
+        let changes = vec![changed_entry(root, &head, "scripts/review.sh")];
+        assert_eq!(
+            review_fact(root, &state, Ok(&head)),
+            ReviewFact::ReviewerChanged {
+                changes: changes.clone()
+            }
+        );
+        // The same file named absolute inside the worktree is the same change.
+        let absolute = root.join("scripts/review.sh").display().to_string();
+        crate::test_support::write_review_config(root, &format!("command = [{absolute:?}]\n"));
+        assert_eq!(
+            review_fact(root, &state, Ok(&head)),
+            ReviewFact::ReviewerChanged {
+                changes: changes.clone()
+            },
+            "an absolute path inside the worktree"
+        );
+        state.review_command_ack = changes;
+        assert_eq!(
+            review_fact(root, &state, Ok(&head)),
+            ReviewFact::Due,
+            "acknowledged"
+        );
+        // A failed reviewer read is a git failure, whatever the ack holds.
+        let config = configured();
+        assert!(
+            matches!(
+                fact_from(
+                    Ok(Some(&config)),
+                    &state,
+                    root,
+                    Ok(&head),
+                    Err("git diff failed")
+                ),
+                ReviewFact::Failed {
+                    failure: ReviewFailure::Git(_),
+                    ..
+                }
+            ),
+            "a failed reviewer read gates as Failed(Git)"
+        );
+
+        // Control: a command outside the worktree is never checked.
+        state.review_command_ack.clear();
+        crate::test_support::write_review_config(root, "command = [\"/bin/true\"]\n");
+        assert_eq!(
+            review_fact(root, &state, Ok(&head)),
+            ReviewFact::Due,
+            "control: /bin/true is outside the worktree"
+        );
+
+        // Control: a diff touching only another file is no reviewer change.
+        crate::test_support::write_review_config(root, "command = [\"scripts/review.sh\"]\n");
+        state.review_base = Some(head.clone());
+        std::fs::write(root.join("README.md"), "v2\n").unwrap();
+        let readme_only = commit_all(root, "edit the readme");
+        assert_eq!(
+            review_fact(root, &state, Ok(&readme_only)),
+            ReviewFact::Due,
+            "control: only README.md changed"
+        );
+
+        // devflow.toml is never in the argv, so even a tracked one that
+        // changes is no reviewer change (D-25).
+        git(root, &["add", "-f", "devflow.toml"]);
+        let tracked = commit_all(root, "track devflow.toml");
+        state.review_base = Some(tracked);
+        crate::test_support::write_review_config(
+            root,
+            "command = [\"scripts/review.sh\"]\nrounds = 2\n",
+        );
+        git(root, &["add", "-f", "devflow.toml"]);
+        let config_changed = commit_all(root, "change devflow.toml");
+        assert_eq!(
+            review_fact(root, &state, Ok(&config_changed)),
+            ReviewFact::Due,
+            "a changed devflow.toml is not a reviewer change"
+        );
+    }
+
+    #[test]
+    fn every_changed_reviewer_file_is_named_and_acknowledged_as_a_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (_base, mut state) = reviewer_repo(root, &["scripts/a.sh", "scripts/b.sh"]);
+        crate::test_support::write_review_config(
+            root,
+            "command = [\"scripts/a.sh\", \"scripts/b.sh\"]\n",
+        );
+        std::fs::write(root.join("scripts/a.sh"), "#!/bin/sh\necho a2\n").unwrap();
+        std::fs::write(root.join("scripts/b.sh"), "#!/bin/sh\necho b2\n").unwrap();
+        let both = commit_all(root, "change both");
+        let first = vec![
+            changed_entry(root, &both, "scripts/a.sh"),
+            changed_entry(root, &both, "scripts/b.sh"),
+        ];
+        assert_eq!(
+            review_fact(root, &state, Ok(&both)),
+            ReviewFact::ReviewerChanged {
+                changes: first.clone()
+            },
+            "both files, sorted"
+        );
+        state.review_command_ack = first.clone();
+        assert_eq!(review_fact(root, &state, Ok(&both)), ReviewFact::Due);
+
+        std::fs::write(root.join("scripts/b.sh"), "#!/bin/sh\necho b3\n").unwrap();
+        let only_b = commit_all(root, "change only b");
+        let second = vec![
+            changed_entry(root, &only_b, "scripts/a.sh"),
+            changed_entry(root, &only_b, "scripts/b.sh"),
+        ];
+        assert_eq!(second[0], first[0], "a is unchanged since the ack");
+        assert_ne!(second[1], first[1], "b carries its new blob");
+        assert_eq!(
+            review_fact(root, &state, Ok(&only_b)),
+            ReviewFact::ReviewerChanged {
+                changes: second.clone()
+            },
+            "a later change to the second file opens it again"
+        );
+
+        state.review_command_ack = second;
+        std::fs::write(root.join("scripts/a.sh"), "#!/bin/sh\necho v1\n").unwrap();
+        let reverted = commit_all(root, "revert a to its base content");
+        assert_eq!(
+            review_fact(root, &state, Ok(&reverted)),
+            ReviewFact::Due,
+            "a reverted file does not reopen the gate"
+        );
+    }
+
+    #[test]
+    fn a_symlinked_or_deleted_reviewer_is_still_a_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (_base, state) = reviewer_repo(root, &["scripts/review.sh"]);
+        crate::test_support::write_review_config(root, "command = [\"scripts/review.sh\"]\n");
+        let elsewhere = tempfile::tempdir().unwrap();
+        let outside = elsewhere.path().join("reviewer.sh");
+        std::fs::write(&outside, "#!/bin/sh\necho outside\n").unwrap();
+        std::fs::remove_file(root.join("scripts/review.sh")).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("scripts/review.sh")).unwrap();
+        let symlinked = commit_all(root, "point the reviewer outside");
+        assert_eq!(
+            review_fact(root, &state, Ok(&symlinked)),
+            ReviewFact::ReviewerChanged {
+                changes: vec![changed_entry(root, &symlinked, "scripts/review.sh")]
+            },
+            "a symlink out of the worktree is a change"
+        );
+
+        std::fs::remove_file(root.join("scripts/review.sh")).unwrap();
+        let deleted = commit_all(root, "delete the reviewer");
+        assert_eq!(
+            review_fact(root, &state, Ok(&deleted)),
+            ReviewFact::ReviewerChanged {
+                changes: vec!["scripts/review.sh deleted".to_string()]
+            },
+            "a deleted reviewer is a change"
+        );
     }
 }
