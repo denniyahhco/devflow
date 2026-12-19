@@ -143,6 +143,23 @@ impl Drop for GroupGuard {
     }
 }
 
+/// Kills recorded lane pids on drop: a lane that escaped the wrapper's group (the
+/// regression the group-kill test catches) must not outlive the failing test.
+struct PidGuard(Vec<i32>);
+
+impl Drop for PidGuard {
+    fn drop(&mut self) {
+        for pid in &self.0 {
+            if proc_state(*pid).is_some_and(|(state, _)| state != 'Z') {
+                // SAFETY: kill only sends a signal to a lane pid this test recorded.
+                unsafe {
+                    libc::kill(*pid, libc::SIGKILL);
+                }
+            }
+        }
+    }
+}
+
 /// A scratch repository with a phase directory and three commits, a review
 /// directory outside it, a control directory and the fakes.
 struct Fixture {
@@ -530,6 +547,7 @@ fn a_lane_that_times_out_is_dropped() {
         );
     }
     let pid = read_pid(&fixture, "agy");
+    let _lane = PidGuard(vec![pid]);
     assert!(
         gone_or_zombie(pid),
         "the timed-out lane {pid} is still running: {:?}",
@@ -565,6 +583,7 @@ fn killing_the_wrapper_group_kills_every_lane() {
         .iter()
         .map(|lane| read_pid(&fixture, lane))
         .collect();
+    let _lanes = PidGuard(pids.clone());
     for pid in &pids {
         let (_, pgrp) = proc_state(*pid).expect("the lane is running");
         assert_eq!(pgrp, pgid, "lane {pid} is outside the wrapper's group");
@@ -729,4 +748,33 @@ fn missing_unknown_and_empty_lanes_are_dropped() {
         "{result}"
     );
     assert_eq!(result["blocking"], false, "{result}");
+}
+
+#[test]
+fn the_note_is_recorded_only_for_a_non_blocking_round() {
+    let peak = ("REVIEW_DIFF_EASTERN_HHMM", "2100");
+    for (dir, prefix) in [("7.1-pause", "7.1"), ("07.1-pause", "07.1")] {
+        let fixture = Fixture::with_phase_dir(dir);
+        let result = fixture.run_result(&[peak]);
+        assert_eq!(result["blocking"], false);
+        assert_eq!(
+            fixture.ctl_text("record.log").trim_end(),
+            format!(
+                "{} --lanes agy,codex --report .planning/phases/{dir}/{prefix}-REVIEW-R1.md",
+                fixture.head
+            )
+        );
+    }
+
+    for control in [("FAKE_AGY", "critical"), ("FAKE_CODEX", "empty")] {
+        let fixture = Fixture::new();
+        fixture.run_result(&[peak, control]);
+        assert!(!fixture.ctl().join("record.log").exists());
+    }
+
+    let fixture = Fixture::new();
+    fixture.run_result(&[peak, ("FAKE_RECORD_EXIT", "1")]);
+    let report =
+        std::fs::read_to_string(fixture.review_dir().join("report.md")).expect("read round report");
+    assert!(report.contains("record-external-review failed (exit 1)"));
 }
