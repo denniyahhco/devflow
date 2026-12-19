@@ -74,6 +74,8 @@ mod stop_record;
 
 mod discard_registry;
 
+mod review;
+
 #[derive(Debug, Parser)]
 #[command(
     name = "devflow",
