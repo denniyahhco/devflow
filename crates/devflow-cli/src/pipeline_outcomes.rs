@@ -2060,6 +2060,164 @@ fn validate_gate_context(
     (message.clone(), message)
 }
 
+/// The gate context and the event context of a gate the external review opens
+/// (55.1, D-13, D-15, D-23, D-25, D-29), or `None` where the review opens no
+/// gate of its own: the fact is not configured, due, clean or blocking under the
+/// cap, or GSD's status is not `passed` with the Validate PASS on HEAD, the only
+/// read the review rows of [`next_step`] route on (D-07). Each context writes
+/// its fixed words and all three answers first and its variable tail last, so
+/// the answers survive the display cut (D-15). The event context carries no
+/// failure detail, which can hold absolute paths (Pitfall 11): only the gate
+/// file's context does, bounded by [`truncate_reason`]. Every gate it describes
+/// opens as [`GateKind::CleanPass`], so no published kind is added (D-23).
+pub(crate) fn review_gate_context(evidence: &Evidence) -> Option<(String, String)> {
+    if evidence.status() != Some(GsdStatus::Passed) || !evidence.agent_pass_on_head {
+        return None;
+    }
+    match &evidence.review {
+        ReviewFact::BlockingAtCap(summary) => {
+            let open = if summary.findings.is_empty() {
+                "see the report".to_string()
+            } else {
+                crate::review::findings_line(&summary.findings)
+            };
+            let context = format!(
+                "[never-silent] External review round {} of {} still blocks. Answers — approve: \
+                 finishes the run and records the open findings; reject with a note: runs \
+                 `/gsd-quick` with the note, then Validate, then one more review round; abort: \
+                 ends the run. Report: {}. Open: {open}",
+                summary.round, summary.cap, summary.report
+            );
+            Some((context.clone(), context))
+        }
+        ReviewFact::Failed {
+            round,
+            cap,
+            failure,
+        } => {
+            let event_context = format!(
+                "[never-silent] External review round {round} of {cap} failed ({}). Answers — \
+                 approve: runs the same round again, not counted; reject with a note: runs \
+                 `/gsd-quick` with the note, then Validate, then the round; abort: ends the run. \
+                 No answer finishes the run without a valid review.",
+                failure.label()
+            );
+            let context = format!(
+                "{event_context} Detail: {}",
+                truncate_reason(&failure.detail())
+            );
+            Some((context, event_context))
+        }
+        ReviewFact::ReviewerChanged { changes } => {
+            let files: Vec<String> = changes
+                .iter()
+                .map(|change| reviewer_change_display(change))
+                .collect();
+            let context = format!(
+                "[never-silent] This phase changed a file the review command runs, so the round \
+                 would trust a reviewer the phase rewrote. Answers — approve: runs the review \
+                 with the changed command and acknowledges these exact versions; reject with a \
+                 note: runs `/gsd-quick` with the note, then Validate; abort: ends the run. \
+                 Files: {}",
+                files.join("; ")
+            );
+            Some((context.clone(), context))
+        }
+        ReviewFact::NotConfigured
+        | ReviewFact::Due
+        | ReviewFact::Clean(_)
+        | ReviewFact::BlockingUnderCap(_) => None,
+    }
+}
+
+/// One `<path> <blob or "deleted">` entry of [`ReviewFact::ReviewerChanged`]
+/// as a gate names it: `<path> at <first 12 hex of the blob>`, or `<path> at
+/// deleted` (D-25, review item 3).
+fn reviewer_change_display(change: &str) -> String {
+    match change.rsplit_once(' ') {
+        Some((path, "deleted")) => format!("{path} at deleted"),
+        Some((path, blob)) => format!("{path} at {}", blob.get(..12).unwrap_or(blob)),
+        None => change.to_string(),
+    }
+}
+
+/// The review's summary a Validate gate over a clean review carries (D-09): the
+/// one Supervise gate after the loop names the round and its report.
+fn review_clean_suffix(summary: &ReviewSummary) -> String {
+    format!(
+        " External review: clean (round {} of {}); report {}.",
+        summary.round, summary.cap, summary.report
+    )
+}
+
+/// What a Validate gate opens with: its label, its gate and event contexts, and
+/// whether an answer resets the per-phase failure count.
+#[derive(Debug)]
+struct GateOpening {
+    /// The kind and the GSD status the gate records.
+    label: GateLabel,
+    /// The gate file's context.
+    context: String,
+    /// The context its `gate_fired` event carries.
+    event_context: String,
+    /// The caller's ceiling read, as the answer's reset takes it (F-6).
+    ceiling_gate: bool,
+}
+
+/// The gate a Validate gate site opens, for `kind` as [`validate_gate_kind`]
+/// labelled it (55.1, review item 8). A gate the review opens
+/// ([`review_gate_context`] returns `Some`) opens as `clean_pass` with the
+/// review's context and no ceiling reset, unless the kind is the failure
+/// ceiling's own `failure_cap`. Every other gate opens exactly as it did before
+/// the review: `kind`, [`validate_gate_context`] and the caller's ceiling read,
+/// with the clean review's summary added when the review is clean (D-09). So
+/// the ceiling gate keeps its kind and its reset, and a post-round
+/// `human_needed`, a reader failure or a dirty tree is never labelled a review
+/// gate.
+fn validate_gate_opening(
+    kind: GateKind,
+    round: (AgentVerdict, &Evidence),
+    ambiguous_detail: Option<&str>,
+    state: &State,
+    ceiling_gate: bool,
+) -> GateOpening {
+    let (verdict, evidence) = round;
+    let review = (kind != GateKind::FailureCap)
+        .then(|| review_gate_context(evidence))
+        .flatten();
+    if let Some((context, event_context)) = review {
+        return GateOpening {
+            label: GateLabel {
+                kind: GateKind::CleanPass,
+                gsd_status: evidence.status(),
+                not_before: None,
+            },
+            context,
+            event_context,
+            ceiling_gate: false,
+        };
+    }
+    let (mut context, mut event_context) =
+        validate_gate_context(kind, round, ambiguous_detail, state, ceiling_gate);
+    if let ReviewFact::Clean(summary) = &evidence.review {
+        let suffix = review_clean_suffix(summary);
+        context.push_str(&suffix);
+        event_context.push_str(&suffix);
+    }
+    GateOpening {
+        label: GateLabel {
+            kind,
+            gsd_status: evidence.status(),
+            not_before: None,
+        },
+        context,
+        event_context,
+        // An ambiguous verdict spends no budget, so answering its gate resets
+        // none.
+        ceiling_gate: ceiling_gate && verdict != AgentVerdict::Ambiguous,
+    }
+}
+
 /// Decide what happens after a Validate stage, honoring the active mode's
 /// gate policy, the consecutive-failure threshold, and (18e) the immediate
 /// gate an ambiguous `external_verify` outcome forces regardless of either.
@@ -2280,28 +2438,21 @@ pub(crate) fn handle_validate_outcome(
     }
     match step {
         Step::Gate => {
-            let (context, event_context) = validate_gate_context(
+            // The status the gate was opened over is recorded in its label; a
+            // gate the review opens is labelled `clean_pass` (55.1, D-23).
+            let opening = validate_gate_opening(
                 kind,
                 (verdict, &evidence),
                 ambiguous_detail.as_deref(),
                 state,
                 ceiling_gate,
             );
-            // An ambiguous verdict spends no budget, so answering its gate
-            // resets none.
-            let ceiling_gate = ceiling_gate && verdict != AgentVerdict::Ambiguous;
-            // The status the gate was opened over is recorded as a label.
-            let label = GateLabel {
-                kind,
-                gsd_status: evidence.status(),
-                not_before: None,
-            };
             open_verification_gate(
                 project_root,
                 state,
-                (Stage::Validate, label),
-                (&context, &event_context),
-                ceiling_gate,
+                (Stage::Validate, opening.label),
+                (&opening.context, &opening.event_context),
+                opening.ceiling_gate,
             )
         }
         // D-45 rule 2's after-Validate column: a finish, the gap loop or the
@@ -2625,19 +2776,14 @@ fn run_review_step(
         ))),
         Step::Gate => {
             let kind = validate_gate_kind(AgentVerdict::Pass, &fresh.read, false);
-            let (context, event_context) =
-                validate_gate_context(kind, (AgentVerdict::Pass, &fresh), None, state, false);
-            let label = GateLabel {
-                kind,
-                gsd_status: fresh.status(),
-                not_before: None,
-            };
+            let opening =
+                validate_gate_opening(kind, (AgentVerdict::Pass, &fresh), None, state, false);
             open_verification_gate(
                 project_root,
                 state,
-                (Stage::Validate, label),
-                (&context, &event_context),
-                false,
+                (Stage::Validate, opening.label),
+                (&opening.context, &opening.event_context),
+                opening.ceiling_gate,
             )
         }
         step => run_step(
