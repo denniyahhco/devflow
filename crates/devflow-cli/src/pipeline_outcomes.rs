@@ -9215,6 +9215,276 @@ mod tests {
         );
     }
 
+    /// 55.1 (D-13, D-15, D-25, D-29, D-09): every review gate puts its fixed
+    /// words and all three answers before its variable tail, so approve, reject
+    /// and abort survive the 450-character display cut at the longest phase id,
+    /// round and cap, with ten 200-character titles, a 4000-character failure
+    /// detail and a 200-character reviewer path. No event context carries the
+    /// failure detail or a `/`-rooted path (Pitfall 11). A `Failed{Config}`
+    /// gate tells the operator to restore the config, in the gate file only.
+    /// Control: a clean review adds its summary to a Supervise Validate gate.
+    #[test]
+    fn review_gate_answers_survive_the_display_cut() {
+        use devflow_core::gates::{GATE_CONTEXT_DISPLAY_CHARS, render_gate_context};
+        let shown = |text: &str| render_gate_context(text, GATE_CONTEXT_DISPLAY_CHARS);
+        let report =
+            ".devflow/reviews/phase-4294967295.4294967295/round-4294967295/report.md".to_string();
+        let summary = ReviewSummary {
+            round: u32::MAX,
+            cap: u32::MAX,
+            report: report.clone(),
+            report_path: PathBuf::from("/srv/project").join(&report),
+            findings: vec!["t".repeat(200); 10],
+        };
+        let secret = "/abs/secret/";
+        let failed = |failure: ReviewFailure| ReviewFact::Failed {
+            round: u32::MAX,
+            cap: u32::MAX,
+            failure,
+        };
+        let changes = vec![
+            format!(
+                "{} 0123456789abcdef0123456789abcdef01234567",
+                "p".repeat(200)
+            ),
+            "scripts/lanes.sh deleted".to_string(),
+        ];
+        let contexts = |fact: &ReviewFact| {
+            review_gate_context(&review_evidence(GsdStatus::Passed, true, fact.clone()))
+                .unwrap_or_else(|| panic!("{fact:?} opens a review gate"))
+        };
+        let cases = [
+            (
+                "cap",
+                ReviewFact::BlockingAtCap(summary.clone()),
+                "one more review round",
+            ),
+            (
+                "failed",
+                failed(ReviewFailure::BadResult(format!(
+                    "{secret}{}",
+                    "d".repeat(4000)
+                ))),
+                "not counted",
+            ),
+            (
+                "changed",
+                ReviewFact::ReviewerChanged {
+                    changes: changes.clone(),
+                },
+                "acknowledges",
+            ),
+        ];
+        for (name, fact, marker) in &cases {
+            let (context, event) = contexts(fact);
+            for (which, text) in [("gate", &context), ("event", &event)] {
+                let cut = shown(text);
+                for wanted in [
+                    "approve:",
+                    "reject with a note:",
+                    "abort: ends the run",
+                    *marker,
+                ] {
+                    assert!(
+                        cut.contains(wanted),
+                        "{name} {which}: `{wanted}` inside the cut: {cut}"
+                    );
+                }
+            }
+            assert!(
+                !event.contains(secret) && !event.contains(&"d".repeat(50)),
+                "{name}: the event carries no failure detail: {event}"
+            );
+            assert!(
+                !event.starts_with('/') && !event.contains(" /") && !event.contains("/srv/"),
+                "{name}: the event carries no /-rooted path: {event}"
+            );
+        }
+        let (cap, _) = contexts(&cases[0].1);
+        assert!(
+            cap.contains(&format!("Report: {report}"))
+                && cap.contains(&format!("Open: {}", "t".repeat(200))),
+            "the cap gate ends with the report and the open titles: {cap}"
+        );
+        let (none, _) = contexts(&ReviewFact::BlockingAtCap(ReviewSummary {
+            findings: Vec::new(),
+            ..summary.clone()
+        }));
+        assert!(none.ends_with("Open: see the report"), "{none}");
+        let (failure, failure_event) = contexts(&cases[1].1);
+        assert!(
+            failure.contains("failed (bad_result)")
+                && failure.contains("No answer finishes the run without a valid review")
+                && failure.contains(&format!("Detail: the review result is invalid: {secret}")),
+            "the failure gate names its label and, in the gate file, its detail: {failure}"
+        );
+        assert!(!failure_event.contains("Detail:"), "{failure_event}");
+        let (changed, _) = contexts(&cases[2].1);
+        assert!(
+            changed.contains(&format!("{} at 0123456789ab", "p".repeat(200)))
+                && changed.contains("scripts/lanes.sh at deleted"),
+            "the reviewer-changed gate names every changed file: {changed}"
+        );
+
+        // D-29: a required review whose command is gone.
+        let (config, config_event) = contexts(&failed(ReviewFailure::Config(
+            "devflow.toml has no [review] command, and this run requires a review (D-29); \
+             restore it, or abort the run"
+                .to_string(),
+        )));
+        let cut = shown(&config);
+        for wanted in ["failed (config)", "abort: ends the run", "restore it"] {
+            assert!(cut.contains(wanted), "config gate: `{wanted}`: {cut}");
+        }
+        let cut = shown(&config_event);
+        assert!(
+            cut.contains("failed (config)") && cut.contains("abort: ends the run"),
+            "{cut}"
+        );
+        assert!(!config_event.contains("restore it"), "{config_event}");
+
+        // No review gate where the review does not gate.
+        for fact in [
+            ReviewFact::NotConfigured,
+            ReviewFact::Due,
+            ReviewFact::Clean(summary.clone()),
+            ReviewFact::BlockingUnderCap(summary.clone()),
+        ] {
+            assert_eq!(
+                review_gate_context(&review_evidence(GsdStatus::Passed, true, fact.clone())),
+                None,
+                "{fact:?}"
+            );
+        }
+
+        // Control: a clean review's summary on the Supervise Validate gate.
+        let state = State::new(
+            PhaseId::new(5590),
+            AgentKind::Claude,
+            Mode::Supervise,
+            PathBuf::from("/nonexistent"),
+        );
+        let clean = review_evidence(
+            GsdStatus::Passed,
+            true,
+            ReviewFact::Clean(review_summary(&[])),
+        );
+        let opening = validate_gate_opening(
+            GateKind::CleanPass,
+            (AgentVerdict::Pass, &clean),
+            None,
+            &state,
+            false,
+        );
+        for text in [&opening.context, &opening.event_context] {
+            assert!(
+                text.contains("External review: clean (round 2 of 3)"),
+                "control: {text}"
+            );
+        }
+    }
+
+    /// 55.1 review item 8: a gate the review does not open keeps the Validate
+    /// kind, context and ceiling flag the call site opened before 55.1, so the
+    /// failure-ceiling gate keeps `failure_cap` and its reset. Control: a
+    /// review at its cap opens `clean_pass` with the review context. Failing
+    /// control: labelling by "passed with the PASS counting" alone loses the
+    /// ceiling gate's kind.
+    #[test]
+    fn a_non_review_gate_keeps_its_validate_kind_and_ceiling() {
+        let state = State::new(
+            PhaseId::new(5591),
+            AgentKind::Claude,
+            Mode::Auto,
+            PathBuf::from("/nonexistent"),
+        );
+        let summary = review_summary(&["codex: unchecked unwrap"]);
+        let opening_for = |evidence: &Evidence, ceiling: bool| {
+            let kind = validate_gate_kind(AgentVerdict::Pass, &evidence.read, ceiling);
+            (
+                kind,
+                validate_gate_opening(kind, (AgentVerdict::Pass, evidence), None, &state, ceiling),
+            )
+        };
+        for fact in [
+            ReviewFact::Due,
+            ReviewFact::BlockingUnderCap(summary.clone()),
+        ] {
+            let evidence = review_evidence(GsdStatus::Passed, true, fact.clone());
+            assert_eq!(review_gate_context(&evidence), None, "{fact:?}");
+            for ceiling in [false, true] {
+                let (kind, opening) = opening_for(&evidence, ceiling);
+                assert_eq!(opening.label.kind, kind, "{fact:?} ceiling {ceiling}");
+                assert_eq!(opening.label.gsd_status, Some(GsdStatus::Passed));
+                assert_eq!(
+                    (opening.context, opening.event_context),
+                    validate_gate_context(
+                        kind,
+                        (AgentVerdict::Pass, &evidence),
+                        None,
+                        &state,
+                        ceiling
+                    ),
+                    "{fact:?} ceiling {ceiling}"
+                );
+                assert_eq!(opening.ceiling_gate, ceiling, "{fact:?} ceiling {ceiling}");
+            }
+            let (kind, _) = opening_for(&evidence, true);
+            assert_eq!(kind, GateKind::FailureCap, "{fact:?}");
+        }
+        // The ceiling gate keeps its kind and reset over a review that gates.
+        let at_cap = review_evidence(
+            GsdStatus::Passed,
+            true,
+            ReviewFact::BlockingAtCap(summary.clone()),
+        );
+        let (kind, opening) = opening_for(&at_cap, true);
+        assert_eq!(kind, GateKind::FailureCap);
+        assert_eq!(opening.label.kind, GateKind::FailureCap);
+        assert!(opening.ceiling_gate, "the ceiling gate keeps its reset");
+        // A PASS that does not count (a dirty tree) or GSD reading another
+        // status is never a review gate.
+        for evidence in [
+            review_evidence(
+                GsdStatus::Passed,
+                false,
+                ReviewFact::BlockingAtCap(summary.clone()),
+            ),
+            review_evidence(
+                GsdStatus::HumanNeeded,
+                true,
+                ReviewFact::BlockingAtCap(summary.clone()),
+            ),
+        ] {
+            assert_eq!(review_gate_context(&evidence), None, "{evidence:?}");
+            let (kind, opening) = opening_for(&evidence, false);
+            assert_eq!(opening.label.kind, kind, "{evidence:?}");
+        }
+
+        // Control: a review at its cap opens the review gate.
+        let (_, opening) = opening_for(&at_cap, false);
+        assert_eq!(opening.label.kind, GateKind::CleanPass);
+        let review = review_gate_context(&at_cap).expect("the cap opens a review gate");
+        assert_eq!((opening.context, opening.event_context), review);
+        assert!(!opening.ceiling_gate);
+
+        // Failing control: labelling every gate over a counting `passed` as the
+        // review's loses the ceiling gate's kind.
+        let mutant = |evidence: &Evidence, kind: GateKind| {
+            if evidence.status() == Some(GsdStatus::Passed) && evidence.agent_pass_on_head {
+                GateKind::CleanPass
+            } else {
+                kind
+            }
+        };
+        let due = review_evidence(GsdStatus::Passed, true, ReviewFact::Due);
+        assert_ne!(
+            mutant(&due, GateKind::FailureCap),
+            opening_for(&due, true).1.label.kind,
+            "control: the mutant must fail the ceiling case"
+        );
+    }
+
     /// #484 (D-15): the way-on sentence that leads every gate context names the
     /// sign-off answer and its verify-work route for both human_needed gate
     /// kinds. Control: a `gaps_found` gate's sentence does not name it.
