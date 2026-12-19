@@ -357,6 +357,8 @@ impl Fixture {
             .env("XDG_STATE_HOME", home.join("state"))
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_NOSYSTEM", "1")
+            // A caller's locale the host cannot load makes every Bash warn on stderr (#603).
+            .env("LC_ALL", "C")
             .env("FAKE_DIR", self.ctl_dir())
             .env("FAKE_REPO", self.repo())
             .env("CLOSE_PHASE_CUTTER", self.root.join("fakes/cutter"));
