@@ -1225,4 +1225,399 @@ mod tests {
             );
         }
     }
+
+    /// A round directory under `dir` holding `report.md`.
+    fn round_with_report(dir: &Path) -> PathBuf {
+        let round_dir = dir.join("round-1");
+        std::fs::create_dir_all(&round_dir).unwrap();
+        std::fs::write(round_dir.join("report.md"), "# review\n").unwrap();
+        round_dir
+    }
+
+    /// Parse `json`, written as the round's `result.json`.
+    fn parse_json(
+        round_dir: &Path,
+        json: &str,
+        min_lanes: u32,
+    ) -> Result<ReviewResult, ReviewFailure> {
+        let path = round_dir.join("result.json");
+        std::fs::write(&path, json).unwrap();
+        parse_result(&path, round_dir, min_lanes)
+    }
+
+    /// Two lanes that both returned a clean review.
+    const TWO_CLEAN: &str =
+        r#"[{"name": "codex", "outcome": "clean"}, {"name": "agy", "outcome": "clean"}]"#;
+
+    /// A non-blocking result over `lanes` whose report is `report.md`.
+    fn with_lanes(lanes: &str) -> String {
+        format!(r#"{{"blocking": false, "lanes": {lanes}, "report": "report.md"}}"#)
+    }
+
+    /// A JSON lane array of `(name, outcome)` pairs.
+    fn lanes_of(lanes: &[(&str, &str)]) -> String {
+        let entries: Vec<String> = lanes
+            .iter()
+            .map(|(name, outcome)| format!(r#"{{"name": "{name}", "outcome": "{outcome}"}}"#))
+            .collect();
+        format!("[{}]", entries.join(", "))
+    }
+
+    #[test]
+    fn parse_result_refuses_missing_or_mistyped_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let round_dir = round_with_report(dir.path());
+        assert_eq!(
+            parse_result(&round_dir.join("absent.json"), &round_dir, 2),
+            Err(ReviewFailure::NoResult),
+            "no result file"
+        );
+        // Control: the well-formed result parses.
+        assert!(
+            parse_json(&round_dir, &with_lanes(TWO_CLEAN), 2).is_ok(),
+            "control: a well-formed result"
+        );
+        let bad = |label: &str, json: &str| match parse_json(&round_dir, json, 2) {
+            Err(ReviewFailure::BadResult(_)) => {}
+            other => panic!("{label} is a BadResult: {other:?}"),
+        };
+        bad("text that is not JSON", "{");
+        bad(
+            "no blocking",
+            &format!(r#"{{"lanes": {TWO_CLEAN}, "report": "report.md"}}"#),
+        );
+        bad("no lanes", r#"{"blocking": false, "report": "report.md"}"#);
+        bad(
+            "no report",
+            &format!(r#"{{"blocking": false, "lanes": {TWO_CLEAN}}}"#),
+        );
+        bad(
+            "blocking as a string",
+            &format!(r#"{{"blocking": "yes", "lanes": {TWO_CLEAN}, "report": "report.md"}}"#),
+        );
+        bad(
+            "lanes as an object",
+            r#"{"blocking": false, "lanes": {}, "report": "report.md"}"#,
+        );
+        bad(
+            "an unknown outcome",
+            &with_lanes(&lanes_of(&[("codex", "maybe"), ("agy", "clean")])),
+        );
+        let too_long = "a".repeat(65);
+        for name in ["", "co dex", "co/dex", "co\"dex", too_long.as_str()] {
+            let json = serde_json::json!({
+                "blocking": false,
+                "lanes": [
+                    {"name": name, "outcome": "clean"},
+                    {"name": "agy", "outcome": "clean"},
+                ],
+                "report": "report.md",
+            });
+            bad(&format!("the lane name {name:?}"), &json.to_string());
+        }
+        // Control: the longest plain name passes.
+        let longest = "a".repeat(64);
+        assert!(
+            parse_json(
+                &round_dir,
+                &with_lanes(&lanes_of(&[
+                    (longest.as_str(), "clean"),
+                    ("a_b-9", "clean")
+                ])),
+                2
+            )
+            .is_ok(),
+            "control: a 64-character name and the full alphabet pass"
+        );
+        assert_eq!(
+            parse_json(
+                &round_dir,
+                &format!(r#"{{"blocking": false, "lanes": {TWO_CLEAN}, "report": "absent.md"}}"#),
+                2
+            ),
+            Err(ReviewFailure::NoReport),
+            "a report naming no file"
+        );
+    }
+
+    #[test]
+    fn clean_needs_the_minimum_lanes_returned() {
+        let dir = tempfile::tempdir().unwrap();
+        let round_dir = round_with_report(dir.path());
+        let parse = |lanes: &[(&str, &str)], min: u32| {
+            parse_json(&round_dir, &with_lanes(&lanes_of(lanes)), min)
+        };
+        assert_eq!(
+            parse(
+                &[("codex", "clean"), ("agy", "dropped"), ("pi", "skipped")],
+                2
+            ),
+            Err(ReviewFailure::TooFewLanes {
+                returned: 1,
+                min: 2
+            }),
+            "dropped and skipped lanes never count"
+        );
+        // 289-R2 boundary: one returned lane plus any number of lanes that
+        // returned nothing stays one.
+        for extra in 0..5 {
+            let mut lanes = vec![("codex", "findings")];
+            let names = ["a", "b", "c", "d", "e"];
+            for name in names.iter().take(extra) {
+                lanes.push((name, if extra % 2 == 0 { "dropped" } else { "skipped" }));
+            }
+            assert_eq!(
+                parse(&lanes, 2),
+                Err(ReviewFailure::TooFewLanes {
+                    returned: 1,
+                    min: 2
+                }),
+                "one returned lane with {extra} more that returned nothing"
+            );
+        }
+        assert!(
+            parse(&[("codex", "clean"), ("agy", "findings")], 2).is_ok(),
+            "two returned lanes meet a minimum of two"
+        );
+        assert_eq!(
+            parse(&[("codex", "clean"), ("codex", "clean")], 2),
+            Err(ReviewFailure::TooFewLanes {
+                returned: 1,
+                min: 2
+            }),
+            "a repeated name counts once"
+        );
+        assert_eq!(
+            parse(&[("codex", "clean"), ("agy", "findings")], 3),
+            Err(ReviewFailure::TooFewLanes {
+                returned: 2,
+                min: 3
+            }),
+            "two returned lanes miss a minimum of three"
+        );
+        assert!(
+            parse(
+                &[("codex", "clean"), ("agy", "findings"), ("pi", "clean")],
+                3
+            )
+            .is_ok(),
+            "three returned lanes meet a minimum of three"
+        );
+    }
+
+    #[test]
+    fn too_few_lanes_is_a_failure_even_when_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let round_dir = round_with_report(dir.path());
+        let blocking = |lanes: &[(&str, &str)]| {
+            format!(
+                r#"{{"blocking": true, "lanes": {}, "report": "report.md"}}"#,
+                lanes_of(lanes)
+            )
+        };
+        assert_eq!(
+            parse_json(
+                &round_dir,
+                &blocking(&[("codex", "findings"), ("agy", "dropped")]),
+                2
+            ),
+            Err(ReviewFailure::TooFewLanes {
+                returned: 1,
+                min: 2
+            }),
+            "a blocking result from one lane is no valid blocking result"
+        );
+        // Control: two returned lanes make the same blocking result valid.
+        let valid = parse_json(
+            &round_dir,
+            &blocking(&[("codex", "findings"), ("agy", "clean")]),
+            2,
+        )
+        .expect("control: two lanes returned");
+        assert!(valid.blocking);
+    }
+
+    #[test]
+    fn citations_are_recorded_verbatim_and_must_be_whole_numbers() {
+        let dir = tempfile::tempdir().unwrap();
+        let round_dir = round_with_report(dir.path());
+        let with_citations = |first: &str, second: &str| {
+            format!(
+                r#"{{"blocking": false, "lanes": [
+                    {{"name": "codex", "outcome": "clean"{first}}},
+                    {{"name": "agy", "outcome": "findings"{second}}}
+                ], "report": "report.md"}}"#
+            )
+        };
+        let result = parse_json(
+            &round_dir,
+            &with_citations(r#", "citations": 0"#, r#", "citations": 4"#),
+            2,
+        )
+        .expect("whole numbers parse");
+        assert_eq!(result.lanes[0].citations, Some(0), "0 stays 0");
+        assert_eq!(result.lanes[1].citations, Some(4), "4 stays 4");
+        let result = parse_json(&round_dir, &with_citations("", ""), 2).expect("absent parses");
+        assert_eq!(result.lanes[0].citations, None);
+        for bad in [
+            r#", "citations": -1"#,
+            r#", "citations": 2.5"#,
+            r#", "citations": "4""#,
+        ] {
+            match parse_json(&round_dir, &with_citations(bad, ""), 2) {
+                Err(ReviewFailure::BadResult(detail)) => {
+                    assert!(detail.contains("citations"), "{bad}: {detail}");
+                }
+                other => panic!("{bad} is a BadResult: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_report_outside_the_round_directory_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let round_dir = round_with_report(dir.path());
+        let elsewhere = tempfile::tempdir().unwrap();
+        let outside = elsewhere.path().join("outside.md");
+        std::fs::write(&outside, "# elsewhere\n").unwrap();
+        std::fs::write(dir.path().join("x.md"), "# beside the round\n").unwrap();
+        std::os::unix::fs::symlink(&outside, round_dir.join("link.md")).unwrap();
+        let naming = |report: &str| {
+            let json = serde_json::json!({
+                "blocking": false,
+                "lanes": [
+                    {"name": "codex", "outcome": "clean"},
+                    {"name": "agy", "outcome": "clean"},
+                ],
+                "report": report,
+            });
+            parse_json(&round_dir, &json.to_string(), 2)
+        };
+        let outside = outside.display().to_string();
+        for (label, report) in [
+            ("an absolute path in another directory", outside.as_str()),
+            ("a relative path climbing out", "../x.md"),
+            ("a symlink pointing out", "link.md"),
+        ] {
+            assert_eq!(naming(report), Err(ReviewFailure::NoReport), "{label}");
+        }
+        // Controls: the same file named relative and absolute is accepted.
+        assert!(naming("report.md").is_ok(), "control: relative");
+        let absolute = round_dir.join("report.md").display().to_string();
+        assert!(naming(&absolute).is_ok(), "control: absolute inside");
+    }
+
+    #[test]
+    fn the_project_relative_report_survives_a_symlinked_root() {
+        let phase: PhaseId = "55.1".parse().expect("a decimal phase");
+        // The round directory as run_round builds it, from `root`; the report
+        // named relative, and absolute through the canonical (real) path.
+        let relative_reports = |root: &Path| -> Vec<String> {
+            let round_dir = root
+                .join(".devflow/reviews")
+                .join(format!("phase-{}", phase.padded()))
+                .join("round-2");
+            std::fs::create_dir_all(round_dir.join("sub")).unwrap();
+            std::fs::write(round_dir.join("sub/report.md"), "# review\n").unwrap();
+            let canonical = std::fs::canonicalize(round_dir.join("sub/report.md")).unwrap();
+            let canonical = canonical.display().to_string();
+            ["sub/report.md", canonical.as_str()]
+                .iter()
+                .map(|report| {
+                    let json = serde_json::json!({
+                        "blocking": false,
+                        "lanes": [
+                            {"name": "codex", "outcome": "clean"},
+                            {"name": "agy", "outcome": "clean"},
+                        ],
+                        "report": report,
+                    });
+                    let result = parse_json(&round_dir, &json.to_string(), 2)
+                        .unwrap_or_else(|failure| panic!("{report} is valid: {failure:?}"));
+                    project_relative_report(phase, 2, &result)
+                })
+                .collect()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let expected = ".devflow/reviews/phase-55.1/round-2/sub/report.md";
+        for path in relative_reports(&link) {
+            assert_eq!(path, expected, "through the symlinked root");
+            assert!(!path.starts_with('/'), "{path}");
+            assert!(
+                !path
+                    .split('/')
+                    .any(|component| component == "real" || component == "link"),
+                "{path}"
+            );
+        }
+        // Control: the same fixture without the symlink gives the same string.
+        let plain = tempfile::tempdir().unwrap();
+        for path in relative_reports(plain.path()) {
+            assert_eq!(path, expected, "control: no symlink");
+        }
+    }
+
+    #[test]
+    fn blocking_findings_titles_are_bounded_for_display() {
+        let dir = tempfile::tempdir().unwrap();
+        let round_dir = round_with_report(dir.path());
+        let with_findings = |findings: Value| {
+            let json = serde_json::json!({
+                "blocking": true,
+                "lanes": [
+                    {"name": "codex", "outcome": "findings"},
+                    {"name": "agy", "outcome": "clean"},
+                ],
+                "report": "report.md",
+                "blocking_findings": findings,
+            });
+            parse_json(&round_dir, &json.to_string(), 2)
+        };
+        let twelve: Vec<String> = (0..12).map(|index| format!("title {index}")).collect();
+        let kept = with_findings(serde_json::json!(twelve))
+            .expect("twelve titles parse")
+            .blocking_findings;
+        assert_eq!(kept, twelve[..MAX_FINDING_TITLES].to_vec(), "the first 10");
+
+        let long = with_findings(serde_json::json!(["x".repeat(500)]))
+            .expect("a long title parses")
+            .blocking_findings;
+        assert_eq!(long[0].chars().count(), FINDING_TITLE_CHARS, "{long:?}");
+
+        let split = with_findings(serde_json::json!(["first\nsecond"]))
+            .expect("a two-line title parses")
+            .blocking_findings;
+        assert!(
+            !split[0].contains('\n') && split[0].contains("first") && split[0].contains("second"),
+            "one line: {split:?}"
+        );
+
+        let ten_long: Vec<String> = (0..10).map(|_| "y".repeat(300)).collect();
+        let titles = with_findings(serde_json::json!(ten_long))
+            .expect("ten long titles parse")
+            .blocking_findings;
+        assert!(
+            findings_line(&titles).chars().count() <= GATE_CONTEXT_DISPLAY_CHARS,
+            "the joined line is cut to the display bound"
+        );
+
+        for (label, findings) in [
+            ("a number", serde_json::json!(7)),
+            ("an array of numbers", serde_json::json!([1, 2])),
+            ("a mixed array", serde_json::json!(["kept?", 1])),
+        ] {
+            let result = with_findings(findings).unwrap_or_else(|failure| {
+                panic!("{label}: a malformed array never fails the round: {failure:?}")
+            });
+            assert!(
+                result.blocking_findings.is_empty(),
+                "{label}: no titles: {result:?}"
+            );
+            assert!(result.blocking, "{label}: the result still routes");
+        }
+    }
 }
