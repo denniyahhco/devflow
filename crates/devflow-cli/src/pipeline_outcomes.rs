@@ -880,7 +880,9 @@ pub(crate) fn reverify_after_validate_reject(state: &State, read: &ValidateRead)
 /// [`Evidence`].
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Trigger<'a> {
-    /// A Validate outcome, over the evidence that outcome read.
+    /// A Validate outcome, over the evidence that outcome read. In supervise
+    /// mode it ends at one gate, after the external review loop has run by
+    /// itself (55.1, D-09).
     AfterValidate {
         /// The run's mode.
         mode: Mode,
@@ -962,7 +964,14 @@ impl Step {
 pub(crate) fn next_step(trigger: Trigger<'_>) -> Step {
     use GsdStatus::{GapsFound, HumanNeeded, Missing, Passed, Stale};
     match trigger {
-        // D-04: in supervise mode every Validate ends at a gate.
+        // 55.1 (D-07, D-22): only over `passed` with the PASS on HEAD does the
+        // review fact route, in either mode.
+        Trigger::AfterValidate { mode, evidence }
+            if evidence.status() == Some(Passed) && evidence.agent_pass_on_head =>
+        {
+            review_row(evidence, ReviewTrigger::AfterValidate(mode))
+        }
+        // D-04, D-09: in supervise mode every other Validate ends at a gate.
         Trigger::AfterValidate {
             mode: Mode::Supervise,
             evidence: _,
@@ -971,21 +980,6 @@ pub(crate) fn next_step(trigger: Trigger<'_>) -> Step {
             mode: Mode::Auto,
             evidence,
         } => match evidence.status() {
-            // 55.1 (D-08, D-22): with the PASS on HEAD, the review fact routes.
-            Some(Passed) if evidence.agent_pass_on_head => match &evidence.review {
-                ReviewFact::NotConfigured | ReviewFact::Clean(_) => {
-                    can_finish(evidence).map_or(Step::Gate, Step::Finish)
-                }
-                ReviewFact::Due => Step::Review {
-                    acknowledge: Vec::new(),
-                },
-                ReviewFact::BlockingUnderCap(summary) => {
-                    Step::ReviewFix(review_quick_note(summary))
-                }
-                ReviewFact::ReviewerChanged { .. }
-                | ReviewFact::BlockingAtCap(_)
-                | ReviewFact::Failed { .. } => Step::Gate,
-            },
             Some(Passed) => can_finish(evidence).map_or(Step::Gate, Step::Finish),
             Some(GapsFound) => Step::GapLoop,
             Some(Stale) => Step::Reverify,
@@ -994,14 +988,9 @@ pub(crate) fn next_step(trigger: Trigger<'_>) -> Step {
             None => Step::Gate,
         },
         Trigger::Approve(evidence) => match evidence.status() {
-            Some(Passed) if evidence.agent_pass_on_head => match &evidence.review {
-                ReviewFact::NotConfigured | ReviewFact::Clean(_) => {
-                    can_finish(evidence).map_or(Step::ValidateAgain, Step::Finish)
-                }
-                _ => Step::Review {
-                    acknowledge: Vec::new(),
-                },
-            },
+            Some(Passed) if evidence.agent_pass_on_head => {
+                review_row(evidence, ReviewTrigger::Approve)
+            }
             Some(Passed) => can_finish(evidence).map_or(Step::ValidateAgain, Step::Finish),
             Some(GapsFound) => Step::GapLoop,
             Some(Stale) => Step::Reverify,
@@ -1012,6 +1001,58 @@ pub(crate) fn next_step(trigger: Trigger<'_>) -> Step {
         Trigger::Reject(note) => Step::Quick(note.to_string()),
         Trigger::SignOff(note) => Step::VerifyWork(note.to_string()),
         Trigger::Abort => Step::End,
+    }
+}
+
+/// The trigger a review row is asked for: the two status-bearing triggers.
+#[derive(Debug, Clone, Copy)]
+enum ReviewTrigger {
+    /// A Validate outcome in this mode.
+    AfterValidate(Mode),
+    /// An approve of a verification gate.
+    Approve,
+}
+
+/// The review rows of the D-45 table (55.1): the step over `passed` with the
+/// PASS on HEAD, by the review fact. A due review runs a round and a blocking
+/// one under the cap runs `/gsd-quick` with the findings, in both modes and on
+/// approve, so Supervise runs the loop by itself before its one gate (D-08,
+/// D-09). After a Validate a reviewer change, a failure and blocking at the cap
+/// open a gate, and Supervise also gates where Auto finishes. An approve
+/// finishes over a clean or absent review through [`can_finish`], and over
+/// blocking at the cap through [`can_finish_at_cap`], the one approve that
+/// overrides a result (D-15); it reruns a failed round, uncounted (D-13, D-29),
+/// and runs one over a reviewer change with every changed file acknowledged
+/// as one set (D-25). DevFlow routes on `blocking` and its own round count
+/// only, never on a severity (289-R1).
+fn review_row(evidence: &Evidence, trigger: ReviewTrigger) -> Step {
+    use ReviewFact::{
+        BlockingAtCap, BlockingUnderCap, Clean, Due, Failed, NotConfigured, ReviewerChanged,
+    };
+    let round = || Step::Review {
+        acknowledge: Vec::new(),
+    };
+    match (trigger, &evidence.review) {
+        (_, Due) => round(),
+        (_, BlockingUnderCap(summary)) => Step::ReviewFix(review_quick_note(summary)),
+        (ReviewTrigger::AfterValidate(Mode::Auto), NotConfigured | Clean(_)) => {
+            can_finish(evidence).map_or(Step::Gate, Step::Finish)
+        }
+        (ReviewTrigger::AfterValidate(Mode::Supervise), NotConfigured | Clean(_)) => Step::Gate,
+        (
+            ReviewTrigger::AfterValidate(_),
+            ReviewerChanged { .. } | BlockingAtCap(_) | Failed { .. },
+        ) => Step::Gate,
+        (ReviewTrigger::Approve, NotConfigured | Clean(_)) => {
+            can_finish(evidence).map_or(Step::ValidateAgain, Step::Finish)
+        }
+        (ReviewTrigger::Approve, BlockingAtCap(_)) => {
+            can_finish_at_cap(evidence).map_or(Step::ValidateAgain, Step::Finish)
+        }
+        (ReviewTrigger::Approve, ReviewerChanged { changes }) => Step::Review {
+            acknowledge: changes.clone(),
+        },
+        (ReviewTrigger::Approve, Failed { .. }) => round(),
     }
 }
 
@@ -1338,7 +1379,10 @@ pub(crate) fn step_phrase(step: &Step) -> &'static str {
         Step::VerifyWork(_) => {
             "runs `/gsd-verify-work` with the note as the sign-off results, then Validate"
         }
-        Step::Review { .. } => "runs the external review round, then routes on its result",
+        Step::Review { .. } => {
+            "runs the external review round (a rerun after a failure is not counted), then routes \
+             on its result"
+        }
         Step::ReviewFix(_) => {
             "runs `/gsd-quick` with the review's blocking findings, then Validate, then the next \
              review round"
@@ -1847,8 +1891,20 @@ mod finish_permit {
             ))
         .then_some(FinishPermit { _sealed: () })
     }
+
+    /// The D-15 override: a permit when GSD's fresh status is `passed`, the
+    /// run's Validate agent PASS is on the current HEAD over a clean tree, and
+    /// the external review blocks at its round cap. Only the verification
+    /// approve row of [`super::next_step`] calls it: the operator's approve at
+    /// the cap is the one approve that overrides a review result.
+    pub(crate) fn can_finish_at_cap(evidence: &Evidence) -> Option<FinishPermit> {
+        (evidence.status() == Some(GsdStatus::Passed)
+            && evidence.agent_pass_on_head
+            && matches!(evidence.review, ReviewFact::BlockingAtCap(_)))
+        .then_some(FinishPermit { _sealed: () })
+    }
 }
-pub(crate) use finish_permit::{FinishPermit, can_finish};
+pub(crate) use finish_permit::{FinishPermit, can_finish, can_finish_at_cap};
 
 /// Record one Validate outcome's read as a `gsd_verification` event: the
 /// agent's verdict and GSD's status, or the failure's label. Never GSD's or
@@ -2495,12 +2551,19 @@ fn run_step(
 /// D-08, D-12). It names its source first, since the quick prompt's lead speaks
 /// of the operator, and names no severity: the review command decides what
 /// blocks (D-04, review item 5). [auto] Research open question 2: the existing
-/// quick prompt is reused unchanged.
+/// quick prompt is reused unchanged. It ends with the round's bounded titles
+/// through [`crate::review::findings_line`], or "see the report" when the
+/// round named none (operator Q1, D-27).
 pub(crate) fn review_quick_note(summary: &ReviewSummary) -> String {
+    let blocking = if summary.findings.is_empty() {
+        "see the report".to_string()
+    } else {
+        crate::review::findings_line(&summary.findings)
+    };
     format!(
         "External review round {} of {} (DevFlow's review command, not the operator) found \
          blocking findings. Read the full report at {} and fix each finding the report marks \
-         as blocking; change nothing else.",
+         as blocking; change nothing else. Blocking: {blocking}",
         summary.round,
         summary.cap,
         summary.report_path.display()
