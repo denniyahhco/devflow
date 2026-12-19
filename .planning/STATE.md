@@ -5,16 +5,16 @@ milestone_name: milestone (ACTIVE — Session Continuity)
 current_phase: "55.1"
 current_phase_name: Review loop before a run finishes
 status: executing
-stopped_at: Completed 55.1-01-PLAN.md
-last_updated: "2026-12-19T12:25:14.238Z"
+stopped_at: Completed 55.1-02-PLAN.md
+last_updated: "2026-12-19T12:56:00.242Z"
 last_activity: 2026-12-19
 last_activity_desc: Phase 55.1 execution started
-state_head: 82fe43096498f8eb1e96d0b5197308357763f9a7
+state_head: 20c213ca614d24032843e3e44323cda9ce7267a2
 progress:
   total_phases: 20
   completed_phases: 1
   total_plans: 298
-  completed_plans: 288
+  completed_plans: 289
   percent: 5
 last_gate_trip: 54.8-43/1
 ---
@@ -180,7 +180,7 @@ change earns 2.0.
 ## Current Position
 
 Phase: 55.1 (Review loop before a run finishes) — EXECUTING
-Plan: 2 of 11
+Plan: 3 of 11
 Status: Ready to execute
 Last activity: 2026-12-19 — Phase 55.1 execution started
 ## Recently Shipped
@@ -1401,6 +1401,11 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 55.1]: [auto] 55.1-01: parse_result refuses a report outside the round directory (lexical) as NoReport, so state and event report paths stay project-relative; plan 02 adds symlink and .. confinement
 - [Phase 55.1]: [auto] 55.1-01: review_config refuses a wrong-typed [review] key naming review.<key> instead of defaulting it, so a configured review is never misread; plan 02 owns full validation
 - [Phase 55.1]: [auto] 55.1-01: a round-directory preparation error is ReviewFailure::Spawn (a gating review failure), not a CliError
+- [Phase 55.1]: [auto] The D-20 reviewers-under-min_lanes refusal applies only when [review] has a command; per-key checks run regardless (keeps plan 01 no_command_key_means_not_configured Ok(None))
+- [Phase 55.1]: [auto] run_round reports a base-branch resolution failure as ReviewFailure::Git, since review_base_for returns one String error for both git reads
+- [Phase 55.1]: [auto] blocking_findings with any non-string element is an empty list (all-strings rule), not the strings kept
+- [Phase 55.1]: [auto] reviewer_change computes the review base only when an argv entry is inside the worktree, so a command outside it never yields Failed(Git)
+- [Phase 55.1]: [auto] Reviewer git reads use --literal-pathspecs, --no-ext-diff and --no-textconv: argv paths are literal and only the exit code is needed
 
 ## Roadmap Evolution
 
@@ -1798,11 +1803,12 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 55 P13 | 5min | 1 tasks | 2 files |
 | Phase 55 P14 | 33 min | 3 tasks | 5 files |
 | Phase 55.1 P01 | 31 min | 2 tasks | 7 files |
+| Phase 55.1 P02 | 26 min | 3 tasks | 1 files |
 
 ## Session
 
-**Last session:** 2026-12-19T12:25:08.264Z
-**Stopped at:** Completed 55.1-01-PLAN.md
+**Last session:** 2026-12-19T12:55:54.383Z
+**Stopped at:** Completed 55.1-02-PLAN.md
 **Resume file:** None
 
 ## Operator Next Steps
