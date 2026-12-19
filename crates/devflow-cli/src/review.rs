@@ -1402,6 +1402,7 @@ mod tests {
     use devflow_core::mode::Mode;
     use devflow_core::phase_id::PhaseId;
     use devflow_core::state::{AgentKind, State};
+    use std::collections::BTreeMap;
     use std::path::Path;
 
     fn state_at(root: &Path) -> State {
@@ -2537,6 +2538,335 @@ printf '%s\n' '{"blocking": false, "lanes": [{"name": "codex", "outcome": "clean
         assert!(
             swept,
             "the background sleep {pid:?} outlived its leader's exit by 5 s"
+        );
+    }
+
+    /// The run at `root` as saved.
+    fn saved(root: &Path) -> State {
+        devflow_core::workflow::load_state(root, PhaseId::new(7)).unwrap()
+    }
+
+    /// D-04b, D-13: a non-zero exit is a review failure even with a valid
+    /// result on disk; that result is never read and no round is counted.
+    #[test]
+    fn a_nonzero_exit_is_a_review_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let stubs = tempfile::tempdir().unwrap();
+        let command = stub(
+            stubs.path(),
+            "review-stub",
+            &format!("{WRITE_VALID_RESULT}exit 3\n"),
+        );
+        let state = round_run(root, &command.display().to_string(), "");
+        let (end, state) = run_round_within(root, state, || false, Duration::from_secs(10))
+            .expect("run_round returned within 10 s");
+        assert!(
+            root.join(".devflow/reviews/phase-07/round-1/result.json")
+                .is_file(),
+            "premise: the stub wrote a valid result"
+        );
+        assert!(
+            matches!(end, RoundEnd::Failed(ReviewFailure::Exit(Some(3)))),
+            "a non-zero exit fails the round: {end:?}"
+        );
+        assert!(state.review_reports.is_empty(), "{state:?}");
+        assert!(saved(root).review_reports.is_empty(), "no round counted");
+        let finished = review_events(root, "review_finished");
+        assert_eq!(finished.len(), 1, "{finished:?}");
+        assert_eq!(finished[0]["outcome"], "failed", "{finished:?}");
+        assert_eq!(finished[0]["failure"], "exit", "{finished:?}");
+    }
+
+    /// D-11: a stop during the round kills the group, reads no result even
+    /// when one was written, and changes no recorded review field; the next
+    /// round reruns round 1 from an emptied round directory.
+    #[test]
+    fn a_stop_cancels_the_review_and_reads_no_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let stubs = tempfile::tempdir().unwrap();
+        let leader = stubs.path().join("leader.pid");
+        let started = stubs.path().join("started");
+        let command = stub(
+            stubs.path(),
+            "review-stub",
+            &format!(
+                "{WRITE_VALID_RESULT}echo $$ > '{}'\n: > '{}'\nsleep 300\n",
+                leader.display(),
+                started.display()
+            ),
+        );
+        let state = round_run(root, &command.display().to_string(), "");
+        let marker = started.clone();
+        let Some((end, state)) =
+            run_round_within(root, state, move || marker.exists(), Duration::from_secs(5))
+        else {
+            kill_recorded(&[&leader]);
+            panic!("a stopped round did not return within 5 s");
+        };
+        let pid = read_pid(&leader);
+        let gone = pid.is_some_and(|pid| gone_within(pid, Duration::from_secs(2)));
+        kill_recorded(&[&leader]);
+        assert!(
+            matches!(end, RoundEnd::Stopped),
+            "a stop ends the round: {end:?}"
+        );
+        assert!(gone, "the stub {pid:?} outlived the stop");
+        assert!(
+            root.join(".devflow/reviews/phase-07/round-1/result.json")
+                .is_file(),
+            "premise: a valid result was written before the stop"
+        );
+        for (label, state) in [("in memory", &state), ("saved", &saved(root))] {
+            assert!(state.review_reports.is_empty(), "{label}: {state:?}");
+            assert_eq!(state.review_head, None, "{label}: {state:?}");
+            assert_eq!(state.review_blocking, None, "{label}: {state:?}");
+            assert!(state.review_running, "{label}: the round stays owed");
+        }
+        let finished = review_events(root, "review_finished");
+        assert_eq!(finished.len(), 1, "{finished:?}");
+        assert_eq!(finished[0]["outcome"], "stopped", "{finished:?}");
+
+        // The next round reruns round 1 from an emptied round directory.
+        let listing = stubs.path().join("listing");
+        let round = stubs.path().join("round");
+        stub(
+            stubs.path(),
+            "review-stub",
+            &format!(
+                "ls -A \"$DEVFLOW_REVIEW_DIR\" > '{}'\necho \"$DEVFLOW_REVIEW_ROUND\" > '{}'\n{WRITE_VALID_RESULT}",
+                listing.display(),
+                round.display()
+            ),
+        );
+        let (end, state) = run_round_within(root, state, || false, Duration::from_secs(10))
+            .expect("the rerun returned within 10 s");
+        assert!(matches!(end, RoundEnd::Valid(_)), "{end:?}");
+        assert_eq!(std::fs::read_to_string(&round).unwrap().trim(), "1");
+        assert_eq!(
+            std::fs::read_to_string(&listing).unwrap().trim(),
+            "command.log",
+            "the rerun starts from an emptied round directory"
+        );
+        assert_eq!(state.review_reports.len(), 1, "{state:?}");
+    }
+
+    /// Review item 9: a real `devflow stop` signals the runner and the
+    /// command together, and the command can die first. The runner reads the
+    /// stop once more after reaping the leader, so the round is Stopped and no
+    /// failure is recorded. Control: with no stop, the same death is a failure.
+    #[test]
+    fn a_stop_that_kills_the_command_first_is_still_a_stop() {
+        let stopped_by_signal = |cancel_on_death: bool| {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().to_path_buf();
+            let stubs = tempfile::tempdir().unwrap();
+            let leader = stubs.path().join("leader.pid");
+            let command = stub(
+                stubs.path(),
+                "review-stub",
+                &format!("echo $$ > '{}'\nkill -TERM $$\n", leader.display()),
+            );
+            let state = round_run(&root, &command.display().to_string(), "");
+            let pidfile = leader.clone();
+            // True only once the stub's pid is recorded and reaped: false while
+            // the leader is alive or an unreaped zombie.
+            let cancel = move || {
+                cancel_on_death
+                    && read_pid(&pidfile)
+                        .is_some_and(|pid| !Path::new(&format!("/proc/{pid}")).exists())
+            };
+            let Some((end, state)) =
+                run_round_within(&root, state, cancel, Duration::from_secs(10))
+            else {
+                kill_recorded(&[&leader]);
+                panic!("run_round did not return within 10 s");
+            };
+            assert!(read_pid(&leader).is_some(), "premise: the stub ran");
+            (dir, end, state)
+        };
+
+        let (dir, end, state) = stopped_by_signal(true);
+        let root = dir.path();
+        assert!(
+            matches!(end, RoundEnd::Stopped),
+            "a stop that killed the command first is a stop: {end:?}"
+        );
+        let finished = review_events(root, "review_finished");
+        assert_eq!(finished.len(), 1, "{finished:?}");
+        assert_eq!(finished[0]["outcome"], "stopped", "{finished:?}");
+        assert!(
+            review_events(root, "review_finished")
+                .iter()
+                .all(|event| event["outcome"] != "failed"),
+            "no failure is recorded for a stopped run"
+        );
+        for (label, state) in [("in memory", &state), ("saved", &saved(root))] {
+            assert!(state.review_reports.is_empty(), "{label}: {state:?}");
+            assert!(state.review_running, "{label}: the round stays owed");
+        }
+
+        // Control: the same death with no stop is a failure.
+        let (dir, end, _state) = stopped_by_signal(false);
+        assert!(
+            matches!(end, RoundEnd::Failed(ReviewFailure::Exit(None))),
+            "a signal death with no stop fails the round: {end:?}"
+        );
+        let finished = review_events(dir.path(), "review_finished");
+        assert_eq!(finished.len(), 1, "{finished:?}");
+        assert_eq!(finished[0]["outcome"], "failed", "{finished:?}");
+    }
+
+    /// The `KEY=value` lines a contract stub wrote to `path`.
+    fn contract_at(path: &Path) -> BTreeMap<String, String> {
+        std::fs::read_to_string(path)
+            .unwrap_or_else(|error| panic!("{}: {error}", path.display()))
+            .lines()
+            .filter_map(|line| line.split_once('='))
+            .map(|(key, value)| (key.to_string(), value.to_string()))
+            .collect()
+    }
+
+    /// D-03, D-10: the command gets the round contract in its environment,
+    /// runs in the worktree and reads `/dev/null` on stdin.
+    #[test]
+    fn the_command_gets_the_round_contract() {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path();
+        let tree = tempfile::tempdir().unwrap();
+        let worktree = tree.path();
+        crate::test_support::repo_with_head(worktree);
+        git(worktree, &["branch", "base"]);
+        commit_all(worktree, "one");
+        let head_1 = commit_all(worktree, "two");
+        let base = git(worktree, &["merge-base", "base", "HEAD"]);
+        let stubs = tempfile::tempdir().unwrap();
+        let command = stub(
+            stubs.path(),
+            "review-stub",
+            &format!(
+                r#"{{
+printf 'RESULT=%s\n' "$DEVFLOW_REVIEW_RESULT"
+printf 'DIR=%s\n' "$DEVFLOW_REVIEW_DIR"
+printf 'BASE=%s\n' "$DEVFLOW_REVIEW_BASE"
+printf 'FROM=%s\n' "$DEVFLOW_REVIEW_FROM"
+printf 'HEAD=%s\n' "$DEVFLOW_REVIEW_HEAD"
+printf 'ROUND=%s\n' "$DEVFLOW_REVIEW_ROUND"
+printf 'CAP=%s\n' "$DEVFLOW_REVIEW_CAP"
+printf 'MIN_LANES=%s\n' "$DEVFLOW_REVIEW_MIN_LANES"
+printf 'PHASE=%s\n' "$DEVFLOW_REVIEW_PHASE"
+printf 'REVIEWERS=%s\n' "${{DEVFLOW_REVIEWERS-<unset>}}"
+printf 'PREVIOUS_REPORT=%s\n' "${{DEVFLOW_REVIEW_PREVIOUS_REPORT-<unset>}}"
+printf 'PWD=%s\n' "$(pwd -P)"
+printf 'STDIN=%s\n' "$(readlink /proc/self/fd/0)"
+}} > "$DEVFLOW_REVIEW_DIR/env.txt"
+{WRITE_VALID_RESULT}"#
+            ),
+        );
+        crate::test_support::write_review_config(
+            root,
+            &format!(
+                "command = [{:?}]\nreviewers = [\"codex\", \"agy\"]\n",
+                command.display().to_string()
+            ),
+        );
+        let mut state = state_at(root);
+        state.worktree_path = Some(worktree.to_path_buf());
+        state.base_branch = Some("base".to_string());
+        devflow_core::workflow::save_state(&state).unwrap();
+        let phase_dir = root
+            .join(".devflow/reviews")
+            .join(format!("phase-{}", state.phase.padded()));
+        let phase = state.phase.to_string();
+
+        let (end, mut state) = run_round_within(root, state, || false, Duration::from_secs(10))
+            .expect("round 1 returned within 10 s");
+        assert!(matches!(end, RoundEnd::Valid(_)), "round 1: {end:?}");
+        let round_1 = phase_dir.join("round-1");
+        let env = contract_at(&round_1.join("env.txt"));
+        let expected_1: BTreeMap<String, String> = [
+            ("RESULT", round_1.join("result.json").display().to_string()),
+            ("DIR", round_1.display().to_string()),
+            ("BASE", base.clone()),
+            ("FROM", base.clone()),
+            ("HEAD", head_1.clone()),
+            ("ROUND", "1".to_string()),
+            ("CAP", "3".to_string()),
+            ("MIN_LANES", "2".to_string()),
+            ("PHASE", phase.clone()),
+            ("REVIEWERS", "codex,agy".to_string()),
+            ("PREVIOUS_REPORT", "<unset>".to_string()),
+            (
+                "PWD",
+                std::fs::canonicalize(worktree)
+                    .unwrap()
+                    .display()
+                    .to_string(),
+            ),
+            ("STDIN", "/dev/null".to_string()),
+        ]
+        .into_iter()
+        .map(|(key, value)| (key.to_string(), value))
+        .collect();
+        assert_eq!(env, expected_1, "round 1's contract");
+
+        let head_2 = commit_all(worktree, "three");
+        crate::pipeline_launch::commit(&mut state, |s| {
+            s.review_reviewers = vec!["pi".to_string(), "agy".to_string()];
+        })
+        .unwrap();
+        let report_1 = root.join(&state.review_reports[0]);
+        let (end, _state) = run_round_within(root, state, || false, Duration::from_secs(10))
+            .expect("round 2 returned within 10 s");
+        assert!(matches!(end, RoundEnd::Valid(_)), "round 2: {end:?}");
+        let round_2 = phase_dir.join("round-2");
+        let env = contract_at(&round_2.join("env.txt"));
+        let mut expected_2 = expected_1;
+        for (key, value) in [
+            ("RESULT", round_2.join("result.json").display().to_string()),
+            ("DIR", round_2.display().to_string()),
+            ("FROM", head_1),
+            ("HEAD", head_2),
+            ("ROUND", "2".to_string()),
+            ("REVIEWERS", "pi,agy".to_string()),
+            ("PREVIOUS_REPORT", report_1.display().to_string()),
+        ] {
+            expected_2.insert(key.to_string(), value);
+        }
+        assert_eq!(env, expected_2, "round 2's contract");
+    }
+
+    /// D-01: a relative command path containing `/` names a file in the
+    /// worktree, whatever DevFlow's own working directory is. Control: a bare
+    /// name that is not on `PATH` is a Spawn failure.
+    #[test]
+    fn a_relative_command_resolves_against_the_worktree() {
+        assert!(
+            !Path::new("scripts/stub.sh").exists(),
+            "premise: the test's own working directory holds no scripts/stub.sh"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("scripts")).unwrap();
+        stub(&root.join("scripts"), "stub.sh", WRITE_VALID_RESULT);
+        let state = round_run(root, "scripts/stub.sh", "");
+        let (end, _state) = run_round_within(root, state, || false, Duration::from_secs(10))
+            .expect("run_round returned within 10 s");
+        assert!(
+            matches!(end, RoundEnd::Valid(_)),
+            "scripts/stub.sh runs from the worktree: {end:?}"
+        );
+
+        // Control: a bare name resolves through PATH, where there is none.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let state = round_run(root, "no-such-review-command", "");
+        let (end, _state) = run_round_within(root, state, || false, Duration::from_secs(10))
+            .expect("run_round returned within 10 s");
+        assert!(
+            matches!(end, RoundEnd::Failed(ReviewFailure::Spawn(_))),
+            "a bare name not on PATH cannot start: {end:?}"
         );
     }
 }
