@@ -5,16 +5,16 @@ milestone_name: milestone (ACTIVE — Session Continuity)
 current_phase: "55.1"
 current_phase_name: Review loop before a run finishes
 status: executing
-stopped_at: Completed 55.1-07-PLAN.md
-last_updated: "2026-12-19T14:23:32.933Z"
+stopped_at: Completed 55.1-05-PLAN.md
+last_updated: "2026-12-19T15:17:13.214Z"
 last_activity: 2026-12-19
 last_activity_desc: Phase 55.1 execution started
-state_head: c3b326d50c0d1fd623819dff67c6274d6691a677
+state_head: 9fbe776200dca4bddbd6cd330ac4a6644e2ef7f8
 progress:
   total_phases: 20
   completed_phases: 1
   total_plans: 298
-  completed_plans: 293
+  completed_plans: 294
   percent: 5
 last_gate_trip: 54.8-43/1
 ---
@@ -180,7 +180,7 @@ change earns 2.0.
 ## Current Position
 
 Phase: 55.1 (Review loop before a run finishes) — EXECUTING
-Plan: 5 of 11
+Plan: 6 of 11
 Status: Ready to execute
 Last activity: 2026-12-19 — Phase 55.1 execution started
 ## Recently Shipped
@@ -1413,6 +1413,10 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 55.1]: [auto] 55.1-04: RED evidence for assertion tests taken from a nextest JUnit report via a scratch --tool-config-file profile, classified RED_EVIDENCE_OK
 - [Phase 55.1]: [auto] Route the Pi lane through LiteLLM because its configured DeepSeek alias is available on this host
 - [Phase 55.1]: [auto] Use a loopback-capable test process with isolated Git settings and the C locale because focused controls reproduced all three host-environment failures
+- [Phase 55.1]: [auto] 55.1-05: RED commits carry no-op stubs so each target compiles and fails on its planned assertion (JUnit RED_EVIDENCE_OK), not as a compile failure
+- [Phase 55.1]: [auto] 55.1-05: start and resume_with_fallback are #[cfg(test)] delegations to start_with_review/resume_with_review (signatures kept), as resume already was
+- [Phase 55.1]: [auto] 55.1-05: resume re-checks reviewers saved at start only when a [review] command is configured; D-29 Failed{Config} covers a removed command
+- [Phase 55.1]: [auto] 55.1-05: the --verbose run line carries the reviewing phrase after the stage via RunStatus::line_reviewing
 
 ## Roadmap Evolution
 
@@ -1813,11 +1817,12 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 55.1 P02 | 26 min | 3 tasks | 1 files |
 | Phase 55.1 P03 | 31min | 3 tasks | 1 files |
 | Phase 55.1 P04 | 17min | 2 tasks | 1 files |
+| Phase 55.1 P05 | 25 min | 2 tasks | 4 files |
 
 ## Session
 
-**Last session:** 2026-12-19T14:14:11.453Z
-**Stopped at:** Completed 55.1-07-PLAN.md
+**Last session:** 2026-12-19T15:17:07.290Z
+**Stopped at:** Completed 55.1-05-PLAN.md
 **Resume file:** None
 
 ## Operator Next Steps
