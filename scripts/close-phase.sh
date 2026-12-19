@@ -5,7 +5,8 @@
 #
 # Usage:
 #   scripts/close-phase.sh pr <N> [--include <sha>]...
-#                                       require committed learnings, cut, require a recorded
+#                                       require committed learnings, commit review reports
+#                                       when present (requires jq), cut, require a recorded
 #                                       external review (carrying the newest phase-commit note to
 #                                       its code-identical replay),
 #                                       push, open the PR, wait for checks (required
@@ -187,6 +188,85 @@ phase_worktree() {
     [ "$registered" = "refs/heads/$PHASE_BRANCH" ] ||
         die "expected $path registered as a worktree of $PHASE_BRANCH; create it with scripts/phase-worktree.sh $PHASE"
     printf '%s\n' "$path"
+}
+
+copy_review_reports() {
+    local escaped="${PHASE//./\\.}" candidate
+    local matches=()
+    for candidate in "$REPO_ROOT"/.devflow/reviews/phase-*; do
+        [ -d "$candidate" ] && [[ "${candidate##*/}" =~ ^phase-0*${escaped}$ ]] || continue
+        matches+=("$candidate")
+    done
+    if [ "${#matches[@]}" -eq 0 ]; then
+        say "Review reports: none under .devflow/reviews for phase $PHASE; nothing to copy"
+        return
+    fi
+    [ "${#matches[@]}" -eq 1 ] ||
+        die "found more than one review directory for phase $PHASE"
+
+    local review_dir="${matches[0]}" padded state
+    padded="${review_dir##*/phase-}"
+    state="$REPO_ROOT/.devflow/state-$padded.json"
+    if [ ! -f "$state" ]; then
+        say "Review reports: no run state for phase $PHASE; nothing to copy"
+        return
+    fi
+    command -v jq >/dev/null 2>&1 || die "expected 'jq' on PATH to read the review report list"
+    local finished entries
+    finished="$(jq -r '.finished == true' "$state")" || die "cannot read run state for phase $PHASE"
+    if [ "$finished" != true ]; then
+        say "Review reports: the phase's run has not finished; nothing to copy"
+        return
+    fi
+    entries="$(jq -r '(.review_reports // [])[] |
+        if type == "string" and length > 0 and (test("[[:cntrl:]]") | not)
+        then . else "<invalid report path>" end' "$state")" ||
+        die "cannot read the review report list for phase $PHASE"
+    if [ -z "$entries" ]; then
+        say "Review reports: none accepted for phase $PHASE; nothing to copy"
+        return
+    fi
+
+    local path dir prefix wt
+    path="$(verification_path)"
+    dir="${path%/*}"
+    prefix="${dir##*/}"
+    prefix="${prefix%%-*}"
+    wt="$(phase_worktree)"
+    [ "$(realpath -e -- "$wt/$dir")" = "$wt/$dir" ] ||
+        die "expected a regular phase directory at $wt/$dir"
+    local round=0 entry round_path src dest resolved
+    local copied=()
+    while IFS= read -r entry; do
+        round=$((round + 1))
+        round_path=".devflow/reviews/phase-$padded/round-$round"
+        src="$REPO_ROOT/$entry"
+        if [[ "$entry" != "$round_path/"* || "/$entry/" == */../* ]] ||
+            [ ! -f "$src" ] || [ -L "$src" ] ||
+            [ "$(realpath -e -- "$REPO_ROOT/$round_path")" != "$REPO_ROOT/$round_path" ] ||
+            ! resolved="$(realpath -e -- "$src")" || [[ "$resolved" != "$REPO_ROOT/$round_path/"* ]]; then
+            say "Review reports: round $round report $entry is outside its round directory or missing; skipped"
+            continue
+        fi
+        dest="$dir/$prefix-REVIEW-R$round.md"
+        [ ! -L "$wt/$dest" ] || die "review report destination is a symlink: $dest"
+        if [ -f "$wt/$dest" ] && cmp -s -- "$src" "$wt/$dest" &&
+            git -C "$wt" diff --quiet HEAD -- "$dest" &&
+            git -C "$wt" ls-files --error-unmatch -- "$dest" >/dev/null 2>&1; then
+            continue
+        fi
+        cp -- "$src" "$wt/$dest"
+        copied+=("$dest")
+    done <<< "$entries"
+
+    if [ "${#copied[@]}" -eq 0 ]; then
+        say "Review reports: already committed on $PHASE_BRANCH (any skipped reports were omitted)"
+        return
+    fi
+    git -C "$wt" add -- "${copied[@]}"
+    git -C "$wt" commit -q -m "docs($PHASE): add external review round reports" -- "${copied[@]}"
+    printf '==> Review reports: committed %s\n' "${copied[@]}"
+    say "Review reports: these are the report paths the rounds' review notes name"
 }
 
 # Accepts no PR branch, or a local one whose tip is the one this script's last cut
@@ -473,6 +553,7 @@ report_graphify_review() {
 run_pr() {
     local source
     preflight_pr
+    copy_review_reports
     cut_step
     require_review_note
     push_pr_branch
