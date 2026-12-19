@@ -1150,10 +1150,29 @@ no new verb. Open for discuss: who launches the reviewers, the round cap (Phase 
 clean, and recording the review note the merge guard on `develop` needs.
 **Requirements**: GitHub issue #289, its post-execute boundary only (the CONTEXT and PLAN reviews stay operator-run)
 **Depends on:** Phase 55
-**Plans:** 0 plans
+**Plans:** 11 plans
 
 Plans:
-- [ ] TBD (run /gsd-plan-phase 55.1 to break down)
+**Wave 1**
+- [ ] 55.1-01-PLAN.md — tracer: one configured review after a passed Validate, end to end (clean finishes, blocking runs Quick)
+
+**Wave 2** *(blocked on Wave 1 completion)*
+- [ ] 55.1-02-PLAN.md — strict result parse (min lanes, report in round dir, bounded titles), strict `[review]` config, reviewer-changed detection
+- [ ] 55.1-03-PLAN.md — full review routing table in `next_step`, `can_finish_at_cap`, Quick note, rule-6 proptest mutant
+- [ ] 55.1-04-PLAN.md — review due again after a Validate loop-back, finish line lists reports, cap-approval event
+- [ ] 55.1-06-PLAN.md — `scripts/review-diff.sh` wrapper (workspace-only) with fake-lane tests; note only after a non-blocking round
+- [ ] 55.1-07-PLAN.md — `close-phase.sh pr` copies round reports to `NN-REVIEW-R<n>.md` before the PR cut (operator Q2)
+
+**Wave 3** *(blocked on Wave 2 completion)*
+- [ ] 55.1-05-PLAN.md — `--reviewers` / `--review-rounds` on start and resume, refusals, "reviewing, round n of cap" in status and wait
+- [ ] 55.1-08-PLAN.md — runner hardening: group kill and sweep, stop cancels the round, relative command path
+- [ ] 55.1-09-PLAN.md — review gate texts on `CleanPass` inside the 450 cut, failed round reruns uncounted, supervise loop, cap permit
+
+**Wave 4** *(blocked on Wave 3 completion)*
+- [ ] 55.1-10-PLAN.md — end-to-end tests across plans (cap approve/reject, no-commit fix, supervise reject, reviewer changed, stop)
+
+**Wave 5** *(blocked on Wave 4 completion)*
+- [ ] 55.1-11-PLAN.md — docs, `.gitignore`, doc_check test, full check suite, semver-checks, operator handoff
 
 ### Phase 55.2: Auto-answer reach and calibration on evidence (INSERTED)
 

@@ -4,16 +4,16 @@ milestone: v4.0
 milestone_name: milestone (ACTIVE — Session Continuity)
 current_phase: "55.1"
 current_phase_name: Review loop before a run finishes
-status: planning
+status: executing
 stopped_at: Phase 55.1 context gathered
-last_updated: "2026-12-18T21:26:19.962Z"
+last_updated: "2026-12-19T01:55:39.774Z"
 last_activity: 2026-12-18
 last_activity_desc: Phases 55.1 (review loop) and 55.2 (auto-answer) inserted ahead of 56
-state_head: 0e485bf7caddaae45006b94d7396196bb7f7f918
+state_head: f9f562c3546a4d9320e10fd7299c82a640abfe0e
 progress:
   total_phases: 20
   completed_phases: 1
-  total_plans: 287
+  total_plans: 298
   completed_plans: 287
   percent: 5
 last_gate_trip: 54.8-43/1
@@ -179,9 +179,9 @@ change earns 2.0.
 
 ## Current Position
 
-Phase: 55.1 — Review loop before a run finishes
+Phase: 55.1 (Review loop before a run finishes) — READY TO EXECUTE
 Plan: Not started
-Status: Ready to plan
+Status: Ready to execute
 Last activity: 2026-12-18 — Phases 55.1 (review loop) and 55.2 (auto-answer) inserted ahead of 56
 ## Recently Shipped
 
@@ -1390,6 +1390,14 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 55]: 55-13: #434 launch guard removed on agent-hooks PR #24 (58f3528, CI green); merge and chezmoi refresh left to the operator
 - [Phase 55]: 55-14: the loop-back pause halt records until_halt_target Some(Code) (no new field); resume_advance ignores a pause target equal to the halted stage, and paused_at_a_loop_back_to_code routes the resumed Code fix pass on utilization
 - [Phase 55]: 55-14: refuse_resume_handoff records agent_health_check_timed_out (during resume) for both resume --agent refusal branches, keyed on health_check_timed_out
+- [Phase 55.1]: Operator 2026-12-18 (plan-phase Q1, via devflow_ask): D-04 gains optional blocking_findings titles, display only; routing on blocking alone; missing/empty falls back to report path; truncated to 450-char gate display
+- [Phase 55.1]: Operator 2026-12-18 (plan-phase Q2, via devflow_ask): close-phase.sh pr copies round reports to NN-REVIEW-R<n>.md before the PR cut; no reports = no-op message, never refuses; note report path points at the committed copy
+- [Phase 55.1]: [auto] Review gates reuse GateKind::CleanPass with their own lead line (D-23 forbids a new variant)
+- [Phase 55.1]: [auto] Review-driven fix reuses the /gsd-quick prompt; the note's first line names the review round (research Q2)
+- [Phase 55.1]: [auto] 'reviewing, round n of cap' derived from review_started/review_finished events, not a state flag (research Q4)
+- [Phase 55.1]: [auto] Review base = merge-base with base_branch recorded at round 1; round 1 clears the phase reviews dir so close-out copies only this run's rounds
+- [Phase 55.1]: [auto] Wrapper scripts/review-diff.sh and its test are workspace-only (name host reviewer CLIs/models); review note points at the committed REVIEW-R<n> copy
+- [Phase 55.1]: [auto] Cap approval is recorded from a private FinishPermit flag set only by can_finish_at_cap, not the stored review_blocking flag (checker round 1 I5)
 
 ## Roadmap Evolution
 
