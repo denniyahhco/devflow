@@ -8283,6 +8283,164 @@ mod tests {
         no_full_execute(root, phase, "auto passed");
     }
 
+    /// A stub review command in its own temp dir, outside the evidence root:
+    /// `/bin/sh` with printf builtins only. It writes `report.md` into
+    /// `DEVFLOW_REVIEW_DIR` and a D-04 result with two `clean` lanes into
+    /// `DEVFLOW_REVIEW_RESULT`, blocking when `blocking` is set.
+    fn stub_review_command(blocking: bool) -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("review-stub");
+        let script = format!(
+            "#!/bin/sh\n\
+             printf '# External review\\n' > \"$DEVFLOW_REVIEW_DIR/report.md\"\n\
+             printf '%s\\n' '{{\"blocking\": {blocking}, \"lanes\": [{{\"name\": \"codex\", \"outcome\": \"clean\"}}, {{\"name\": \"antigravity\", \"outcome\": \"clean\"}}], \"report\": \"report.md\"}}' > \"$DEVFLOW_REVIEW_RESULT\"\n"
+        );
+        devflow_core::test_support::write_executable(&path, &script);
+        (dir, path)
+    }
+
+    /// An Auto run at Validate whose GSD reads `passed` (once for the outcome,
+    /// once after the review round) with the verifier's report committed, the
+    /// run's base branch the repo's own branch, and a `[review]` command naming
+    /// `command`.
+    fn reviewed_validate_run(root: &Path, phase: PhaseId, command: &Path) -> (GsdStub, State) {
+        let passed = gsd_says(GsdStatus::Passed);
+        let gsd = validate_evidence(root, phase, &[passed, passed, passed]);
+        verifier_tail_report(root, phase);
+        std::fs::write(
+            root.join("devflow.toml"),
+            format!(
+                "[review]\ncommand = [{:?}]\n",
+                command.display().to_string()
+            ),
+        )
+        .unwrap();
+        // devflow.toml is ignored in the real repo; the D-46 tree read lists
+        // untracked files, so the fixture's config must not dirty the tree.
+        std::fs::write(root.join(".git/info/exclude"), "devflow.toml\n").unwrap();
+        let mut state = validate_state(root, phase, Mode::Auto);
+        state.base_branch = Some(git_in(root, &["rev-parse", "--abbrev-ref", "HEAD"]));
+        workflow::save_state(&state).unwrap();
+        assert!(
+            !state.review_required,
+            "premise: no `start` set the requirement"
+        );
+        preanswer_gate(root, phase, Stage::Validate, &abort_answer());
+        (gsd, state)
+    }
+
+    /// 55.1 tracer (D-01, D-07, D-08, D-30): an Auto run whose Validate passes
+    /// with the PASS on HEAD runs the configured review command once; a clean
+    /// round finishes the run. Control: a blocking round under the cap loops
+    /// back to `/gsd-quick` with a note naming the report and no severity, and
+    /// sets the fix-pending mark in the loop-back's commit (review item 10).
+    #[test]
+    fn an_auto_clean_review_finishes_the_run() {
+        if !in_bounded_child("pipeline_outcomes::tests::an_auto_clean_review_finishes_the_run") {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5510);
+        let (_stub_dir, stub) = stub_review_command(false);
+        let (_gsd, mut state) = reviewed_validate_run(root, phase, &stub);
+        let head = repo_with_head(root);
+        let outcome = handle_validate_outcome(root, &mut state, ValidateOutcome::Passed);
+        assert!(outcome.is_ok(), "{outcome:?}");
+        let events = phase_events(root, phase);
+        let position = |name: &str| {
+            events
+                .iter()
+                .position(|event| event["event"] == name)
+                .unwrap_or_else(|| panic!("no {name} event: {events:?}"))
+        };
+        let started = events_named(root, phase, "review_started");
+        assert_eq!(started.len(), 1, "{events:?}");
+        assert_eq!(started[0]["round"], 1, "{started:?}");
+        assert_eq!(started[0]["cap"], 3, "{started:?}");
+        let finished = events_named(root, phase, "review_finished");
+        assert_eq!(finished.len(), 1, "{events:?}");
+        assert_eq!(finished[0]["outcome"], "clean", "{finished:?}");
+        assert_eq!(
+            finished[0]["lanes"].as_array().map(Vec::len),
+            Some(2),
+            "{finished:?}"
+        );
+        let report = finished[0]["report"].as_str().unwrap_or_default();
+        assert_eq!(
+            report,
+            format!(
+                ".devflow/reviews/phase-{}/round-1/report.md",
+                phase.padded()
+            ),
+            "the event names the report relative to the project root: {finished:?}"
+        );
+        assert!(!report.starts_with('/'), "{report}");
+        assert_eq!(
+            events_named(root, phase, "workflow_finished").len(),
+            1,
+            "{events:?}"
+        );
+        assert!(
+            position("review_started") < position("review_finished")
+                && position("review_finished") < position("workflow_finished"),
+            "the round runs before the finish: {events:?}"
+        );
+        let state = workflow::load_state(root, phase).unwrap();
+        assert!(state.finished, "a clean round finishes the run: {state:?}");
+        assert_eq!(state.review_reports.len(), 1, "{state:?}");
+        assert_eq!(state.review_head.as_deref(), Some(head.as_str()));
+        assert!(!state.review_running, "the round has ended: {state:?}");
+        assert!(state.review_required, "D-30: the round sets it: {state:?}");
+
+        // Control: the same run with a blocking result loops back to Code.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5511);
+        let (_stub_dir, stub) = stub_review_command(true);
+        let (_gsd, mut state) = reviewed_validate_run(root, phase, &stub);
+        let outcome = handle_validate_outcome(root, &mut state, ValidateOutcome::Passed);
+        assert!(outcome.is_ok(), "{outcome:?}");
+        let events = phase_events(root, phase);
+        assert!(
+            events_named(root, phase, "workflow_finished").is_empty(),
+            "a blocking round never finishes the run: {events:?}"
+        );
+        let finished = events_named(root, phase, "review_finished");
+        assert_eq!(finished.len(), 1, "{events:?}");
+        assert_eq!(finished[0]["outcome"], "blocking", "{finished:?}");
+        let loop_backs = events_named(root, phase, "loop_back");
+        assert_eq!(loop_backs.len(), 1, "{events:?}");
+        assert_eq!(loop_backs[0]["reason"], "review_findings", "{loop_backs:?}");
+        assert_eq!(loop_backs[0]["fix"], "Quick", "{loop_backs:?}");
+        let state = workflow::load_state(root, phase).unwrap();
+        assert!(!state.finished, "{state:?}");
+        let note = state.code_fix_note.clone().unwrap_or_default();
+        assert!(
+            note.starts_with("External review round 1 of 3"),
+            "the note names its source and round first: {note}"
+        );
+        let report_path = root.join(format!(
+            ".devflow/reviews/phase-{}/round-1/report.md",
+            phase.padded()
+        ));
+        assert!(
+            note.contains(&report_path.display().to_string()),
+            "the note names the report's absolute path: {note}"
+        );
+        let lower = note.to_lowercase();
+        assert!(
+            !lower.contains("critical") && !lower.contains("major"),
+            "the note names no severity (review item 5): {note}"
+        );
+        assert!(
+            state.review_fix_pending,
+            "the loop-back commit makes the next round due (review item 10): {state:?}"
+        );
+        assert!(!state.review_running, "the round has ended: {state:?}");
+        assert!(state.review_required, "D-30: the round sets it: {state:?}");
+    }
+
     /// #484 (D-15): the way-on sentence that leads every gate context names the
     /// sign-off answer and its verify-work route for both human_needed gate
     /// kinds. Control: a `gaps_found` gate's sentence does not name it.
