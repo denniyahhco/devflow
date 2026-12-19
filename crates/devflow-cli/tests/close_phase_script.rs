@@ -709,17 +709,31 @@ fn pr_names_the_hand_recorded_note_after_a_recorded_cap_approval() {
         "round": 1,
     });
     let finished = serde_json::json!({"phase": "7.1", "event": "workflow_finished"});
+    let reviewed = serde_json::json!({
+        "phase": "7.1",
+        "event": "review_finished",
+        "report": RUNTIME_R1,
+        "lanes": [
+            {"name": "codex", "outcome": "findings"},
+            {"name": "pi", "outcome": "dropped"},
+        ],
+    });
     let mut other_phase = approval.clone();
     other_phase["phase"] = serde_json::json!("8.1");
     for (events, expected) in [
-        (vec![&started, &approval, &finished], true),
+        (vec![&started, &reviewed, &approval, &finished], true),
         (vec![&started, &finished], false),
         (vec![&approval, &started, &finished], false),
         (vec![&started, &other_phase, &finished], false),
     ] {
         let fixture = Fixture::new("passed");
         fixture.write_review_round(1, "blocking report\n");
-        fixture.write_review_state(true, &[RUNTIME_R1]);
+        let head = fixture.git(&["rev-parse", PHASE_BRANCH]);
+        fixture.write(
+            ".devflow/state-07.1.json",
+            &serde_json::json!({"finished": true, "review_reports": [RUNTIME_R1], "review_head": head})
+                .to_string(),
+        );
         fixture.write(
             ".devflow/events.jsonl",
             &events
@@ -734,8 +748,12 @@ fn pr_names_the_hand_recorded_note_after_a_recorded_cap_approval() {
         let line = stdout.lines().find(|line| line.contains("cap approval"));
         assert_eq!(line.is_some(), expected, "{stdout}");
         if let Some(line) = line {
-            assert!(line.contains("record-external-review"), "{line}");
-            assert!(line.contains(&format!("--report {REVIEW_R1}")), "{line}");
+            assert!(
+                line.contains(&format!(
+                    "record-external-review {head} --lanes codex --report {REVIEW_R1}"
+                )),
+                "{line}"
+            );
         }
     }
 }

@@ -190,6 +190,30 @@ phase_worktree() {
     printf '%s\n' "$path"
 }
 
+# A cap approval does not create a review note. Use the phase's last started
+# round to exclude approvals left in the append-only log by an earlier run.
+remind_cap_approval() {
+    local state="$1" round="$2" report="$3" dest="$4"
+    local log="$REPO_ROOT/.devflow/events.jsonl" lanes head
+    [ -f "$log" ] || return 0
+    lanes="$(jq -Rren --arg phase "$PHASE" --arg report "$report" '
+        [inputs | fromjson? | objects | select((.phase | tostring) == $phase)] as $events
+        | ([$events[].event] | rindex("review_started")) as $started
+        | select($started != null)
+        | $events[($started + 1):] as $round
+        | select(any($round[]; .event == "review_cap_approved" and .report == $report))
+        | [$round[] | select(.event == "review_finished" and .report == $report)
+            | .lanes[]? | select(.outcome == "clean" or .outcome == "findings")
+            | .name | strings | select(test("^[A-Za-z0-9_-]+$"))]
+        | unique | join(",")' "$log")" || return 0
+    # An empty string is a successful jq result when only the approval survives.
+    [ -n "$lanes" ] || lanes='<lanes that returned>'
+    head="$(jq -r '.review_head // empty' "$state")" || head=""
+    [[ "$head" =~ ^([a-f0-9]{40}|[a-f0-9]{64})$ ]] || head='<reviewed commit>'
+    printf '==> Review reports: round %s finished on a cap approval. Record its review note by hand (D-17, D-21): record-external-review %s --lanes %s --report %q\n' \
+        "$round" "$head" "$lanes" "$dest"
+}
+
 copy_review_reports() {
     local escaped="${PHASE//./\\.}" candidate
     local matches=()
@@ -235,10 +259,11 @@ copy_review_reports() {
     wt="$(phase_worktree)"
     [ "$(realpath -e -- "$wt/$dir")" = "$wt/$dir" ] ||
         die "expected a regular phase directory at $wt/$dir"
-    local round=0 entry round_path src dest resolved
+    local round=0 entry round_path src dest resolved last_dest="" last_report="" admissible=0
     local copied=()
     while IFS= read -r entry; do
         round=$((round + 1))
+        last_dest=""
         round_path=".devflow/reviews/phase-$padded/round-$round"
         src="$REPO_ROOT/$entry"
         if [[ "$entry" != "$round_path/"* || "/$entry/" == */../* ]] ||
@@ -249,6 +274,9 @@ copy_review_reports() {
             continue
         fi
         dest="$dir/$prefix-REVIEW-R$round.md"
+        last_dest="$dest"
+        last_report="$entry"
+        admissible=$((admissible + 1))
         [ ! -L "$wt/$dest" ] || die "review report destination is a symlink: $dest"
         if [ -f "$wt/$dest" ] && cmp -s -- "$src" "$wt/$dest" &&
             git -C "$wt" diff --quiet HEAD -- "$dest" &&
@@ -259,14 +287,17 @@ copy_review_reports() {
         copied+=("$dest")
     done <<< "$entries"
 
-    if [ "${#copied[@]}" -eq 0 ]; then
-        say "Review reports: already committed on $PHASE_BRANCH (any skipped reports were omitted)"
-        return
+    if [ "${#copied[@]}" -gt 0 ]; then
+        git -C "$wt" add -- "${copied[@]}"
+        git -C "$wt" commit -q -m "docs($PHASE): add external review round reports" -- "${copied[@]}"
+        printf '==> Review reports: committed %s\n' "${copied[@]}"
+        say "Review reports: these are the report paths the rounds' review notes name"
+    elif [ "$admissible" -gt 0 ]; then
+        say "Review reports: already committed on $PHASE_BRANCH"
     fi
-    git -C "$wt" add -- "${copied[@]}"
-    git -C "$wt" commit -q -m "docs($PHASE): add external review round reports" -- "${copied[@]}"
-    printf '==> Review reports: committed %s\n' "${copied[@]}"
-    say "Review reports: these are the report paths the rounds' review notes name"
+    if [ -n "$last_dest" ]; then
+        remind_cap_approval "$state" "$round" "$last_report" "$last_dest"
+    fi
 }
 
 # Accepts no PR branch, or a local one whose tip is the one this script's last cut
