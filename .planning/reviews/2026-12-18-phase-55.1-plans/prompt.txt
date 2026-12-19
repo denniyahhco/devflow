@@ -1,0 +1,28 @@
+You are a skeptical reviewer. Challenge the following documents. Do not summarize or praise them.
+
+Repository: DevFlow (Rust workspace), checked out read-only at the current directory (a snapshot of branch feature/phase-55.1 at f67a32d). Do not modify any file.
+
+Targets: the eleven plans for Phase 55.1 ("Review loop before a run finishes"):
+  .planning/phases/55.1-review-loop-before-a-run-finishes/55.1-01-PLAN.md ... 55.1-11-PLAN.md
+Requirements they must satisfy: .planning/phases/55.1-review-loop-before-a-run-finishes/55.1-CONTEXT.md (decisions D-01..D-28; D-27 and D-28 were answered at plan time and are carried in plan content, not by id).
+Supporting: 55.1-RESEARCH.md, 55.1-PATTERNS.md, 55.1-VALIDATION.md in the same directory; project rules in CLAUDE.md.
+Check every claim about existing code against crates/ and scripts/ in this tree.
+
+Find, with the exact file and line or quoted text for each:
+1. Contradictions between the plans and CONTEXT.md decisions, or between plans.
+2. Unstated assumptions that break under real use (stop/resume mid-review, a crash, a timeout, a reviewer that drops, concurrent runs).
+3. Steps that do not survive contact with the actual codebase (wrong function names, wrong line anchors, routes that do not exist, a published devflow-core pub API change that is not additive, doc_check requirements missed).
+4. Scope leaks beyond CONTEXT.md.
+5. Acceptance criteria or verify commands that are not falsifiable, have no negative control, or match zero tests and still pass (a filtered cargo test exits 0 on no match).
+6. Missing edge cases and failure modes: false green (a review counted clean that should not be), a run that finishes without a valid review, the review loop never terminating, the finish check (Validate PASS on HEAD over a clean tree) broken by the loop's own files.
+7. Wave/dependency errors: a plan using something a plan in the same or a later wave builds.
+
+Be specific and unsparing. Prefer a few sharp, reproducible findings with file:line citations to many vague ones. Label speculation as speculation.
+
+Output format (markdown):
+## CONFIRMED
+- [CRITICAL|MAJOR|MINOR] <title> — <file:line evidence> — <why it breaks> — <fix shape>
+## SUSPECTED
+- ...
+## RESIDUAL RISKS / TEST GAPS
+- ...
