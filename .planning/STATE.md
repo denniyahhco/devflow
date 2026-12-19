@@ -5,16 +5,16 @@ milestone_name: milestone (ACTIVE — Session Continuity)
 current_phase: "55.1"
 current_phase_name: Review loop before a run finishes
 status: executing
-stopped_at: Completed 55.1-05-PLAN.md
-last_updated: "2026-12-19T15:17:13.214Z"
+stopped_at: Completed 55.1-08-PLAN.md
+last_updated: "2026-12-19T15:39:16.025Z"
 last_activity: 2026-12-19
 last_activity_desc: Phase 55.1 execution started
-state_head: 9fbe776200dca4bddbd6cd330ac4a6644e2ef7f8
+state_head: f3f32fc9a29557a3cc801fd76b9362be58891b94
 progress:
   total_phases: 20
   completed_phases: 1
   total_plans: 298
-  completed_plans: 294
+  completed_plans: 295
   percent: 5
 last_gate_trip: 54.8-43/1
 ---
@@ -180,7 +180,7 @@ change earns 2.0.
 ## Current Position
 
 Phase: 55.1 (Review loop before a run finishes) — EXECUTING
-Plan: 6 of 11
+Plan: 7 of 11
 Status: Ready to execute
 Last activity: 2026-12-19 — Phase 55.1 execution started
 ## Recently Shipped
@@ -1417,6 +1417,9 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 55.1]: [auto] 55.1-05: start and resume_with_fallback are #[cfg(test)] delegations to start_with_review/resume_with_review (signatures kept), as resume already was
 - [Phase 55.1]: [auto] 55.1-05: resume re-checks reviewers saved at start only when a [review] command is configured; D-29 Failed{Config} covers a removed command
 - [Phase 55.1]: [auto] 55.1-05: the --verbose run line carries the reviewing phrase after the stage via RunStatus::line_reviewing
+- [Phase 55.1]: [auto] 55.1-08: review.rs copies the waitid WNOWAIT leader probe instead of making opencode.rs's pub (no devflow-core API change for a CLI need)
+- [Phase 55.1]: [auto] 55.1-08: resolve_program joins a relative review command onto the worktree although Linux std already chdirs before exec; std calls the case platform-specific
+- [Phase 55.1]: [auto] 55.1-08: removed stale dead_code allows on ReviewFlags, check_flags and findings_line; all three are used and clippy -D warnings stays clean
 
 ## Roadmap Evolution
 
@@ -1818,11 +1821,12 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 55.1 P03 | 31min | 3 tasks | 1 files |
 | Phase 55.1 P04 | 17min | 2 tasks | 1 files |
 | Phase 55.1 P05 | 25 min | 2 tasks | 4 files |
+| Phase 55.1 P08 | 18 min | 2 tasks | 1 files |
 
 ## Session
 
-**Last session:** 2026-12-19T15:17:07.290Z
-**Stopped at:** Completed 55.1-05-PLAN.md
+**Last session:** 2026-12-19T15:39:10.050Z
+**Stopped at:** Completed 55.1-08-PLAN.md
 **Resume file:** None
 
 ## Operator Next Steps
