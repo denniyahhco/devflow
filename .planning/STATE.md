@@ -5,16 +5,16 @@ milestone_name: milestone (ACTIVE — Session Continuity)
 current_phase: "55.1"
 current_phase_name: Review loop before a run finishes
 status: executing
-stopped_at: Phase 55.1 context gathered
-last_updated: "2026-12-19T11:38:02.709Z"
-last_activity: 2026-12-18
-last_activity_desc: Phases 55.1 (review loop) and 55.2 (auto-answer) inserted ahead of 56
-state_head: e85667048a08b1591c1fd7f8e082fbe1b312e31e
+stopped_at: Completed 55.1-01-PLAN.md
+last_updated: "2026-12-19T12:25:14.238Z"
+last_activity: 2026-12-19
+last_activity_desc: Phase 55.1 execution started
+state_head: 82fe43096498f8eb1e96d0b5197308357763f9a7
 progress:
   total_phases: 20
   completed_phases: 1
   total_plans: 298
-  completed_plans: 287
+  completed_plans: 288
   percent: 5
 last_gate_trip: 54.8-43/1
 ---
@@ -83,7 +83,7 @@ See: `.planning/PROJECT.md` (updated 2026-12-16)
 **Core value:** a coding session that outlives any one agent — the session is the repository, so another agent
 continues the same work when one runs out of quota or budget, and the run asks a human only for the decisions nothing
 else can make (restated by the operator 2026-11-08).
-**Current focus:** Phase 56 — devflow init and run chaining
+**Current focus:** Phase 55.1 — Review loop before a run finishes
 
 ## Operator Next Steps
 
@@ -179,10 +179,10 @@ change earns 2.0.
 
 ## Current Position
 
-Phase: 55.1 (Review loop before a run finishes) — READY TO EXECUTE
-Plan: Not started
+Phase: 55.1 (Review loop before a run finishes) — EXECUTING
+Plan: 2 of 11
 Status: Ready to execute
-Last activity: 2026-12-18 — Phases 55.1 (review loop) and 55.2 (auto-answer) inserted ahead of 56
+Last activity: 2026-12-19 — Phase 55.1 execution started
 ## Recently Shipped
 
 - **Phase 21 — Operator Legibility & Observability (Complete + Verified +
@@ -1398,6 +1398,9 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 55.1]: [auto] Review base = merge-base with base_branch recorded at round 1; round 1 clears the phase reviews dir so close-out copies only this run's rounds
 - [Phase 55.1]: [auto] Wrapper scripts/review-diff.sh and its test are workspace-only (name host reviewer CLIs/models); review note points at the committed REVIEW-R<n> copy
 - [Phase 55.1]: [auto] Cap approval is recorded from a private FinishPermit flag set only by can_finish_at_cap, not the stored review_blocking flag (checker round 1 I5)
+- [Phase 55.1]: [auto] 55.1-01: parse_result refuses a report outside the round directory (lexical) as NoReport, so state and event report paths stay project-relative; plan 02 adds symlink and .. confinement
+- [Phase 55.1]: [auto] 55.1-01: review_config refuses a wrong-typed [review] key naming review.<key> instead of defaulting it, so a configured review is never misread; plan 02 owns full validation
+- [Phase 55.1]: [auto] 55.1-01: a round-directory preparation error is ReviewFailure::Spawn (a gating review failure), not a CliError
 
 ## Roadmap Evolution
 
@@ -1794,12 +1797,13 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 55 P12 | 38 min | 2 tasks | 12 files |
 | Phase 55 P13 | 5min | 1 tasks | 2 files |
 | Phase 55 P14 | 33 min | 3 tasks | 5 files |
+| Phase 55.1 P01 | 31 min | 2 tasks | 7 files |
 
 ## Session
 
-**Last session:** 2026-12-18T21:26:12.749Z
-**Stopped at:** Phase 55.1 context gathered
-**Resume file:** .planning/phases/55.1-review-loop-before-a-run-finishes/55.1-CONTEXT.md
+**Last session:** 2026-12-19T12:25:08.264Z
+**Stopped at:** Completed 55.1-01-PLAN.md
+**Resume file:** None
 
 ## Operator Next Steps
 
