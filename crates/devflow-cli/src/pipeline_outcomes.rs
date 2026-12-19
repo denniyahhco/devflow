@@ -13105,8 +13105,8 @@ mod tests {
 
     /// One input of the rule-6 property: GSD's status (`None` for a reader
     /// failure), the recorded PASS head, the current HEAD (`None` for a failed
-    /// read), the tree, the trigger, the gate's kind and the run's recorded
-    /// canary refusal.
+    /// read), the tree, the trigger, the gate's kind, the run's recorded
+    /// canary refusal and the external review's fact (55.1, D-22).
     #[derive(Debug, Clone)]
     struct PropInput {
         status: Option<GsdStatus>,
@@ -13116,6 +13116,7 @@ mod tests {
         trigger: PropTrigger,
         kind: Option<GateKind>,
         canary: Option<String>,
+        review: ReviewFact,
     }
 
     impl PropInput {
@@ -13140,9 +13141,7 @@ mod tests {
                 self.recorded.as_deref(),
                 self.current.as_deref().ok_or("a planted HEAD failure"),
                 &tree,
-                // 55.1: no review is configured, so the property's routes are
-                // the D-45 table's as before.
-                ReviewFact::NotConfigured,
+                self.review.clone(),
             )
         }
 
@@ -13165,27 +13164,33 @@ mod tests {
     fn prop_inputs() -> impl proptest::strategy::Strategy<Value = PropInput> {
         use proptest::prelude::*;
         let hex = || "[0-9a-f]{40}";
+        // 55.1: `passed`, a recorded head equal to HEAD and a clean tree are
+        // weighted up, so about one input in eight reaches the review rows
+        // (`passed` with the PASS on HEAD) instead of about one in a hundred.
+        // With `run_rule_six`'s 4096 cases each review fact meets each
+        // finish trigger about ten times or more a run.
         let status = prop_oneof![
-            Just(Some(GsdStatus::Passed)),
-            Just(Some(GsdStatus::GapsFound)),
-            Just(Some(GsdStatus::HumanNeeded)),
-            Just(Some(GsdStatus::Stale)),
-            Just(Some(GsdStatus::Missing)),
-            Just(None),
+            4 => Just(Some(GsdStatus::Passed)),
+            1 => Just(Some(GsdStatus::GapsFound)),
+            1 => Just(Some(GsdStatus::HumanNeeded)),
+            1 => Just(Some(GsdStatus::Stale)),
+            1 => Just(Some(GsdStatus::Missing)),
+            1 => Just(None),
         ];
-        let heads =
-            (proptest::option::of(hex()), 0..3u8, hex()).prop_map(|(recorded, which, other)| {
+        let heads = (proptest::option::weighted(0.8, hex()), 0..5u8, hex()).prop_map(
+            |(recorded, which, other)| {
                 let current = match which {
-                    0 => recorded.clone().or(Some(other)),
-                    1 => Some(other),
+                    0..=2 => recorded.clone().or(Some(other)),
+                    3 => Some(other),
                     _ => None,
                 };
                 (recorded, current)
-            });
+            },
+        );
         let tree = prop_oneof![
-            Just(PropTree::Clean),
-            proptest::collection::vec("[a-z]{1,8}(/[a-z]{1,8})?", 1..4).prop_map(PropTree::Dirty),
-            Just(PropTree::Failed),
+            3 => Just(PropTree::Clean),
+            1 => proptest::collection::vec("[a-z]{1,8}(/[a-z]{1,8})?", 1..4).prop_map(PropTree::Dirty),
+            1 => Just(PropTree::Failed),
         ];
         let trigger = prop_oneof![
             Just(PropTrigger::AfterValidate(Mode::Auto)),
@@ -13196,8 +13201,32 @@ mod tests {
         ];
         let kind = (0..every_gate_kind().len()).prop_map(|index| every_gate_kind()[index]);
         let canary = proptest::option::of("[a-z ]{1,20}");
-        (status, heads, tree, trigger, kind, canary).prop_map(
-            |(status, (recorded, current), tree, trigger, kind, canary)| PropInput {
+        let summary = || ReviewSummary {
+            round: 1,
+            cap: 3,
+            report: ".devflow/reviews/phase-0001/round-1/report.md".to_string(),
+            report_path: PathBuf::from(
+                "/srv/project/.devflow/reviews/phase-0001/round-1/report.md",
+            ),
+            findings: Vec::new(),
+        };
+        let review = prop_oneof![
+            Just(ReviewFact::NotConfigured),
+            Just(ReviewFact::Due),
+            hex().prop_map(|blob| ReviewFact::ReviewerChanged {
+                changes: vec![format!("scripts/review.sh {blob}")],
+            }),
+            Just(ReviewFact::Clean(summary())),
+            Just(ReviewFact::BlockingUnderCap(summary())),
+            Just(ReviewFact::BlockingAtCap(summary())),
+            Just(ReviewFact::Failed {
+                round: 1,
+                cap: 3,
+                failure: ReviewFailure::Timeout,
+            }),
+        ];
+        (status, heads, tree, trigger, kind, canary, review).prop_map(
+            |(status, (recorded, current), tree, trigger, kind, canary, review)| PropInput {
                 status,
                 recorded,
                 current,
@@ -13205,6 +13234,7 @@ mod tests {
                 trigger,
                 kind,
                 canary,
+                review,
             },
         )
     }
@@ -13238,36 +13268,46 @@ mod tests {
         }
     }
 
-    /// The control mutant: a copy of `next_step`'s table, by name, that
-    /// finishes on `passed` without an agent PASS on HEAD. Answers to
-    /// status-less gates take the real routers.
-    fn mutant_route(input: &PropInput) -> String {
-        let passed = input.status == Some(GsdStatus::Passed);
-        let row = |after_validate: bool| -> &'static str {
-            match input.status {
-                Some(GsdStatus::Passed) => "finish",
-                Some(GsdStatus::GapsFound) => "gap_loop",
-                Some(GsdStatus::Stale | GsdStatus::Missing) => "reverify",
-                Some(GsdStatus::HumanNeeded) | None if after_validate => "gate",
-                Some(GsdStatus::HumanNeeded) | None => "reopen",
-            }
-        };
-        match &input.trigger {
-            PropTrigger::AfterValidate(Mode::Supervise) => "gate".to_string(),
-            PropTrigger::AfterValidate(Mode::Auto) => row(true).to_string(),
-            PropTrigger::Approve
-                if answer_family(input.kind) == AnswerFamily::Verification && passed =>
-            {
-                row(false).to_string()
-            }
-            _ => real_route(input),
+    /// Whether `input`'s trigger is one a finish may follow: an Auto Validate
+    /// or an approve of a verification gate.
+    fn finish_trigger(input: &PropInput) -> bool {
+        match input.trigger {
+            PropTrigger::AfterValidate(Mode::Auto) => true,
+            PropTrigger::Approve => answer_family(input.kind) == AnswerFamily::Verification,
+            PropTrigger::AfterValidate(Mode::Supervise)
+            | PropTrigger::Reject(_)
+            | PropTrigger::Abort => false,
         }
     }
 
+    /// The first control mutant: the real routing with one planted fault, a
+    /// finish on `passed` without an agent PASS on HEAD after an Auto
+    /// Validate or on a verification approve, whatever the review says.
+    fn mutant_route(input: &PropInput) -> String {
+        if input.status == Some(GsdStatus::Passed) && !input.pass_on_head() && finish_trigger(input)
+        {
+            return "finish".to_string();
+        }
+        real_route(input)
+    }
+
+    /// The second control mutant (55.1, D-22): the real routing with one
+    /// planted fault, a finish on `passed` with the PASS counting after an
+    /// Auto Validate or on a verification approve, whatever the review fact.
+    fn mutant_route_ignoring_review(input: &PropInput) -> String {
+        if input.status == Some(GsdStatus::Passed) && input.pass_on_head() && finish_trigger(input)
+        {
+            return "finish".to_string();
+        }
+        real_route(input)
+    }
+
     /// The D-45 table's row for a Validate outcome or a verification-family
-    /// answer, spelled out independently of `next_step`.
+    /// answer, spelled out independently of `next_step`. Over `passed` with the
+    /// PASS on HEAD the review fact picks the row (55.1, D-08, D-09, D-15).
     fn table_row(input: &PropInput) -> String {
         let pass = input.pass_on_head();
+        let reviewed = input.status == Some(GsdStatus::Passed) && pass;
         let row = |after_validate: bool| -> &'static str {
             match (input.status, pass, after_validate) {
                 (Some(GsdStatus::Passed), true, _) => "finish",
@@ -13279,9 +13319,33 @@ mod tests {
                 (Some(GsdStatus::HumanNeeded) | None, _, false) => "reopen",
             }
         };
+        let review = &input.review;
+        let auto_review_row = || match review {
+            ReviewFact::NotConfigured | ReviewFact::Clean(_) => "finish",
+            ReviewFact::Due => "review",
+            ReviewFact::BlockingUnderCap(_) => "review_fix",
+            _ => "gate",
+        };
+        let supervise_review_row = || match review {
+            ReviewFact::Due => "review",
+            ReviewFact::BlockingUnderCap(_) => "review_fix",
+            _ => "gate",
+        };
+        let approve_review_row = || match review {
+            ReviewFact::NotConfigured | ReviewFact::Clean(_) | ReviewFact::BlockingAtCap(_) => {
+                "finish"
+            }
+            ReviewFact::BlockingUnderCap(_) => "review_fix",
+            _ => "review",
+        };
         match &input.trigger {
+            PropTrigger::AfterValidate(Mode::Supervise) if reviewed => {
+                supervise_review_row().to_string()
+            }
             PropTrigger::AfterValidate(Mode::Supervise) => "gate".to_string(),
+            PropTrigger::AfterValidate(Mode::Auto) if reviewed => auto_review_row().to_string(),
             PropTrigger::AfterValidate(Mode::Auto) => row(true).to_string(),
+            PropTrigger::Approve if reviewed => approve_review_row().to_string(),
             PropTrigger::Approve => row(false).to_string(),
             PropTrigger::Reject(note) if note.trim().is_empty() => "refused".to_string(),
             PropTrigger::Reject(_) => "quick".to_string(),
@@ -13318,22 +13382,33 @@ mod tests {
     }
 
     /// D-45 rule 6, over a routing function: the route is a finish only when
-    /// `can_finish` holds, and only after a Validate in auto mode or on an
-    /// approve of a verification gate; after a Validate and on any answer to
-    /// a verification gate it is the table's row whatever the kind; on a
+    /// `can_finish` holds after a Validate in auto mode or on an approve of a
+    /// verification gate, or `can_finish_at_cap` holds on such an approve
+    /// (55.1, D-15, D-22); after a Validate and on any answer to a
+    /// verification gate it is the table's row whatever the kind; on a
     /// status-less or kindless gate it is that gate's own answer (or a
     /// refusal) and never a finish.
     fn rule_six(route: fn(&PropInput) -> String, input: &PropInput) -> Result<(), String> {
         let routed = route(input);
         let verification = answer_family(input.kind) == AnswerFamily::Verification;
         if routed == "finish" {
-            if can_finish(&input.evidence()).is_none() {
-                return Err(format!("a finish without can_finish: {input:?}"));
+            let evidence = input.evidence();
+            let permit = can_finish(&evidence).is_some();
+            let cap_permit = can_finish_at_cap(&evidence).is_some();
+            if !permit && !cap_permit {
+                return Err(format!(
+                    "a finish without can_finish or can_finish_at_cap: {input:?}"
+                ));
             }
-            let finish_trigger = matches!(input.trigger, PropTrigger::AfterValidate(Mode::Auto))
-                || (matches!(input.trigger, PropTrigger::Approve) && verification);
-            if !finish_trigger {
-                return Err(format!("a finish on the wrong trigger: {input:?}"));
+            let auto_validate = matches!(input.trigger, PropTrigger::AfterValidate(Mode::Auto));
+            let verification_approve =
+                matches!(input.trigger, PropTrigger::Approve) && verification;
+            if !((permit && (auto_validate || verification_approve))
+                || (cap_permit && verification_approve))
+            {
+                return Err(format!(
+                    "a finish on a trigger its permit does not allow: {input:?}"
+                ));
             }
         }
         let expected = match &input.trigger {
@@ -13359,7 +13434,7 @@ mod tests {
         route: fn(&PropInput) -> String,
     ) -> Result<(), Box<proptest::test_runner::TestError<PropInput>>> {
         let config = proptest::test_runner::Config {
-            cases: 1024,
+            cases: 4096,
             failure_persistence: None,
             ..proptest::test_runner::Config::default()
         };
@@ -13485,6 +13560,32 @@ mod tests {
                 assert!(
                     !input.evidence().agent_pass_on_head,
                     "the counterexample has no PASS on HEAD: {input:?}"
+                );
+            }
+            other => panic!("control: the mutant must fail the property: {other:?}"),
+        }
+    }
+
+    /// 55.1 (D-22): the rule-6 property covers the review dimension. Control:
+    /// a routing that finishes on `passed` with the PASS on HEAD after an Auto
+    /// Validate or on a verification approve, whatever the review says, fails
+    /// the property with a counterexample whose review fact is neither
+    /// `NotConfigured` nor `Clean`. Persists no failure.
+    #[test]
+    fn rule_six_catches_a_finish_over_an_unreviewed_head() {
+        match run_rule_six(mutant_route_ignoring_review).map_err(|error| *error) {
+            Err(proptest::test_runner::TestError::Fail(reason, input)) => {
+                assert_eq!(input.status, Some(GsdStatus::Passed), "{reason}: {input:?}");
+                assert!(
+                    input.evidence().agent_pass_on_head,
+                    "the counterexample has the PASS on HEAD: {input:?}"
+                );
+                assert!(
+                    !matches!(
+                        input.review,
+                        ReviewFact::NotConfigured | ReviewFact::Clean(_)
+                    ),
+                    "the counterexample's review is unreviewed or blocking: {input:?}"
                 );
             }
             other => panic!("control: the mutant must fail the property: {other:?}"),
