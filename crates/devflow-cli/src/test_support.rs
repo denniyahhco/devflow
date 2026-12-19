@@ -512,6 +512,25 @@ pub(crate) fn write_rotate_at_utilization(root: &Path, threshold: &str) {
     .unwrap();
 }
 
+/// Write `root`'s `devflow.toml` as a `[review]` table holding `body` (55.1).
+/// When `root` is a git repository, `devflow.toml` is added to its
+/// `.git/info/exclude`: the real repo ignores the file, and the D-46 tree read
+/// lists untracked files, so a test config must not dirty the tree.
+pub(crate) fn write_review_config(root: &Path, body: &str) {
+    std::fs::write(root.join("devflow.toml"), format!("[review]\n{body}")).unwrap();
+    let git = root.join(".git");
+    if git.exists() {
+        let info = git.join("info");
+        std::fs::create_dir_all(&info).unwrap();
+        let mut exclude = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(info.join("exclude"))
+            .unwrap();
+        std::io::Write::write_all(&mut exclude, b"\ndevflow.toml\n").unwrap();
+    }
+}
+
 /// An agent `program` stand-in that answers `--version`, then waits for `go`
 /// in its working directory (the project root) and exits 0, with `sleep`
 /// linked beside it so the wait works under the replaced PATH. A capture-shape

@@ -1548,6 +1548,86 @@ mod tests {
         assert_eq!(loaded.session_id, None);
     }
 
+    /// 55.1 (D-19): the review fields round-trip, a state written before they
+    /// existed loads with their defaults, and the flags and the acknowledgment
+    /// stay out of the JSON while unset.
+    #[test]
+    fn review_fields_round_trip_and_default_when_absent() {
+        const REVIEW_KEYS: [&str; 11] = [
+            "review_reviewers",
+            "review_round_cap",
+            "review_base",
+            "review_reports",
+            "review_head",
+            "review_blocking",
+            "review_findings",
+            "review_fix_pending",
+            "review_command_ack",
+            "review_required",
+            "review_running",
+        ];
+        let fresh = State::new(
+            PhaseId::new(7),
+            AgentKind::Claude,
+            Mode::Auto,
+            PathBuf::from("/repo"),
+        );
+        let mut state = fresh.clone();
+        state.review_reviewers = vec!["codex".into(), "antigravity".into()];
+        state.review_round_cap = Some(2);
+        state.review_base = Some("base-sha".into());
+        state.review_reports = vec![".devflow/reviews/phase-07/round-1/report.md".into()];
+        state.review_head = Some("head-sha".into());
+        state.review_blocking = Some(true);
+        state.review_findings = vec!["the cap is off by one".into()];
+        state.review_fix_pending = true;
+        state.review_command_ack = vec![
+            "scripts/a.sh 0123abcd".into(),
+            "scripts/b.sh deleted".into(),
+        ];
+        state.review_required = true;
+        state.review_running = true;
+        let json = serde_json::to_value(&state).unwrap();
+        for key in REVIEW_KEYS {
+            assert!(json.get(key).is_some(), "{key} is written when set: {json}");
+        }
+        let loaded: State = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&loaded).unwrap(), json);
+        assert_eq!(loaded.review_command_ack, state.review_command_ack);
+        assert!(loaded.review_required && loaded.review_running && loaded.review_fix_pending);
+
+        // A state predating the fields: none of the keys.
+        let mut legacy = serde_json::to_value(&fresh).unwrap();
+        let object = legacy.as_object_mut().unwrap();
+        for key in REVIEW_KEYS {
+            object.remove(key);
+        }
+        let loaded: State = serde_json::from_value(legacy).unwrap();
+        assert!(loaded.review_reviewers.is_empty());
+        assert_eq!(loaded.review_round_cap, None);
+        assert_eq!(loaded.review_base, None);
+        assert!(loaded.review_reports.is_empty());
+        assert_eq!(loaded.review_head, None);
+        assert_eq!(loaded.review_blocking, None);
+        assert!(loaded.review_findings.is_empty());
+        assert!(loaded.review_command_ack.is_empty());
+        assert!(!loaded.review_fix_pending && !loaded.review_required && !loaded.review_running);
+
+        // Unset flags and an empty acknowledgment are not written.
+        let written = serde_json::to_value(&fresh).unwrap();
+        for key in [
+            "review_fix_pending",
+            "review_required",
+            "review_running",
+            "review_command_ack",
+        ] {
+            assert!(
+                written.get(key).is_none(),
+                "{key} is skipped while unset: {written}"
+            );
+        }
+    }
+
     /// CR-02 (45-REVIEW.md): the base resolved at `start` only survives to
     /// the later, separate process that merges the phase branch if it is
     /// actually written to `state.json`.
