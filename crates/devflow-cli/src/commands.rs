@@ -22553,6 +22553,67 @@ mod tests {
         }
     }
 
+    #[test]
+    fn discard_removes_the_phase_review_directory() {
+        let phase = PhaseId::new(7);
+        for with_state in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            init_start_repo(root, phase);
+            let reviews = root.join(".devflow/reviews");
+            for round in ["phase-07/round-1", "phase-08/round-1"] {
+                let round = reviews.join(round);
+                std::fs::create_dir_all(&round).unwrap();
+                std::fs::write(round.join("report.md"), "review").unwrap();
+            }
+            if with_state {
+                let state = State::new(phase, AgentKind::Pi, Mode::Supervise, root.to_path_buf());
+                workflow::save_state(&state).unwrap();
+            }
+
+            let result = discard(root, phase, None);
+
+            assert!(
+                !reviews.join("phase-07").exists(),
+                "phase-07 remains: {result:?}"
+            );
+            result.expect("discard review files");
+            assert!(reviews.join("phase-08/round-1/report.md").is_file());
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        init_start_repo(root, phase);
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("report.md"), "outside").unwrap();
+        let reviews = root.join(".devflow/reviews");
+        std::fs::create_dir_all(&reviews).unwrap();
+        let link = reviews.join("phase-07");
+        std::os::unix::fs::symlink(outside.path(), &link).unwrap();
+
+        discard(root, phase, None).expect("discard the exact phase symlink");
+
+        assert!(link.symlink_metadata().is_err());
+        assert!(outside.path().join("report.md").is_file());
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        init_start_repo(root, phase);
+        let state = State::new(phase, AgentKind::Pi, Mode::Supervise, root.to_path_buf());
+        workflow::save_state(&state).unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let outside_round = outside.path().join("phase-07/round-1");
+        std::fs::create_dir_all(&outside_round).unwrap();
+        std::fs::write(outside_round.join("report.md"), "outside").unwrap();
+        let reviews = root.join(".devflow/reviews");
+        std::os::unix::fs::symlink(outside.path(), &reviews).unwrap();
+
+        discard(root, phase, None).expect("discard the state beside the symlinked review parent");
+
+        assert!(reviews.symlink_metadata().unwrap().is_symlink());
+        assert!(outside_round.join("report.md").is_file());
+    }
+
     /// With a worktree already there, `start` refuses naming `devflow discard` (52.1
     /// D-09.1), so the refusal and the hints name discard and then `start`, and that pair
     /// launches.
