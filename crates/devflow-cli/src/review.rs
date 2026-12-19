@@ -91,13 +91,34 @@ pub(crate) struct ReviewConfig {
     pub(crate) rounds: u32,
 }
 
+/// The keys a `[review]` table may hold.
+const REVIEW_KEYS: [&str; 5] = [
+    "command",
+    "reviewers",
+    "min_lanes",
+    "timeout_secs",
+    "rounds",
+];
+
+/// The rule a lane or reviewer name follows, as refusals spell it.
+const NAME_RULE: &str = "1 to 64 characters of A-Z, a-z, 0-9, _ and -";
+
 /// The `[review]` table of `project_root/devflow.toml`. A missing file, no
 /// `[review]` table, or a table without `command` is `Ok(None)`: no review
-/// (D-02). A file that does not parse is `Err("devflow.toml: <error>")`, and
-/// any other read error is an `Err` naming the file. [auto] Unlike
-/// `rotate_at_utilization` this never warns and defaults: a configured review
-/// is never silently skipped. Missing keys take the defaults; a key of the
-/// wrong type is refused naming it.
+/// (D-02); a table without `command` still has its other keys checked. A file
+/// that does not parse is `Err("devflow.toml: <error>")`, and any other read
+/// error is an `Err` naming the file. [auto] Unlike `rotate_at_utilization`
+/// this never warns and defaults: a configured review is never silently
+/// skipped. Missing keys take the defaults. Every refusal names
+/// `review.<key>` (D-05, D-14, D-20):
+/// - an unknown key is refused, so a misspelled key never falls back to a
+///   default ([auto] restrictive verbs);
+/// - `command` is a non-empty array of non-empty strings;
+/// - `reviewers` is an array of unique plain names ([`is_plain_name`]);
+/// - `min_lanes` and `rounds` are whole numbers from 1 that fit `u32`, and
+///   `timeout_secs` a whole number from 1;
+/// - with a `command`, a non-empty `reviewers` list shorter than `min_lanes` is
+///   refused, so no config asks for a review that can never be clean (D-20).
 pub(crate) fn review_config(project_root: &Path) -> Result<Option<ReviewConfig>, String> {
     let path = project_root.join("devflow.toml");
     let contents = match std::fs::read_to_string(&path) {
@@ -118,43 +139,192 @@ pub(crate) fn review_config(project_root: &Path) -> Result<Option<ReviewConfig>,
     let toml::Value::Table(review) = review else {
         return Err("devflow.toml: `review` must be a table ([review])".to_string());
     };
-    let Some(command) = review.get("command") else {
+    if let Some(key) = review
+        .keys()
+        .find(|key| !REVIEW_KEYS.contains(&key.as_str()))
+    {
+        return Err(format!(
+            "devflow.toml: review.{key} is not a review setting (known: {})",
+            REVIEW_KEYS.join(", ")
+        ));
+    }
+    let command = review.get("command").map(command_argv).transpose()?;
+    let reviewers = review
+        .get("reviewers")
+        .map(reviewer_names)
+        .transpose()?
+        .unwrap_or_default();
+    let min_lanes = small_whole_number(review, "min_lanes", DEFAULT_MIN_LANES)?;
+    let timeout_secs = whole_number(review, "timeout_secs", DEFAULT_TIMEOUT_SECS)?;
+    let rounds = small_whole_number(review, "rounds", DEFAULT_ROUNDS)?;
+    let Some(command) = command else {
         return Ok(None);
     };
-    let strings = |key: &str, value: &toml::Value| -> Result<Vec<String>, String> {
-        let refused = || format!("devflow.toml: review.{key} must be an array of strings");
-        value
-            .as_array()
-            .ok_or_else(refused)?
-            .iter()
-            .map(|item| item.as_str().map(str::to_string).ok_or_else(refused))
-            .collect()
-    };
-    let positive = |key: &str, default: u64| -> Result<u64, String> {
-        match review.get(key) {
-            None => Ok(default),
-            Some(toml::Value::Integer(value)) if *value > 0 => Ok(u64::try_from(*value)
-                .map_err(|_| format!("devflow.toml: review.{key} is out of range"))?),
-            Some(other) => Err(format!(
-                "devflow.toml: review.{key} must be a whole number above 0 (got {other})"
-            )),
-        }
-    };
-    let small = |key: &str, default: u32| -> Result<u32, String> {
-        u32::try_from(positive(key, u64::from(default))?)
-            .map_err(|_| format!("devflow.toml: review.{key} is out of range"))
-    };
-    let reviewers = match review.get("reviewers") {
-        Some(value) => strings("reviewers", value)?,
-        None => Vec::new(),
-    };
+    if !reviewers.is_empty() && reviewers.len() < usize::try_from(min_lanes).unwrap_or(usize::MAX) {
+        return Err(format!(
+            "devflow.toml: review.reviewers names {} reviewer(s), fewer than review.min_lanes \
+             ({min_lanes}), so no round could ever be clean",
+            reviewers.len()
+        ));
+    }
     Ok(Some(ReviewConfig {
-        command: strings("command", command)?,
+        command,
         reviewers,
-        min_lanes: small("min_lanes", DEFAULT_MIN_LANES)?,
-        timeout_secs: positive("timeout_secs", DEFAULT_TIMEOUT_SECS)?,
-        rounds: small("rounds", DEFAULT_ROUNDS)?,
+        min_lanes,
+        timeout_secs,
+        rounds,
     }))
+}
+
+/// `review.command`: a non-empty array of non-empty strings.
+fn command_argv(value: &toml::Value) -> Result<Vec<String>, String> {
+    let refused = || {
+        format!(
+            "devflow.toml: review.command must be a non-empty array of non-empty strings \
+             (got {value})"
+        )
+    };
+    let items = value.as_array().ok_or_else(refused)?;
+    if items.is_empty() {
+        return Err(refused());
+    }
+    items
+        .iter()
+        .map(|item| {
+            item.as_str()
+                .filter(|argument| !argument.is_empty())
+                .map(str::to_string)
+                .ok_or_else(refused)
+        })
+        .collect()
+}
+
+/// `review.reviewers`: an array of unique plain names.
+fn reviewer_names(value: &toml::Value) -> Result<Vec<String>, String> {
+    let refused = || {
+        format!(
+            "devflow.toml: review.reviewers must be an array of unique names of {NAME_RULE} \
+             (got {value})"
+        )
+    };
+    let names = value
+        .as_array()
+        .ok_or_else(refused)?
+        .iter()
+        .map(|item| {
+            item.as_str()
+                .filter(|name| is_plain_name(name))
+                .map(str::to_string)
+                .ok_or_else(refused)
+        })
+        .collect::<Result<Vec<String>, String>>()?;
+    if first_repeat(&names).is_some() {
+        return Err(refused());
+    }
+    Ok(names)
+}
+
+/// `review.<key>`, a TOML integer of at least 1, else `default`.
+fn whole_number(review: &toml::Table, key: &str, default: u64) -> Result<u64, String> {
+    match review.get(key) {
+        None => Ok(default),
+        Some(value) => value
+            .as_integer()
+            .and_then(|number| u64::try_from(number).ok())
+            .filter(|number| *number >= 1)
+            .ok_or_else(|| {
+                format!(
+                    "devflow.toml: review.{key} must be a whole number of at least 1 (got {value})"
+                )
+            }),
+    }
+}
+
+/// [`whole_number`] that must also fit `u32`.
+fn small_whole_number(review: &toml::Table, key: &str, default: u32) -> Result<u32, String> {
+    let refused = |got: &dyn std::fmt::Display| {
+        format!(
+            "devflow.toml: review.{key} must be a whole number from 1 to {} (got {got})",
+            u32::MAX
+        )
+    };
+    let number = whole_number(review, key, u64::from(default)).map_err(|_| {
+        review
+            .get(key)
+            .map_or_else(|| refused(&"nothing"), |value| refused(value))
+    })?;
+    u32::try_from(number).map_err(|_| refused(&number))
+}
+
+/// The first name `names` holds more than once.
+fn first_repeat(names: &[String]) -> Option<&str> {
+    let mut seen = BTreeSet::new();
+    names
+        .iter()
+        .map(String::as_str)
+        .find(|name| !seen.insert(*name))
+}
+
+/// The `--reviewers` and `--review-rounds` overrides of `devflow start` and
+/// `devflow resume` (D-03, D-14).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[allow(
+    dead_code,
+    reason = "55.1 plan 05 parses the flags on start and resume and records them in State"
+)]
+pub(crate) struct ReviewFlags {
+    /// The reviewer lanes for this run, replacing `review.reviewers`.
+    pub(crate) reviewers: Vec<String>,
+    /// The round cap for this run, replacing `review.rounds`.
+    pub(crate) rounds: Option<u32>,
+}
+
+/// Judge `flags` against the `[review]` config (D-03, D-14, D-20). Empty flags
+/// are always fine. [auto] Restrictive verbs: a flag with no `[review]
+/// command` to act on is refused, not ignored. Reviewer names follow the lane
+/// name rule with no repeats, a list shorter than `min_lanes` is refused, and
+/// `--review-rounds 0` is refused. Messages carry no verb prefix: the caller
+/// adds `start:` or `resume:`.
+#[allow(
+    dead_code,
+    reason = "55.1 plan 05 calls it from start and resume before the run is recorded"
+)]
+pub(crate) fn check_flags(
+    config: Option<&ReviewConfig>,
+    flags: &ReviewFlags,
+) -> Result<(), String> {
+    if flags.reviewers.is_empty() && flags.rounds.is_none() {
+        return Ok(());
+    }
+    let Some(config) = config else {
+        return Err(
+            "--reviewers and --review-rounds need a `[review] command` in devflow.toml; \
+             none is configured"
+                .to_string(),
+        );
+    };
+    if let Some(name) = flags.reviewers.iter().find(|name| !is_plain_name(name)) {
+        return Err(format!(
+            "--reviewers names {name:?}, which is not {NAME_RULE}"
+        ));
+    }
+    if let Some(name) = first_repeat(&flags.reviewers) {
+        return Err(format!("--reviewers names {name:?} more than once"));
+    }
+    if !flags.reviewers.is_empty()
+        && flags.reviewers.len() < usize::try_from(config.min_lanes).unwrap_or(usize::MAX)
+    {
+        return Err(format!(
+            "--reviewers names {} reviewer(s), fewer than the review's min_lanes ({}), so no \
+             round could ever be clean",
+            flags.reviewers.len(),
+            config.min_lanes
+        ));
+    }
+    if flags.rounds == Some(0) {
+        return Err("--review-rounds must be at least 1 (got 0)".to_string());
+    }
+    Ok(())
 }
 
 /// What one reviewer lane did (D-04).
@@ -360,7 +530,7 @@ fn parse_lane(index: usize, lane: &Value) -> Result<Lane, ReviewFailure> {
         .ok_or_else(|| ReviewFailure::BadResult(format!("{} must be a string", field("name"))))?;
     if !is_plain_name(name) {
         return Err(ReviewFailure::BadResult(format!(
-            "{} must be 1 to {MAX_NAME_CHARS} characters of A-Z, a-z, 0-9, _ and -",
+            "{} must be {NAME_RULE}",
             field("name")
         )));
     }
