@@ -2721,6 +2721,27 @@ pub(crate) fn review_quick_note(summary: &ReviewSummary) -> String {
     )
 }
 
+/// What follows a review round's end (55.1, D-11, review item 9).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PostRound {
+    /// Record the stop at advance safe point 5; read no evidence, open no gate.
+    Stop,
+    /// Read the evidence and route on it.
+    Route,
+}
+
+/// The step after a round that ended with `end`, with `stop_requested` read
+/// after the round returned: a stopped round, or any end once a stop is
+/// requested, stops; anything else is routed. A stop seen after a failed round
+/// leaves `review_running` set, so a resume reruns the round.
+fn post_round_step(end: &RoundEnd, stop_requested: bool) -> PostRound {
+    match end {
+        RoundEnd::Stopped => PostRound::Stop,
+        RoundEnd::Valid(_) | RoundEnd::Failed(_) if stop_requested => PostRound::Stop,
+        RoundEnd::Valid(_) | RoundEnd::Failed(_) => PostRound::Route,
+    }
+}
+
 /// Run the external review round at Validate and route on its result (55.1,
 /// D-08, D-11). A stop during the round is advance safe point 5: the round's
 /// command group is killed, no result is read and the round count is unchanged,
@@ -2748,12 +2769,17 @@ fn run_review_step(
     })?;
     let token = with_stop_token(StopToken::clone);
     let cancel = || token.as_ref().is_some_and(StopToken::stop_requested);
-    let failure = match crate::review::run_round(project_root, state, &cancel)? {
-        RoundEnd::Stopped => {
-            record_advance_stop(state, 5)?;
-            return Ok(None);
-        }
-        RoundEnd::Valid(_) => None,
+    let end = crate::review::run_round(project_root, state, &cancel)?;
+    // Review item 9: the stop is read once more after the round returns, before
+    // any evidence read or gate. A control-group kill can end the command before
+    // the runner reads the stop; the runner re-checks after its reap, and this
+    // covers the window after it returns.
+    if post_round_step(&end, cancel()) == PostRound::Stop {
+        record_advance_stop(state, 5)?;
+        return Ok(None);
+    }
+    let failure = match end {
+        RoundEnd::Stopped | RoundEnd::Valid(_) => None,
         RoundEnd::Failed(failure) => Some(failure),
     };
     let mut fresh = read_evidence(project_root, state);
