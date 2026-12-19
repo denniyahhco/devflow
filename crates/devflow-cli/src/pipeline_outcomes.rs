@@ -9631,6 +9631,204 @@ mod tests {
         );
     }
 
+    /// The two `printf` lines a stub review command writes its round with:
+    /// `report.md` into `DEVFLOW_REVIEW_DIR` and a D-04 result with two lanes
+    /// into `DEVFLOW_REVIEW_RESULT`, blocking when `blocking` is set.
+    fn review_result_lines(blocking: bool) -> String {
+        format!(
+            "printf '# External review\\n' > \"$DEVFLOW_REVIEW_DIR/report.md\"\n\
+             printf '%s\\n' '{{\"blocking\": {blocking}, \"lanes\": [{{\"name\": \"codex\", \"outcome\": \"clean\"}}, {{\"name\": \"antigravity\", \"outcome\": \"clean\"}}], \"report\": \"report.md\"}}' > \"$DEVFLOW_REVIEW_RESULT\"\n"
+        )
+    }
+
+    /// A stub review command in its own temp dir, outside the evidence root:
+    /// `/bin/sh` with shell builtins only. It counts its calls in a file in that
+    /// temp dir, runs `first` on its first call and `later` on every other.
+    fn stub_review_by_call(first: &str, later: &str) -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("review-stub");
+        let calls = dir.path().join("calls");
+        let calls = calls.display();
+        let script = format!(
+            "#!/bin/sh\n\
+             n=0\n\
+             if [ -f '{calls}' ]; then read -r n < '{calls}'; fi\n\
+             n=$((n + 1))\n\
+             printf '%s\\n' \"$n\" > '{calls}'\n\
+             if [ \"$n\" -eq 1 ]; then\n{first}else\n{later}fi\n"
+        );
+        devflow_core::test_support::write_executable(&path, &script);
+        (dir, path)
+    }
+
+    /// A run at Validate in `mode` whose GSD reads `passed` on every read, with
+    /// the verifier's report committed, the run's base branch the repo's own
+    /// branch and a `[review]` command naming `command`. No gate is answered
+    /// ahead: the test answers each gate it expects.
+    fn review_run(root: &Path, phase: PhaseId, mode: Mode, command: &Path) -> (GsdStub, State) {
+        let says = gsd_says(GsdStatus::Passed);
+        let gsd = validate_evidence(root, phase, &[says; 12]);
+        verifier_tail_report(root, phase);
+        write_review_config(
+            root,
+            &format!("command = [{:?}]\n", command.display().to_string()),
+        );
+        let mut state = validate_state(root, phase, mode);
+        state.base_branch = Some(git_in(root, &["rev-parse", "--abbrev-ref", "HEAD"]));
+        workflow::save_state(&state).unwrap();
+        (gsd, state)
+    }
+
+    /// 55.1 (D-13, D-22): a failed round opens the failure gate; approving it
+    /// runs the same round number again, the failed attempt counts nothing, and
+    /// a clean rerun finishes the run.
+    #[test]
+    fn approving_a_review_failure_reruns_the_round_uncounted() {
+        if !in_bounded_child(
+            "pipeline_outcomes::tests::approving_a_review_failure_reruns_the_round_uncounted",
+        ) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5592);
+        let (_stub_dir, stub) = stub_review_by_call("exit 1\n", &review_result_lines(false));
+        let (_gsd, mut state) = review_run(root, phase, Mode::Auto, &stub);
+        let (gate, _) = at_the_validate_gate(root, phase, &approve_answer(), || {
+            let _ = handle_validate_outcome(root, &mut state, ValidateOutcome::Passed);
+        });
+        let events = phase_events(root, phase);
+        assert_eq!(gate["gate_kind"], "clean_pass", "{gate}");
+        let context = gate["context"].as_str().unwrap_or_default();
+        assert!(context.contains("failed (exit)"), "{context}");
+        let started = events_named(root, phase, "review_started");
+        assert_eq!(started.len(), 2, "{events:?}");
+        assert_eq!(started[0]["round"], 1, "{started:?}");
+        assert_eq!(
+            started[1]["round"], 1,
+            "the rerun is the same round: {started:?}"
+        );
+        let finished = events_named(root, phase, "review_finished");
+        assert_eq!(finished.len(), 2, "{events:?}");
+        assert_eq!(finished[0]["outcome"], "failed", "{finished:?}");
+        assert_eq!(finished[0]["failure"], "exit", "{finished:?}");
+        assert_eq!(finished[1]["outcome"], "clean", "{finished:?}");
+        assert_eq!(
+            events_named(root, phase, "workflow_finished").len(),
+            1,
+            "a clean rerun finishes the run: {events:?}"
+        );
+        let state = workflow::load_state(root, phase).unwrap();
+        assert!(state.finished, "{state:?}");
+        assert_eq!(
+            state.review_reports.len(),
+            1,
+            "the failed attempt counts no round: {state:?}"
+        );
+    }
+
+    /// 55.1 review item 9 (D-11): a stop read after the round ends routes
+    /// nothing, whatever the round's end, so no gate opens over it; without a
+    /// stop the end is routed. Failing control: ignoring the stop for a failed
+    /// end routes it to the failure gate.
+    #[test]
+    fn a_stop_after_the_round_ends_opens_no_gate() {
+        let valid = || {
+            RoundEnd::Valid(crate::review::ReviewResult {
+                blocking: false,
+                lanes: Vec::new(),
+                report: PathBuf::from("report.md"),
+                report_in_round: PathBuf::from("report.md"),
+                blocking_findings: Vec::new(),
+            })
+        };
+        let failed = || RoundEnd::Failed(ReviewFailure::Exit(None));
+        assert_eq!(post_round_step(&failed(), true), PostRound::Stop);
+        assert_eq!(post_round_step(&valid(), true), PostRound::Stop);
+        assert_eq!(post_round_step(&RoundEnd::Stopped, true), PostRound::Stop);
+        assert_eq!(post_round_step(&RoundEnd::Stopped, false), PostRound::Stop);
+        assert_eq!(post_round_step(&failed(), false), PostRound::Route);
+        assert_eq!(post_round_step(&valid(), false), PostRound::Route);
+
+        // Failing control: a mutant that ignores the stop for a failed end.
+        let mutant = |end: &RoundEnd, stop_requested: bool| match end {
+            RoundEnd::Stopped => PostRound::Stop,
+            RoundEnd::Failed(_) => PostRound::Route,
+            RoundEnd::Valid(_) if stop_requested => PostRound::Stop,
+            RoundEnd::Valid(_) => PostRound::Route,
+        };
+        assert_ne!(
+            mutant(&failed(), true),
+            post_round_step(&failed(), true),
+            "control: the mutant routes a stopped failure to its gate"
+        );
+    }
+
+    /// 55.1 (D-08, D-09): Supervise runs the review loop by itself. A blocking
+    /// round under the cap loops back to `/gsd-quick` with no gate; after the
+    /// fix, round 2 runs and is clean, and only then does the one gate open,
+    /// carrying the review summary. Approving it finishes the run.
+    #[test]
+    fn supervise_runs_the_review_loop_before_the_gate_opens() {
+        if !in_bounded_child(
+            "pipeline_outcomes::tests::supervise_runs_the_review_loop_before_the_gate_opens",
+        ) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5593);
+        let (_stub_dir, stub) =
+            stub_review_by_call(&review_result_lines(true), &review_result_lines(false));
+        let (_gsd, mut state) = review_run(root, phase, Mode::Supervise, &stub);
+        // The loop-back's Code launch fails in the agent-free child, after the
+        // loop-back's commit and event, which are what this part reads.
+        let _ = handle_validate_outcome(root, &mut state, ValidateOutcome::Passed);
+        let events = phase_events(root, phase);
+        let finished = events_named(root, phase, "review_finished");
+        assert_eq!(finished.len(), 1, "{events:?}");
+        assert_eq!(finished[0]["outcome"], "blocking", "{finished:?}");
+        let loop_backs = events_named(root, phase, "loop_back");
+        assert_eq!(loop_backs.len(), 1, "{events:?}");
+        assert_eq!(loop_backs[0]["reason"], "review_findings", "{loop_backs:?}");
+        assert!(
+            events_named(root, phase, "gate_fired").is_empty(),
+            "a blocking round under the cap opens no gate in Supervise: {events:?}"
+        );
+
+        // The fix pass's commit, then Validate again.
+        std::fs::write(root.join("fix.txt"), "the review fix\n").unwrap();
+        git_in(root, &["add", "fix.txt"]);
+        git_in(root, &["commit", "-q", "-m", "fix the review finding"]);
+        let mut state = workflow::load_state(root, phase).unwrap();
+        state.stage = Stage::Validate;
+        workflow::save_state(&state).unwrap();
+        let (gate, _) = at_the_validate_gate(root, phase, &approve_answer(), || {
+            let _ = handle_validate_outcome(root, &mut state, ValidateOutcome::Passed);
+        });
+        let events = phase_events(root, phase);
+        assert_eq!(gate["gate_kind"], "clean_pass", "{gate}");
+        let context = gate["context"].as_str().unwrap_or_default();
+        assert!(
+            context.contains("External review: clean (round 2 of 3)"),
+            "{context}"
+        );
+        let finished = events_named(root, phase, "review_finished");
+        assert_eq!(finished.len(), 2, "{events:?}");
+        assert_eq!(finished[1]["outcome"], "clean", "{finished:?}");
+        assert_eq!(
+            events_named(root, phase, "gate_fired").len(),
+            1,
+            "one gate, after the loop: {events:?}"
+        );
+        assert_eq!(
+            events_named(root, phase, "workflow_finished").len(),
+            1,
+            "approving the gate finishes the run: {events:?}"
+        );
+        assert!(workflow::load_state(root, phase).unwrap().finished);
+    }
+
     /// #484 (D-15): the way-on sentence that leads every gate context names the
     /// sign-off answer and its verify-work route for both human_needed gate
     /// kinds. Control: a `gaps_found` gate's sentence does not name it.
