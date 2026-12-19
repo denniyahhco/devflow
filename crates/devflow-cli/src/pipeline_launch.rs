@@ -3451,6 +3451,30 @@ fn set_after_handoff(effect: impl FnOnce() + 'static) {
     AFTER_HANDOFF.with_borrow_mut(|slot| *slot = Some(Box::new(effect)));
 }
 
+/// [`resume_loaded`] with the review flags. RED stub: ignores them.
+#[allow(clippy::too_many_arguments)]
+fn resume_loaded_with_review(
+    project_root: &Path,
+    phase: PhaseId,
+    state: State,
+    agent: Option<AgentKind>,
+    fallback_agents: Vec<AgentKind>,
+    reviews: bool,
+    no_auto_answer: bool,
+    review: crate::review::ReviewFlags,
+) -> Result<State, CliError> {
+    let _ = review;
+    resume_loaded(
+        project_root,
+        phase,
+        state,
+        agent,
+        fallback_agents,
+        reviews,
+        no_auto_answer,
+    )
+}
+
 /// [`resume_with_fallback`] after its reservation, up to the launch: every refusal and
 /// every state write (gate closing, notes, the handoff, the fallback re-arm) under the
 /// caller's phase holder. `state` is the copy that wrote, which may already be behind the
@@ -15490,6 +15514,182 @@ mod tests {
             workflow::load_state(root, phase).unwrap().launch_failure,
             None
         );
+    }
+
+    /// A Codex run at Code that the operator stopped, saved under `root`, with
+    /// `reviewers` as the reviewer list its start recorded.
+    fn save_stopped_review_run(root: &Path, phase: PhaseId, reviewers: &[&str]) -> State {
+        let mut state = State::new(phase, AgentKind::Codex, Mode::Supervise, root.to_path_buf());
+        state.verification_baseline_captured = true;
+        state.stage = Stage::Code;
+        state.stopped = true;
+        state.stop_reason = Some("stopped by the operator".to_string());
+        state.review_required = true;
+        state.review_reviewers = reviewers.iter().map(ToString::to_string).collect();
+        workflow::save_state(&state).unwrap();
+        state
+    }
+
+    /// Review flags naming `reviewers`, with `rounds`.
+    fn review_flags(reviewers: &[&str], rounds: Option<u32>) -> crate::review::ReviewFlags {
+        crate::review::ReviewFlags {
+            reviewers: reviewers.iter().map(ToString::to_string).collect(),
+            rounds,
+        }
+    }
+
+    /// D-20 (289-R2 boundary): with `min_lanes` 2, `resume --reviewers codex` is refused
+    /// before any write, naming the minimum. Control: `--reviewers codex,agy
+    /// --review-rounds 1` is committed, and a later resume with neither flag keeps both.
+    #[test]
+    fn resume_refuses_reviewers_below_the_minimum_lanes() {
+        const NAME: &str =
+            "pipeline_launch::tests::resume_refuses_reviewers_below_the_minimum_lanes";
+        enter_agent_free_child!(NAME, "codex");
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        init_repo(root);
+        let phase = PhaseId::new(5521);
+        crate::test_support::write_review_config(root, "command = [\"x\"]\nmin_lanes = 2\n");
+        let state = save_stopped_review_run(root, phase, &[]);
+        let state_file = workflow::state_path(root, phase);
+        let before = std::fs::read(&state_file).unwrap();
+
+        let err = resume_loaded_with_review(
+            root,
+            phase,
+            state.clone(),
+            None,
+            vec![],
+            false,
+            false,
+            review_flags(&["codex"], None),
+        )
+        .expect_err("one reviewer is below the minimum")
+        .to_string();
+
+        assert!(err.contains("min_lanes (2)"), "names the minimum: {err}");
+        assert_eq!(
+            std::fs::read(&state_file).unwrap(),
+            before,
+            "nothing was written"
+        );
+
+        let resumed = resume_loaded_with_review(
+            root,
+            phase,
+            state,
+            None,
+            vec![],
+            false,
+            false,
+            review_flags(&["codex", "agy"], Some(1)),
+        )
+        .expect("two reviewers meet min_lanes 2");
+        let on_disk = workflow::load_state(root, phase).unwrap();
+        assert_eq!(on_disk.review_reviewers, vec!["codex", "agy"]);
+        assert_eq!(on_disk.review_round_cap, Some(1));
+
+        resume_loaded_with_review(
+            root,
+            phase,
+            resumed,
+            None,
+            vec![],
+            false,
+            false,
+            crate::review::ReviewFlags::default(),
+        )
+        .expect("a plain resume");
+        let kept = workflow::load_state(root, phase).unwrap();
+        assert_eq!(
+            kept.review_reviewers,
+            vec!["codex", "agy"],
+            "a plain resume keeps the list"
+        );
+        assert_eq!(
+            kept.review_round_cap,
+            Some(1),
+            "a plain resume keeps the cap"
+        );
+    }
+
+    /// A raised `min_lanes` cannot leave a run that can never be clean: a resume with no
+    /// `--reviewers` checks the list saved at start against the current `[review]` and
+    /// refuses before any write, naming the list, the minimum and `--reviewers`. Controls:
+    /// the list still meets min_lanes 2, and an empty saved list is not this check's.
+    #[test]
+    fn resume_rechecks_saved_reviewers_against_the_current_minimum() {
+        const NAME: &str =
+            "pipeline_launch::tests::resume_rechecks_saved_reviewers_against_the_current_minimum";
+        enter_agent_free_child!(NAME, "codex");
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        init_repo(root);
+        let phase = PhaseId::new(5522);
+        crate::test_support::write_review_config(root, "command = [\"x\"]\nmin_lanes = 3\n");
+        let state = save_stopped_review_run(root, phase, &["codex", "agy"]);
+        let state_file = workflow::state_path(root, phase);
+        let before = std::fs::read(&state_file).unwrap();
+
+        let err = resume_loaded_with_review(
+            root,
+            phase,
+            state.clone(),
+            None,
+            vec![],
+            false,
+            false,
+            crate::review::ReviewFlags::default(),
+        )
+        .expect_err("two saved reviewers are below min_lanes 3")
+        .to_string();
+
+        for part in ["codex,agy", "min_lanes (3)", "--reviewers"] {
+            assert!(err.contains(part), "`{part}` is not in: {err}");
+        }
+        assert_eq!(
+            std::fs::read(&state_file).unwrap(),
+            before,
+            "nothing was written"
+        );
+
+        std::fs::write(
+            root.join("devflow.toml"),
+            "[review]\ncommand = [\"x\"]\nmin_lanes = 2\n",
+        )
+        .unwrap();
+        resume_loaded_with_review(
+            root,
+            phase,
+            state,
+            None,
+            vec![],
+            false,
+            false,
+            crate::review::ReviewFlags::default(),
+        )
+        .expect("the saved list meets min_lanes 2");
+
+        let empty_dir = tempfile::tempdir().unwrap();
+        let empty_root = empty_dir.path();
+        init_repo(empty_root);
+        let empty_phase = PhaseId::new(5523);
+        crate::test_support::write_review_config(empty_root, "command = [\"x\"]\nmin_lanes = 3\n");
+        let empty = save_stopped_review_run(empty_root, empty_phase, &[]);
+        resume_loaded_with_review(
+            empty_root,
+            empty_phase,
+            empty,
+            None,
+            vec![],
+            false,
+            false,
+            crate::review::ReviewFlags::default(),
+        )
+        .expect("an empty saved list uses the configured default, held to min_lanes already");
     }
 
     /// 54.3 R2-M4: the retry for an abort answer whose record failed is `resume`: it sets

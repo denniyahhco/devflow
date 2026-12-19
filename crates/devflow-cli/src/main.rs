@@ -143,6 +143,16 @@ enum Command {
         /// operator. Refused when devflow.toml does not enable auto-answer.
         #[arg(long)]
         no_auto_answer: bool,
+        /// External reviewers for this run's review rounds (overrides `[review]
+        /// reviewers` in devflow.toml); comma-separated or repeated. Refused
+        /// without a `[review] command`, and when it names fewer reviewers than
+        /// `[review] min_lanes`.
+        #[arg(long = "reviewers", value_name = "NAME")]
+        reviewers: Vec<String>,
+        /// Review rounds before the cap gate (overrides `[review] rounds`); at
+        /// least 1. Refused without a `[review] command`.
+        #[arg(long = "review-rounds", value_name = "N")]
+        review_rounds: Option<u32>,
         /// Project root.
         #[arg(default_value = ".")]
         project: PathBuf,
@@ -249,6 +259,16 @@ enum Command {
         /// setting.
         #[arg(long)]
         no_auto_answer: bool,
+        /// External reviewers for the run's review rounds from here on (overrides
+        /// `[review] reviewers` in devflow.toml); comma-separated or repeated.
+        /// Omit it to keep the list set at start, which is checked again against
+        /// `[review] min_lanes`.
+        #[arg(long = "reviewers", value_name = "NAME")]
+        reviewers: Vec<String>,
+        /// Review rounds before the cap gate (overrides `[review] rounds`); at
+        /// least 1. Omit it to keep the run's cap.
+        #[arg(long = "review-rounds", value_name = "N")]
+        review_rounds: Option<u32>,
         /// Project root.
         #[arg(default_value = ".")]
         project: PathBuf,
@@ -776,6 +796,8 @@ fn run() -> Result<(), CliError> {
             reviews,
             fallback_agents,
             no_auto_answer,
+            reviewers: _,
+            review_rounds: _,
             project,
         } => {
             // Worktree is the default; `--no-worktree` is the only switch.
@@ -840,6 +862,8 @@ fn run() -> Result<(), CliError> {
             fallback_agents,
             reviews,
             no_auto_answer,
+            reviewers: _,
+            review_rounds: _,
             project,
         } => {
             let root = project_root(project)?;
@@ -1509,6 +1533,80 @@ mod tests {
             start_fallback(&reversed).expect("a repeated flag parses"),
             vec![AgentKind::Pi, AgentKind::Codex],
             "the order is the flags' order"
+        );
+    }
+
+    /// The `--reviewers` and `--review-rounds` a `devflow start` or `devflow resume`
+    /// command line parses to.
+    fn review_args(args: &[&str]) -> Result<(Vec<String>, Option<u32>), clap::Error> {
+        let cli = Cli::try_parse_from(args)?;
+        match cli.command {
+            Command::Start {
+                reviewers,
+                review_rounds,
+                ..
+            }
+            | Command::Resume {
+                reviewers,
+                review_rounds,
+                ..
+            } => Ok((reviewers, review_rounds)),
+            other => panic!("parsed to neither start nor resume: {other:?}"),
+        }
+    }
+
+    /// D-03, D-14 (289-R3 boundary): `--reviewers` takes a comma-separated or repeated
+    /// list on `start` and `resume`, and `--review-rounds` takes a whole number from 1,
+    /// so `--review-rounds 0` is a parse error and `--review-rounds 1` is the smallest cap.
+    #[test]
+    fn start_accepts_reviewers_and_review_rounds() {
+        const START: [&str; 6] = ["devflow", "start", "--phase", "7", "--mode", "supervise"];
+        let with = |extra: &[&'static str]| {
+            let mut args = START.to_vec();
+            args.extend_from_slice(extra);
+            review_args(&args)
+        };
+        let both = (vec!["codex".to_string(), "agy".to_string()], Some(2));
+        assert_eq!(
+            with(&["--reviewers", "codex,agy", "--review-rounds", "2"]).expect("the flags parse"),
+            both
+        );
+        assert_eq!(
+            with(&[
+                "--reviewers",
+                "codex",
+                "--reviewers",
+                "agy",
+                "--review-rounds",
+                "2"
+            ])
+            .expect("a repeated flag parses"),
+            both,
+            "a repeated flag gives the same list"
+        );
+        assert_eq!(
+            review_args(&[
+                "devflow",
+                "resume",
+                "--phase",
+                "7",
+                "--reviewers",
+                "codex,pi"
+            ])
+            .expect("resume takes the flag"),
+            (vec!["codex".to_string(), "pi".to_string()], None)
+        );
+        assert_eq!(
+            with(&[]).expect("both flags are optional"),
+            (Vec::new(), None)
+        );
+        assert_eq!(
+            with(&["--review-rounds", "1"]).expect("one round is the smallest cap"),
+            (Vec::new(), Some(1))
+        );
+        assert!(
+            with(&["--review-rounds", "0"]).is_err(),
+            "--review-rounds 0 is a parse error"
         );
     }
 
