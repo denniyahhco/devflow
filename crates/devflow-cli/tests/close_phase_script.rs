@@ -602,6 +602,29 @@ fn pr_copies_only_the_rounds_the_finished_run_accepted() {
     }
     assert_eq!(fixture.git(&["rev-parse", PHASE_BRANCH]), before);
 
+    let fixture = Fixture::new("passed");
+    let outside = fixture.root.join("outside-round");
+    std::fs::create_dir(&outside).unwrap();
+    std::fs::write(outside.join("report.md"), "outside\n").unwrap();
+    let round = fixture
+        .repo()
+        .join(RUNTIME_R1)
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    std::fs::create_dir_all(round.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(outside, round).unwrap();
+    fixture.write_review_state(true, &[RUNTIME_R1]);
+    let out = fixture.run("pr");
+    assert_succeeded(&out);
+    assert!(
+        String::from_utf8_lossy(&out.stdout)
+            .contains("outside its round directory or missing; skipped"),
+        "{}",
+        describe(&out)
+    );
+    assert!(!fixture.worktree().join(REVIEW_R1).exists());
+
     for (finished, message) in [
         (
             Some(false),
@@ -674,6 +697,47 @@ fn a_rerun_of_pr_makes_no_second_reports_commit() {
         fixture.git(&["rev-list", "--count", PHASE_BRANCH, "--", REVIEW_R1]),
         "1"
     );
+}
+
+#[test]
+fn pr_names_the_hand_recorded_note_after_a_recorded_cap_approval() {
+    let started = serde_json::json!({"phase": "7.1", "event": "review_started"});
+    let approval = serde_json::json!({
+        "phase": "7.1",
+        "event": "review_cap_approved",
+        "report": RUNTIME_R1,
+        "round": 1,
+    });
+    let finished = serde_json::json!({"phase": "7.1", "event": "workflow_finished"});
+    let mut other_phase = approval.clone();
+    other_phase["phase"] = serde_json::json!("8.1");
+    for (events, expected) in [
+        (vec![&started, &approval, &finished], true),
+        (vec![&started, &finished], false),
+        (vec![&approval, &started, &finished], false),
+        (vec![&started, &other_phase, &finished], false),
+    ] {
+        let fixture = Fixture::new("passed");
+        fixture.write_review_round(1, "blocking report\n");
+        fixture.write_review_state(true, &[RUNTIME_R1]);
+        fixture.write(
+            ".devflow/events.jsonl",
+            &events
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
+        let out = fixture.run("pr");
+        assert_succeeded(&out);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let line = stdout.lines().find(|line| line.contains("cap approval"));
+        assert_eq!(line.is_some(), expected, "{stdout}");
+        if let Some(line) = line {
+            assert!(line.contains("record-external-review"), "{line}");
+            assert!(line.contains(&format!("--report {REVIEW_R1}")), "{line}");
+        }
+    }
 }
 
 #[test]
