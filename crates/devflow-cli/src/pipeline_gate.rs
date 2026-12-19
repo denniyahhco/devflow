@@ -557,6 +557,10 @@ pub(crate) enum LoopBackReason {
     /// adjudication. Makes no
     /// claim about the commit-count baseline, because none was consulted.
     GateResponse,
+    /// The external review's blocking findings under the round cap (55.1,
+    /// D-08). No human answered a gate, so it is kept apart from
+    /// `GateResponse` (IN-02).
+    ReviewFindings,
 }
 
 impl LoopBackReason {
@@ -568,6 +572,7 @@ impl LoopBackReason {
             LoopBackReason::ValidateFailure => "validate_failure",
             LoopBackReason::ValidateFailureNoBaseline => "validate_failure_no_commit_baseline",
             LoopBackReason::GateResponse => "gate_response",
+            LoopBackReason::ReviewFindings => "review_findings",
         }
     }
 }
@@ -696,6 +701,15 @@ pub(crate) fn prepare_loop_back_to_code(
         s.code_fix_report = reverify_report.clone();
         // #389: armed or consumed in the same commit.
         s.validate_reject_quick_pass = validate_reject_quick_pass;
+        // 55.1 (review item 7): the run leaves Validate, so no review
+        // continuation survives the loop-back.
+        s.review_running = false;
+        // 55.1 (review item 10): a loop-back for the review's findings makes the
+        // next round due in the same commit, so a fix pass that commits nothing
+        // cannot re-read the same saved result.
+        if reason == LoopBackReason::ReviewFindings {
+            s.review_fix_pending = true;
+        }
         // GATE-03: another fix route replaces a gap-closure pass, in the same
         // commit; a gaps-only loop-back continues it.
         if fix != FixType::GapsOnly {
@@ -5305,6 +5319,7 @@ mod tests {
             }),
             agent_pass_on_head: true,
             no_pass_cause: None,
+            review: crate::review::ReviewFact::NotConfigured,
         };
         crate::pipeline_outcomes::can_finish(&evidence).expect("the evidence passes can_finish")
     }

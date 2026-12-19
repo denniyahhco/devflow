@@ -5911,8 +5911,8 @@ fn answer_route_lines(
 ) -> Vec<String> {
     use crate::pipeline_outcomes::{
         AnswerFamily, ApproveRoute, RejectRoute, Step, Trigger, answer_family, approve_route,
-        evidence_root, gsd_status_name, next_step, read_evidence, reject_route, status_less_phrase,
-        step_phrase, unread_evidence,
+        gsd_status_name, next_step, read_evidence, reject_route, status_less_phrase, step_phrase,
+        unread_evidence,
     };
     let (phase, stage) = at;
     let route_line = |name: &str, phrase: &str| format!("route: {name} — {phrase}");
@@ -5983,13 +5983,9 @@ fn answer_route_lines(
         }
         GateAnswerKind::Approve => {
             let route = match &state {
-                Some(state) => approve_route(gate, canary_refusal, || {
-                    read_evidence(
-                        &evidence_root(project_root, state),
-                        phase,
-                        state.validate_pass_head.as_deref(),
-                    )
-                }),
+                Some(state) => {
+                    approve_route(gate, canary_refusal, || read_evidence(project_root, state))
+                }
                 // No state, and the family reads none: its approve reads no
                 // evidence either.
                 None => approve_route(gate, None, unread_evidence),
