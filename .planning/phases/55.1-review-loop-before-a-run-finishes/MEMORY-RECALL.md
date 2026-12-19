@@ -33,3 +33,5 @@ point from `base_branch` (`workspace/denniyahh`). Plan from the file on disk, no
 - A planned control can be unable to fail; only evidence once seen failing for the intended reason counts — kg
   2026-12-17
 - Missing-RED gates are path-based and miss Rust inline `#[cfg(test)]` tests (gsd-core #4379) — kg 2026-12-17
+
+_Re-run 2026-12-19 for the --reviews replan: a search since 2026-12-18T20:00 found only this phase's own filed PLAN.md drawers (pre-review plans; plan from disk). No new prior decisions._
