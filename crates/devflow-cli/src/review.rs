@@ -2316,4 +2316,194 @@ mod tests {
             "a deleted reviewer is a change"
         );
     }
+
+    // ---- 55.1-08: every round ends as a counted result or as nothing ----
+
+    /// Shell lines that write a valid D-04 result: `report.md` in the round
+    /// directory and two `clean` lanes.
+    const WRITE_VALID_RESULT: &str = r#"printf '# External review\n' > "$DEVFLOW_REVIEW_DIR/report.md"
+printf '%s\n' '{"blocking": false, "lanes": [{"name": "codex", "outcome": "clean"}, {"name": "agy", "outcome": "clean"}], "report": "report.md"}' > "$DEVFLOW_REVIEW_RESULT"
+"#;
+
+    /// Write `body` as the `/bin/sh` script `dir/name`, executable.
+    fn stub(dir: &Path, name: &str, body: &str) -> PathBuf {
+        let path = dir.join(name);
+        devflow_core::test_support::write_executable(&path, &format!("#!/bin/sh\n{body}"));
+        path
+    }
+
+    /// A saved run of phase 7 at `root`, made a git repository with a HEAD,
+    /// whose `[review]` command is `[command]` plus the `extra` config lines,
+    /// and whose base branch is the repo's own branch.
+    fn round_run(root: &Path, command: &str, extra: &str) -> State {
+        crate::test_support::repo_with_head(root);
+        crate::test_support::write_review_config(
+            root,
+            &format!("command = [{command:?}]\n{extra}"),
+        );
+        let mut state = state_at(root);
+        state.base_branch = Some(git(root, &["rev-parse", "--abbrev-ref", "HEAD"]));
+        devflow_core::workflow::save_state(&state).unwrap();
+        state
+    }
+
+    /// [`run_round`] on a thread with `cancel`, or `None` when it has not
+    /// returned within `within` (or panicked).
+    fn run_round_within(
+        root: &Path,
+        state: State,
+        cancel: impl Fn() -> bool + Send + 'static,
+        within: Duration,
+    ) -> Option<(RoundEnd, State)> {
+        let root = root.to_path_buf();
+        let (sent, returned) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut state = state;
+            let end = run_round(&root, &mut state, &cancel).expect("the round's commits land");
+            let _ = sent.send((end, state));
+        });
+        returned.recv_timeout(within).ok()
+    }
+
+    fn read_pid(pidfile: &Path) -> Option<i32> {
+        std::fs::read_to_string(pidfile).ok()?.trim().parse().ok()
+    }
+
+    /// Whether `pid` is gone or a zombie: a CI job container's PID 1 never
+    /// reaps, so a killed orphan may stay as `Z`.
+    fn gone_or_zombie(pid: i32) -> bool {
+        match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Err(_) => true,
+            Ok(stat) => stat
+                .rsplit_once(')')
+                .is_some_and(|(_, rest)| rest.trim_start().starts_with('Z')),
+        }
+    }
+
+    /// Whether `pid` is gone or a zombie within `within`, polled.
+    fn gone_within(pid: i32, within: Duration) -> bool {
+        let started = Instant::now();
+        while !gone_or_zombie(pid) && started.elapsed() < within {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        gone_or_zombie(pid)
+    }
+
+    /// SIGKILL every process the test's stubs recorded in `pidfiles` that is
+    /// still alive, so a failing run leaves none of them behind. Only pids the
+    /// test's own stubs wrote are signalled.
+    fn kill_recorded(pidfiles: &[&Path]) {
+        for pidfile in pidfiles {
+            if let Some(pid) = read_pid(pidfile)
+                && !gone_or_zombie(pid)
+            {
+                // SAFETY: kill has no memory preconditions; the pid is one the
+                // test's own stub recorded and is still alive.
+                unsafe { libc::kill(pid, libc::SIGKILL) };
+            }
+        }
+    }
+
+    /// Every event at `root` named `name`, in order.
+    fn review_events(root: &Path, name: &str) -> Vec<Value> {
+        std::fs::read_to_string(devflow_core::events::events_path(root))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter(|event| event["event"] == name)
+            .collect()
+    }
+
+    /// D-05: past `timeout_secs` the whole group dies, the backgrounded
+    /// grandchild included, and the round is a Timeout failure that counts no
+    /// round.
+    #[test]
+    fn a_timed_out_command_has_its_process_group_killed() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let stubs = tempfile::tempdir().unwrap();
+        let background = stubs.path().join("background.pid");
+        let leader = stubs.path().join("leader.pid");
+        let command = stub(
+            stubs.path(),
+            "review-stub",
+            &format!(
+                "sleep 300 &\necho $! > '{}'\necho $$ > '{}'\nsleep 300\n",
+                background.display(),
+                leader.display()
+            ),
+        );
+        let state = round_run(root, &command.display().to_string(), "timeout_secs = 1\n");
+        let Some((end, state)) = run_round_within(root, state, || false, Duration::from_secs(10))
+        else {
+            kill_recorded(&[&background, &leader]);
+            panic!("run_round did not return within 10 s of a 1 s bound");
+        };
+        let pids = [read_pid(&background), read_pid(&leader)];
+        let alive: Vec<i32> = pids
+            .iter()
+            .flatten()
+            .copied()
+            .filter(|pid| !gone_within(*pid, Duration::from_secs(2)))
+            .collect();
+        kill_recorded(&[&background, &leader]);
+        assert!(
+            matches!(end, RoundEnd::Failed(ReviewFailure::Timeout)),
+            "a command past its bound is a Timeout failure: {end:?}"
+        );
+        assert!(
+            pids.iter().all(Option::is_some),
+            "the stub recorded both pids: {pids:?}"
+        );
+        assert!(
+            alive.is_empty(),
+            "the review's process group outlived its timeout: {alive:?} still alive"
+        );
+        assert!(state.review_reports.is_empty(), "{state:?}");
+        let saved = devflow_core::workflow::load_state(root, state.phase).unwrap();
+        assert!(
+            saved.review_reports.is_empty(),
+            "no round counted: {saved:?}"
+        );
+        let finished = review_events(root, "review_finished");
+        assert_eq!(finished.len(), 1, "{finished:?}");
+        assert_eq!(finished[0]["outcome"], "failed", "{finished:?}");
+        assert_eq!(finished[0]["failure"], "timeout", "{finished:?}");
+    }
+
+    /// D-05: when the command's leader exits, anything it left running in its
+    /// process group is killed too, so no review process outlives its round.
+    #[test]
+    fn leftover_group_members_are_killed_after_the_leader_exits() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let stubs = tempfile::tempdir().unwrap();
+        let background = stubs.path().join("background.pid");
+        let command = stub(
+            stubs.path(),
+            "review-stub",
+            &format!(
+                "{WRITE_VALID_RESULT}sleep 300 &\necho $! > '{}'\nexit 0\n",
+                background.display()
+            ),
+        );
+        let state = round_run(root, &command.display().to_string(), "");
+        let Some((end, _state)) = run_round_within(root, state, || false, Duration::from_secs(10))
+        else {
+            kill_recorded(&[&background]);
+            panic!("run_round did not return within 10 s");
+        };
+        let pid = read_pid(&background);
+        let swept = pid.is_some_and(|pid| gone_within(pid, Duration::from_secs(5)));
+        kill_recorded(&[&background]);
+        assert!(
+            matches!(end, RoundEnd::Valid(_)),
+            "the stub's result is valid: {end:?}"
+        );
+        assert!(pid.is_some(), "the stub recorded its background pid");
+        assert!(
+            swept,
+            "the background sleep {pid:?} outlived its leader's exit by 5 s"
+        );
+    }
 }
