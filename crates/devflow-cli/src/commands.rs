@@ -3352,6 +3352,12 @@ impl RunStatus {
 
     /// The word, what it rests on, and the verb that applies, as one line.
     pub(crate) fn line(&self, phase: PhaseId) -> String {
+        self.line_reviewing(phase, None)
+    }
+
+    /// [`Self::line`], with a running live row naming `reviewing`, the review round in
+    /// progress, after its stage.
+    fn line_reviewing(&self, phase: PhaseId, reviewing: Option<&str>) -> String {
         let word = self.word();
         let discard = format!("`devflow discard --phase {phase}`");
         let stop = format!("`devflow stop --phase {phase}`");
@@ -3381,11 +3387,14 @@ impl RunStatus {
                 answer = question_answer_line(phase, *stage, gate_id),
             ),
             RunStatus::Live { pid, stage, .. } => format!(
-                "{word}{runner}{at} — watch it with `devflow logs --phase {phase} -f`; end it \
-                 with {stop}",
+                "{word}{runner}{at}{review} — watch it with `devflow logs --phase {phase} -f`; \
+                 end it with {stop}",
                 runner = runner_note(*pid),
                 at = stage
                     .map(|stage| format!(" in {stage}"))
+                    .unwrap_or_default(),
+                review = reviewing
+                    .map(|phrase| format!(" ({phrase})"))
                     .unwrap_or_default(),
             ),
             RunStatus::Stopping { unit, state } => format!(
@@ -4698,22 +4707,45 @@ fn pending_gate_word(gate: &PendingGate) -> &'static str {
     }
 }
 
-/// What a running review round reads as. RED stub: nothing yet.
+/// [auto] Research open question 4: `reviewing, round n of cap` for a `review_started`
+/// event whose `round` and `cap` are unsigned integers; `None` for any other event or
+/// shape, so only integers from the log reach the operator's terminal (T-55.1-28).
 pub(crate) fn review_progress(event: &serde_json::Value) -> Option<String> {
-    let _ = event;
-    None
+    if event.get("event").and_then(serde_json::Value::as_str) != Some("review_started") {
+        return None;
+    }
+    let round = event.get("round")?.as_u64()?;
+    let cap = event.get("cap")?.as_u64()?;
+    Some(format!("reviewing, round {round} of {cap}"))
 }
 
-/// Whether `event` marks a review round's start or end. RED stub: none yet.
+/// The events that start or end a review round, as far as `status` and `wait` can tell:
+/// `review_started`, `review_finished`, and `stage_launched`, since a stage launched
+/// after a round started means the round is over. The one filter both read through, so
+/// a later unrelated event such as `pause_requested` does not hide a running round.
 pub(crate) fn is_review_marker(event: &serde_json::Value) -> bool {
-    let _ = event;
-    false
+    matches!(
+        event.get("event").and_then(serde_json::Value::as_str),
+        Some("review_started" | "review_finished" | "stage_launched")
+    )
 }
 
-/// The phrase `status` adds while a review round runs. RED stub: none yet.
+/// The phrase `status` adds while a review round runs: `None` unless `state` is at
+/// Validate; otherwise the phase's last [`is_review_marker`] event in the event log,
+/// mapped through [`review_progress`]. Read from the log, not the state, so nothing has
+/// to be cleared on a stop or a resume. A missing log, or a torn line in it, reads as
+/// no round.
 fn review_phrase(project_root: &Path, phase: PhaseId, state: Option<&State>) -> Option<String> {
-    let _ = (project_root, phase, state);
-    None
+    if state?.stage != Stage::Validate {
+        return None;
+    }
+    let contents = std::fs::read_to_string(events::events_path(project_root)).ok()?;
+    let last = contents
+        .lines()
+        .rev()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .find(|event| phase.matches_json(event.get("phase")) && is_review_marker(event))?;
+    review_progress(&last)
 }
 
 /// #513 (D-16): `phase`'s headline, `phase N · <Stage> · <what it is doing or waiting
@@ -4725,6 +4757,7 @@ fn status_headline(
     state: Option<&State>,
     open: &[OpenGate],
     stage_launched_ts: Option<u64>,
+    reviewing: Option<&str>,
     now: u64,
 ) -> (String, crate::render::RunLook) {
     let look = run_look(row);
@@ -4746,9 +4779,12 @@ fn status_headline(
             question: Some(_), ..
         } => format!("waiting for you: question{}", waited()),
         RunStatus::Live { .. } => format!(
-            "running{}",
+            "running{}{}",
             stage_launched_ts
                 .map(|ts| format!(" ({})", status_span(now.saturating_sub(ts))))
+                .unwrap_or_default(),
+            reviewing
+                .map(|phrase| format!(", {phrase}"))
                 .unwrap_or_default()
         ),
         RunStatus::Stopping { .. } => "stopping".to_string(),
@@ -4839,7 +4875,16 @@ fn status_report(project_root: &Path, verbose: bool, colour: bool) -> Result<Str
             let state = states.iter().find(|state| state.phase == *phase);
             let summary = last_events.remove(phase);
             let launched = summary.as_ref().and_then(|s| s.stage_launched_ts);
-            let (headline, look) = status_headline(*phase, row, state, &open, launched, now);
+            let reviewing = review_phrase(project_root, *phase, state);
+            let (headline, look) = status_headline(
+                *phase,
+                row,
+                state,
+                &open,
+                launched,
+                reviewing.as_deref(),
+                now,
+            );
             if !out.is_empty() {
                 out.push('\n');
             }
@@ -4895,8 +4940,18 @@ fn status_report(project_root: &Path, verbose: bool, colour: bool) -> Result<Str
         }
         push_line(&mut out, &active_phases_line(&states));
         for (phase, _, row) in &rows {
-            push_line(&mut out, &format!("\nphase {phase}: {}", row.line(*phase)));
-            if let Some(state) = states.iter().find(|state| state.phase == *phase) {
+            // [auto] Research open question 4: verbose prints the review phrase on the
+            // run line, since it never calls `status_headline`.
+            let state = states.iter().find(|state| state.phase == *phase);
+            let reviewing = review_phrase(project_root, *phase, state);
+            push_line(
+                &mut out,
+                &format!(
+                    "\nphase {phase}: {}",
+                    row.line_reviewing(*phase, reviewing.as_deref())
+                ),
+            );
+            if let Some(state) = state {
                 // The live row already read the open question; read it once per phase.
                 let question = match row {
                     RunStatus::Live { question, .. } => question.clone(),
@@ -27371,10 +27426,7 @@ mod tests {
         }
         let phase = PhaseId::new(5531);
         let launched = ("stage_launched", serde_json::json!({"stage": "validate"}));
-        let started = (
-            "review_started",
-            serde_json::json!({"round": 2, "cap": 3}),
-        );
+        let started = ("review_started", serde_json::json!({"round": 2, "cap": 3}));
         let paused = ("pause_requested", serde_json::json!({}));
         let finished = ("review_finished", serde_json::json!({"round": 2}));
         let phrase = "reviewing, round 2 of 3";
