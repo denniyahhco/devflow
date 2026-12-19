@@ -2384,8 +2384,8 @@ fn clear_run_state(project_root: &Path, phase: PhaseId) -> bool {
 }
 
 /// `devflow discard --phase N`: remove the phase's worktree, its run state, its
-/// feature branch, and the debris a killed run can leave (its gate files and hold
-/// temps, D-06), after listing them.
+/// feature branch, review directory, and the debris a killed run can leave
+/// (its gate files and hold temps, D-06), after listing them.
 ///
 /// The worktree and the state are the derived `.worktrees/phase-NN` and
 /// `.devflow/state-NN.json`, never a path read from the state, and the branch is the
@@ -2430,7 +2430,7 @@ pub(crate) fn discard(
     {
         return Err(CliError::Message(format!(
             "discard refused: phase {phase} has no run state, worktree or branch, no gate file \
-             or hold temp, and no roots registry entry; nothing to discard"
+             or hold temp, no review directory, and no roots registry entry; nothing to discard"
         )));
     }
     print_discard_listing(phase, &items, &debris);
@@ -2496,6 +2496,8 @@ struct DiscardDebris {
     /// The phase's `devflow_ask` registration files a stage launch left: the
     /// `--mcp-config` file and pi's `-e` extension.
     ask_registrations: Vec<PathBuf>,
+    /// The exact phase review path. A final symlink can also be discarded.
+    review_dir: Option<PathBuf>,
 }
 
 impl DiscardDebris {
@@ -2503,7 +2505,19 @@ impl DiscardDebris {
         self.gate_files.is_empty()
             && self.hold_temps.is_empty()
             && self.ask_registrations.is_empty()
+            && self.review_dir.is_none()
     }
+}
+
+/// Identify the review parent only when both components beneath the project
+/// root are real directories. An exact phase symlink is handled separately.
+fn discard_review_parent(project_root: &Path) -> Option<PathBuf> {
+    let devflow = workflow::devflow_dir(project_root);
+    let reviews = devflow.join("reviews");
+    let parents_are_dirs = [&devflow, &reviews]
+        .into_iter()
+        .all(|dir| dir.symlink_metadata().is_ok_and(|meta| meta.is_dir()));
+    parents_are_dirs.then_some(reviews)
 }
 
 /// Read the phase's gate files and hold temps, removing nothing. Refuses a gate whose
@@ -2560,6 +2574,9 @@ fn discard_debris(project_root: &Path, phase: PhaseId) -> Result<DiscardDebris, 
         .into_iter()
         .filter(|path| path.symlink_metadata().is_ok())
         .collect();
+    debris.review_dir = discard_review_parent(project_root)
+        .map(|parent| parent.join(format!("phase-{}", phase.padded())))
+        .filter(|path| path.symlink_metadata().is_ok());
     Ok(debris)
 }
 
@@ -2747,9 +2764,35 @@ fn remove_discarded_debris(
             }
         }
     }
+    if let Some(path) = &debris.review_dir {
+        let result = if discard_review_parent(project_root).as_deref() == path.parent() {
+            path.symlink_metadata().and_then(|meta| {
+                if meta.is_dir() {
+                    std::fs::remove_dir_all(path)
+                } else {
+                    std::fs::remove_file(path)
+                }
+            })
+        } else {
+            Err(std::io::Error::other(
+                "review parent is no longer a directory",
+            ))
+        };
+        match result {
+            Ok(()) => println!("removed review directory {}", path.display()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                failed = true;
+                println!(
+                    "warning: could not remove review directory {}: {err}",
+                    path.display()
+                );
+            }
+        }
+    }
     if failed {
         return Err(CliError::Message(format!(
-            "discard could not remove every gate file of phase {phase} — see the warnings above"
+            "discard could not remove every debris path of phase {phase} — see the warnings above"
         )));
     }
     Ok(())
@@ -3572,6 +3615,9 @@ fn print_discard_listing(phase: PhaseId, items: &DiscardItems, debris: &DiscardD
     }
     for path in &debris.ask_registrations {
         println!("  devflow_ask registration {}", path.display());
+    }
+    if let Some(path) = &debris.review_dir {
+        println!("  review directory {}", path.display());
     }
     if let Some(path) = &items.registry {
         println!("  roots registry entry {}", path.display());
