@@ -430,6 +430,14 @@ pub(crate) fn finish_run(
 ) -> Result<(), CliError> {
     // D-45 rule 1: the permit is the proof `can_finish` held; it is spent here.
     let _ = permit;
+    // D-15: whether this finish is the approve at the cap that overrides a
+    // blocking review result. The cap permit (plan 03, same wave) is not yet
+    // what `finish_run` takes, so this reads the stored flag; 55.1 plan 09 Task 3
+    // replaces this one line with the permit's path, so the record follows how
+    // the run was let finish, never the stored state. (A `[review]` table
+    // removed mid-run no longer finishes a run, D-29; the permit path is still
+    // the one source of truth.) Every reader below takes `cap_approved`.
+    let cap_approved = state.review_blocking == Some(true);
     // Operator decision (2026-11-11): a permitted finish wins over a late
     // stop. A stop taken during the advance that reached this finish (after
     // the Validate gate was approved, or while an auto pass advanced) is not
@@ -463,6 +471,21 @@ pub(crate) fn finish_run(
             serde_json::json!({ "stage": "validate", "reason": "finished" }),
         );
     }
+    // D-15 (289-R3): the approve that overrode a blocking result is in the event
+    // log, before the finish it allowed. The report is project-relative and the
+    // titles were bounded when the round was recorded (T-55.1-27).
+    if cap_approved {
+        events::emit(
+            project_root,
+            state.phase,
+            "review_cap_approved",
+            serde_json::json!({
+                "round": state.review_reports.len(),
+                "report": state.review_reports.last(),
+                "blocking_findings": state.review_findings,
+            }),
+        );
+    }
     events::emit(
         project_root,
         state.phase,
@@ -480,17 +503,52 @@ pub(crate) fn finish_run(
         Stage::Validate,
         StopKind::Finished,
         &format!(
-            "phase {} finished: Validate passed; the worktree and branch are kept{}",
+            "phase {} finished: Validate passed; the worktree and branch are kept{}{}",
             state.phase,
-            finish_pause_note(cleared_pause)
+            finish_pause_note(cleared_pause),
+            finish_review_note(state, cap_approved)
         ),
     );
-    println!(
-        "phase {} finished — Validate passed; the worktree and branch are kept{}",
-        state.phase,
-        finish_pause_note(cleared_pause)
-    );
+    println!("{}", finish_line(state, cleared_pause, cap_approved));
     Ok(())
+}
+
+/// The line `finish_run` prints: the finish, its cleared pause and the external
+/// review's record (D-16, D-21).
+fn finish_line(state: &State, cleared_pause: bool, cap_approved: bool) -> String {
+    format!(
+        "phase {} finished — Validate passed; the worktree and branch are kept{}{}",
+        state.phase,
+        finish_pause_note(cleared_pause),
+        finish_review_note(state, cap_approved)
+    )
+}
+
+/// What the finish line and its notify context add for the external review:
+/// nothing when no round was recorded, otherwise the round count and every
+/// round's report. When `cap_approved` holds (the approve at the cap that let the
+/// run finish over open blocking findings, D-15) it names the open titles and that
+/// close-out records the review note by hand (D-17).
+fn finish_review_note(state: &State, cap_approved: bool) -> String {
+    if state.review_reports.is_empty() {
+        return String::new();
+    }
+    let mut note = format!(
+        "; external review: {} round(s), reports {}",
+        state.review_reports.len(),
+        state.review_reports.join(", ")
+    );
+    if cap_approved {
+        let findings = if state.review_findings.is_empty() {
+            "see the last report".to_string()
+        } else {
+            crate::review::findings_line(&state.review_findings)
+        };
+        note.push_str(&format!(
+            "; the run finished over open blocking findings approved at the cap: {findings}; close-out records the review note by hand (D-17)"
+        ));
+    }
+    note
 }
 
 /// What the finish line and its notify context add when the finish cleared a
