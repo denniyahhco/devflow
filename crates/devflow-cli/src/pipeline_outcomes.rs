@@ -1763,34 +1763,123 @@ pub(crate) enum TreeRead {
 /// ignored by the `*` `.gitignore` `workflow::ensure_devflow_dir` writes there.
 /// GSD's own runtime files, untracked or modified, are dropped (D-11, #306).
 pub(crate) fn read_tree(evidence_root: &Path) -> TreeRead {
-    let output = match devflow_core::git::hermetic_command("git", evidence_root)
+    match tree_entries(evidence_root) {
+        Ok(entries) if entries.is_empty() => TreeRead::Clean,
+        Ok(entries) => TreeRead::Dirty(entries.into_iter().map(|(_, path)| path).collect()),
+        Err(error) => TreeRead::Failed(error),
+    }
+}
+
+/// The entries of [`read_tree`]'s `git status` call as `(status columns,
+/// path)`, in its order, with GSD's runtime files dropped; or git's error.
+fn tree_entries(evidence_root: &Path) -> Result<Vec<(String, String)>, String> {
+    let output = devflow_core::git::hermetic_command("git", evidence_root)
         .args(["status", "--porcelain", "--untracked-files=all"])
         .output()
-    {
-        Ok(output) => output,
-        Err(error) => return TreeRead::Failed(format!("git status could not run: {error}")),
-    };
+        .map_err(|error| format!("git status could not run: {error}"))?;
     if !output.status.success() {
-        return TreeRead::Failed(format!(
+        return Err(format!(
             "git status exited {}: {}",
             output.status,
             String::from_utf8_lossy(&output.stderr).trim()
         ));
     }
-    let paths: Vec<String> = String::from_utf8_lossy(&output.stdout)
+    Ok(String::from_utf8_lossy(&output.stdout)
         .lines()
         .filter(|line| !line.trim().is_empty())
         .map(|line| (line.get(..2).unwrap_or(""), line.get(3..).unwrap_or(line)))
         .filter(|(xy, path)| {
             !devflow_core::gsd_runtime_files::is_ignorable_gsd_runtime_change(xy, path)
         })
-        .map(|(_, path)| path.to_string())
-        .collect();
-    if paths.is_empty() {
-        TreeRead::Clean
-    } else {
-        TreeRead::Dirty(paths)
+        .map(|(xy, path)| (xy.to_string(), path.to_string()))
+        .collect())
+}
+
+/// The paths DevFlow commits for a passing Validate (#611): every entry of
+/// the tree read, when each one is an untracked, added or modified file under
+/// `phase_dir` (the phase's own directory, relative to the evidence root).
+/// `None` when the read listed nothing, or when any entry is outside that
+/// directory or in another state (deleted, renamed, unmerged, or a path git
+/// quoted): then nothing is committed and the clean-tree rule refuses the pass
+/// as before.
+fn validate_artifacts_to_commit(
+    entries: &[(String, String)],
+    phase_dir: &str,
+) -> Option<Vec<String>> {
+    let inside = format!("{}/", phase_dir.trim_end_matches('/'));
+    let committable = |(xy, path): &(String, String)| {
+        let state_ok = xy == "??"
+            || (xy.len() == 2 && xy.chars().all(|column| matches!(column, ' ' | 'M' | 'A')));
+        state_ok && path.starts_with(&inside) && !path.ends_with('/')
+    };
+    if entries.is_empty() || !entries.iter().all(committable) {
+        return None;
     }
+    Some(entries.iter().map(|(_, path)| path.clone()).collect())
+}
+
+/// Commit the planning files a passing Validate left uncommitted in the
+/// phase's own directory (#611), through GSD's own commit and with no hook
+/// bypass, before the PASS head is read. GSD's code review, security audit and
+/// verifier write there during Validate and do not always commit; without
+/// this the pass is refused over a dirty tree and the finish costs another
+/// Validate run. A change anywhere else is left alone, so the clean-tree rule
+/// still refuses it. It never fails the outcome: a commit that does not land
+/// leaves the tree dirty, and the gate names the paths. One
+/// `validate_artifacts_commit` event records what was tried.
+fn commit_validate_artifacts(project_root: &Path, evidence_root: &Path, phase: PhaseId) {
+    let Ok(entries) = tree_entries(evidence_root) else {
+        return;
+    };
+    let Ok(phase_dir) = gsd_reader::phase_dir(evidence_root, phase) else {
+        return;
+    };
+    let Some(phase_dir) = phase_dir
+        .strip_prefix(evidence_root)
+        .ok()
+        .and_then(Path::to_str)
+    else {
+        return;
+    };
+    let Some(files) = validate_artifacts_to_commit(&entries, phase_dir) else {
+        return;
+    };
+    let Some(home) = gsd_home(evidence_root) else {
+        return;
+    };
+    let message = format!("docs(phase-{phase}): commit validation artifacts");
+    let names: Vec<&str> = files.iter().map(String::as_str).collect();
+    let (committed, failure) =
+        match gsd_reader::commit_files(&home, evidence_root, &message, &names) {
+            Ok(reply) if reply["committed"] == true => {
+                println!(
+                    "phase {phase}: committed the planning files Validate left uncommitted ({})",
+                    files.join(", ")
+                );
+                (true, None)
+            }
+            Ok(reply) => {
+                eprintln!(
+                    "phase {phase}: GSD committed none of the planning files Validate left \
+                 uncommitted: {}",
+                    reply["reason"].as_str().unwrap_or("GSD gave no reason")
+                );
+                (false, None)
+            }
+            Err(failure) => {
+                eprintln!(
+                    "phase {phase}: the planning files Validate left uncommitted could not be \
+                 committed: {failure}"
+                );
+                (false, Some(failure.label()))
+            }
+        };
+    events::emit(
+        project_root,
+        phase,
+        "validate_artifacts_commit",
+        serde_json::json!({ "committed": committed, "files": files, "failure": failure }),
+    );
 }
 
 /// What a routing decision is made on (D-45 rule 2, D-46): GSD's fresh status
@@ -2362,6 +2451,12 @@ pub(crate) fn handle_validate_outcome(
     // D-08: the one GSD status read of this outcome, for every verdict.
     let mut read: ValidateRead =
         read_verification_status(&evidence_root, state.phase).map_err(EvidenceFailure::Reader);
+    // #611: a PASS whose only uncommitted changes are files in the phase's own
+    // planning directory has them committed first, so the HEAD read below is
+    // the commit that holds them.
+    if matches!(verdict, AgentVerdict::Pass) {
+        commit_validate_artifacts(project_root, &evidence_root, state.phase);
+    }
     // D45-4: an agent PASS is recorded against the commit it ran on, read now,
     // after the Validate agent's own commits. A HEAD that cannot be read
     // records no PASS and is a reader failure (D-24).
@@ -11125,6 +11220,173 @@ mod tests {
             context.starts_with("[never-silent]") && context.contains("HEAD"),
             "the gate names the HEAD read: {context}"
         );
+        assert!(events_named(root, phase, "workflow_finished").is_empty());
+    }
+
+    /// Replace `gsd`'s launcher with one whose `query commit` commits the
+    /// named files in its working directory, as the installed GSD does. Every
+    /// other call still goes to the scripted stub.
+    fn committing_gsd(gsd: &crate::test_support::GsdStub) {
+        let launcher = gsd.home().join(".claude/gsd-core/bin/gsd_run");
+        let scripted = launcher.with_extension("scripted");
+        std::fs::rename(&launcher, &scripted).unwrap();
+        let script = format!(
+            r#"#!/bin/sh
+if [ "$1 $2" = "query commit" ]; then
+  message=$3
+  shift 5
+  if git add -- "$@" >/dev/null 2>&1 && git commit -q -m "$message" -- "$@" >/dev/null 2>&1; then
+    printf '%s\n' '{{"committed":true,"hash":"stub"}}'
+  else
+    printf '%s\n' '{{"committed":false,"reason":"the stub commit failed"}}'
+  fi
+  exit 0
+fi
+exec '{}' "$@"
+"#,
+            scripted.display()
+        );
+        devflow_core::test_support::write_executable(&launcher, &script);
+    }
+
+    /// #611: only untracked, added or modified files under the phase's own
+    /// directory are committed for a passing Validate, and only when the tree
+    /// read lists nothing else.
+    #[test]
+    fn only_phase_directory_files_are_committed_for_a_validate_pass() {
+        const DIR: &str = ".planning/phases/07-demo";
+        let rows: &[(&[(&str, &str)], bool)] = &[
+            (
+                &[(" M", ".planning/phases/07-demo/07-VERIFICATION.md")],
+                true,
+            ),
+            (
+                &[
+                    ("??", ".planning/phases/07-demo/07-SECURITY.md"),
+                    ("M ", ".planning/phases/07-demo/07-REVIEW.md"),
+                    ("AM", ".planning/phases/07-demo/sub/notes.md"),
+                ],
+                true,
+            ),
+            (&[], false),
+            (
+                &[
+                    (" M", ".planning/phases/07-demo/07-VERIFICATION.md"),
+                    (" M", "crates/demo/src/lib.rs"),
+                ],
+                false,
+            ),
+            (&[(" M", ".planning/ROADMAP.md")], false),
+            (&[("??", ".planning/phases/07-demo-other/a.md")], false),
+            (&[(" D", ".planning/phases/07-demo/07-REVIEW.md")], false),
+            (&[("UU", ".planning/phases/07-demo/07-REVIEW.md")], false),
+            (
+                &[(
+                    "R ",
+                    ".planning/phases/07-demo/a.md -> .planning/phases/07-demo/b.md",
+                )],
+                false,
+            ),
+            (&[("??", "\".planning/phases/07-demo/a b.md\"")], false),
+        ];
+        for (entries, committed) in rows {
+            let entries: Vec<(String, String)> = entries
+                .iter()
+                .map(|(xy, path)| (xy.to_string(), path.to_string()))
+                .collect();
+            let files = validate_artifacts_to_commit(&entries, DIR);
+            assert_eq!(files.is_some(), *committed, "entries {entries:?}");
+            if let Some(files) = files {
+                assert_eq!(files.len(), entries.len(), "every entry is committed");
+            }
+        }
+    }
+
+    /// #611: a passing Validate whose only uncommitted change is a file in the
+    /// phase's own planning directory has it committed, and the run finishes on
+    /// the commit that holds it. Control: with a change outside that directory
+    /// as well, nothing is committed, no PASS is recorded and the gate names
+    /// both paths.
+    #[test]
+    fn a_validate_pass_commits_its_own_phase_artifacts_and_finishes() {
+        if !in_bounded_child(
+            "pipeline_outcomes::tests::a_validate_pass_commits_its_own_phase_artifacts_and_finishes",
+        ) {
+            return;
+        }
+        const NO_PLANNING_ROOT: &str = r#"{"generated_from":{"planning_root":null}}"#;
+        let rewrite_report = |root: &Path, phase: PhaseId| {
+            verifier_tail_report(root, phase);
+            let report =
+                phase_dir_fixture(root, phase).join(format!("{}-VERIFICATION.md", phase.padded()));
+            std::fs::write(&report, "---\nstatus: passed\n---\n").unwrap();
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5611);
+        let gsd = validate_evidence(
+            root,
+            phase,
+            &[gsd_says(GsdStatus::Passed), NO_PLANNING_ROOT],
+        );
+        committing_gsd(&gsd);
+        rewrite_report(root, phase);
+        let before = repo_with_head(root);
+        let mut state = validate_state(root, phase, Mode::Auto);
+        assert!(
+            matches!(read_tree(root), TreeRead::Dirty(paths) if paths.len() == 1),
+            "premise: the report is the tree's one uncommitted change"
+        );
+
+        handle_validate_outcome(root, &mut state, ValidateOutcome::Passed).expect("the finish");
+
+        let after = repo_with_head(root);
+        assert_ne!(before, after, "the report was committed");
+        assert_eq!(read_tree(root), TreeRead::Clean);
+        assert_eq!(
+            workflow::load_state(root, phase)
+                .unwrap()
+                .validate_pass_head
+                .as_deref(),
+            Some(after.as_str()),
+            "the PASS is recorded on the commit that holds the report"
+        );
+        assert_eq!(events_named(root, phase, "workflow_finished").len(), 1);
+        let commits = events_named(root, phase, "validate_artifacts_commit");
+        assert_eq!(commits.len(), 1, "{commits:?}");
+        let recorded = commits[0].to_string();
+        assert!(
+            recorded.contains(r#""committed":true"#) && recorded.contains("VERIFICATION.md"),
+            "{recorded}"
+        );
+
+        // Control: a change outside the phase directory too.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5612);
+        let gsd = validate_evidence(root, phase, &[gsd_says(GsdStatus::Passed)]);
+        committing_gsd(&gsd);
+        rewrite_report(root, phase);
+        std::fs::write(root.join("stray.rs"), "// not a planning file\n").unwrap();
+        let before = repo_with_head(root);
+        let mut state = validate_state(root, phase, Mode::Auto);
+        let (gate, at_gate) = at_the_validate_gate(root, phase, &abort_answer(), || {
+            let _ = handle_validate_outcome(root, &mut state, ValidateOutcome::Passed);
+        });
+        assert_eq!(
+            at_gate.validate_pass_head, None,
+            "no PASS over a dirty tree"
+        );
+        let context = gate["context"].as_str().unwrap();
+        assert!(
+            context.contains("uncommitted changes")
+                && context.contains("stray.rs")
+                && context.contains("VERIFICATION.md"),
+            "the gate names both dirty paths: {context}"
+        );
+        assert_eq!(repo_with_head(root), before, "nothing was committed");
+        assert!(events_named(root, phase, "validate_artifacts_commit").is_empty());
         assert!(events_named(root, phase, "workflow_finished").is_empty());
     }
 
