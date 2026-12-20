@@ -5,16 +5,16 @@ milestone_name: milestone (ACTIVE — Session Continuity)
 current_phase: "55.1"
 current_phase_name: Review loop before a run finishes
 status: executing
-stopped_at: Completed 55.1-08-PLAN.md
-last_updated: "2026-12-19T15:39:16.025Z"
+stopped_at: Completed 55.1-09-PLAN.md
+last_updated: "2026-12-20T02:35:34.883Z"
 last_activity: 2026-12-19
 last_activity_desc: Phase 55.1 execution started
-state_head: f3f32fc9a29557a3cc801fd76b9362be58891b94
+state_head: 526a7659adb3beac6fb27a76425b2ca212696a98
 progress:
   total_phases: 20
   completed_phases: 1
   total_plans: 298
-  completed_plans: 295
+  completed_plans: 296
   percent: 5
 last_gate_trip: 54.8-43/1
 ---
@@ -1420,6 +1420,7 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 55.1]: [auto] 55.1-08: review.rs copies the waitid WNOWAIT leader probe instead of making opencode.rs's pub (no devflow-core API change for a CLI need)
 - [Phase 55.1]: [auto] 55.1-08: resolve_program joins a relative review command onto the worktree although Linux std already chdirs before exec; std calls the case platform-specific
 - [Phase 55.1]: [auto] 55.1-08: removed stale dead_code allows on ReviewFlags, check_flags and findings_line; all three are used and clippy -D warnings stays clean
+- [Phase 55.1]: [auto] Use the configured 30-minute workspace gate timeout — A 240-second cap interrupted an otherwise progressing workspace run
 
 ## Roadmap Evolution
 
@@ -1825,8 +1826,8 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 
 ## Session
 
-**Last session:** 2026-12-19T15:39:10.050Z
-**Stopped at:** Completed 55.1-08-PLAN.md
+**Last session:** 2026-12-20T02:35:01.228Z
+**Stopped at:** Completed 55.1-09-PLAN.md
 **Resume file:** None
 
 ## Operator Next Steps
