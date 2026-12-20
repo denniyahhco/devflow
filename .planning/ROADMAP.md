@@ -1180,10 +1180,42 @@ Plans:
 evidence that the calibration in force is not good. Today Jev answers nothing: the approved `escalate_all` proposal of
 2026-12-09 unset its thresholds and the 95% agreement rule has never qualified (#601). Prioritised by the operator
 2026-12-18.
-First step: read the 19 recorded disagreements between Jev and the operator, then the operator sets the agreement bar.
+First step: read the recorded disagreements between Jev and the operator (19 on 2026-12-18; recount first), then the
+operator sets the agreement bar.
+**Scope** (operator approved 2026-12-20, from Claude's scope review of the same day):
+- In: #601 and #570; #437, because a lower bar brings back the case the operator ruled on 2026-12-05 (a plan-structure
+  question auto-decided at 0.94); #545, so the operator can judge the new bar from the gate itself.
+- Out: scoring DevFlow's own gates with Jev (Validate approval, `human_needed`, `gaps_found`, `reverify_needed`,
+  stage failure, rate limit, failure cap). Jev stays in the `devflow_ask` question server.
+- Not promised: an agreement rate. The phase delivers the mechanism. If the disagreements turn out to be real errors,
+  changing what Jev is sent (with the stripper defects #485 and #465) is a follow-on phase, since it needs new labels
+  to measure.
+- Before the run, outside the phase: #611 and #605 on a fix branch, and the installed binary rebuilt from it, because
+  this run would hit #611 itself. #606, #607 and #609 go to a later fix branch.
+- Phase 56 follows this phase by sequencing only; nothing in it needs auto-answer.
 **Requirements**: GitHub issues #601 (Jev has decided nothing since 2026-12-09; where Jev is and is not called), #570
-(recalibrate on evidence only; a proposal equal to what is in force needs no approval)
+(recalibrate on evidence only; a proposal equal to what is in force needs no approval), #437 (questions with material
+impact on architecture or primary functionality come to the operator first), #545 (Jev's reason and score on an
+escalated gate)
 **Depends on:** Phase 55.1
+**Success Criteria** (what must be TRUE; wording proposed by Claude 2026-12-20, to be settled in discuss):
+
+  1. The agreement bar is a value the operator sets, not the fixed 95%. With the bar at a value a confidence band
+     meets, Jev decides the questions at or above the resulting threshold. **Control:** on the same labels at 95% no
+     band qualifies and every question still comes to the operator. (#601)
+  2. A calibration proposal whose outcome equals what is in force is logged, needs no approval and leaves
+     `devflow status` with no pending-proposal line. **Control:** a proposal that changes a threshold still shows as
+     pending and waits for `devflow calibration approve`. (#570)
+  3. No proposal is written on a label count alone. One is written when recorded evidence says the calibration in
+     force is not good; which signals count (an operator override of a Jev answer, an audited disagreement) is set
+     in discuss. **Control:** new labels that all agree with Jev produce no proposal. (#570)
+  4. A question with material impact on architecture or primary functionality comes to the operator with the reason
+     `material_impact`, however confident Jev is. **Controls:** a routine question at the same confidence is still
+     decided by Jev; an impact-classifier error escalates, it does not decide. (#437)
+  5. A gate Jev escalated shows Jev's recorded reason and scores in the gate prompt and in `devflow gate show`.
+     **Control:** a gate that never reached Jev says so, and an evaluation that returned no score reads differently
+     from both. (#545)
+
 **Plans:** 0 plans
 
 Plans:

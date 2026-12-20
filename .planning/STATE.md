@@ -6,10 +6,10 @@ current_phase: "55.2"
 current_phase_name: Auto-answer reach and calibration on evidence
 status: planning
 stopped_at: Phase 55.1 complete, ready to plan Phase 55.2
-last_updated: "2026-12-20T18:51:51.205Z"
+last_updated: "2026-12-20T21:07:55.112Z"
 last_activity: 2026-12-20
 last_activity_desc: Phase 55.1 complete, transitioned to Phase 55.2
-state_head: 44a34e9b62bbc50d504a4ab6dfe25c25b6e2dd70
+state_head: 82c6f05f7d6310e23b47daa5af4c4583f111d30f
 progress:
   total_phases: 20
   completed_phases: 1
@@ -1880,3 +1880,4 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - Phase 55.1 removed: operator 2026-12-18: review findings go to the next phase as issues, or back through the pending Validate gate when they would break develop; no reopen verb (#461 closed, not planned). #541 and #459 moved to Phase 56
 - Phase 55.1 inserted after Phase 55: Review loop before a run finishes (#289 post-execute); operator 2026-12-18, asap, as simple as possible (URGENT)
 - Phase 55.2 inserted after Phase 55: Auto-answer reach and calibration on evidence (#601, #570); operator 2026-12-18 (URGENT)
+- Phase 55.2 edited: edited fields: requirements (+#437, #545), success_criteria (new), scope note (operator approved 2026-12-20)
