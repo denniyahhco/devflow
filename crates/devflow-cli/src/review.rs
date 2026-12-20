@@ -498,8 +498,8 @@ pub(crate) fn parse_result(
 
 /// `report`, resolved against `round_dir` when relative and canonicalized,
 /// relative to the canonical `round_dir`. A report that does not exist, is no
-/// regular file, or resolves outside the round directory is
-/// [`ReviewFailure::NoReport`].
+/// regular file, cannot be opened for reading (#605, D-04), or resolves outside
+/// the round directory is [`ReviewFailure::NoReport`].
 fn report_in_round(round_dir: &Path, report: &Path) -> Result<PathBuf, ReviewFailure> {
     let canonical_round = std::fs::canonicalize(round_dir).map_err(|_| ReviewFailure::NoReport)?;
     let canonical_report =
@@ -510,6 +510,8 @@ fn report_in_round(round_dir: &Path, report: &Path) -> Result<PathBuf, ReviewFai
     if inside.as_os_str().is_empty() || !canonical_report.is_file() {
         return Err(ReviewFailure::NoReport);
     }
+    // Opened and dropped: close-out and a later delta review read this file.
+    std::fs::File::open(&canonical_report).map_err(|_| ReviewFailure::NoReport)?;
     Ok(inside.to_path_buf())
 }
 
@@ -1922,6 +1924,43 @@ mod tests {
                 other => panic!("{bad} is a BadResult: {other:?}"),
             }
         }
+    }
+
+    /// #605: a report that exists but cannot be opened for reading fails the
+    /// round as no report (D-04). Control: the same file, readable again, is
+    /// accepted.
+    #[test]
+    fn a_report_that_cannot_be_read_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let round_dir = round_with_report(dir.path());
+        let report = round_dir.join("report.md");
+        let json = serde_json::json!({
+            "blocking": false,
+            "lanes": [
+                {"name": "codex", "outcome": "clean"},
+                {"name": "agy", "outcome": "clean"},
+            ],
+            "report": "report.md",
+        })
+        .to_string();
+        let set_mode = |mode: u32| {
+            std::fs::set_permissions(&report, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        set_mode(0o000);
+        // Root opens a mode-000 file, so the refusal cannot be shown there.
+        if std::fs::File::open(&report).is_err() {
+            assert_eq!(
+                parse_json(&round_dir, &json, 2),
+                Err(ReviewFailure::NoReport),
+                "an unreadable report"
+            );
+        }
+        set_mode(0o644);
+        assert!(
+            parse_json(&round_dir, &json, 2).is_ok(),
+            "control: readable"
+        );
     }
 
     #[test]

@@ -1763,6 +1763,12 @@ mod tests {
              makes it text-busy",
         ),
         (
+            "crates/devflow-cli/src/review.rs",
+            "(&report, std::fs::Permissions::from_mode(mode))",
+            "makes a review report unreadable so the round fails as no report (#605); \
+             nothing is executed",
+        ),
+        (
             "crates/devflow-core/src/gsd_reader.rs",
             "(&launcher, std::fs::Permissions::from_mode(0o644))",
             "removes the exec bit to make the spawn fail; nothing executes the file",
