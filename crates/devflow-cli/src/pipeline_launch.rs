@@ -5408,7 +5408,7 @@ mod tests {
         std::fs::write(agent_result::exit_code_path(root, phase), "0\n").unwrap();
     }
 
-    include!("pipeline_launch/tests/review_resume.rs");
+    include!("../tests/fixtures/review_resume.rs");
 
     /// The runner's first step on the reloaded state, with the launches it made.
     fn first_step_after_resume(root: &Path, phase: PhaseId) -> (State, Vec<(Stage, AgentKind)>) {
