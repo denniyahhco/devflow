@@ -1285,21 +1285,26 @@ pub(crate) enum RejectRoute {
     Refused(Refusal),
 }
 
-/// The route of an approve on `gate` (D-39, D-45 rule 2). It reads the gate
-/// only through [`answer_family`]; `read` is called, and [`next_step`] asked,
-/// only for the verification family, so a status-less approve reads no GSD
-/// status.
+/// The route of an approve on `gate` (D-39, D-45 rule 2). Only verification
+/// approvals read fresh evidence. Reviewer-change approvals also require
+/// that the stored disclosure matches that evidence (D-25).
 pub(crate) fn approve_route(
     gate: &GateFile,
     canary_refusal: Option<&str>,
     read: impl FnOnce() -> Evidence,
 ) -> ApproveRoute {
-    approve_route_by_kind(gate.gate_kind, canary_refusal, read)
+    let mut route = approve_route_by_kind(gate.gate_kind, canary_refusal, read);
+    if let ApproveRoute::Verification { step, evidence } = &mut route
+        && matches!(step, Step::Review { acknowledge } if !acknowledge.is_empty())
+        && !review_gate_context(evidence).is_some_and(|(disclosure, _)| disclosure == gate.context)
+    {
+        *step = Step::Reopen;
+    }
+    route
 }
 
-/// [`approve_route`] over the gate's recorded kind alone, the only field of
-/// the gate file it reads; the way-on sentence asks it before a gate file
-/// exists.
+/// Route over the gate's recorded kind alone for prompts built before a gate
+/// file exists. The approval path then checks the persisted disclosure.
 pub(crate) fn approve_route_by_kind(
     kind: Option<GateKind>,
     canary_refusal: Option<&str>,
@@ -1374,7 +1379,7 @@ pub(crate) fn step_phrase(step: &Step) -> &'static str {
             "runs the gap loop (Plan `--gaps`, then Code's gaps-only pass, then Validate)"
         }
         Step::Reverify => "relaunches Code for a re-verify pass, then Validate",
-        Step::Reopen => "opens this gate again over GSD's fresh status",
+        Step::Reopen => "opens a new gate with the fresh evidence",
         Step::Quick(_) => "runs `/gsd-quick` with the note, then Validate",
         Step::VerifyWork(_) => {
             "runs `/gsd-verify-work` with the note as the sign-off results, then Validate"
@@ -1645,8 +1650,8 @@ pub(crate) fn evidence_root(project_root: &Path, state: &State) -> PathBuf {
 
 /// Route `response`, the claimed answer to `gate` (the file read back from
 /// disk), through [`approve_route`] and [`reject_route`]: a verification
-/// approve reads the evidence fresh (D-45 rule 2); nothing here reads the
-/// gate's context or a status it recorded. The run's recorded delivery canary
+/// approve reads the evidence fresh (D-45 rule 2) and checks any reviewer
+/// disclosure (D-25). The run's recorded delivery canary
 /// refusal is passed for the stage-failure family (999.187). A stored
 /// [`GateDecision::SignOff`] routes to verify-work on a verification gate and
 /// is refused on any other family (#484).
@@ -2158,8 +2163,8 @@ pub(crate) fn review_gate_context(evidence: &Evidence) -> Option<(String, String
                  would trust a reviewer the phase rewrote. Answers — approve: runs the review \
                  with the changed command and acknowledges these exact versions; reject with a \
                  note: runs `/gsd-quick` with the note, then Validate; abort: ends the run. \
-                 Files: {}",
-                files.join("; ")
+                 Files:\n{}",
+                files.join(";\n")
             );
             Some((context.clone(), context))
         }
@@ -2171,13 +2176,12 @@ pub(crate) fn review_gate_context(evidence: &Evidence) -> Option<(String, String
 }
 
 /// One `<path> <blob or "deleted">` entry of [`ReviewFact::ReviewerChanged`]
-/// as a gate names it: `<path> at <first 12 hex of the blob>`, or `<path> at
-/// deleted` (D-25, review item 3).
+/// as a gate names it. The persisted context retains complete blob IDs for
+/// approval matching. Escape the path so it cannot add a line to the list.
 fn reviewer_change_display(change: &str) -> String {
     match change.rsplit_once(' ') {
-        Some((path, "deleted")) => format!("{path} at deleted"),
-        Some((path, blob)) => format!("{path} at {}", blob.get(..12).unwrap_or(blob)),
-        None => change.to_string(),
+        Some((path, version)) => format!("{} at {version}", path.escape_debug()),
+        None => change.escape_debug().to_string(),
     }
 }
 
@@ -2864,9 +2868,9 @@ fn run_review_step(
     }
 }
 
-/// D-45 rule 2: an approve over `human_needed` or a reader failure reopens the
-/// gate with the fresh facts, labelled by the fresh read and counting no
-/// failure, and the run waits again.
+/// Reopen the gate over the fresh read without counting a failure. This
+/// covers `human_needed` and reader failures (D-45 rule 2) and mismatched
+/// reviewer disclosures (D-25).
 pub(crate) fn reopen_verification_gate(
     project_root: &Path,
     state: &mut State,
@@ -2874,6 +2878,24 @@ pub(crate) fn reopen_verification_gate(
     evidence: &Evidence,
 ) -> Result<Option<StageLaunch>, CliError> {
     let _ = close_gate(project_root, state.phase, stage);
+    if matches!(evidence.review, ReviewFact::ReviewerChanged { .. })
+        && let Some((context, event_context)) = review_gate_context(evidence)
+    {
+        return open_verification_gate(
+            project_root,
+            state,
+            (
+                stage,
+                GateLabel {
+                    kind: GateKind::CleanPass,
+                    gsd_status: evidence.status(),
+                    not_before: None,
+                },
+            ),
+            (&context, &event_context),
+            false,
+        );
+    }
     let (kind, context, event_context) = match &evidence.read {
         Ok(report) => {
             let context = format!(
@@ -10137,6 +10159,78 @@ mod tests {
                 assert_eq!(events_named(root, phase, "review_started").len(), 1);
             }
         }
+    }
+
+    #[test]
+    fn a_reviewer_change_after_gate_open_requires_fresh_approval() {
+        if !in_bounded_child(
+            "pipeline_outcomes::tests::a_reviewer_change_after_gate_open_requires_fresh_approval",
+        ) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5600);
+        let first = "review-first.sh";
+        let second = "review-second.sh";
+        let (_gsd, mut state) = review_run(root, phase, Mode::Auto, &Path::new(".").join(first));
+        git_in(root, &["branch", "fork-base"]);
+        state.base_branch = Some("fork-base".to_string());
+        workflow::save_state(&state).unwrap();
+        for program in [first, second] {
+            devflow_core::test_support::write_executable(
+                &root.join(program),
+                &format!("#!/bin/sh\n{}# {program}\n", review_result_lines(false)),
+            );
+        }
+        git_in(root, &["add", first, second]);
+        git_in(root, &["commit", "-qm", "Add reviewer versions"]);
+        let blob = |program| git_in(root, &["rev-parse", &format!("HEAD:{program}")]);
+
+        let gates = answer_gates_with(
+            root,
+            phase,
+            Stage::Validate,
+            2,
+            |index, gate| {
+                let program = [first, second][index];
+                assert!(
+                    gate["context"]
+                        .as_str()
+                        .unwrap()
+                        .contains(&format!("{program} at {}", blob(program))),
+                    "{gate}"
+                );
+                assert!(events_named(root, phase, "review_started").is_empty());
+                assert!(
+                    workflow::load_state(root, phase)
+                        .unwrap()
+                        .review_command_ack
+                        .is_empty()
+                );
+                if index == 0 {
+                    write_review_config(root, &format!("command = [\"./{second}\"]\n"));
+                }
+                approve_answer()
+            },
+            || {
+                assert!(
+                    handle_validate_outcome(root, &mut state, ValidateOutcome::Passed)
+                        .unwrap()
+                        .is_none()
+                );
+            },
+        );
+        assert_eq!(gates.len(), 2, "a changed reviewer needs fresh approval");
+        assert_ne!(gates[0].0["gate_id"], gates[1].0["gate_id"]);
+        assert_eq!(gates[1].0["gsd_status"], "passed");
+        let saved = workflow::load_state(root, phase).unwrap();
+        assert_eq!(
+            saved.review_command_ack,
+            [format!("{second} {}", blob(second))]
+        );
+        assert_eq!(events_named(root, phase, "review_started").len(), 1);
+        assert!(saved.finished);
     }
 
     #[cfg(unix)]
