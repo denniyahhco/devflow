@@ -428,8 +428,28 @@ pub(crate) fn finish_run(
     state: &mut State,
     permit: FinishPermit,
 ) -> Result<(), CliError> {
-    // D-45 rule 1: the permit is the proof `can_finish` held; it is spent here.
+    // D-15, D-22: record cap approval from the permit that allowed the finish.
+    let cap_approved = permit.over_blocking_review();
+    // D-45 rule 1: finishing spends the permit.
     let _ = permit;
+    // D-15 (289-R3): the approve that overrode a blocking result is in the event
+    // log, before the finish it allowed. The report is project-relative and the
+    // titles were bounded when the round was recorded (T-55.1-27).
+    if cap_approved {
+        events::try_emit(
+            project_root,
+            state.phase,
+            "review_cap_approved",
+            serde_json::json!({
+                "round": state.review_reports.len(),
+                "report": state.review_reports.last(),
+                "blocking_findings": state.review_findings,
+            }),
+        )
+        .map_err(|error| {
+            CliError::Message(format!("could not record review cap approval: {error}"))
+        })?;
+    }
     // Operator decision (2026-11-11): a permitted finish wins over a late
     // stop. A stop taken during the advance that reached this finish (after
     // the Validate gate was approved, or while an auto pass advanced) is not
@@ -480,17 +500,52 @@ pub(crate) fn finish_run(
         Stage::Validate,
         StopKind::Finished,
         &format!(
-            "phase {} finished: Validate passed; the worktree and branch are kept{}",
+            "phase {} finished: Validate passed; the worktree and branch are kept{}{}",
             state.phase,
-            finish_pause_note(cleared_pause)
+            finish_pause_note(cleared_pause),
+            finish_review_note(state, cap_approved)
         ),
     );
-    println!(
-        "phase {} finished — Validate passed; the worktree and branch are kept{}",
-        state.phase,
-        finish_pause_note(cleared_pause)
-    );
+    println!("{}", finish_line(state, cleared_pause, cap_approved));
     Ok(())
+}
+
+/// The line `finish_run` prints: the finish, its cleared pause and the external
+/// review's record (D-16, D-21).
+fn finish_line(state: &State, cleared_pause: bool, cap_approved: bool) -> String {
+    format!(
+        "phase {} finished — Validate passed; the worktree and branch are kept{}{}",
+        state.phase,
+        finish_pause_note(cleared_pause),
+        finish_review_note(state, cap_approved)
+    )
+}
+
+/// What the finish line and its notify context add for the external review:
+/// nothing when no round was recorded, otherwise the round count and every
+/// round's report. When `cap_approved` holds (the approve at the cap that let the
+/// run finish over open blocking findings, D-15) it names the open titles and that
+/// close-out records the review note by hand (D-17).
+fn finish_review_note(state: &State, cap_approved: bool) -> String {
+    if state.review_reports.is_empty() {
+        return String::new();
+    }
+    let mut note = format!(
+        "; external review: {} round(s), reports {}",
+        state.review_reports.len(),
+        state.review_reports.join(", ")
+    );
+    if cap_approved {
+        let findings = if state.review_findings.is_empty() {
+            "see the last report".to_string()
+        } else {
+            crate::review::findings_line(&state.review_findings)
+        };
+        note.push_str(&format!(
+            "; the run finished over open blocking findings approved at the cap: {findings}; close-out records the review note by hand (D-17)"
+        ));
+    }
+    note
 }
 
 /// What the finish line and its notify context add when the finish cleared a
@@ -557,6 +612,10 @@ pub(crate) enum LoopBackReason {
     /// adjudication. Makes no
     /// claim about the commit-count baseline, because none was consulted.
     GateResponse,
+    /// The external review's blocking findings under the round cap (55.1,
+    /// D-08). No human answered a gate, so it is kept apart from
+    /// `GateResponse` (IN-02).
+    ReviewFindings,
 }
 
 impl LoopBackReason {
@@ -568,6 +627,7 @@ impl LoopBackReason {
             LoopBackReason::ValidateFailure => "validate_failure",
             LoopBackReason::ValidateFailureNoBaseline => "validate_failure_no_commit_baseline",
             LoopBackReason::GateResponse => "gate_response",
+            LoopBackReason::ReviewFindings => "review_findings",
         }
     }
 }
@@ -696,6 +756,18 @@ pub(crate) fn prepare_loop_back_to_code(
         s.code_fix_report = reverify_report.clone();
         // #389: armed or consumed in the same commit.
         s.validate_reject_quick_pass = validate_reject_quick_pass;
+        // 55.1 (review item 7): the run leaves Validate, so no review
+        // continuation survives the loop-back.
+        s.review_running = false;
+        // 55.1 (D-24, D-14; review item 10): every loop-back from Validate (a
+        // failure, a gate reject, the review's findings) starts a fix, and a fix
+        // at Validate must be reviewed before the run can finish even when it
+        // commits nothing and HEAD does not move. Marking it pending in this
+        // commit makes the next review round due and counts it toward the cap. A
+        // Code-gate loop-back fixes no Validate result and leaves the flag as is.
+        if gate_stage == Stage::Validate {
+            s.review_fix_pending = true;
+        }
         // GATE-03: another fix route replaces a gap-closure pass, in the same
         // commit; a gaps-only loop-back continues it.
         if fix != FixType::GapsOnly {
@@ -743,10 +815,7 @@ pub(crate) fn prepare_loop_back_to_code(
             phase = state.phase
         );
     } else {
-        println!(
-            "looping back to Code ({} validate failure(s) this phase, {} in the current streak)",
-            state.phase_validate_failures, state.consecutive_failures
-        );
+        println!("{}", loop_back_line(state, reason));
     }
     Ok(devflow_core::agents::driver_for(state.agent).render_prompt(
         &devflow_core::prompt::StageIntent::Code {
@@ -757,6 +826,25 @@ pub(crate) fn prepare_loop_back_to_code(
             reverify_report,
         },
     ))
+}
+
+/// The line a loop-back to Code prints when no pause halts it. A loop-back for the
+/// external review's blocking findings names the review round it answers (the round
+/// count is the number of recorded reports), never a Validate failure count; every
+/// other reason names the Validate failure counts.
+fn loop_back_line(state: &State, reason: LoopBackReason) -> String {
+    match reason {
+        LoopBackReason::ReviewFindings => format!(
+            "looping back to Code: `/gsd-quick` for the blocking findings of external review round {}",
+            state.review_reports.len()
+        ),
+        LoopBackReason::ValidateFailure
+        | LoopBackReason::ValidateFailureNoBaseline
+        | LoopBackReason::GateResponse => format!(
+            "looping back to Code ({} validate failure(s) this phase, {} in the current streak)",
+            state.phase_validate_failures, state.consecutive_failures
+        ),
+    }
 }
 
 // A gate wait is a plain call in a normal build. The test build routes it through
@@ -1066,6 +1154,23 @@ pub(crate) fn run_gate(
     )
 }
 
+/// The gate prompt and its approval intent, held by the waiter across refusals.
+pub(crate) struct GatePrompt<'a> {
+    pub(crate) context: &'a str,
+    pub(crate) event_context: &'a str,
+    pub(crate) retry_review: bool,
+}
+
+impl<'a> From<(&'a str, &'a str)> for GatePrompt<'a> {
+    fn from((context, event_context): (&'a str, &'a str)) -> Self {
+        Self {
+            context,
+            event_context,
+            retry_review: false,
+        }
+    }
+}
+
 /// [`run_gate`] whose `gate_fired` event carries `event_context` instead of the
 /// gate's `context`, for a gate whose context holds text an event must not
 /// carry: GSD's message or git's stderr, which can name absolute paths
@@ -1076,15 +1181,14 @@ pub(crate) fn run_gate_with_event_context(
     state: &mut State,
     stage: Stage,
     kind: impl Into<GateLabel>,
-    context: &str,
-    event_context: &str,
+    prompt: GatePrompt<'_>,
 ) -> Result<Answer, CliError> {
     open_and_await(
         project_root,
         state,
         stage,
         kind.into(),
-        (context, event_context),
+        prompt,
         gate_timeout_secs(),
     )
 }
@@ -1110,7 +1214,7 @@ pub(crate) fn run_gate_with_timeout(
         state,
         stage,
         kind.into(),
-        (context, context),
+        (context, context).into(),
         timeout_secs,
     )
 }
@@ -1304,7 +1408,7 @@ fn notify_question_gate(
 }
 
 /// The body [`run_gate_with_timeout`] and [`run_gate_with_event_context`] share.
-/// `contexts` is the gate's context and the one its `gate_fired` event carries.
+/// The prompt holds the original context and the one its `gate_fired` event carries.
 /// The gate's `label` is required, so no gate opens without a kind (D-39), and
 /// it is written by the same atomic write as the rest of the gate file (52-22).
 ///
@@ -1321,10 +1425,11 @@ fn open_and_await(
     state: &mut State,
     stage: Stage,
     label: GateLabel,
-    contexts: (&str, &str),
+    prompt: GatePrompt<'_>,
     timeout_secs: u64,
 ) -> Result<Answer, CliError> {
-    let (question, question_event) = contexts;
+    let question = prompt.context;
+    let question_event = prompt.event_context;
     let mut context = question.to_string();
     let mut event_context = question_event.to_string();
     // Operator OQ2 (#342): opening a gate clears a pending pause in the commit that
@@ -1514,6 +1619,7 @@ fn open_and_await(
                     project_root,
                     state,
                     &gate_file,
+                    &prompt,
                     &response,
                     decision,
                 );
@@ -4606,6 +4712,302 @@ mod tests {
         assert_eq!(after.code_fix, Some(FixType::GapsOnly));
     }
 
+    // ---- 55.1: the review record across stage moves ----
+
+    /// The saved state of `phase` at `stage` after a quick loop-back for `reason`,
+    /// from a state that had no review fix pending.
+    fn looped_back_from(stage: Stage, number: u32, reason: LoopBackReason) -> State {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(number);
+        let mut state = State::new(phase, AgentKind::Claude, Mode::Auto, root.to_path_buf());
+        state.stage = stage;
+        state.review_fix_pending = false;
+        workflow::save_state(&state).unwrap();
+        prepare_loop_back_to_code(
+            root,
+            &mut state,
+            FixType::Quick,
+            Some("fix the finding".to_string()),
+            None,
+            reason,
+            false,
+        )
+        .unwrap();
+        workflow::load_state(root, phase).unwrap()
+    }
+
+    /// D-24, D-14: every loop-back from Validate makes the next review due in the
+    /// commit that moves the run to Code, so a fix that commits nothing is still
+    /// reviewed and still counts toward the cap. A Code-gate loop-back is no fix of a
+    /// Validate result and leaves the flag as it was.
+    #[test]
+    fn a_validate_loop_back_marks_the_review_fix_pending() {
+        for (number, reason) in [
+            (5511, LoopBackReason::GateResponse),
+            (5512, LoopBackReason::ReviewFindings),
+            (5513, LoopBackReason::ValidateFailure),
+        ] {
+            let looped = looped_back_from(Stage::Validate, number, reason);
+            assert_eq!(looped.stage, Stage::Code, "{reason:?}");
+            assert!(
+                looped.review_fix_pending,
+                "{reason:?}: a Validate loop-back marks the review fix pending"
+            );
+        }
+
+        let looped = looped_back_from(Stage::Code, 5514, LoopBackReason::GateResponse);
+        assert_eq!(looped.stage, Stage::Code);
+        assert!(
+            !looped.review_fix_pending,
+            "control: a Code-gate loop-back leaves the review fix pending unset"
+        );
+    }
+
+    /// The five review values a run carries to its finish line and close-out.
+    type ReviewRecord = (
+        Vec<String>,
+        Option<String>,
+        Option<bool>,
+        Vec<String>,
+        Option<String>,
+    );
+
+    /// `state`'s review record: reports, head, blocking, findings, base.
+    fn review_record(state: &State) -> ReviewRecord {
+        (
+            state.review_reports.clone(),
+            state.review_head.clone(),
+            state.review_blocking,
+            state.review_findings.clone(),
+            state.review_base.clone(),
+        )
+    }
+
+    /// `state` with two recorded rounds, the last one clean.
+    fn with_review_record(mut state: State) -> State {
+        state.review_reports = vec![
+            ".devflow/reviews/phase-07/round-1/report.md".to_string(),
+            ".devflow/reviews/phase-07/round-2/report.md".to_string(),
+        ];
+        state.review_head = Some("a".repeat(40));
+        state.review_blocking = Some(false);
+        state.review_findings = vec!["first title".to_string(), "second title".to_string()];
+        state.review_base = Some("b".repeat(40));
+        state
+    }
+
+    /// D-16, D-21: no stage move clears the review record, so it reaches the finish
+    /// line and close-out: `transition` into Code, the loop-back from Validate and
+    /// `finish_run`.
+    #[test]
+    fn stage_moves_keep_the_review_record() {
+        const NAME: &str = "pipeline_gate::tests::stage_moves_keep_the_review_record";
+        enter_path_isolated_child!(NAME, waiting_codex_dir());
+
+        // `transition` from Plan into Code, launching Code.
+        let dir = tempfile::tempdir().unwrap();
+        let phase = PhaseId::new(5515);
+        let mut state = with_review_record(noted_state(dir.path(), phase, Stage::Plan));
+        let expected = review_record(&state);
+        workflow::save_state(&state).unwrap();
+        let result = transition(dir.path(), &mut state, Stage::Code);
+        let moved = workflow::load_state(dir.path(), phase).unwrap();
+        result.unwrap();
+        assert_eq!(moved.stage, Stage::Code);
+        assert_eq!(review_record(&moved), expected, "transition into Code");
+
+        // The loop-back from Validate to Code.
+        let dir = tempfile::tempdir().unwrap();
+        let phase = PhaseId::new(5516);
+        let mut state = with_review_record(noted_state(dir.path(), phase, Stage::Validate));
+        workflow::save_state(&state).unwrap();
+        prepare_loop_back_to_code(
+            dir.path(),
+            &mut state,
+            FixType::Quick,
+            Some("fix the finding".to_string()),
+            None,
+            LoopBackReason::ReviewFindings,
+            false,
+        )
+        .unwrap();
+        let looped = workflow::load_state(dir.path(), phase).unwrap();
+        assert_eq!(looped.stage, Stage::Code);
+        assert_eq!(review_record(&looped), expected, "the loop-back to Code");
+
+        // `finish_run` from Validate.
+        let dir = tempfile::tempdir().unwrap();
+        let phase = PhaseId::new(5517);
+        let mut state = with_review_record(noted_state(dir.path(), phase, Stage::Validate));
+        workflow::save_state(&state).unwrap();
+        finish_run(dir.path(), &mut state, test_permit()).unwrap();
+        let finished = workflow::load_state(dir.path(), phase).unwrap();
+        assert!(finished.finished, "the run finished");
+        assert_eq!(review_record(&finished), expected, "finish_run");
+    }
+
+    /// `state` finished over its third review round, `blocking` as recorded, with two
+    /// open titles.
+    fn with_three_rounds(mut state: State, blocking: bool) -> State {
+        state.review_reports = (1..=3)
+            .map(|round| format!(".devflow/reviews/phase-07/round-{round}/report.md"))
+            .collect();
+        state.review_head = Some("a".repeat(40));
+        state.review_blocking = Some(blocking);
+        state.review_findings = vec!["first title".to_string(), "second title".to_string()];
+        state
+    }
+
+    /// D-15, D-16, D-17, D-21: the finish line lists every round's report; with the
+    /// cap approval flag it names the open titles and says close-out records the
+    /// review note by hand. The line follows the flag, not the stored result.
+    #[test]
+    fn the_finish_line_lists_the_review_reports() {
+        let mut state = State::new(
+            PhaseId::new(7),
+            AgentKind::Claude,
+            Mode::Auto,
+            std::path::PathBuf::from("/nonexistent"),
+        );
+        let plain = finish_line(&state, false, false);
+        assert_eq!(
+            plain, "phase 7 finished — Validate passed; the worktree and branch are kept",
+            "control: no reports, the existing finish text"
+        );
+
+        state.review_reports = vec![
+            ".devflow/reviews/phase-07/round-1/report.md".to_string(),
+            ".devflow/reviews/phase-07/round-2/report.md".to_string(),
+        ];
+        state.review_blocking = Some(false);
+        let clean = finish_line(&state, false, false);
+        assert!(clean.starts_with(&plain), "{clean}");
+        assert!(clean.contains("external review: 2 round(s)"), "{clean}");
+        assert!(
+            clean.contains(".devflow/reviews/phase-07/round-1/report.md"),
+            "{clean}"
+        );
+        assert!(
+            clean.contains(".devflow/reviews/phase-07/round-2/report.md"),
+            "{clean}"
+        );
+        assert!(!clean.contains("approved at the cap"), "{clean}");
+
+        state.review_blocking = Some(true);
+        state.review_findings = vec!["first title".to_string(), "second title".to_string()];
+        let capped = finish_line(&state, false, true);
+        assert!(capped.contains("approved at the cap"), "{capped}");
+        assert!(capped.contains("first title"), "{capped}");
+        assert!(capped.contains("second title"), "{capped}");
+        assert!(
+            capped.contains("records the review note by hand"),
+            "{capped}"
+        );
+        assert!(capped.contains("external review: 2 round(s)"), "{capped}");
+
+        let unflagged = finish_line(&state, false, false);
+        assert!(
+            !unflagged.contains("approved at the cap"),
+            "control: the line follows the flag, not the stored result: {unflagged}"
+        );
+    }
+
+    /// D-15, 289-R3: a finish over a blocking review result (the approve at the cap,
+    /// through the cap permit) records `review_cap_approved` before
+    /// `workflow_finished`, naming the round, its report and the open titles.
+    /// Control: a finish over a clean round, through `can_finish`, records none.
+    #[test]
+    fn a_finish_over_a_blocking_review_records_the_open_findings() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5519);
+        let mut state = with_three_rounds(noted_state(root, phase, Stage::Validate), true);
+        workflow::save_state(&state).unwrap();
+        finish_run(root, &mut state, test_cap_permit()).unwrap();
+
+        let approved = events_named(root, "review_cap_approved");
+        assert_eq!(approved.len(), 1, "{approved:#?}");
+        assert_eq!(approved[0]["round"], 3, "{}", approved[0]);
+        assert_eq!(
+            approved[0]["report"], ".devflow/reviews/phase-07/round-3/report.md",
+            "{}",
+            approved[0]
+        );
+        assert_eq!(
+            approved[0]["blocking_findings"],
+            serde_json::json!(["first title", "second title"]),
+            "{}",
+            approved[0]
+        );
+        assert!(
+            last_event_position(root, "review_cap_approved")
+                < last_event_position(root, "workflow_finished"),
+            "review_cap_approved comes before workflow_finished"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5520);
+        let mut state = with_three_rounds(noted_state(root, phase, Stage::Validate), false);
+        workflow::save_state(&state).unwrap();
+        finish_run(root, &mut state, test_permit()).unwrap();
+        assert!(workflow::load_state(root, phase).unwrap().finished);
+        assert!(
+            events_named(root, "review_cap_approved").is_empty(),
+            "control: a finish over a clean round records no cap approval"
+        );
+    }
+
+    #[test]
+    fn a_cap_approval_with_an_unwritable_event_log_cannot_finish() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5519);
+        let mut state = with_three_rounds(noted_state(root, phase, Stage::Validate), true);
+        workflow::save_state(&state).unwrap();
+        let log = events::events_path(root);
+        std::fs::create_dir(&log).unwrap();
+
+        let result = finish_run(root, &mut state, test_cap_permit());
+        assert!(!workflow::load_state(root, phase).unwrap().finished);
+        assert!(
+            result.is_err(),
+            "a missing audit event must fail the finish"
+        );
+
+        std::fs::remove_dir(log).unwrap();
+        finish_run(root, &mut state, test_cap_permit()).unwrap();
+        assert!(workflow::load_state(root, phase).unwrap().finished);
+        assert_eq!(events_named(root, "review_cap_approved").len(), 1);
+    }
+
+    /// A review loop-back names the external review round; every other reason keeps
+    /// the Validate failure counts.
+    #[test]
+    fn the_review_loop_back_line_names_the_review() {
+        let mut state = State::new(
+            PhaseId::new(5518),
+            AgentKind::Claude,
+            Mode::Auto,
+            std::path::PathBuf::from("/nonexistent"),
+        );
+        state.review_reports = vec![".devflow/reviews/phase-5518/round-1/report.md".to_string()];
+        state.phase_validate_failures = 2;
+        state.consecutive_failures = 1;
+
+        let review = loop_back_line(&state, LoopBackReason::ReviewFindings);
+        assert!(review.contains("external review round 1"), "{review}");
+        assert!(review.contains("/gsd-quick"), "{review}");
+        assert!(!review.contains("validate failure"), "{review}");
+
+        assert_eq!(
+            loop_back_line(&state, LoopBackReason::ValidateFailure),
+            "looping back to Code (2 validate failure(s) this phase, 1 in the current streak)",
+            "control: a Validate failure keeps its counts"
+        );
+    }
+
     // ---- GATE-01 / U7: the relaunch note leaves with its stage ----
 
     /// The relaunch note the rows below seed: a newline and a tab, so a clear
@@ -5305,8 +5707,73 @@ mod tests {
             }),
             agent_pass_on_head: true,
             no_pass_cause: None,
+            review: crate::review::ReviewFact::NotConfigured,
         };
         crate::pipeline_outcomes::can_finish(&evidence).expect("the evidence passes can_finish")
+    }
+
+    /// A permit through the D-15 cap check: GSD's `passed` with the Validate PASS
+    /// on HEAD over a clean tree, and the external review blocking at round 3 of 3.
+    fn test_cap_permit() -> FinishPermit {
+        let report = ".devflow/reviews/phase-07/round-3/report.md";
+        let evidence = crate::pipeline_outcomes::Evidence {
+            read: Ok(devflow_core::gsd_reader::StatusReport {
+                status: devflow_core::gsd_reader::GsdStatus::Passed,
+                route: String::new(),
+                next_action: None,
+                moved_files: Vec::new(),
+            }),
+            agent_pass_on_head: true,
+            no_pass_cause: None,
+            review: crate::review::ReviewFact::BlockingAtCap(crate::review::ReviewSummary {
+                round: 3,
+                cap: 3,
+                report: report.to_string(),
+                report_path: std::path::Path::new("/nonexistent").join(report),
+                findings: vec!["first title".to_string(), "second title".to_string()],
+            }),
+        };
+        crate::pipeline_outcomes::can_finish_at_cap(&evidence)
+            .expect("the evidence passes can_finish_at_cap")
+    }
+
+    /// D-15, D-22: the cap record follows the permit the run finished through, never
+    /// the stored `review_blocking`. A finish through the cap permit records
+    /// `review_cap_approved` before `workflow_finished`. Control, over the same review
+    /// fields: a finish through `can_finish` records the finish and no cap approval.
+    #[test]
+    fn only_the_cap_permit_records_a_cap_approval() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5594);
+        let mut state = with_three_rounds(noted_state(root, phase, Stage::Validate), true);
+        workflow::save_state(&state).unwrap();
+        finish_run(root, &mut state, test_cap_permit()).unwrap();
+        let approved = events_named(root, "review_cap_approved");
+        assert_eq!(approved.len(), 1, "{approved:#?}");
+        assert_eq!(approved[0]["round"], 3, "{}", approved[0]);
+        assert!(
+            last_event_position(root, "review_cap_approved")
+                < last_event_position(root, "workflow_finished"),
+            "review_cap_approved comes before workflow_finished"
+        );
+
+        // Control: the same review fields, finished through `can_finish`.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5595);
+        let mut state = with_three_rounds(noted_state(root, phase, Stage::Validate), true);
+        workflow::save_state(&state).unwrap();
+        finish_run(root, &mut state, test_permit()).unwrap();
+        assert_eq!(
+            events_named(root, "workflow_finished").len(),
+            1,
+            "control: the run finished"
+        );
+        assert!(
+            events_named(root, "review_cap_approved").is_empty(),
+            "control: a can_finish permit records no cap approval, whatever review_blocking reads"
+        );
     }
 
     /// 54.3 R2-C1: the `--until` halt's and the pause halt's `workflow_finished` name the

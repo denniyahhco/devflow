@@ -373,6 +373,59 @@ fn skipped_config_member_note(agent: AgentKind) -> String {
     )
 }
 
+/// D-03, D-14, D-20 ([auto] restrictive verbs): the refusal of `verb`'s `--reviewers`
+/// and `--review-rounds`, or of the `[review]` table itself, prefixed as
+/// [`no_auto_answer_refusal`] prefixes its own; `None` when both pass. An invalid
+/// `[review]` table refuses even with no flag, and a flag with no `[review] command`
+/// to act on is refused, not ignored ([`crate::review::check_flags`]).
+pub(crate) fn review_flag_refusal(
+    verb: LaunchVerb,
+    project_root: &Path,
+    flags: &crate::review::ReviewFlags,
+) -> Option<String> {
+    let verb = verb.label();
+    let refusal = match crate::review::review_config(project_root) {
+        Err(error) => error,
+        Ok(config) => crate::review::check_flags(config.as_ref(), flags).err()?,
+    };
+    Some(format!("{verb}: {refusal}"))
+}
+
+/// D-03, D-14, D-29: record the run's review settings on the fresh state `start` is
+/// about to write: the `--reviewers` list and `--review-rounds` cap as given, and
+/// [`State::review_required`] when a `[review] command` is configured, so a later
+/// devflow.toml edit makes the review fail instead of vanishing.
+pub(crate) fn apply_review_start(
+    state: &mut State,
+    config: Option<&crate::review::ReviewConfig>,
+    flags: &crate::review::ReviewFlags,
+) {
+    state.review_reviewers = flags.reviewers.clone();
+    state.review_round_cap = flags.rounds;
+    state.review_required = config.is_some();
+}
+
+/// D-31: the note a started run writes naming its configured review: the command,
+/// its min lanes, the run's round cap and the timeout, and the run's reviewers when
+/// `--reviewers` named them.
+fn review_start_note(config: &crate::review::ReviewConfig, state: &State) -> String {
+    let reviewers = if state.review_reviewers.is_empty() {
+        String::new()
+    } else {
+        format!(", reviewers {}", state.review_reviewers.join(","))
+    };
+    format!(
+        "note: an external review runs after Validate passes: `{}` (min lanes {}, round cap \
+         {}, timeout {}s{reviewers})",
+        config.command.join(" "),
+        config.min_lanes,
+        crate::review::round_cap(state, Some(config)),
+        config.timeout_secs,
+    )
+}
+
+/// [`start_with_review`] with no `--reviewers` or `--review-rounds`: the entry the tests use.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn start(
     project_root: &Path,
@@ -385,6 +438,40 @@ pub(crate) fn start(
     reviews: bool,
     fallback: FallbackSource,
     no_auto_answer: bool,
+) -> Result<Option<crate::wait::WaitFrom>, CliError> {
+    start_with_review(
+        project_root,
+        phase,
+        agent,
+        mode,
+        worktree,
+        dry_run,
+        until,
+        reviews,
+        fallback,
+        no_auto_answer,
+        crate::review::ReviewFlags::default(),
+    )
+}
+
+/// `devflow start`. D-03, D-14, D-20: `review`, the `--reviewers` and
+/// `--review-rounds` flags, and the `[review]` table are judged with the other
+/// refusals, before the dry-run return and any write. D-29: the fresh state records
+/// the required review before it is first written. D-31: a configured review is named
+/// through the pre-follow stream after every start refusal.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn start_with_review(
+    project_root: &Path,
+    phase: PhaseId,
+    agent: AgentKind,
+    mode: Mode,
+    worktree: bool,
+    dry_run: bool,
+    until: Option<Stage>,
+    reviews: bool,
+    fallback: FallbackSource,
+    no_auto_answer: bool,
+    review: crate::review::ReviewFlags,
 ) -> Result<Option<crate::wait::WaitFrom>, CliError> {
     // 999.229: said first, before any other output, a refusal or the dry-run
     // return. The detached supervisor that reads the value has no foreground.
@@ -477,8 +564,29 @@ pub(crate) fn start(
     // `dry_run` and any write, so a bad value never reaches a run's boundary.
     devflow_core::config::rotate_at_utilization(project_root).map_err(CliError::Message)?;
 
+    // D-03, D-14, D-20: the review flags and the `[review]` table are judged with the
+    // other refusals, before `dry_run` and any write; an invalid table refuses with no
+    // flag given.
+    if let Some(refusal) = review_flag_refusal(LaunchVerb::Start, project_root, &review) {
+        return Err(CliError::Message(refusal));
+    }
+    // Judged just above, so this read is Ok unless devflow.toml changed in between.
+    let review_config = crate::review::review_config(project_root).ok().flatten();
+    // D-29: recorded on the fresh state before it is first written.
+    apply_review_start(&mut state, review_config.as_ref(), &review);
+    // D-31: built now, while `state` is still here, and written only after every
+    // refusal: a dry run's once `start_dry_run` returns Ok, a live start's once the
+    // launch succeeded. Building it writes nothing.
+    let review_note = review_config
+        .as_ref()
+        .map(|config| review_start_note(config, &state));
+
     if dry_run {
-        return start_dry_run(project_root, &state).map(|()| None);
+        start_dry_run(project_root, &state)?;
+        if let Some(note) = &review_note {
+            let _ = writeln!(out, "{note}");
+        }
+        return Ok(None);
     }
 
     // D-03: no launch without an answering user manager, and no fallback launch.
@@ -530,6 +638,9 @@ pub(crate) fn start(
         Ok(_unit) => {
             drop(phase_holder);
             warn_if_lingering_is_off();
+            if let Some(note) = &review_note {
+                let _ = writeln!(out, "{note}");
+            }
             Ok(Some(follow))
         }
         Err(crate::service::LaunchError::Failed(why)) => Err(clear_after_failed_launch(
@@ -547,6 +658,9 @@ pub(crate) fn start(
                     drop(phase_holder);
                     warn_if_lingering_is_off();
                     print_timed_out_live_note(&why);
+                    if let Some(note) = &review_note {
+                        let _ = writeln!(out, "{note}");
+                    }
                     Ok(Some(follow))
                 }
                 TimedOutLaunch::NotLive => Err(not_live_after_timed_out_launch(
@@ -2384,8 +2498,8 @@ fn clear_run_state(project_root: &Path, phase: PhaseId) -> bool {
 }
 
 /// `devflow discard --phase N`: remove the phase's worktree, its run state, its
-/// feature branch, and the debris a killed run can leave (its gate files and hold
-/// temps, D-06), after listing them.
+/// feature branch, review directory, and the debris a killed run can leave
+/// (its gate files and hold temps, D-06), after listing them.
 ///
 /// The worktree and the state are the derived `.worktrees/phase-NN` and
 /// `.devflow/state-NN.json`, never a path read from the state, and the branch is the
@@ -2430,7 +2544,7 @@ pub(crate) fn discard(
     {
         return Err(CliError::Message(format!(
             "discard refused: phase {phase} has no run state, worktree or branch, no gate file \
-             or hold temp, and no roots registry entry; nothing to discard"
+             or hold temp, no review directory, and no roots registry entry; nothing to discard"
         )));
     }
     print_discard_listing(phase, &items, &debris);
@@ -2496,6 +2610,8 @@ struct DiscardDebris {
     /// The phase's `devflow_ask` registration files a stage launch left: the
     /// `--mcp-config` file and pi's `-e` extension.
     ask_registrations: Vec<PathBuf>,
+    /// The exact phase review path. A final symlink can also be discarded.
+    review_dir: Option<PathBuf>,
 }
 
 impl DiscardDebris {
@@ -2503,7 +2619,19 @@ impl DiscardDebris {
         self.gate_files.is_empty()
             && self.hold_temps.is_empty()
             && self.ask_registrations.is_empty()
+            && self.review_dir.is_none()
     }
+}
+
+/// Identify the review parent only when both components beneath the project
+/// root are real directories. An exact phase symlink is handled separately.
+fn discard_review_parent(project_root: &Path) -> Option<PathBuf> {
+    let devflow = workflow::devflow_dir(project_root);
+    let reviews = devflow.join("reviews");
+    let parents_are_dirs = [&devflow, &reviews]
+        .into_iter()
+        .all(|dir| dir.symlink_metadata().is_ok_and(|meta| meta.is_dir()));
+    parents_are_dirs.then_some(reviews)
 }
 
 /// Read the phase's gate files and hold temps, removing nothing. Refuses a gate whose
@@ -2560,6 +2688,9 @@ fn discard_debris(project_root: &Path, phase: PhaseId) -> Result<DiscardDebris, 
         .into_iter()
         .filter(|path| path.symlink_metadata().is_ok())
         .collect();
+    debris.review_dir = discard_review_parent(project_root)
+        .map(|parent| parent.join(format!("phase-{}", phase.padded())))
+        .filter(|path| path.symlink_metadata().is_ok());
     Ok(debris)
 }
 
@@ -2747,9 +2878,35 @@ fn remove_discarded_debris(
             }
         }
     }
+    if let Some(path) = &debris.review_dir {
+        let result = if discard_review_parent(project_root).as_deref() == path.parent() {
+            path.symlink_metadata().and_then(|meta| {
+                if meta.is_dir() {
+                    std::fs::remove_dir_all(path)
+                } else {
+                    std::fs::remove_file(path)
+                }
+            })
+        } else {
+            Err(std::io::Error::other(
+                "review parent is no longer a directory",
+            ))
+        };
+        match result {
+            Ok(()) => println!("removed review directory {}", path.display()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                failed = true;
+                println!(
+                    "warning: could not remove review directory {}: {err}",
+                    path.display()
+                );
+            }
+        }
+    }
     if failed {
         return Err(CliError::Message(format!(
-            "discard could not remove every gate file of phase {phase} — see the warnings above"
+            "discard could not remove every debris path of phase {phase} — see the warnings above"
         )));
     }
     Ok(())
@@ -3195,6 +3352,12 @@ impl RunStatus {
 
     /// The word, what it rests on, and the verb that applies, as one line.
     pub(crate) fn line(&self, phase: PhaseId) -> String {
+        self.line_reviewing(phase, None)
+    }
+
+    /// [`Self::line`], with a running live row naming `reviewing`, the review round in
+    /// progress, after its stage.
+    fn line_reviewing(&self, phase: PhaseId, reviewing: Option<&str>) -> String {
         let word = self.word();
         let discard = format!("`devflow discard --phase {phase}`");
         let stop = format!("`devflow stop --phase {phase}`");
@@ -3224,11 +3387,14 @@ impl RunStatus {
                 answer = question_answer_line(phase, *stage, gate_id),
             ),
             RunStatus::Live { pid, stage, .. } => format!(
-                "{word}{runner}{at} — watch it with `devflow logs --phase {phase} -f`; end it \
-                 with {stop}",
+                "{word}{runner}{at}{review} — watch it with `devflow logs --phase {phase} -f`; \
+                 end it with {stop}",
                 runner = runner_note(*pid),
                 at = stage
                     .map(|stage| format!(" in {stage}"))
+                    .unwrap_or_default(),
+                review = reviewing
+                    .map(|phrase| format!(" ({phrase})"))
                     .unwrap_or_default(),
             ),
             RunStatus::Stopping { unit, state } => format!(
@@ -3572,6 +3738,9 @@ fn print_discard_listing(phase: PhaseId, items: &DiscardItems, debris: &DiscardD
     }
     for path in &debris.ask_registrations {
         println!("  devflow_ask registration {}", path.display());
+    }
+    if let Some(path) = &debris.review_dir {
+        println!("  review directory {}", path.display());
     }
     if let Some(path) = &items.registry {
         println!("  roots registry entry {}", path.display());
@@ -4538,6 +4707,47 @@ fn pending_gate_word(gate: &PendingGate) -> &'static str {
     }
 }
 
+/// [auto] Research open question 4: `reviewing, round n of cap` for a `review_started`
+/// event whose `round` and `cap` are unsigned integers; `None` for any other event or
+/// shape, so only integers from the log reach the operator's terminal (T-55.1-28).
+pub(crate) fn review_progress(event: &serde_json::Value) -> Option<String> {
+    if event.get("event").and_then(serde_json::Value::as_str) != Some("review_started") {
+        return None;
+    }
+    let round = event.get("round")?.as_u64()?;
+    let cap = event.get("cap")?.as_u64()?;
+    Some(format!("reviewing, round {round} of {cap}"))
+}
+
+/// The events that start or end a review round, as far as `status` and `wait` can tell:
+/// `review_started`, `review_finished`, and `stage_launched`, since a stage launched
+/// after a round started means the round is over. The one filter both read through, so
+/// a later unrelated event such as `pause_requested` does not hide a running round.
+pub(crate) fn is_review_marker(event: &serde_json::Value) -> bool {
+    matches!(
+        event.get("event").and_then(serde_json::Value::as_str),
+        Some("review_started" | "review_finished" | "stage_launched")
+    )
+}
+
+/// The phrase `status` adds while a review round runs: `None` unless `state` is at
+/// Validate; otherwise the phase's last [`is_review_marker`] event in the event log,
+/// mapped through [`review_progress`]. Read from the log, not the state, so nothing has
+/// to be cleared on a stop or a resume. A missing log, or a torn line in it, reads as
+/// no round.
+fn review_phrase(project_root: &Path, phase: PhaseId, state: Option<&State>) -> Option<String> {
+    if state?.stage != Stage::Validate {
+        return None;
+    }
+    let contents = std::fs::read_to_string(events::events_path(project_root)).ok()?;
+    let last = contents
+        .lines()
+        .rev()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .find(|event| phase.matches_json(event.get("phase")) && is_review_marker(event))?;
+    review_progress(&last)
+}
+
 /// #513 (D-16): `phase`'s headline, `phase N · <Stage> · <what it is doing or waiting
 /// on> (<for how long>) · <mode> · <agent> · started <ago>`, and the look it is
 /// painted with. A row with no loaded state names its row line after `phase N · `.
@@ -4547,6 +4757,7 @@ fn status_headline(
     state: Option<&State>,
     open: &[OpenGate],
     stage_launched_ts: Option<u64>,
+    reviewing: Option<&str>,
     now: u64,
 ) -> (String, crate::render::RunLook) {
     let look = run_look(row);
@@ -4568,9 +4779,12 @@ fn status_headline(
             question: Some(_), ..
         } => format!("waiting for you: question{}", waited()),
         RunStatus::Live { .. } => format!(
-            "running{}",
+            "running{}{}",
             stage_launched_ts
                 .map(|ts| format!(" ({})", status_span(now.saturating_sub(ts))))
+                .unwrap_or_default(),
+            reviewing
+                .map(|phrase| format!(", {phrase}"))
                 .unwrap_or_default()
         ),
         RunStatus::Stopping { .. } => "stopping".to_string(),
@@ -4661,7 +4875,16 @@ fn status_report(project_root: &Path, verbose: bool, colour: bool) -> Result<Str
             let state = states.iter().find(|state| state.phase == *phase);
             let summary = last_events.remove(phase);
             let launched = summary.as_ref().and_then(|s| s.stage_launched_ts);
-            let (headline, look) = status_headline(*phase, row, state, &open, launched, now);
+            let reviewing = review_phrase(project_root, *phase, state);
+            let (headline, look) = status_headline(
+                *phase,
+                row,
+                state,
+                &open,
+                launched,
+                reviewing.as_deref(),
+                now,
+            );
             if !out.is_empty() {
                 out.push('\n');
             }
@@ -4717,8 +4940,18 @@ fn status_report(project_root: &Path, verbose: bool, colour: bool) -> Result<Str
         }
         push_line(&mut out, &active_phases_line(&states));
         for (phase, _, row) in &rows {
-            push_line(&mut out, &format!("\nphase {phase}: {}", row.line(*phase)));
-            if let Some(state) = states.iter().find(|state| state.phase == *phase) {
+            // [auto] Research open question 4: verbose prints the review phrase on the
+            // run line, since it never calls `status_headline`.
+            let state = states.iter().find(|state| state.phase == *phase);
+            let reviewing = review_phrase(project_root, *phase, state);
+            push_line(
+                &mut out,
+                &format!(
+                    "\nphase {phase}: {}",
+                    row.line_reviewing(*phase, reviewing.as_deref())
+                ),
+            );
+            if let Some(state) = state {
                 // The live row already read the open question; read it once per phase.
                 let question = match row {
                     RunStatus::Live { question, .. } => question.clone(),
@@ -5911,8 +6144,8 @@ fn answer_route_lines(
 ) -> Vec<String> {
     use crate::pipeline_outcomes::{
         AnswerFamily, ApproveRoute, RejectRoute, Step, Trigger, answer_family, approve_route,
-        evidence_root, gsd_status_name, next_step, read_evidence, reject_route, status_less_phrase,
-        step_phrase, unread_evidence,
+        gsd_status_name, next_step, read_evidence, reject_route, status_less_phrase, step_phrase,
+        unread_evidence,
     };
     let (phase, stage) = at;
     let route_line = |name: &str, phrase: &str| format!("route: {name} — {phrase}");
@@ -5983,16 +6216,12 @@ fn answer_route_lines(
         }
         GateAnswerKind::Approve => {
             let route = match &state {
-                Some(state) => approve_route(gate, canary_refusal, || {
-                    read_evidence(
-                        &evidence_root(project_root, state),
-                        phase,
-                        state.validate_pass_head.as_deref(),
-                    )
+                Some(state) => approve_route(gate.gate_kind, &gate.context, canary_refusal, || {
+                    read_evidence(project_root, state)
                 }),
                 // No state, and the family reads none: its approve reads no
                 // evidence either.
-                None => approve_route(gate, None, unread_evidence),
+                None => approve_route(gate.gate_kind, &gate.context, None, unread_evidence),
             };
             match route {
                 ApproveRoute::Verification { step, evidence } => vec![
@@ -21673,8 +21902,9 @@ mod tests {
         let preflight = include_str!("preflight.rs");
         let pipeline_launch = include_str!("pipeline_launch.rs");
         let staleness = include_str!("staleness.rs");
-        let scans: [(&str, &str, &[&str]); 7] = [
+        let scans: [(&str, &str, &[&str]); 8] = [
             (commands, "fn start(", &[PRINTLN]),
+            (commands, "fn start_with_review(", &[PRINTLN]),
             (commands, "fn start_reserved(", &[PRINTLN, STDOUT]),
             (
                 commands,
@@ -22034,6 +22264,351 @@ mod tests {
             err.contains("rotate_at_utilization"),
             "names the key: {err}"
         );
+        assert!(
+            !workflow::state_path(root, phase).exists(),
+            "no state was written"
+        );
+        assert!(
+            !root.join(".devflow").exists(),
+            "nothing was written under .devflow"
+        );
+    }
+
+    /// What the start note begins with (D-31).
+    const REVIEW_NOTE: &str = "note: an external review runs";
+
+    /// A Codex `start_with_review` in Supervise with no worktree, no `--until`, no
+    /// fallback and `review` as the review flags.
+    fn start_with_review_for_test(
+        root: &Path,
+        phase: PhaseId,
+        dry_run: bool,
+        review: crate::review::ReviewFlags,
+    ) -> Result<Option<crate::wait::WaitFrom>, CliError> {
+        start_with_review(
+            root,
+            phase,
+            AgentKind::Codex,
+            Mode::Supervise,
+            false,
+            dry_run,
+            None,
+            false,
+            FallbackSource::FlagOrConfig(vec![]),
+            false,
+            review,
+        )
+    }
+
+    /// Review flags naming `reviewers`, with `rounds`.
+    fn review_flags(reviewers: &[&str], rounds: Option<u32>) -> crate::review::ReviewFlags {
+        crate::review::ReviewFlags {
+            reviewers: reviewers.iter().map(ToString::to_string).collect(),
+            rounds,
+        }
+    }
+
+    /// Run `name` in a hermetic child on `path_dir` with libtest's capture off, assert
+    /// piecewise that it ran and passed alone, and return its stdout and stderr.
+    fn run_uncaptured_child(name: &str, path_dir: &Path) -> (String, String) {
+        let output = crate::test_support::run_hermetic_test_in_child(
+            name,
+            path_dir,
+            &[("RUST_TEST_NOCAPTURE", std::ffi::OsStr::new("1"))],
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        let context = format!("\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}");
+        // The capture is off, so the test's output sits between `test NAME ...` and its
+        // `ok`: assert the run piecewise instead of on one `... ok` line.
+        assert!(output.status.success(), "the child failed{context}");
+        assert!(
+            stdout.contains(&format!("test {name} ...")),
+            "the child did not run {name}{context}"
+        );
+        assert!(
+            stdout.contains("1 passed"),
+            "not exactly one test passed{context}"
+        );
+        assert!(
+            stdout.contains("filtered out"),
+            "no test was filtered out{context}"
+        );
+        (stdout, stderr)
+    }
+
+    /// D-20 (289-R2 boundary): with `min_lanes` 2, `--reviewers codex` refuses a start
+    /// before anything is written, naming the minimum. Control: two reviewers pass the
+    /// same check, called directly because a dry run that passes needs a user manager
+    /// and an agent binary.
+    #[test]
+    fn start_refuses_reviewers_below_the_minimum_lanes() {
+        const NAME: &str = "commands::tests::start_refuses_reviewers_below_the_minimum_lanes";
+        if run_in_an_agent_free_child(NAME) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5511);
+        crate::test_support::write_review_config(root, "command = [\"x\"]\nmin_lanes = 2\n");
+
+        let err = start_with_review_for_test(root, phase, true, review_flags(&["codex"], None))
+            .expect_err("one reviewer is below the minimum")
+            .to_string();
+
+        assert!(err.contains("min_lanes (2)"), "names the minimum: {err}");
+        assert!(
+            !workflow::state_path(root, phase).exists(),
+            "no state was written"
+        );
+        assert!(
+            !root.join(".devflow").exists(),
+            "nothing was written under .devflow"
+        );
+        assert_eq!(
+            review_flag_refusal(
+                LaunchVerb::Start,
+                root,
+                &review_flags(&["codex", "agy"], None)
+            ),
+            None,
+            "two reviewers meet min_lanes 2"
+        );
+    }
+
+    /// D-29: a start under a `[review] command` records that the run requires a review,
+    /// so a later devflow.toml edit cannot drop it; the flags are stored as given.
+    #[test]
+    fn start_records_that_a_configured_review_is_required() {
+        let config = crate::review::ReviewConfig {
+            command: vec!["x".to_string()],
+            reviewers: Vec::new(),
+            min_lanes: 2,
+            timeout_secs: 2700,
+            rounds: 3,
+        };
+        let fresh = || {
+            State::new(
+                PhaseId::new(5512),
+                AgentKind::Codex,
+                Mode::Supervise,
+                PathBuf::from("/nonexistent"),
+            )
+        };
+
+        let mut state = fresh();
+        apply_review_start(
+            &mut state,
+            Some(&config),
+            &crate::review::ReviewFlags::default(),
+        );
+        assert!(state.review_required, "a configured review is required");
+        assert!(state.review_reviewers.is_empty(), "no flag, no list");
+        assert_eq!(state.review_round_cap, None, "no flag, no cap");
+
+        let mut flagged = fresh();
+        apply_review_start(
+            &mut flagged,
+            Some(&config),
+            &review_flags(&["codex", "agy"], Some(1)),
+        );
+        assert!(flagged.review_required);
+        assert_eq!(flagged.review_reviewers, vec!["codex", "agy"]);
+        assert_eq!(flagged.review_round_cap, Some(1));
+
+        let mut unconfigured = fresh();
+        apply_review_start(
+            &mut unconfigured,
+            None,
+            &crate::review::ReviewFlags::default(),
+        );
+        assert!(
+            !unconfigured.review_required,
+            "no `[review] command`, no required review"
+        );
+    }
+
+    /// D-31: the start note follows every start refusal. A dry run and a live start under
+    /// a valid `[review]`, each refused at its late agent-binary check, write no note on
+    /// either stream. A note written anywhere before those checks fails this test; its
+    /// control is `a_started_run_names_its_configured_review`.
+    #[test]
+    fn the_review_start_note_follows_every_refusal() {
+        const NAME: &str = "commands::tests::the_review_start_note_follows_every_refusal";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            let path_dir = crate::test_support::agent_free_git_only_path_dir();
+            let (stdout, stderr) = run_uncaptured_child(NAME, path_dir.path());
+            assert!(
+                !stdout.contains(REVIEW_NOTE),
+                "a refused start wrote the note on stdout: {stdout}"
+            );
+            assert!(
+                !stderr.contains(REVIEW_NOTE),
+                "a refused start wrote the note on stderr: {stderr}"
+            );
+            return;
+        }
+        for (phase, dry_run) in [(PhaseId::new(5513), true), (PhaseId::new(5514), false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            init_start_repo(root, phase);
+            crate::test_support::write_review_config(root, "command = [\"x\"]\n");
+
+            let err = start_with_review_for_test(
+                root,
+                phase,
+                dry_run,
+                crate::review::ReviewFlags::default(),
+            )
+            .expect_err("no codex binary is on the PATH")
+            .to_string();
+
+            assert!(
+                err.contains("agent binary"),
+                "the refusal is the late agent-binary check (dry run {dry_run}): {err}"
+            );
+        }
+    }
+
+    /// D-31: a started run names its configured review, its min lanes, round cap and
+    /// timeout, and the reviewers the run was given. A dry run writes the note once on
+    /// stdout after its report, and a live start once on stderr, leaving its stdout to
+    /// the follow's line. D-29: the live start's state records the required review.
+    #[test]
+    fn a_started_run_names_its_configured_review() {
+        const NAME: &str = "commands::tests::a_started_run_names_its_configured_review";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            let config = crate::review::ReviewConfig {
+                command: vec!["review".to_string(), "--x".to_string()],
+                reviewers: Vec::new(),
+                min_lanes: crate::review::DEFAULT_MIN_LANES,
+                timeout_secs: crate::review::DEFAULT_TIMEOUT_SECS,
+                rounds: crate::review::DEFAULT_ROUNDS,
+            };
+            let mut state = State::new(
+                PhaseId::new(5515),
+                AgentKind::Codex,
+                Mode::Supervise,
+                PathBuf::from("/nonexistent"),
+            );
+            let note = review_start_note(&config, &state);
+            for part in [
+                REVIEW_NOTE,
+                "review --x",
+                "min lanes 2",
+                "round cap 3",
+                "timeout 2700s",
+            ] {
+                assert!(note.contains(part), "`{part}` is not in {note:?}");
+            }
+            assert!(!note.contains("reviewers"), "no reviewers given: {note:?}");
+            state.review_reviewers = vec!["codex".to_string(), "agy".to_string()];
+            state.review_round_cap = Some(1);
+            let note = review_start_note(&config, &state);
+            assert!(note.contains("reviewers codex,agy"), "{note:?}");
+            assert!(note.contains("round cap 1"), "the run's cap wins: {note:?}");
+
+            let path_dir = crate::test_support::go_waiting_agent_dir("codex");
+            let (stdout, stderr) = run_uncaptured_child(NAME, path_dir.path());
+            assert_eq!(
+                stdout.matches(REVIEW_NOTE).count(),
+                1,
+                "the dry run's note, once, on stdout: {stdout}"
+            );
+            assert_eq!(
+                stderr.matches(REVIEW_NOTE).count(),
+                1,
+                "the live start's note, once, on stderr: {stderr}"
+            );
+            return;
+        }
+        let review = "command = [\"review\", \"--x\"]\n";
+
+        let dry = tempfile::tempdir().unwrap();
+        let dry_phase = PhaseId::new(5516);
+        init_start_repo(dry.path(), dry_phase);
+        crate::test_support::write_review_config(dry.path(), review);
+        let follow = start_with_review_for_test(
+            dry.path(),
+            dry_phase,
+            true,
+            crate::review::ReviewFlags::default(),
+        )
+        .expect("the dry run succeeds");
+        assert_eq!(follow, None, "a dry run follows nothing");
+
+        let live = tempfile::tempdir().unwrap();
+        let live_phase = PhaseId::new(5517);
+        init_start_repo(live.path(), live_phase);
+        crate::test_support::write_review_config(live.path(), review);
+        let result = start_with_review_for_test(
+            live.path(),
+            live_phase,
+            false,
+            crate::review::ReviewFlags::default(),
+        );
+        let _runners = crate::service::double::LaunchedRunners;
+        assert!(
+            result.expect("the start launches").is_some(),
+            "a live start follows"
+        );
+        assert!(
+            workflow::load_state(live.path(), live_phase)
+                .unwrap()
+                .review_required,
+            "D-29: the start recorded the required review"
+        );
+    }
+
+    /// [auto] Restrictive verbs: `--reviewers` or `--review-rounds` with no `[review]
+    /// command` to act on refuses a start, naming the key, before anything is written.
+    #[test]
+    fn start_refuses_review_flags_without_a_review_command() {
+        const NAME: &str = "commands::tests::start_refuses_review_flags_without_a_review_command";
+        if run_in_an_agent_free_child(NAME) {
+            return;
+        }
+        for (phase, flags) in [
+            (PhaseId::new(5518), review_flags(&["codex", "agy"], None)),
+            (PhaseId::new(5519), review_flags(&[], Some(2))),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+
+            let err = start_with_review_for_test(root, phase, false, flags.clone())
+                .expect_err("a flag with no review command is refused")
+                .to_string();
+
+            assert!(err.contains("[review] command"), "names the key: {err}");
+            assert!(
+                !workflow::state_path(root, phase).exists(),
+                "no state was written for {flags:?}"
+            );
+            assert!(
+                !root.join(".devflow").exists(),
+                "nothing was written under .devflow for {flags:?}"
+            );
+        }
+    }
+
+    /// D-20: an invalid `[review]` table refuses a start even with no flag, naming the
+    /// key, before anything is written.
+    #[test]
+    fn start_refuses_an_invalid_review_table() {
+        const NAME: &str = "commands::tests::start_refuses_an_invalid_review_table";
+        if run_in_an_agent_free_child(NAME) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5520);
+        crate::test_support::write_review_config(root, "command = [\"x\"]\nmin_lanes = 0\n");
+
+        let err = start_with_review_for_test(root, phase, false, Default::default())
+            .expect_err("min_lanes 0 is invalid")
+            .to_string();
+
+        assert!(err.contains("review.min_lanes"), "names the key: {err}");
         assert!(
             !workflow::state_path(root, phase).exists(),
             "no state was written"
@@ -22555,6 +23130,67 @@ mod tests {
                 path.display()
             );
         }
+    }
+
+    #[test]
+    fn discard_removes_the_phase_review_directory() {
+        let phase = PhaseId::new(7);
+        for with_state in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            init_start_repo(root, phase);
+            let reviews = root.join(".devflow/reviews");
+            for round in ["phase-07/round-1", "phase-08/round-1"] {
+                let round = reviews.join(round);
+                std::fs::create_dir_all(&round).unwrap();
+                std::fs::write(round.join("report.md"), "review").unwrap();
+            }
+            if with_state {
+                let state = State::new(phase, AgentKind::Pi, Mode::Supervise, root.to_path_buf());
+                workflow::save_state(&state).unwrap();
+            }
+
+            let result = discard(root, phase, None);
+
+            assert!(
+                !reviews.join("phase-07").exists(),
+                "phase-07 remains: {result:?}"
+            );
+            result.expect("discard review files");
+            assert!(reviews.join("phase-08/round-1/report.md").is_file());
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        init_start_repo(root, phase);
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("report.md"), "outside").unwrap();
+        let reviews = root.join(".devflow/reviews");
+        std::fs::create_dir_all(&reviews).unwrap();
+        let link = reviews.join("phase-07");
+        std::os::unix::fs::symlink(outside.path(), &link).unwrap();
+
+        discard(root, phase, None).expect("discard the exact phase symlink");
+
+        assert!(link.symlink_metadata().is_err());
+        assert!(outside.path().join("report.md").is_file());
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        init_start_repo(root, phase);
+        let state = State::new(phase, AgentKind::Pi, Mode::Supervise, root.to_path_buf());
+        workflow::save_state(&state).unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let outside_round = outside.path().join("phase-07/round-1");
+        std::fs::create_dir_all(&outside_round).unwrap();
+        std::fs::write(outside_round.join("report.md"), "outside").unwrap();
+        let reviews = root.join(".devflow/reviews");
+        std::os::unix::fs::symlink(outside.path(), &reviews).unwrap();
+
+        discard(root, phase, None).expect("discard the state beside the symlinked review parent");
+
+        assert!(reviews.symlink_metadata().unwrap().is_symlink());
+        assert!(outside_round.join("report.md").is_file());
     }
 
     /// With a worktree already there, `start` refuses naming `devflow discard` (52.1
@@ -26755,6 +27391,104 @@ mod tests {
             );
         }
         registration.finish();
+    }
+
+    /// A live run of `phase` at `stage` under `root` whose event log holds `events`, in
+    /// order: its saved state and the held runner lock.
+    fn a_live_run_with_events(
+        root: &Path,
+        phase: PhaseId,
+        stage: Stage,
+        logged: &[(&str, serde_json::Value)],
+    ) -> liveness::Hold {
+        let mut state = State::new(phase, AgentKind::Claude, Mode::Supervise, root.into());
+        state.stage = stage;
+        state.verification_baseline_captured = true;
+        workflow::save_state(&state).unwrap();
+        for (event, fields) in logged {
+            events::emit(root, phase, event, fields.clone());
+        }
+        liveness::claim_runner_lock(root, phase).expect("hold the runner lock")
+    }
+
+    /// [auto] Research open question 4, in a process of its own (the runner lock is held
+    /// here): while a round runs at Validate, `status` (brief and `--verbose`) says
+    /// `reviewing, round n of cap`, read from the phase's last review marker, so a later
+    /// `pause_requested` does not hide it. Controls: a finished round, and the same log
+    /// with the run at Code, say nothing; a non-review event and a non-integer round have
+    /// no phrase.
+    #[test]
+    fn status_says_reviewing_with_the_round_and_cap() {
+        const NAME: &str = "commands::tests::status_says_reviewing_with_the_round_and_cap";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            run_runner_liveness_child(NAME, &[]);
+            return;
+        }
+        let phase = PhaseId::new(5531);
+        let launched = ("stage_launched", serde_json::json!({"stage": "validate"}));
+        let started = ("review_started", serde_json::json!({"round": 2, "cap": 3}));
+        let paused = ("pause_requested", serde_json::json!({}));
+        let finished = ("review_finished", serde_json::json!({"round": 2}));
+        let phrase = "reviewing, round 2 of 3";
+
+        let running = tempfile::tempdir().unwrap();
+        let hold = a_live_run_with_events(
+            running.path(),
+            phase,
+            Stage::Validate,
+            &[launched.clone(), started.clone(), paused.clone()],
+        );
+        let brief = status_report(running.path(), false, false).unwrap();
+        assert!(brief.contains("running"), "{brief}");
+        assert!(brief.contains(phrase), "brief: {brief}");
+        let verbose = status_report(running.path(), true, false).unwrap();
+        assert!(verbose.contains(phrase), "verbose: {verbose}");
+        drop(hold);
+
+        let done = tempfile::tempdir().unwrap();
+        let hold = a_live_run_with_events(
+            done.path(),
+            phase,
+            Stage::Validate,
+            &[launched.clone(), started.clone(), finished],
+        );
+        for verbose in [false, true] {
+            let text = status_report(done.path(), verbose, false).unwrap();
+            assert!(!text.contains("reviewing"), "a finished round: {text}");
+        }
+        drop(hold);
+
+        let code = tempfile::tempdir().unwrap();
+        let hold = a_live_run_with_events(
+            code.path(),
+            phase,
+            Stage::Code,
+            &[launched, started.clone(), paused.clone()],
+        );
+        for verbose in [false, true] {
+            let text = status_report(code.path(), verbose, false).unwrap();
+            assert!(!text.contains("reviewing"), "a run at Code: {text}");
+        }
+        drop(hold);
+
+        let event = |name: &str, fields: serde_json::Value| {
+            let mut event = fields;
+            event["event"] = serde_json::json!(name);
+            event
+        };
+        assert_eq!(
+            review_progress(&event(started.0, started.1)).as_deref(),
+            Some(phrase)
+        );
+        assert_eq!(review_progress(&event(paused.0, paused.1)), None);
+        assert_eq!(
+            review_progress(&event(
+                "review_started",
+                serde_json::json!({"round": "2", "cap": 3})
+            )),
+            None,
+            "a non-integer round has no phrase"
+        );
     }
 
     /// The labels of the lines `status` printed before #513, each a fact `--verbose`

@@ -35,6 +35,8 @@ const RUNTIME_PATHS: &[&str] = &[
     ".devflow/events.jsonl",
     ".devflow/gates/probe.json",
     ".devflow/history/phase-01-state.json",
+    ".devflow/reviews/phase-07.1/round-1/result.json",
+    ".devflow/reviews/phase-07.1/round-1/report.md",
     ".devflow/ask-07.mcp.json",
     ".devflow/ask-07.mcp.ts",
     ".devflow/.ask-07-code",

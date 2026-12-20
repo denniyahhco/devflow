@@ -75,6 +75,8 @@ skills-lock.json
 .devflow/.calibration.lock
 .devflow/gates/
 .devflow/history/
+# Phase 55.1: external review round results and reports (D-21)
+.devflow/reviews/
 # Phase 53: the per-launch devflow_ask registration and the per-stage ask lock
 .devflow/ask-*.mcp.json
 .devflow/ask-*.mcp.ts

@@ -1064,6 +1064,88 @@ fn operations_md_documents_the_fallback_agent_and_its_events() {
     );
 }
 
+/// Phase 55.1 D-03 and D-14 require both overrides on start and resume.
+const REVIEW_ROW_FRAGMENTS: &[(&str, &str)] = &[
+    ("| `devflow start", "--reviewers"),
+    ("| `devflow start", "--review-rounds"),
+    ("| `devflow resume", "--reviewers"),
+    ("| `devflow resume", "--review-rounds"),
+];
+
+/// The events, stop point, progress text and persisted review requirement
+/// that an operator sees (Phase 55.1 D-11, D-15, D-27 and D-29).
+const REVIEW_OPERATIONS_FRAGMENTS: &[&str] = &[
+    "review_started",
+    "review_finished",
+    "review_cap_approved",
+    "`review_findings`",
+    "safe point 5",
+    "reviewing, round",
+    "requires a review",
+];
+
+/// The review command contract (Phase 55.1 D-03, D-04, D-10, D-14, D-20,
+/// D-29 and operator Q1).
+const REVIEW_GUIDE_FRAGMENTS: &[&str] = &[
+    "[review]",
+    "requires a review",
+    "`min_lanes`",
+    "`timeout_secs`",
+    "`rounds`",
+    "`blocking_findings`",
+    "`citations`",
+    "DEVFLOW_REVIEW_RESULT",
+    "DEVFLOW_REVIEW_DIR",
+    "DEVFLOW_REVIEW_BASE",
+    "DEVFLOW_REVIEW_FROM",
+    "DEVFLOW_REVIEW_HEAD",
+    "DEVFLOW_REVIEW_ROUND",
+    "DEVFLOW_REVIEW_CAP",
+    "DEVFLOW_REVIEW_MIN_LANES",
+    "DEVFLOW_REVIEW_PHASE",
+    "DEVFLOW_REVIEW_PREVIOUS_REPORT",
+    "DEVFLOW_REVIEWERS",
+];
+
+#[test]
+fn operator_docs_document_the_review_loop() {
+    let reviewers = &[("| `devflow start", "--reviewers")];
+    assert_eq!(
+        row_findings("| `devflow start --phase N` | Begin |", reviewers),
+        ["the row starting \"| `devflow start\" lacks \"--reviewers\""]
+    );
+    assert!(
+        row_findings(
+            "| `devflow start --reviewers first,second` | Begin |",
+            reviewers
+        )
+        .is_empty()
+    );
+
+    let operations = read_doc("OPERATIONS.md");
+    let mut findings = row_findings(&operations, REVIEW_ROW_FRAGMENTS);
+    for (path, contents, fragments) in [
+        ("OPERATIONS.md", operations, REVIEW_OPERATIONS_FRAGMENTS),
+        (
+            "docs/guides/configuration.md",
+            read_doc("docs/guides/configuration.md"),
+            REVIEW_GUIDE_FRAGMENTS,
+        ),
+    ] {
+        findings.extend(
+            missing_fragments(&contents, fragments)
+                .into_iter()
+                .map(|fragment| format!("{path} does not name {fragment:?}")),
+        );
+    }
+
+    assert!(
+        findings.is_empty(),
+        "the operator docs do not document the review loop outside HTML comments:\n{}",
+        findings.join("\n")
+    );
+}
+
 /// The lines of `text` from the line equal to `heading` up to, not
 /// including, the next line starting with `## `, or to the end. `None` when no
 /// line equals `heading`.
