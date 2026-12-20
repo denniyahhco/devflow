@@ -4898,9 +4898,10 @@ mod tests {
         );
     }
 
-    /// D-15, 289-R3: a finish over a blocking review result (the approve at the cap)
-    /// records `review_cap_approved` before `workflow_finished`, naming the round, its
-    /// report and the open titles. Control: a finish over a clean round records none.
+    /// D-15, 289-R3: a finish over a blocking review result (the approve at the cap,
+    /// through the cap permit) records `review_cap_approved` before
+    /// `workflow_finished`, naming the round, its report and the open titles.
+    /// Control: a finish over a clean round, through `can_finish`, records none.
     #[test]
     fn a_finish_over_a_blocking_review_records_the_open_findings() {
         let dir = tempfile::tempdir().unwrap();
@@ -4908,7 +4909,7 @@ mod tests {
         let phase = PhaseId::new(5519);
         let mut state = with_three_rounds(noted_state(root, phase, Stage::Validate), true);
         workflow::save_state(&state).unwrap();
-        finish_run(root, &mut state, test_permit()).unwrap();
+        finish_run(root, &mut state, test_cap_permit()).unwrap();
 
         let approved = events_named(root, "review_cap_approved");
         assert_eq!(approved.len(), 1, "{approved:#?}");
@@ -5671,6 +5672,70 @@ mod tests {
             review: crate::review::ReviewFact::NotConfigured,
         };
         crate::pipeline_outcomes::can_finish(&evidence).expect("the evidence passes can_finish")
+    }
+
+    /// A permit through the D-15 cap check: GSD's `passed` with the Validate PASS
+    /// on HEAD over a clean tree, and the external review blocking at round 3 of 3.
+    fn test_cap_permit() -> FinishPermit {
+        let report = ".devflow/reviews/phase-07/round-3/report.md";
+        let evidence = crate::pipeline_outcomes::Evidence {
+            read: Ok(devflow_core::gsd_reader::StatusReport {
+                status: devflow_core::gsd_reader::GsdStatus::Passed,
+                route: String::new(),
+                next_action: None,
+                moved_files: Vec::new(),
+            }),
+            agent_pass_on_head: true,
+            no_pass_cause: None,
+            review: crate::review::ReviewFact::BlockingAtCap(crate::review::ReviewSummary {
+                round: 3,
+                cap: 3,
+                report: report.to_string(),
+                report_path: std::path::Path::new("/nonexistent").join(report),
+                findings: vec!["first title".to_string(), "second title".to_string()],
+            }),
+        };
+        crate::pipeline_outcomes::can_finish_at_cap(&evidence)
+            .expect("the evidence passes can_finish_at_cap")
+    }
+
+    /// D-15, D-22: the cap record follows the permit the run finished through, never
+    /// the stored `review_blocking`. A finish through the cap permit records
+    /// `review_cap_approved` before `workflow_finished`. Control, over the same review
+    /// fields: a finish through `can_finish` records the finish and no cap approval.
+    #[test]
+    fn only_the_cap_permit_records_a_cap_approval() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5594);
+        let mut state = with_three_rounds(noted_state(root, phase, Stage::Validate), true);
+        workflow::save_state(&state).unwrap();
+        finish_run(root, &mut state, test_cap_permit()).unwrap();
+        let approved = events_named(root, "review_cap_approved");
+        assert_eq!(approved.len(), 1, "{approved:#?}");
+        assert_eq!(approved[0]["round"], 3, "{}", approved[0]);
+        assert!(
+            last_event_position(root, "review_cap_approved")
+                < last_event_position(root, "workflow_finished"),
+            "review_cap_approved comes before workflow_finished"
+        );
+
+        // Control: the same review fields, finished through `can_finish`.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5595);
+        let mut state = with_three_rounds(noted_state(root, phase, Stage::Validate), true);
+        workflow::save_state(&state).unwrap();
+        finish_run(root, &mut state, test_permit()).unwrap();
+        assert_eq!(
+            events_named(root, "workflow_finished").len(),
+            1,
+            "control: the run finished"
+        );
+        assert!(
+            events_named(root, "review_cap_approved").is_empty(),
+            "control: a can_finish permit records no cap approval, whatever review_blocking reads"
+        );
     }
 
     /// 54.3 R2-C1: the `--until` halt's and the pause halt's `workflow_finished` name the
