@@ -1876,6 +1876,14 @@ mod finish_permit {
     #[derive(Debug)]
     pub(crate) struct FinishPermit {
         _sealed: (),
+        over_blocking_review: bool,
+    }
+
+    impl FinishPermit {
+        /// True only for the D-15 approval that finishes over a blocking review.
+        pub(crate) fn over_blocking_review(&self) -> bool {
+            self.over_blocking_review
+        }
     }
 
     /// A permit only when GSD's fresh status is `passed`, the run's Validate
@@ -1889,7 +1897,10 @@ mod finish_permit {
                 evidence.review,
                 ReviewFact::NotConfigured | ReviewFact::Clean(_)
             ))
-        .then_some(FinishPermit { _sealed: () })
+        .then_some(FinishPermit {
+            _sealed: (),
+            over_blocking_review: false,
+        })
     }
 
     /// The D-15 override: a permit when GSD's fresh status is `passed`, the
@@ -1901,7 +1912,10 @@ mod finish_permit {
         (evidence.status() == Some(GsdStatus::Passed)
             && evidence.agent_pass_on_head
             && matches!(evidence.review, ReviewFact::BlockingAtCap(_)))
-        .then_some(FinishPermit { _sealed: () })
+        .then_some(FinishPermit {
+            _sealed: (),
+            over_blocking_review: true,
+        })
     }
 }
 pub(crate) use finish_permit::{FinishPermit, can_finish, can_finish_at_cap};

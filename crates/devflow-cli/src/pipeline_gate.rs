@@ -428,16 +428,10 @@ pub(crate) fn finish_run(
     state: &mut State,
     permit: FinishPermit,
 ) -> Result<(), CliError> {
-    // D-45 rule 1: the permit is the proof `can_finish` held; it is spent here.
+    // D-15, D-22: record cap approval from the permit that allowed the finish.
+    let cap_approved = permit.over_blocking_review();
+    // D-45 rule 1: finishing spends the permit.
     let _ = permit;
-    // D-15: whether this finish is the approve at the cap that overrides a
-    // blocking review result. The cap permit (plan 03, same wave) is not yet
-    // what `finish_run` takes, so this reads the stored flag; 55.1 plan 09 Task 3
-    // replaces this one line with the permit's path, so the record follows how
-    // the run was let finish, never the stored state. (A `[review]` table
-    // removed mid-run no longer finishes a run, D-29; the permit path is still
-    // the one source of truth.) Every reader below takes `cap_approved`.
-    let cap_approved = state.review_blocking == Some(true);
     // Operator decision (2026-11-11): a permitted finish wins over a late
     // stop. A stop taken during the advance that reached this finish (after
     // the Validate gate was approved, or while an auto pass advanced) is not
