@@ -9719,6 +9719,234 @@ mod tests {
         (gsd, state)
     }
 
+    fn review_cap_config(root: &Path, stub: &Path, cap: usize) {
+        write_review_config(
+            root,
+            &format!(
+                "command = [{:?}]\nrounds = {cap}\n",
+                stub.display().to_string()
+            ),
+        );
+    }
+
+    fn return_to_validate(root: &Path, phase: PhaseId, fix: bool) -> State {
+        if fix {
+            std::fs::write(root.join("fix.txt"), "review fix\n").unwrap();
+            git_in(root, &["add", "fix.txt"]);
+            git_in(root, &["commit", "-qm", "Apply review fix"]);
+        }
+        let mut state = workflow::load_state(root, phase).unwrap();
+        state.stage = Stage::Validate;
+        workflow::save_state(&state).unwrap();
+        state
+    }
+
+    #[test]
+    fn approving_at_the_review_cap_finishes_and_records_open_findings() {
+        if !in_bounded_child(
+            "pipeline_outcomes::tests::approving_at_the_review_cap_finishes_and_records_open_findings",
+        ) {
+            return;
+        }
+        let phase = PhaseId::new(5596);
+        let script = review_result_lines(true).replace(
+            "\"blocking\": true,",
+            "\"blocking\": true, \"blocking_findings\": [\"Unbounded retry in the poller\"],",
+        );
+        let (_stub_dir, stub) = stub_review_by_call(&script, &script);
+        for approve in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let (_gsd, mut state) = review_run(root, phase, Mode::Auto, &stub);
+            review_cap_config(root, &stub, 1);
+            let answer = if approve {
+                approve_answer()
+            } else {
+                reject_answer("narrow the retry")
+            };
+            let (gate, _) = at_the_validate_gate(root, phase, &answer, || {
+                let _ = handle_validate_outcome(root, &mut state, ValidateOutcome::Passed);
+            });
+            assert_eq!(gate["gate_kind"], "clean_pass");
+            let context = gate["context"].as_str().unwrap();
+            assert!(context.contains("round 1 of 1 still blocks"), "{context}");
+            assert!(
+                context.contains("Unbounded retry in the poller"),
+                "{context}"
+            );
+            let started = events_named(root, phase, "review_started");
+            assert_eq!(started.len(), 1);
+            assert_eq!(started[0]["round"], 1);
+            assert_eq!(started[0]["cap"], 1);
+            let rounds = events_named(root, phase, "review_finished");
+            assert_eq!(rounds.len(), 1);
+            assert_eq!(rounds[0]["outcome"], "blocking");
+            if approve {
+                let stored = workflow::load_state(root, phase).unwrap();
+                assert!(stored.finished, "cap approval must finish the run");
+                assert!(events_named(root, phase, "loop_back").is_empty());
+                let events = phase_events(root, phase);
+                let approved = events
+                    .iter()
+                    .position(|event| event["event"] == "review_cap_approved")
+                    .unwrap();
+                let finished = events
+                    .iter()
+                    .position(|event| event["event"] == "workflow_finished")
+                    .unwrap();
+                assert!(approved < finished);
+                assert_eq!(events[approved]["round"], 1);
+                assert_eq!(events[approved]["report"], stored.review_reports[0]);
+                assert_eq!(
+                    events[approved]["blocking_findings"],
+                    serde_json::json!(["Unbounded retry in the poller"])
+                );
+            } else {
+                let fix = workflow::load_state(root, phase).unwrap();
+                assert!(fix.review_fix_pending);
+                assert!(
+                    fix.code_fix_note
+                        .as_deref()
+                        .unwrap()
+                        .contains("narrow the retry")
+                );
+                assert_eq!(last_loop_back_fix(root, phase).as_deref(), Some("Quick"));
+                let mut state = return_to_validate(root, phase, true);
+                let (gate, saved) = at_the_validate_gate(root, phase, &abort_answer(), || {
+                    let _ = handle_validate_outcome(root, &mut state, ValidateOutcome::Passed);
+                });
+                assert!(
+                    gate["context"]
+                        .as_str()
+                        .unwrap()
+                        .contains("round 2 of 1 still blocks")
+                );
+                let started = events_named(root, phase, "review_started");
+                assert_eq!(started.len(), 2, "a cap reject must earn one more round");
+                assert_eq!(started[1]["round"], 2);
+                assert_eq!(started[1]["from"], started[0]["head"]);
+                let finished = events_named(root, phase, "review_finished");
+                assert_eq!(finished.len(), 2);
+                assert_eq!(finished[1]["outcome"], "blocking");
+                assert_eq!(saved.review_reports.len(), 2);
+                assert_eq!(events_named(root, phase, "gate_fired").len(), 2);
+                assert_eq!(events_named(root, phase, "loop_back").len(), 1);
+                assert!(events_named(root, phase, "review_cap_approved").is_empty());
+                assert!(events_named(root, phase, "workflow_finished").is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn a_fix_pass_with_no_commit_still_ends_at_the_cap() {
+        if !in_bounded_child(
+            "pipeline_outcomes::tests::a_fix_pass_with_no_commit_still_ends_at_the_cap",
+        ) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5597);
+        let (_stub_dir, stub) = stub_review_command(true);
+        let (_gsd, mut state) = review_run(root, phase, Mode::Auto, &stub);
+        review_cap_config(root, &stub, 2);
+        let _ = handle_validate_outcome(root, &mut state, ValidateOutcome::Passed);
+        let loop_backs = events_named(root, phase, "loop_back");
+        assert_eq!(loop_backs.len(), 1);
+        assert_eq!(loop_backs[0]["reason"], "review_findings");
+        assert_eq!(last_loop_back_fix(root, phase).as_deref(), Some("Quick"));
+        let mut state = return_to_validate(root, phase, false);
+        let (gate, _) = at_the_validate_gate(root, phase, &abort_answer(), || {
+            let _ = handle_validate_outcome(root, &mut state, ValidateOutcome::Passed);
+        });
+        assert!(
+            gate["context"]
+                .as_str()
+                .unwrap()
+                .contains("round 2 of 2 still blocks"),
+            "{gate}"
+        );
+        let started = events_named(root, phase, "review_started");
+        assert_eq!(started.len(), 2);
+        assert_eq!(started[1]["round"], 2);
+        assert_eq!(started[1]["head"], started[0]["head"]);
+        assert_eq!(events_named(root, phase, "review_finished").len(), 2);
+        assert_eq!(events_named(root, phase, "gate_fired").len(), 1);
+        assert!(events_named(root, phase, "workflow_finished").is_empty());
+    }
+
+    #[test]
+    fn removing_the_review_table_mid_run_never_finishes_the_run() {
+        if !in_bounded_child(
+            "pipeline_outcomes::tests::removing_the_review_table_mid_run_never_finishes_the_run",
+        ) {
+            return;
+        }
+        let phase = PhaseId::new(5598);
+        let (_blocking_dir, blocking) = stub_review_command(true);
+        let (_failed_dir, failed) = stub_review_by_call("exit 1\n", "exit 1\n");
+        let (_clean_dir, clean) = stub_review_command(false);
+        for (stub, restore) in [(&blocking, false), (&failed, true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let (_gsd, mut state) = review_run(root, phase, Mode::Auto, stub);
+            review_cap_config(root, stub, 1);
+            state.review_required = true;
+            workflow::save_state(&state).unwrap();
+            let gates = answer_gates_with(
+                root,
+                phase,
+                Stage::Validate,
+                2,
+                |index, _| {
+                    if index == 0 {
+                        let config = if restore {
+                            "[review]\nrounds = 1\n"
+                        } else {
+                            "# Review removed\n"
+                        };
+                        std::fs::write(root.join("devflow.toml"), config).unwrap();
+                        approve_answer()
+                    } else if restore {
+                        review_cap_config(root, &clean, 1);
+                        approve_answer()
+                    } else {
+                        abort_answer()
+                    }
+                },
+                || {
+                    let _ = handle_validate_outcome(root, &mut state, ValidateOutcome::Passed);
+                },
+            );
+            assert_eq!(
+                events_named(root, phase, "workflow_finished").len(),
+                usize::from(restore),
+                "removing required review cannot finish the run"
+            );
+            assert_eq!(gates.len(), 2);
+            let context = gates[1].0["context"].as_str().unwrap();
+            assert!(
+                context.contains("failed (config)") && context.contains("abort: ends the run"),
+                "{context}"
+            );
+            assert!(
+                events_named(root, phase, "review_finished")
+                    .iter()
+                    .any(|event| { event["outcome"] == "failed" && event["failure"] == "config" })
+            );
+            assert!(events_named(root, phase, "review_cap_approved").is_empty());
+            if restore {
+                assert!(gates[1].1.review_reports.is_empty());
+                let started = events_named(root, phase, "review_started");
+                assert_eq!(started.len(), 2);
+                assert_eq!(started[1]["round"], 1);
+                assert!(workflow::load_state(root, phase).unwrap().finished);
+            } else {
+                assert!(!workflow::load_state(root, phase).is_ok_and(|state| state.finished));
+            }
+        }
+    }
+
     /// 55.1 (D-13, D-22): a failed round opens the failure gate; approving it
     /// runs the same round number again, the failed attempt counts nothing, and
     /// a clean rerun finishes the run.
@@ -10696,12 +10924,47 @@ mod tests {
         strip_first_kind: bool,
         handler: impl FnOnce() + Send,
     ) -> Vec<(serde_json::Value, State)> {
+        let gate_path = Gates::gate_path(root, phase, stage);
+        let seen = answer_gates_with(
+            root,
+            phase,
+            stage,
+            answers.len(),
+            |index, gate| {
+                if strip_first_kind && index == 0 {
+                    let mut old = gate.clone();
+                    old.as_object_mut().unwrap().remove("gate_kind");
+                    std::fs::write(&gate_path, serde_json::to_string_pretty(&old).unwrap())
+                        .unwrap();
+                }
+                answers[index].clone()
+            },
+            handler,
+        );
+        assert_eq!(
+            seen.len(),
+            answers.len(),
+            "the handler returned before all expected gates; events: {:?}",
+            phase_events(root, phase)
+        );
+        seen
+    }
+
+    /// Answer up to the given number of gates with a fixture callback.
+    fn answer_gates_with(
+        root: &Path,
+        phase: PhaseId,
+        stage: Stage,
+        gate_count: usize,
+        mut answer: impl FnMut(usize, &serde_json::Value) -> devflow_core::gates::GateResponse,
+        handler: impl FnOnce() + Send,
+    ) -> Vec<(serde_json::Value, State)> {
         const GATE_OPENS_WITHIN: std::time::Duration = std::time::Duration::from_secs(30);
         let gate_path = Gates::gate_path(root, phase, stage);
         std::thread::scope(|scope| {
             let waiter = scope.spawn(handler);
             let mut seen: Vec<(serde_json::Value, State)> = Vec::new();
-            for answer in answers {
+            for index in 0..gate_count {
                 let started = std::time::Instant::now();
                 let gate = loop {
                     let current = std::fs::read_to_string(&gate_path)
@@ -10714,12 +10977,10 @@ mod tests {
                     {
                         break gate;
                     }
-                    assert!(
-                        !waiter.is_finished(),
-                        "the handler returned before gate {} at {stage}; events: {:?}",
-                        seen.len() + 1,
-                        phase_events(root, phase)
-                    );
+                    if waiter.is_finished() {
+                        waiter.join().unwrap();
+                        return seen;
+                    }
                     assert!(
                         started.elapsed() < GATE_OPENS_WITHIN,
                         "gate {} at {stage} did not open within {GATE_OPENS_WITHIN:?}",
@@ -10728,13 +10989,7 @@ mod tests {
                     std::thread::sleep(std::time::Duration::from_millis(10));
                 };
                 let at_gate = workflow::load_state(root, phase).unwrap();
-                if strip_first_kind && seen.is_empty() {
-                    let mut old = gate.clone();
-                    old.as_object_mut().unwrap().remove("gate_kind");
-                    std::fs::write(&gate_path, serde_json::to_string_pretty(&old).unwrap())
-                        .unwrap();
-                }
-                answer_open_gate(root, phase, stage, answer).unwrap();
+                answer_open_gate(root, phase, stage, &answer(index, &gate)).unwrap();
                 seen.push((gate, at_gate));
             }
             waiter.join().unwrap();
