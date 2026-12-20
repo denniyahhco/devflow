@@ -51,7 +51,7 @@ pub(crate) fn after_code_failure(
                 project_root,
                 state,
                 (Stage::Code, label),
-                (&context, &context),
+                (context.as_str(), context.as_str()).into(),
                 false,
             )
         }

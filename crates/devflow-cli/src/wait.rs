@@ -216,6 +216,9 @@ enum Observation {
         stage: Option<Stage>,
         /// Whether the liveness read ran out of time.
         slow: bool,
+        /// The review round running at Validate, as [`commands::review_progress`]
+        /// words it ([`reviewing_now`]).
+        reviewing: Option<String>,
     },
     /// The state file exists and does not load.
     Unloadable(String),
@@ -311,6 +314,8 @@ struct Carried {
     last_stage: Option<Stage>,
     /// Whether the last liveness read ran out of time.
     slow: bool,
+    /// The review round the latest running poll saw; replaced on every running poll.
+    reviewing: Option<String>,
     /// A terminal stop whose runner was still exiting, as of the latest poll.
     exiting: Option<WaitOutcome>,
 }
@@ -328,7 +333,7 @@ impl Carried {
         if let Some(error) = self.load_error.as_deref().filter(|_| self.failed_loads > 0) {
             return unloadable(phase, error);
         }
-        still_running(phase, self.last_stage, self.slow)
+        still_running(phase, self.last_stage, self.slow, self.reviewing.as_deref())
     }
 }
 
@@ -373,11 +378,16 @@ fn wait_noting(
                 carried.failed_loads = 0;
                 carried.exiting = Some(outcome);
             }
-            Observation::Running { stage, slow } => {
+            Observation::Running {
+                stage,
+                slow,
+                reviewing,
+            } => {
                 carried.failed_loads = 0;
                 carried.exiting = None;
                 carried.last_stage = stage.or(carried.last_stage);
                 carried.slow = slow;
+                carried.reviewing = reviewing;
             }
             Observation::Unloadable(error) => {
                 carried.exiting = None;
@@ -568,7 +578,11 @@ fn no_run(phase: PhaseId, liveness: &Result<RunnerLiveness, LivenessError>) -> O
     let slow = matches!(liveness, Err(LivenessError::OutOfTime(_)));
     match liveness {
         Err(LivenessError::Failed(why)) => Observation::Stop(liveness_error(phase, why)),
-        _ if runner_held(liveness) || slow => Observation::Running { stage: None, slow },
+        _ if runner_held(liveness) || slow => Observation::Running {
+            stage: None,
+            slow,
+            reviewing: None,
+        },
         _ => Observation::Stop(WaitOutcome {
             code: 1,
             line: format!("phase {phase}: no run and no record of one"),
@@ -589,17 +603,24 @@ fn state_observation(
     if let Some(outcome) = terminal_stop(state) {
         return Ok(once_exited(runner_held(liveness), outcome));
     }
-    let running = Observation::Running {
+    let running = |reviewing| Observation::Running {
         stage: Some(state.stage),
         slow: matches!(liveness, Err(LivenessError::OutOfTime(_))),
+        reviewing,
     };
     Ok(match liveness {
-        Err(LivenessError::OutOfTime(_)) | Ok(RunnerLiveness::Stopping { .. }) => running,
+        Err(LivenessError::OutOfTime(_)) | Ok(RunnerLiveness::Stopping { .. }) => running(None),
         Err(LivenessError::Failed(why)) => Observation::Stop(liveness_error(phase, why)),
         Ok(RunnerLiveness::NotLive) => Observation::Stop(runner_dead(state)),
-        Ok(RunnerLiveness::Live { .. }) => {
-            live_stop(project_root, state, held, reads)?.map_or(running, Observation::Stop)
-        }
+        Ok(RunnerLiveness::Live { .. }) => match live_stop(project_root, state, held, reads)? {
+            Some(stop) => Observation::Stop(stop),
+            // [auto] Research open question 4: only a live run at Validate with no stop
+            // to report can be in a review round.
+            None if state.stage == Stage::Validate => {
+                running(reviewing_now(project_root, phase, reads)?)
+            }
+            None => running(None),
+        },
     })
 }
 
@@ -906,6 +927,20 @@ fn recorded_outcome(phase: PhaseId, event: &serde_json::Value) -> WaitOutcome {
     }
 }
 
+/// The review round running now, as [`commands::review_progress`] words it: the phase's
+/// last event that [`commands::is_review_marker`] matches, when it is a
+/// `review_started`. A finished round, a stage launched since, or no round at all is
+/// `None`.
+fn reviewing_now(
+    project_root: &Path,
+    phase: PhaseId,
+    reads: &mut Reads<'_>,
+) -> Result<Option<String>, Late> {
+    reads.begin(ReadPhase::EventLog)?;
+    let last = last_phase_event(project_root, phase, reads, commands::is_review_marker)?;
+    Ok(last.as_ref().and_then(commands::review_progress))
+}
+
 /// How much of the event log one read takes before the deadline is checked again.
 const EVENT_LOG_CHUNK: usize = 64 * 1024;
 
@@ -1197,10 +1232,19 @@ fn first_after(
 }
 
 /// The line and code of a run still running at the deadline (D-03, D-04); `slow` when
-/// the user manager did not answer within the bound (C3).
-fn still_running(phase: PhaseId, stage: Option<Stage>, slow: bool) -> WaitOutcome {
+/// the user manager did not answer within the bound (C3); `reviewing`, the review round
+/// running at Validate, after the stage.
+fn still_running(
+    phase: PhaseId,
+    stage: Option<Stage>,
+    slow: bool,
+    reviewing: Option<&str>,
+) -> WaitOutcome {
     let at = stage
         .map(|stage| format!(" in {stage}"))
+        .unwrap_or_default();
+    let review = reviewing
+        .map(|phrase| format!(" ({phrase})"))
         .unwrap_or_default();
     let why = if slow {
         " — the user service manager did not answer within the bound;"
@@ -1210,7 +1254,7 @@ fn still_running(phase: PhaseId, stage: Option<Stage>, slow: bool) -> WaitOutcom
     WaitOutcome {
         code: STILL_RUNNING_EXIT_CODE,
         line: format!(
-            "phase {phase}: still running{at}{why} call `devflow wait --phase {phase}` again"
+            "phase {phase}: still running{at}{review}{why} call `devflow wait --phase {phase}` again"
         ),
     }
 }
@@ -1330,6 +1374,85 @@ mod tests {
         assert!(
             line.contains(&format!("devflow gate reject {target}")),
             "{line}"
+        );
+    }
+
+    /// [auto] Research open question 4: a wait that times out during a review round
+    /// names the round and the cap, read from the phase's last review marker; a finished
+    /// round, or a stage launched after the round started, names none.
+    #[test]
+    fn a_running_review_is_named_in_the_still_running_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5530);
+        let mut on_read = |_: ReadPhase| {};
+        let mut reads = Reads {
+            deadline: Instant::now() + Duration::from_secs(60),
+            first_poll: true,
+            on_read: &mut on_read,
+        };
+        let mut now = || match reviewing_now(root, phase, &mut reads) {
+            Ok(reviewing) => reviewing,
+            Err(Late) => panic!("the first poll is never late"),
+        };
+        let running = Some("reviewing, round 2 of 3".to_string());
+
+        events::emit(
+            root,
+            phase,
+            "stage_launched",
+            serde_json::json!({"stage": "validate"}),
+        );
+        events::emit(
+            root,
+            phase,
+            "review_started",
+            serde_json::json!({"round": 2, "cap": 3}),
+        );
+        assert_eq!(now(), running, "round 2 of 3 is running");
+        events::emit(root, phase, "pause_requested", serde_json::json!({}));
+        assert_eq!(now(), running, "an unrelated later event does not hide it");
+        events::emit(
+            root,
+            phase,
+            "review_finished",
+            serde_json::json!({"round": 2}),
+        );
+        assert_eq!(now(), None, "the round finished");
+        events::emit(
+            root,
+            phase,
+            "review_started",
+            serde_json::json!({"round": 3, "cap": 3}),
+        );
+        events::emit(
+            root,
+            phase,
+            "stage_launched",
+            serde_json::json!({"stage": "code"}),
+        );
+        assert_eq!(now(), None, "a stage launched after the round started");
+
+        assert_eq!(
+            still_running(
+                phase,
+                Some(Stage::Validate),
+                false,
+                Some("reviewing, round 2 of 3")
+            )
+            .line,
+            format!(
+                "phase {phase}: still running in validate (reviewing, round 2 of 3) — call \
+                 `devflow wait --phase {phase}` again"
+            )
+        );
+        assert_eq!(
+            still_running(phase, Some(Stage::Validate), false, None).line,
+            format!(
+                "phase {phase}: still running in validate — call `devflow wait --phase {phase}` \
+                 again"
+            ),
+            "no review, today's line"
         );
     }
 

@@ -484,6 +484,13 @@ Where the two diverge, `CONTRIBUTING.md` wins; update it first, then this file.
 
 ## 6. Claude Code / agent tooling — mostly [GLOBAL], currently unversioned
 
+- [ ] **[WORKSPACE]** The untracked `devflow.toml` in the main checkout points
+  `[review].command` at `scripts/review-diff.sh`. Install `agy`, `codex`, `pi`,
+  `~/.local/bin/record-external-review`, `jq`, GNU `timeout`, and `tar`. Override the
+  reviewer models with `REVIEW_DIFF_AGY_MODEL`, `REVIEW_DIFF_CODEX_MODEL`, or
+  `REVIEW_DIFF_PI_MODEL`. Pi uses the configured `litellm` provider. Phase close-out
+  uses `jq` when review round reports exist.
+
 - [ ] **[GLOBAL]** `~/.claude/CLAUDE.md` is a **symlink** to `~/.config/agents/AGENTS.md` — your
   actual global instructions file (RULE ZERO, reporting style, coding methodology, etc.).
 - [ ] **[GLOBAL]** `~/.claude/rules/*.md` — `git-workflow.md`, `code-style.md`, `context7.md`,

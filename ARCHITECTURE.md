@@ -3,8 +3,9 @@
 DevFlow is an opinionated CLI that drives a fixed 3-stage pipeline
 (Plan → Code → Validate) end-to-end: it launches a coding
 agent per stage, evaluates whether the agent succeeded, fires human gates at
-Validate, and ends the run when Validate passes, leaving the worktree and
-branch as Validate left them. This document describes the implementation as it
+Validate, and finishes after a passing Validate and any configured
+[external review](OPERATIONS.md#external-review-before-a-run-finishes),
+leaving the worktree and branch as Validate left them. This document describes the implementation as it
 actually exists; treat the named source files as the source of truth if this
 drifts.
 
@@ -30,7 +31,7 @@ Plan → Code → Validate
 ```
 
 - `Stage::next()` defines the linear transitions; `Validate` is terminal
-  (`next()` returns `None`), and a passing Validate ends the run.
+  (`next()` returns `None`). Any configured external review runs before finish.
 - `Stage::is_agent_stage()` is true for `Plan` and `Code` — these
   launch a headless coding agent driven by a GSD slash command
   (`Stage::gsd_command()`): `/gsd-plan-phase {N}`, `/gsd-execute-phase {N}`.
@@ -374,26 +375,29 @@ backs:
 `cleanup_merged`.
 
 DevFlow does not merge, open a pull request, bump a version, tag or delete a
-branch: there is no Ship stage. A passing Validate ends the run
-(`finish_run()`), leaving the worktree and `feature/phase-NN` as Validate left
-them; integrating the branch is the operator's step. `finish_run()` takes a
-`FinishPermit`, which only `can_finish` makes: GSD's fresh status is `passed`
-and the run's Validate agent PASS is recorded on the current commit over a
-clean tree (D-45, D-46). A permitted finish wins over a late `devflow stop`,
+branch. A passing Validate can finish the run after any configured
+[external review](OPERATIONS.md#external-review-before-a-run-finishes).
+`finish_run()` keeps the worktree and `feature/phase-NN` for the operator
+to integrate. It takes a `FinishPermit` from `can_finish` when GSD's fresh
+status is `passed`, the Validate agent PASS is recorded on the current
+commit over a clean tree, and any configured review is clean (D-45, D-46,
+55.1 D-22). `can_finish_at_cap` makes a permit with the same Validate
+evidence after the operator approves a blocking review at the cap (55.1 D-15). A permitted finish wins over a late `devflow stop`,
 which then reports that the run had already finished.
 
 ## Configuration
 
 DevFlow has no initialization step. Workflow options remain CLI flags to
 `devflow start` (`crates/devflow-cli/src/main.rs`, `Command::Start`). An
-optional minimal `devflow.toml` contains only reliability knobs:
-`capture_retention` and `external_verify_enabled`.
+optional `devflow.toml` holds reliability settings and external review configuration.
 
 | Flag | Purpose |
 |---|---|
 | `--phase N` | Phase number to work on |
 | `--agent claude\|codex\|opencode` | Agent to launch |
-| `--mode auto\|supervise` | `auto` runs unattended and finishes on a passing Validate (gating only on repeated Validate failure, plus never-silent failure gates); `supervise` also gates every Validate |
+| `--mode auto\|supervise` | `auto` can finish after a passing Validate and any configured external review. `supervise` also requires approval to finish |
+| `--reviewers <list>` | Override reviewer names for the run |
+| `--review-rounds <n>` | Override the review round cap for the run |
 | `--no-worktree` | Run in the primary checkout instead of an isolated worktree |
 | `--dry-run` | Print the pipeline that would run without launching anything |
 

@@ -1,8 +1,7 @@
 # Configuration
 
 DevFlow requires no initialization step. Workflow options are supplied as
-flags to `devflow start`; an optional minimal `devflow.toml` controls only
-reliability knobs.
+flags to `devflow start`; an optional `devflow.toml` configures reliability and external review.
 
 ```toml
 capture_retention = 5
@@ -98,6 +97,73 @@ sets `enabled = true`, also list in `exclude_label_phases` every phase whose
 recorded answers were not yours (answered by an agent or a default), so they
 are never used as evidence of how you answer.
 
+## External review (`[review]`)
+
+Set `command` in `devflow.toml` to review a passing Validate before the run
+can finish. This example assumes you have supplied the command in the worktree.
+
+```toml
+[review]
+command = ["tools/review.sh"]
+reviewers = ["first", "second"]
+min_lanes = 2
+timeout_secs = 2700
+rounds = 3
+```
+
+| Key | Default | Meaning |
+|---|---|---|
+| `command` | unset | Argument array. A relative program path containing a slash resolves against the phase worktree. A bare program name resolves through PATH. A new run without a command has no external review |
+| `reviewers` | empty | Reviewer names passed comma-separated in `DEVFLOW_REVIEWERS`. The command can use its own defaults when the list is empty |
+| `min_lanes` | 2 | Minimum number of lanes that must return a review |
+| `timeout_secs` | 2700 | Time limit per round in seconds |
+| `rounds` | 3 | Number of counted rounds before a blocking result requires a decision |
+
+DevFlow validates the table values and rejects unknown keys by name as
+`review.<key>`. With a command configured, a nonempty reviewer list shorter
+than `min_lanes` is refused.
+
+A run started with a command requires a review throughout its life. Removing
+the table or command or making the table invalid causes a `config` failure
+at the review gate. Restore the configuration and approve to retry the
+round. Abort to end the run and drop the requirement. DevFlow reads the
+other settings again each round. This protects against accidental or shared
+configuration edits. An agent with write access to run state can still change
+that requirement.
+
+The command runs in the phase worktree with standard input closed. It receives
+these environment variables.
+
+| Variable | Meaning |
+|---|---|
+| `DEVFLOW_REVIEW_RESULT` | File where the command writes its result JSON |
+| `DEVFLOW_REVIEW_DIR` | Directory for this round's files |
+| `DEVFLOW_REVIEW_BASE` | Merge base between the run's base branch and the commit under review |
+| `DEVFLOW_REVIEW_FROM` | Diff start. The merge base in round 1 and the last reviewed commit in later rounds |
+| `DEVFLOW_REVIEW_HEAD` | Commit under review |
+| `DEVFLOW_REVIEW_ROUND` | Round number starting at 1 |
+| `DEVFLOW_REVIEW_CAP` | Configured round cap |
+| `DEVFLOW_REVIEW_MIN_LANES` | Minimum number of qualifying lanes |
+| `DEVFLOW_REVIEW_PHASE` | Phase ID |
+| `DEVFLOW_REVIEW_PREVIOUS_REPORT` | Path to the last accepted report. Set from round 2 onward |
+| `DEVFLOW_REVIEWERS` | Effective reviewer names as a comma-separated list, empty when the command supplies its own defaults |
+
+The result JSON contains a Boolean `blocking`, a `lanes` array, and a
+`report` path for an existing file inside `DEVFLOW_REVIEW_DIR`. Each lane
+has a `name` and an `outcome` of `findings`, `clean`, `dropped`, or
+`skipped`. A lane may include a `reason` and a numeric `citations` count.
+DevFlow records the count without using it to decide the result. Only distinct lane names with
+a `findings` or `clean` outcome count toward `min_lanes`.
+
+The optional `blocking_findings` array contains one-line titles for display
+and the event log. Titles can be shortened to fit the gate. If titles are
+absent, the gate points to the report. Routing uses `blocking`. A missing,
+unreadable or invalid result, a nonzero exit, a timeout, or too few lanes
+returning reviews fails the round even if the result says it blocks.
+
+See [the review loop](../../OPERATIONS.md#external-review-before-a-run-finishes)
+for the routes and gate answers.
+
 ## Standing answers (`[[standing_answer]]`)
 
 A standing answer is a rule you write once: when an agent asks a question that
@@ -151,7 +217,9 @@ auto-answer learns how you answer.
 |---|---|
 | `--phase N` | Phase number to execute |
 | `--agent claude\|codex\|opencode\|pi` | Agent to launch |
-| `--mode auto\|supervise` | `auto` runs unattended and finishes on a passing Validate (gating only on repeated Validate failure, plus never-silent failure gates); `supervise` also gates every Validate for human review |
+| `--mode auto\|supervise` | `auto` can finish on a passing Validate after any configured external review. Review failures, reviewer changes and blocking findings at the cap open gates. `supervise` also requires human approval before finishing |
+| `--reviewers <list>` | Override the reviewer names for this run |
+| `--review-rounds <n>` | Override the review round cap for this run |
 | `--no-worktree` | Run directly in the primary checkout instead of an isolated worktree (worktree is the default) |
 | `--dry-run` | Check, read-only, what a real start would refuse, then print the pipeline that would run; launches and writes nothing and names the start checks it skips |
 

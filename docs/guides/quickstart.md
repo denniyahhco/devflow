@@ -45,10 +45,11 @@ devflow resume --phase 3       # continue a stopped run as a new unit
 
 ## Finishing
 
-A passing Validate ends the run. DevFlow keeps the worktree and the
-`feature/phase-NN` branch and does not merge, tag or open a pull request:
-integrating the branch is your step. In `--mode supervise` the run pauses at
-a human gate before it finishes:
+A passing Validate can finish the run after any configured
+[external review](../../OPERATIONS.md#external-review-before-a-run-finishes).
+DevFlow keeps the worktree and the `feature/phase-NN` branch for you to
+integrate. In `--mode supervise` the run pauses at a human gate before
+it finishes:
 
 ```bash
 devflow gate list

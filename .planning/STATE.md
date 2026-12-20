@@ -2,19 +2,19 @@
 gsd_state_version: "1.0"
 milestone: v4.0
 milestone_name: milestone (ACTIVE — Session Continuity)
-current_phase: "55.1"
-current_phase_name: Review loop before a run finishes
+current_phase: "55.2"
+current_phase_name: Auto-answer reach and calibration on evidence
 status: planning
-stopped_at: "Paused at 55.1 replan: wait for Plan to halt, check revised plans against 55.1-REVIEWS.md"
-last_updated: "2026-12-19T11:13:45.858Z"
-last_activity: 2026-12-18
-last_activity_desc: Phases 55.1 (review loop) and 55.2 (auto-answer) inserted ahead of 56
-state_head: 2c5a2025acb111f46c742a19739a76bac36bab4c
+stopped_at: Phase 55.1 complete, ready to plan Phase 55.2
+last_updated: "2026-12-20T18:51:51.205Z"
+last_activity: 2026-12-20
+last_activity_desc: Phase 55.1 complete, transitioned to Phase 55.2
+state_head: 44a34e9b62bbc50d504a4ab6dfe25c25b6e2dd70
 progress:
   total_phases: 20
   completed_phases: 1
-  total_plans: 287
-  completed_plans: 287
+  total_plans: 298
+  completed_plans: 298
   percent: 5
 last_gate_trip: 54.8-43/1
 ---
@@ -83,7 +83,7 @@ See: `.planning/PROJECT.md` (updated 2026-12-16)
 **Core value:** a coding session that outlives any one agent — the session is the repository, so another agent
 continues the same work when one runs out of quota or budget, and the run asks a human only for the decisions nothing
 else can make (restated by the operator 2026-11-08).
-**Current focus:** Phase 56 — devflow init and run chaining
+**Current focus:** Phase 55.1 — Review loop before a run finishes
 
 ## Operator Next Steps
 
@@ -179,10 +179,10 @@ change earns 2.0.
 
 ## Current Position
 
-Phase: 55.1 — Review loop before a run finishes
+Phase: 55.2 — Auto-answer reach and calibration on evidence
 Plan: Not started
 Status: Ready to plan
-Last activity: 2026-12-18 — Phases 55.1 (review loop) and 55.2 (auto-answer) inserted ahead of 56
+Last activity: 2026-12-20 — Phase 55.1 complete, transitioned to Phase 55.2
 ## Recently Shipped
 
 - **Phase 21 — Operator Legibility & Observability (Complete + Verified +
@@ -708,6 +708,8 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | 261207-pj1 | Close 54.6 D-01 gap: widen strip_recommendation markers (operator fix note) | 2026-12-07 | abcabb4 | [261207-pj1-close-54-6-d-01-gap-widen-strip-recommen](./quick/261207-pj1-close-54-6-d-01-gap-widen-strip-recommen/) |
 | 261207-rpd | Jev-only stripper: strip only (recommended...) parentheticals; revert abcabb4 widening; amend D-01 rules 1-2 | 2026-12-07 | 2f13458 | [261207-rpd-jev-only-stripper-strip-only-recommended](./quick/261207-rpd-jev-only-stripper-strip-only-recommended/) |
 | 261209-d20 | Record operator decisions of 2026-12-09 in the 54.7 verification and validation reports; re-verify (human_needed) | 2026-12-09 | ea77736 | [261209-d20-record-operator-decisions-2026-12-09-in-](./quick/261209-d20-record-operator-decisions-2026-12-09-in-/) |
+| 261220-09k | Fix Phase 55.1 reviewer approval and report destination verification gaps | 2026-12-20 | 4b8d078 | [261220-09k-fix-phase-55-1-reviewer-approval-and-rep](./quick/261220-09k-fix-phase-55-1-reviewer-approval-and-rep/) |
+| 261220-c1a | Fix five D-26 review defects | 2026-12-20 | e8b969d | [261220-c1a-fix-five-d-26-review-defects](./quick/261220-c1a-fix-five-d-26-review-defects/) |
 
 ## Decisions
 
@@ -1390,6 +1392,39 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 55]: 55-13: #434 launch guard removed on agent-hooks PR #24 (58f3528, CI green); merge and chezmoi refresh left to the operator
 - [Phase 55]: 55-14: the loop-back pause halt records until_halt_target Some(Code) (no new field); resume_advance ignores a pause target equal to the halted stage, and paused_at_a_loop_back_to_code routes the resumed Code fix pass on utilization
 - [Phase 55]: 55-14: refuse_resume_handoff records agent_health_check_timed_out (during resume) for both resume --agent refusal branches, keyed on health_check_timed_out
+- [Phase 55.1]: Operator 2026-12-18 (plan-phase Q1, via devflow_ask): D-04 gains optional blocking_findings titles, display only; routing on blocking alone; missing/empty falls back to report path; truncated to 450-char gate display
+- [Phase 55.1]: Operator 2026-12-18 (plan-phase Q2, via devflow_ask): close-phase.sh pr copies round reports to NN-REVIEW-R<n>.md before the PR cut; no reports = no-op message, never refuses; note report path points at the committed copy
+- [Phase 55.1]: [auto] Review gates reuse GateKind::CleanPass with their own lead line (D-23 forbids a new variant)
+- [Phase 55.1]: [auto] Review-driven fix reuses the /gsd-quick prompt; the note's first line names the review round (research Q2)
+- [Phase 55.1]: [auto] 'reviewing, round n of cap' derived from review_started/review_finished events, not a state flag (research Q4)
+- [Phase 55.1]: [auto] Review base = merge-base with base_branch recorded at round 1; round 1 clears the phase reviews dir so close-out copies only this run's rounds
+- [Phase 55.1]: [auto] Wrapper scripts/review-diff.sh and its test are workspace-only (name host reviewer CLIs/models); review note points at the committed REVIEW-R<n> copy
+- [Phase 55.1]: [auto] Cap approval is recorded from a private FinishPermit flag set only by can_finish_at_cap, not the stored review_blocking flag (checker round 1 I5)
+- [Phase 55.1]: [auto] 55.1-01: parse_result refuses a report outside the round directory (lexical) as NoReport, so state and event report paths stay project-relative; plan 02 adds symlink and .. confinement
+- [Phase 55.1]: [auto] 55.1-01: review_config refuses a wrong-typed [review] key naming review.<key> instead of defaulting it, so a configured review is never misread; plan 02 owns full validation
+- [Phase 55.1]: [auto] 55.1-01: a round-directory preparation error is ReviewFailure::Spawn (a gating review failure), not a CliError
+- [Phase 55.1]: [auto] The D-20 reviewers-under-min_lanes refusal applies only when [review] has a command; per-key checks run regardless (keeps plan 01 no_command_key_means_not_configured Ok(None))
+- [Phase 55.1]: [auto] run_round reports a base-branch resolution failure as ReviewFailure::Git, since review_base_for returns one String error for both git reads
+- [Phase 55.1]: [auto] blocking_findings with any non-string element is an empty list (all-strings rule), not the strings kept
+- [Phase 55.1]: [auto] reviewer_change computes the review base only when an argv entry is inside the worktree, so a command outside it never yields Failed(Git)
+- [Phase 55.1]: [auto] Reviewer git reads use --literal-pathspecs, --no-ext-diff and --no-textconv: argv paths are literal and only the exit code is needed
+- [Phase 55.1]: [auto] 55.1-03: review_row takes the Evidence, not only the ReviewFact, because its finish rows call can_finish and can_finish_at_cap on the whole evidence
+- [Phase 55.1]: [auto] 55.1-03: the rule-6 strategy weights passed, a recorded head on HEAD and a clean tree, and runs 4096 cases; at uniform weights about 1 input in 108 reached the review rows and the cap-approve finish was missed in 1 of 5 runs
+- [Phase 55.1]: [auto] 55.1-03: Task 2 is test-only (routes built in Task 1), so one test commit; its red was the extended property failing on the old rule_six
+- [Phase 55.1]: [auto] 55.1-04: review_cap_approved is emitted whenever cap_approved holds (report null if none), so a cap approval is never silent
+- [Phase 55.1]: [auto] 55.1-04: RED evidence for assertion tests taken from a nextest JUnit report via a scratch --tool-config-file profile, classified RED_EVIDENCE_OK
+- [Phase 55.1]: [auto] Route the Pi lane through LiteLLM because its configured DeepSeek alias is available on this host
+- [Phase 55.1]: [auto] Use a loopback-capable test process with isolated Git settings and the C locale because focused controls reproduced all three host-environment failures
+- [Phase 55.1]: [auto] 55.1-05: RED commits carry no-op stubs so each target compiles and fails on its planned assertion (JUnit RED_EVIDENCE_OK), not as a compile failure
+- [Phase 55.1]: [auto] 55.1-05: start and resume_with_fallback are #[cfg(test)] delegations to start_with_review/resume_with_review (signatures kept), as resume already was
+- [Phase 55.1]: [auto] 55.1-05: resume re-checks reviewers saved at start only when a [review] command is configured; D-29 Failed{Config} covers a removed command
+- [Phase 55.1]: [auto] 55.1-05: the --verbose run line carries the reviewing phrase after the stage via RunStatus::line_reviewing
+- [Phase 55.1]: [auto] 55.1-08: review.rs copies the waitid WNOWAIT leader probe instead of making opencode.rs's pub (no devflow-core API change for a CLI need)
+- [Phase 55.1]: [auto] 55.1-08: resolve_program joins a relative review command onto the worktree although Linux std already chdirs before exec; std calls the case platform-specific
+- [Phase 55.1]: [auto] 55.1-08: removed stale dead_code allows on ReviewFlags, check_flags and findings_line; all three are used and clippy -D warnings stays clean
+- [Phase 55.1]: [auto] Use the configured 30-minute workspace gate timeout — A 240-second cap interrupted an otherwise progressing workspace run
+- [Phase 55.1]: [auto] Keep the stale approval fixture at the same HEAD — Switch between committed reviewer versions so Validate PASS stays current while the gate is pending.
+- [Phase 55.1]: [auto] Run D-26 repairs in the existing phase worktree — The operator requested a quick fix tied to the reviewed branch.
 
 ## Roadmap Evolution
 
@@ -1786,12 +1821,18 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 55 P12 | 38 min | 2 tasks | 12 files |
 | Phase 55 P13 | 5min | 1 tasks | 2 files |
 | Phase 55 P14 | 33 min | 3 tasks | 5 files |
+| Phase 55.1 P01 | 31 min | 2 tasks | 7 files |
+| Phase 55.1 P02 | 26 min | 3 tasks | 1 files |
+| Phase 55.1 P03 | 31min | 3 tasks | 1 files |
+| Phase 55.1 P04 | 17min | 2 tasks | 1 files |
+| Phase 55.1 P05 | 25 min | 2 tasks | 4 files |
+| Phase 55.1 P08 | 18 min | 2 tasks | 1 files |
 
 ## Session
 
-**Last session:** 2026-12-19T11:13:39.553Z
-**Stopped at:** Paused at 55.1 replan: wait for Plan to halt, check revised plans against 55.1-REVIEWS.md
-**Resume file:** .planning/phases/55.1-review-loop-before-a-run-finishes/55.1-CONTEXT.md
+**Last session:** 2026-12-20T03:41:33.530Z
+**Stopped at:** Phase 55.1 complete, ready to plan Phase 55.2
+**Resume file:** None
 
 ## Operator Next Steps
 

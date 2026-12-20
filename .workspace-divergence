@@ -32,6 +32,10 @@ only crates/devflow-cli/tests/fixtures/nyquist-signoff
 only scripts/close-phase.sh
 only crates/devflow-cli/tests/close_phase_script.rs
 
+# Workspace review command and fake-lane tests for the operator's reviewer CLIs.
+only scripts/review-diff.sh
+only crates/devflow-cli/tests/review_diff_script.rs
+
 # Personal ci-run opt-in (usain test router); develop does not carry it
 only .github/test-routing.toml
 only .github/workflows/agent-test.yml
