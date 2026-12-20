@@ -661,11 +661,12 @@ changes are untracked, added or modified files in the phase's own directory
 (`.planning/phases/<phase>/`, where GSD's code review, security audit and
 verifier write), DevFlow commits them through GSD's commit, hooks included,
 before it records the pass, reads GSD's status again on the commit, and writes
-a `validate_artifacts_commit` event. Nothing is committed, and the pass is
-still refused, when a change sits anywhere else (a staged GSD runtime file
-included), a file is deleted, renamed or unmerged, git quotes a path (a quote,
-backslash or control character in its name), a merge, cherry-pick, revert or
-rebase is in progress, or GSD resolves a planning directory other than the
+a `validate_artifacts_commit` event; the run routes on that second read.
+DevFlow commits nothing, and the clean-tree rule decides as before, when a
+change sits anywhere else (a staged GSD runtime file included), a file is
+deleted, renamed or unmerged, git quotes a path (a non-ASCII name, a quote, a
+backslash or a control character), a merge, rebase, cherry-pick, revert or
+`git am` is in progress, or GSD resolves a planning directory other than the
 project's own `.planning/`. Approving an
 `ambiguous_verdict` gate no longer advances the run: an ambiguous verdict
 records no Validate pass, so approve over `passed` runs Validate again, and a

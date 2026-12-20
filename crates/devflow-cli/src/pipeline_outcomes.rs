@@ -1782,18 +1782,12 @@ fn tree_entries(evidence_root: &Path) -> Result<Vec<(String, String)>, String> {
 }
 
 /// Every entry of `git status --porcelain --untracked-files=all` over
-/// `evidence_root` as `(status columns, path)`, or git's error. Non-ASCII
-/// paths are printed as they are (`core.quotePath=false`); git still quotes a
-/// path that holds a quote, a backslash or a control character.
+/// `evidence_root` as `(status columns, path)`, or git's error. A path git
+/// quotes (a non-ASCII or non-UTF-8 name, a quote, a backslash, a control
+/// character) keeps its quotes.
 fn raw_tree_entries(evidence_root: &Path) -> Result<Vec<(String, String)>, String> {
     let output = devflow_core::git::hermetic_command("git", evidence_root)
-        .args([
-            "-c",
-            "core.quotePath=false",
-            "status",
-            "--porcelain",
-            "--untracked-files=all",
-        ])
+        .args(["status", "--porcelain", "--untracked-files=all"])
         .output()
         .map_err(|error| format!("git status could not run: {error}"))?;
     if !output.status.success() {
@@ -1824,7 +1818,7 @@ const COMMITTABLE_ARTIFACT_STATES: &[&str] = &["??", " M", "M ", "MM", "A ", "AM
 /// is skipped, as the clean-tree read skips it; a staged one counts, because a
 /// commit could carry it. `None` when nothing is left, or when any entry is
 /// outside that directory, in another state, or a path git quoted: then
-/// nothing is committed and the clean-tree rule refuses the pass as before.
+/// nothing is committed.
 fn validate_artifacts_to_commit(
     entries: &[(String, String)],
     phase_dir: &str,
@@ -1849,43 +1843,57 @@ fn validate_artifacts_to_commit(
     Some(counted.iter().map(|(_, path)| path.clone()).collect())
 }
 
-/// Whether a merge, cherry-pick, revert or rebase is in progress in
-/// `evidence_root`, or the check itself could not run. A commit made then would
-/// conclude that operation, so DevFlow makes none.
+/// The files and directories git keeps in its git directory while a merge, a
+/// squash merge, a cherry-pick, a revert, a rebase, `git am` or a sequence of
+/// picks is in progress.
+const GIT_OPERATION_MARKERS: &[&str] = &[
+    "MERGE_HEAD",
+    "SQUASH_MSG",
+    "CHERRY_PICK_HEAD",
+    "REVERT_HEAD",
+    "REBASE_HEAD",
+    "rebase-merge",
+    "rebase-apply",
+    "sequencer",
+];
+
+/// Whether one of [`GIT_OPERATION_MARKERS`] exists in `evidence_root`'s git
+/// directory, or the check itself could not run. A commit made then would
+/// conclude or disturb that operation, so DevFlow makes none. The markers are
+/// looked up as paths, so a branch or tag of the same name does not count.
 fn git_operation_in_progress(evidence_root: &Path) -> bool {
-    [
-        "MERGE_HEAD",
-        "CHERRY_PICK_HEAD",
-        "REVERT_HEAD",
-        "REBASE_HEAD",
-    ]
-    .iter()
-    .any(|name| {
-        devflow_core::git::hermetic_command("git", evidence_root)
-            .args(["rev-parse", "--quiet", "--verify", name])
-            .output()
-            .map_or(true, |output| output.status.success())
-    })
+    let mut command = devflow_core::git::hermetic_command("git", evidence_root);
+    command.arg("rev-parse");
+    for marker in GIT_OPERATION_MARKERS {
+        command.args(["--git-path", marker]);
+    }
+    let Ok(output) = command.output() else {
+        return true;
+    };
+    if !output.status.success() {
+        return true;
+    }
+    let paths = String::from_utf8_lossy(&output.stdout);
+    paths.lines().count() != GIT_OPERATION_MARKERS.len()
+        || paths.lines().any(|path| evidence_root.join(path).exists())
 }
 
 /// Commit the planning files a passing Validate left uncommitted in the
 /// phase's own directory (#611), through GSD's own commit and with no hook
-/// bypass, before the PASS head is read; `true` when the commit landed. GSD's
-/// code review, security audit and verifier write there during Validate and do
-/// not always commit; without this the pass is refused over a dirty tree and
-/// the finish costs another Validate run.
+/// bypass, before the PASS head is read. `true` when GSD's commit was called,
+/// whether or not it landed: its hooks may have run, so the caller reads GSD's
+/// status again. GSD's code review, security audit and verifier write there
+/// during Validate and do not always commit; without this the pass is refused
+/// over a dirty tree and the finish costs another Validate run.
 ///
-/// Nothing is committed, and the clean-tree rule refuses the pass as before,
+/// GSD's commit is not called, and the clean-tree rule decides as before,
 /// when a change sits anywhere else, a git operation is in progress, or GSD
 /// resolves a planning directory that is not the evidence root's own
 /// `.planning/`. It never fails the outcome: a commit that does not land leaves
-/// the tree dirty, and the gate names the paths. Once GSD's commit has been
-/// called, one `validate_artifacts_commit` event records the files and the
+/// the tree dirty, and the gate names the paths. A call to GSD's commit is
+/// recorded in one `validate_artifacts_commit` event with the files and the
 /// result.
 fn commit_validate_artifacts(project_root: &Path, evidence_root: &Path, phase: PhaseId) -> bool {
-    let Ok(entries) = raw_tree_entries(evidence_root) else {
-        return false;
-    };
     let Ok(phase_dir) = gsd_reader::phase_dir(evidence_root, phase) else {
         return false;
     };
@@ -1896,10 +1904,12 @@ fn commit_validate_artifacts(project_root: &Path, evidence_root: &Path, phase: P
     else {
         return false;
     };
-    let Some(files) = validate_artifacts_to_commit(&entries, phase_dir) else {
-        return false;
+    let eligible = || {
+        raw_tree_entries(evidence_root)
+            .ok()
+            .and_then(|entries| validate_artifacts_to_commit(&entries, phase_dir))
     };
-    if git_operation_in_progress(evidence_root) {
+    if eligible().is_none() {
         return false;
     }
     let Some(home) = gsd_home(evidence_root) else {
@@ -1907,18 +1917,36 @@ fn commit_validate_artifacts(project_root: &Path, evidence_root: &Path, phase: P
     };
     match gsd_reader::planning_root(&home, evidence_root) {
         Ok(planning) if is_own_planning_dir(evidence_root, &planning) => {}
-        _ => return false,
+        _ => {
+            eprintln!(
+                "phase {phase}: the planning files Validate left uncommitted were not \
+                 committed: GSD does not resolve this project's own .planning/"
+            );
+            return false;
+        }
+    }
+    // Read last, right before the commit: the tree again, then the operation
+    // markers, so the list committed is the one just read.
+    let Some(files) = eligible() else {
+        return false;
+    };
+    if git_operation_in_progress(evidence_root) {
+        eprintln!(
+            "phase {phase}: the planning files Validate left uncommitted were not committed: \
+             a merge, rebase or other git operation is in progress"
+        );
+        return false;
     }
     let message = format!("docs(phase-{phase}): commit validation artifacts");
     let names: Vec<&str> = files.iter().map(String::as_str).collect();
-    let (committed, failure, reason) =
+    let (committed, failure, reason, detail) =
         match gsd_reader::commit_files(&home, evidence_root, &message, &names) {
             Ok(reply) if reply["committed"] == true => {
                 println!(
                     "phase {phase}: committed the planning files Validate left uncommitted ({})",
                     files.join(", ")
                 );
-                (true, None, None)
+                (true, None, None, None)
             }
             Ok(reply) => {
                 let reason = reply["reason"]
@@ -1929,14 +1957,19 @@ fn commit_validate_artifacts(project_root: &Path, evidence_root: &Path, phase: P
                     "phase {phase}: GSD committed none of the planning files Validate left \
                      uncommitted: {reason}"
                 );
-                (false, None, Some(reason))
+                (false, None, Some(reason), None)
             }
             Err(failure) => {
                 eprintln!(
                     "phase {phase}: the planning files Validate left uncommitted could not be \
                      committed: {failure}"
                 );
-                (false, Some(failure.label()), None)
+                let (reason, detail) = match &failure {
+                    ReaderFailure::Exit { message, .. } => gsd_refusal_text(message),
+                    ReaderFailure::GsdError { message } => (None, Some(message.clone())),
+                    _ => (None, None),
+                };
+                (false, Some(failure.label()), reason, detail)
             }
         };
     events::emit(
@@ -1947,10 +1980,11 @@ fn commit_validate_artifacts(project_root: &Path, evidence_root: &Path, phase: P
             "committed": committed,
             "files": files,
             "failure": failure,
-            "reason": reason.map(|text| event_safe_text(&text, evidence_root, Some(&home))),
+            "reason": reason,
+            "message": detail.map(|text| event_safe_text(&text, evidence_root, Some(&home))),
         }),
     );
-    committed
+    true
 }
 
 /// What a routing decision is made on (D-45 rule 2, D-46): GSD's fresh status
@@ -2449,7 +2483,8 @@ fn validate_gate_opening(
 /// gate an ambiguous `external_verify` outcome forces regardless of either.
 ///
 /// 52-22 (D-08, D-24, D45-4): every outcome reads GSD's own verification
-/// status once, in the evidence root, and the pair (agent verdict, GSD read)
+/// status once, in the evidence root (twice when the #611 artifact commit is
+/// called: the second read replaces the first), and the pair (agent verdict, GSD read)
 /// labels the gate through [`validate_gate_kind`] and picks the route through
 /// [`next_step`]. A run finishes only over an
 /// agent pass that GSD reports `passed`; every other status and every reader
@@ -2519,14 +2554,16 @@ pub(crate) fn handle_validate_outcome(
         ValidateOutcome::Ambiguous(detail) => (AgentVerdict::Ambiguous, Some(detail)),
     };
 
-    // D-08: the one GSD status read of this outcome, for every verdict.
+    // D-08: the GSD status read of this outcome, for every verdict. It is the
+    // only one unless the #611 commit below is called.
     let mut read: ValidateRead =
         read_verification_status(&evidence_root, state.phase).map_err(EvidenceFailure::Reader);
     // #611: an agent PASS over GSD's `passed` whose only uncommitted changes
     // are files in the phase's own planning directory has them committed
-    // first, so the HEAD read below is the commit that holds them. The commit
-    // runs the repository's hooks, so GSD's status is read again on what was
-    // committed: this outcome routes on the second read.
+    // first, so the HEAD read below is the commit that holds them. GSD's
+    // commit runs the repository's hooks whether or not it lands, so once it
+    // has been called GSD's status is read again and this outcome routes on
+    // that second read.
     if matches!(verdict, AgentVerdict::Pass)
         && matches!(&read, Ok(report) if report.status == GsdStatus::Passed)
         && commit_validate_artifacts(project_root, &evidence_root, state.phase)
@@ -11342,7 +11379,7 @@ exec '{}' "$@"
                     ("??", ".planning/phases/07-demo/07-SECURITY.md"),
                     ("M ", ".planning/phases/07-demo/07-REVIEW.md"),
                     ("AM", ".planning/phases/07-demo/sub/notes.md"),
-                    ("A ", ".planning/phases/07-demo/résumé.md"),
+                    ("A ", ".planning/phases/07-demo/07-UAT.md"),
                     ("MM", REPORT),
                 ],
                 Some(5),
@@ -11376,6 +11413,14 @@ exec '{}' "$@"
                 None,
             ),
             (&[("??", "\".planning/phases/07-demo/a\\\"b.md\"")], None),
+            // git quotes a non-ASCII name: `résumé.md`.
+            (
+                &[(
+                    "??",
+                    "\".planning/phases/07-demo/r\\303\\251sum\\303\\251.md\"",
+                )],
+                None,
+            ),
         ];
         for (entries, committed) in rows {
             let entries: Vec<(String, String)> = entries
@@ -11411,15 +11456,25 @@ exec '{}' "$@"
             std::fs::write(&report, "---\nstatus: passed\n---\n").unwrap();
         };
 
+        let own_planning_of = |root: &Path| {
+            serde_json::json!({
+                "generated_from": { "cwd": root, "planning_root": root.join(".planning") }
+            })
+            .to_string()
+        };
+        let status_reads = |gsd: &GsdStub| {
+            gsd.calls()
+                .iter()
+                .filter(|(_, argv)| argv.starts_with("query verification status"))
+                .count()
+        };
+
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let phase = PhaseId::new(5611);
         // The status read, the planning-root check before the commit, the status
         // read after it, and the finish's own planning-root read.
-        let own_planning = serde_json::json!({
-            "generated_from": { "cwd": root, "planning_root": root.join(".planning") }
-        })
-        .to_string();
+        let own_planning = own_planning_of(root);
         let gsd = validate_evidence(
             root,
             phase,
@@ -11460,6 +11515,71 @@ exec '{}' "$@"
             recorded.contains(r#""committed":true"#) && recorded.contains("VERIFICATION.md"),
             "{recorded}"
         );
+        assert_eq!(
+            status_reads(&gsd),
+            2,
+            "GSD's status is read again after the commit"
+        );
+
+        // Control: the read after the commit decides. It says `gaps_found`, so
+        // the commit lands and the run does not finish.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5615);
+        let own_planning = own_planning_of(root);
+        let gsd = validate_evidence(
+            root,
+            phase,
+            &[
+                gsd_says(GsdStatus::Passed),
+                &own_planning,
+                gsd_says(GsdStatus::GapsFound),
+            ],
+        );
+        committing_gsd(&gsd);
+        rewrite_report(root, phase);
+        let before = repo_with_head(root);
+        let mut state = validate_state(root, phase, Mode::Auto);
+        // The gaps route's launch fails in the agent-free child; what this
+        // control reads is written before it.
+        let _ = handle_validate_outcome(root, &mut state, ValidateOutcome::Passed);
+        assert_ne!(repo_with_head(root), before, "the report was committed");
+        assert_eq!(status_reads(&gsd), 2);
+        assert!(
+            events_named(root, phase, "workflow_finished").is_empty(),
+            "the second read is gaps_found"
+        );
+
+        // Control: a commit GSD refuses still gets the second read (its hooks
+        // may have run), and the event carries GSD's reason.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5616);
+        let own_planning = own_planning_of(root);
+        let gsd = validate_evidence(
+            root,
+            phase,
+            &[
+                gsd_says(GsdStatus::Passed),
+                &own_planning,
+                r#"{"committed":false,"reason":"commit_failed"}"#,
+                gsd_says(GsdStatus::GapsFound),
+            ],
+        );
+        rewrite_report(root, phase);
+        let before = repo_with_head(root);
+        let mut state = validate_state(root, phase, Mode::Auto);
+        let _ = handle_validate_outcome(root, &mut state, ValidateOutcome::Passed);
+        assert_eq!(repo_with_head(root), before, "the stub commits nothing");
+        assert_eq!(status_reads(&gsd), 2, "read again after the refused commit");
+        let commits = events_named(root, phase, "validate_artifacts_commit");
+        assert_eq!(commits.len(), 1, "{commits:?}");
+        let recorded = commits[0].to_string();
+        assert!(
+            recorded.contains(r#""committed":false"#) && recorded.contains("commit_failed"),
+            "{recorded}"
+        );
+        assert!(events_named(root, phase, "workflow_finished").is_empty());
 
         // Control: a change outside the phase directory too.
         let dir = tempfile::tempdir().unwrap();
@@ -11493,7 +11613,14 @@ exec '{}' "$@"
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let phase = PhaseId::new(5613);
-        let gsd = validate_evidence(root, phase, &[gsd_says(GsdStatus::GapsFound)]);
+        // The planning-root reply is scripted, so only the `passed` requirement
+        // stands between this tree and a commit.
+        let own_planning = own_planning_of(root);
+        let gsd = validate_evidence(
+            root,
+            phase,
+            &[gsd_says(GsdStatus::GapsFound), &own_planning],
+        );
         committing_gsd(&gsd);
         rewrite_report(root, phase);
         let before = repo_with_head(root);
@@ -11502,6 +11629,7 @@ exec '{}' "$@"
         // control reads is written before it.
         let _ = handle_validate_outcome(root, &mut state, ValidateOutcome::Passed);
         assert_eq!(repo_with_head(root), before, "nothing was committed");
+        assert_eq!(status_reads(&gsd), 1);
         assert!(events_named(root, phase, "validate_artifacts_commit").is_empty());
         assert!(events_named(root, phase, "workflow_finished").is_empty());
 
@@ -11530,6 +11658,43 @@ exec '{}' "$@"
         );
         assert_eq!(repo_with_head(root), before, "nothing was committed");
         assert!(events_named(root, phase, "validate_artifacts_commit").is_empty());
+    }
+
+    /// #611: a merge, rebase, `git am` or pick sequence in progress is seen by
+    /// its marker in the git directory. Controls: a fresh repository has none,
+    /// and a branch named like a marker does not count.
+    #[test]
+    fn a_git_operation_in_progress_is_read_from_its_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        repo_with_head(root);
+        assert!(
+            !git_operation_in_progress(root),
+            "control: a fresh repository"
+        );
+        git_in(root, &["branch", "MERGE_HEAD"]);
+        assert!(
+            !git_operation_in_progress(root),
+            "control: a branch named like a marker"
+        );
+        for marker in GIT_OPERATION_MARKERS {
+            let path = root.join(".git").join(marker);
+            if marker.contains('-') || *marker == "sequencer" {
+                std::fs::create_dir(&path).unwrap();
+            } else {
+                std::fs::write(&path, "").unwrap();
+            }
+            assert!(git_operation_in_progress(root), "{marker}");
+            if path.is_dir() {
+                std::fs::remove_dir(&path).unwrap();
+            } else {
+                std::fs::remove_file(&path).unwrap();
+            }
+            assert!(!git_operation_in_progress(root), "{marker} removed");
+        }
+        // A directory that is no repository: the check cannot run.
+        let elsewhere = tempfile::tempdir().unwrap();
+        assert!(git_operation_in_progress(elsewhere.path()));
     }
 
     // ---- 52-27 (GATE-03, D-36): the supervise gaps gate and the gaps Plan post-check ----

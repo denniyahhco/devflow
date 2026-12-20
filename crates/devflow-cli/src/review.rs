@@ -1927,33 +1927,57 @@ mod tests {
         }
     }
 
-    /// As root, this thread's filesystem uid is nobody until the guard drops,
-    /// so mode bits refuse a read; as anyone else, nothing changes.
-    struct ReadAsNobody(bool);
+    /// Root reads through mode bits: as root on Linux, hand `owned` to nobody
+    /// and read as nobody on this thread until the guard drops, which hands
+    /// `owned` back. `None`, and nothing changed, for anyone else and for a root
+    /// that cannot switch its filesystem uid or chown to nobody. The same
+    /// guard as `agent_result`'s `FsuidNobody`; `setfsuid` is Linux-only.
+    #[cfg(target_os = "linux")]
+    struct ReadAsNobody {
+        owned: Vec<PathBuf>,
+    }
 
+    #[cfg(target_os = "linux")]
     impl ReadAsNobody {
-        const NOBODY: u32 = 65534;
-
-        fn when_root(traversed: &[&Path]) -> Self {
+        fn engage(owned: &[&Path]) -> Option<Self> {
+            const NOBODY: u32 = 65534;
             // SAFETY: geteuid has no preconditions and cannot fail.
             if unsafe { libc::geteuid() } != 0 {
-                return Self(false);
+                return None;
             }
-            for path in traversed {
-                std::os::unix::fs::chown(path, Some(Self::NOBODY), Some(Self::NOBODY)).unwrap();
+            // setfsuid reports the previous fsuid, not failure: set it, read it
+            // back with an invalid id (which changes nothing), and restore it.
+            // SAFETY: setfsuid changes only this test thread's filesystem uid,
+            // and it is restored to 0 before this block ends.
+            let took = unsafe {
+                libc::setfsuid(NOBODY);
+                let now = libc::setfsuid(u32::MAX);
+                libc::setfsuid(0);
+                now == NOBODY as libc::c_int
+            };
+            if !took {
+                return None;
             }
-            // SAFETY: setfsuid changes only this test thread's filesystem uid;
-            // `Drop` restores it, on a panic too.
-            unsafe { libc::setfsuid(Self::NOBODY) };
-            Self(true)
+            // From here `Drop` undoes whatever was done, on an early return too.
+            let mut guard = Self { owned: Vec::new() };
+            for path in owned {
+                std::os::unix::fs::chown(path, Some(NOBODY), Some(NOBODY)).ok()?;
+                guard.owned.push(path.to_path_buf());
+            }
+            // SAFETY: as above; `Drop` restores it.
+            unsafe { libc::setfsuid(NOBODY) };
+            Some(guard)
         }
     }
 
+    #[cfg(target_os = "linux")]
     impl Drop for ReadAsNobody {
         fn drop(&mut self) {
-            if self.0 {
-                // SAFETY: restores the filesystem uid `when_root` changed.
-                unsafe { libc::setfsuid(0) };
+            // SAFETY: restores the filesystem uid `engage` changed.
+            unsafe { libc::setfsuid(0) };
+            // Root needs the tree back to delete it without CAP_DAC_OVERRIDE.
+            for path in &self.owned {
+                let _ = std::os::unix::fs::chown(path, Some(0), Some(0));
             }
         }
     }
@@ -1981,18 +2005,18 @@ mod tests {
         };
         set_mode(0o000);
         {
-            // Root reads through mode bits: as root, read as nobody for the
-            // refusal, so the assertion runs in the container gate too.
-            let _unprivileged = ReadAsNobody::when_root(&[dir.path(), &round_dir, &report]);
-            assert!(
-                std::fs::File::open(&report).is_err(),
-                "premise: the report cannot be opened"
-            );
-            assert_eq!(
-                parse_json(&round_dir, &json, 2),
-                Err(ReviewFailure::NoReport),
-                "an unreadable report"
-            );
+            // As root the refusal is shown reading as nobody, so it runs in the
+            // container gate too.
+            #[cfg(target_os = "linux")]
+            let _unprivileged = ReadAsNobody::engage(&[dir.path(), &round_dir, &report]);
+            // Skipped only for a root that cannot give up its read access.
+            if std::fs::File::open(&report).is_err() {
+                assert_eq!(
+                    parse_json(&round_dir, &json, 2),
+                    Err(ReviewFailure::NoReport),
+                    "an unreadable report"
+                );
+            }
         }
         set_mode(0o644);
         assert!(
