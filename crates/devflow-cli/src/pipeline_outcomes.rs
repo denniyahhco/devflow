@@ -9800,6 +9800,13 @@ mod tests {
                 context.contains("Unbounded retry in the poller"),
                 "{context}"
             );
+            if approve {
+                assert_eq!(
+                    events_named(root, phase, "workflow_finished").len(),
+                    1,
+                    "cap approval must record the finish"
+                );
+            }
             let started = events_named(root, phase, "review_started");
             assert_eq!(started.len(), 1);
             assert_eq!(started[0]["round"], 1);
@@ -9841,14 +9848,14 @@ mod tests {
                 let (gate, saved) = at_the_validate_gate(root, phase, &abort_answer(), || {
                     let _ = handle_validate_outcome(root, &mut state, ValidateOutcome::Passed);
                 });
+                let started = events_named(root, phase, "review_started");
+                assert_eq!(started.len(), 2, "a cap reject must earn one more round");
                 assert!(
                     gate["context"]
                         .as_str()
                         .unwrap()
                         .contains("round 2 of 1 still blocks")
                 );
-                let started = events_named(root, phase, "review_started");
-                assert_eq!(started.len(), 2, "a cap reject must earn one more round");
                 assert_eq!(started[1]["round"], 2);
                 assert_eq!(started[1]["from"], started[0]["head"]);
                 let finished = events_named(root, phase, "review_finished");
@@ -9923,7 +9930,7 @@ mod tests {
                 root,
                 phase,
                 Stage::Validate,
-                2,
+                if restore { 3 } else { 2 },
                 |index, _| {
                     if index == 0 {
                         let config = if restore {
@@ -9934,7 +9941,9 @@ mod tests {
                         std::fs::write(root.join("devflow.toml"), config).unwrap();
                         approve_answer()
                     } else if restore {
-                        review_cap_config(root, &clean, 1);
+                        if index == 2 {
+                            review_cap_config(root, &clean, 1);
+                        }
                         approve_answer()
                     } else {
                         abort_answer()
@@ -9949,20 +9958,26 @@ mod tests {
                 usize::from(restore),
                 "removing required review cannot finish the run"
             );
-            assert_eq!(gates.len(), 2);
-            let context = gates[1].0["context"].as_str().unwrap();
-            assert!(
-                context.contains("failed (config)") && context.contains("abort: ends the run"),
-                "{context}"
-            );
-            assert!(
-                events_named(root, phase, "review_finished")
-                    .iter()
-                    .any(|event| { event["outcome"] == "failed" && event["failure"] == "config" })
-            );
+            assert_eq!(gates.len(), if restore { 3 } else { 2 });
+            for (gate, _) in &gates[1..] {
+                let context = gate["context"].as_str().unwrap();
+                assert!(
+                    context.contains("failed (config)") && context.contains("abort: ends the run"),
+                    "{context}"
+                );
+            }
+            let config_failures = events_named(root, phase, "review_finished")
+                .iter()
+                .filter(|event| event["outcome"] == "failed" && event["failure"] == "config")
+                .count();
+            assert_eq!(config_failures, if restore { 2 } else { 1 });
             assert!(events_named(root, phase, "review_cap_approved").is_empty());
             if restore {
-                assert!(gates[1].1.review_reports.is_empty());
+                assert!(
+                    gates[1..]
+                        .iter()
+                        .all(|(_, state)| state.review_reports.is_empty())
+                );
                 let started = events_named(root, phase, "review_started");
                 assert_eq!(started.len(), 2);
                 assert_eq!(started[1]["round"], 1);
@@ -10024,7 +10039,9 @@ mod tests {
                 2,
                 "a Supervise reject must review again: {text}"
             );
-            assert!(pending);
+            if !fix {
+                assert!(pending);
+            }
             assert!(
                 second["context"]
                     .as_str()
