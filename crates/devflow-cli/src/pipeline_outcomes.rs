@@ -815,7 +815,8 @@ impl EvidenceFailure {
 }
 
 /// What one Validate outcome read in its evidence root: GSD's status, or why it
-/// could not be read. Read once per outcome, for every agent verdict.
+/// could not be read. Read once per outcome, for every agent verdict, and a
+/// second time when the #611 artifact commit is called.
 pub(crate) type ValidateRead = Result<StatusReport, EvidenceFailure>;
 
 /// The label a Validate gate records (52-22, D-37): the kind for the
@@ -886,7 +887,7 @@ pub(crate) enum Trigger<'a> {
     AfterValidate {
         /// The run's mode.
         mode: Mode,
-        /// The outcome's one status read and whether its PASS counts.
+        /// The outcome's status read and whether its PASS counts.
         evidence: &'a Evidence,
     },
     /// An approve of a verification gate, over evidence read when it was
@@ -1782,12 +1783,20 @@ fn tree_entries(evidence_root: &Path) -> Result<Vec<(String, String)>, String> {
 }
 
 /// Every entry of `git status --porcelain --untracked-files=all` over
-/// `evidence_root` as `(status columns, path)`, or git's error. A path git
-/// quotes (a non-ASCII or non-UTF-8 name, a quote, a backslash, a control
-/// character) keeps its quotes.
+/// `evidence_root` as `(status columns, path)`, or git's error. Quoting is
+/// pinned on (`core.quotePath=true`) whatever the user or the repository
+/// configures, so a path git quotes (a non-ASCII or non-UTF-8 name, a quote, a
+/// backslash, a control character) keeps its quotes and every unquoted path is
+/// plain ASCII.
 fn raw_tree_entries(evidence_root: &Path) -> Result<Vec<(String, String)>, String> {
     let output = devflow_core::git::hermetic_command("git", evidence_root)
-        .args(["status", "--porcelain", "--untracked-files=all"])
+        .args([
+            "-c",
+            "core.quotePath=true",
+            "status",
+            "--porcelain",
+            "--untracked-files=all",
+        ])
         .output()
         .map_err(|error| format!("git status could not run: {error}"))?;
     if !output.status.success() {
@@ -1873,9 +1882,19 @@ fn git_operation_in_progress(evidence_root: &Path) -> bool {
     if !output.status.success() {
         return true;
     }
-    let paths = String::from_utf8_lossy(&output.stdout);
-    paths.lines().count() != GIT_OPERATION_MARKERS.len()
-        || paths.lines().any(|path| evidence_root.join(path).exists())
+    // The paths as bytes: a git directory need not be UTF-8.
+    use std::os::unix::ffi::OsStrExt;
+    let paths: Vec<&[u8]> = output
+        .stdout
+        .split(|byte| *byte == b'\n')
+        .filter(|path| !path.is_empty())
+        .collect();
+    paths.len() != GIT_OPERATION_MARKERS.len()
+        || paths.iter().any(|path| {
+            evidence_root
+                .join(std::ffi::OsStr::from_bytes(path))
+                .exists()
+        })
 }
 
 /// Commit the planning files a passing Validate left uncommitted in the
@@ -1980,7 +1999,7 @@ fn commit_validate_artifacts(project_root: &Path, evidence_root: &Path, phase: P
             "committed": committed,
             "files": files,
             "failure": failure,
-            "reason": reason,
+            "reason": reason.map(|text| event_safe_text(&text, evidence_root, Some(&home))),
             "message": detail.map(|text| event_safe_text(&text, evidence_root, Some(&home))),
         }),
     );
@@ -11581,11 +11600,45 @@ exec '{}' "$@"
         );
         assert!(events_named(root, phase, "workflow_finished").is_empty());
 
+        // Control: a GSD commit that exits non-zero with a structured refusal is
+        // recorded with its reason, and the status is read again.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5617);
+        let own_planning = own_planning_of(root);
+        let gsd = validate_evidence(
+            root,
+            phase,
+            &[
+                gsd_says(GsdStatus::Passed),
+                &own_planning,
+                "!exit 1\n{\"ok\":false,\"reason\":\"hook_refused\",\"message\":\"pre-commit said no\"}",
+                gsd_says(GsdStatus::GapsFound),
+            ],
+        );
+        rewrite_report(root, phase);
+        let mut state = validate_state(root, phase, Mode::Auto);
+        let _ = handle_validate_outcome(root, &mut state, ValidateOutcome::Passed);
+        assert_eq!(status_reads(&gsd), 2, "read again after the failed call");
+        let commits = events_named(root, phase, "validate_artifacts_commit");
+        assert_eq!(commits.len(), 1, "{commits:?}");
+        let recorded = commits[0].to_string();
+        assert!(
+            recorded.contains(r#""committed":false"#)
+                && recorded.contains("hook_refused")
+                && recorded.contains("pre-commit said no"),
+            "{recorded}"
+        );
+        assert!(events_named(root, phase, "workflow_finished").is_empty());
+
         // Control: a change outside the phase directory too.
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let phase = PhaseId::new(5612);
-        let gsd = validate_evidence(root, phase, &[gsd_says(GsdStatus::Passed)]);
+        // The planning-root reply is scripted, so only the phase-directory rule
+        // stands between this tree and a commit.
+        let own_planning = own_planning_of(root);
+        let gsd = validate_evidence(root, phase, &[gsd_says(GsdStatus::Passed), &own_planning]);
         committing_gsd(&gsd);
         rewrite_report(root, phase);
         std::fs::write(root.join("stray.rs"), "// not a planning file\n").unwrap();
@@ -11677,7 +11730,19 @@ exec '{}' "$@"
             !git_operation_in_progress(root),
             "control: a branch named like a marker"
         );
-        for marker in GIT_OPERATION_MARKERS {
+        // Named here, not read from the guard's list: git's own names.
+        let markers = [
+            "MERGE_HEAD",
+            "SQUASH_MSG",
+            "CHERRY_PICK_HEAD",
+            "REVERT_HEAD",
+            "REBASE_HEAD",
+            "rebase-merge",
+            "rebase-apply",
+            "sequencer",
+        ];
+        assert_eq!(GIT_OPERATION_MARKERS, markers);
+        for marker in &markers {
             let path = root.join(".git").join(marker);
             if marker.contains('-') || *marker == "sequencer" {
                 std::fs::create_dir(&path).unwrap();
@@ -11695,6 +11760,20 @@ exec '{}' "$@"
         // A directory that is no repository: the check cannot run.
         let elsewhere = tempfile::tempdir().unwrap();
         assert!(git_operation_in_progress(elsewhere.path()));
+
+        // git's own state: a merge stopped before its commit.
+        std::fs::write(root.join("a.txt"), "a\n").unwrap();
+        git_in(root, &["add", "a.txt"]);
+        git_in(root, &["commit", "-q", "-m", "base"]);
+        git_in(root, &["checkout", "-q", "-b", "side"]);
+        std::fs::write(root.join("b.txt"), "b\n").unwrap();
+        git_in(root, &["add", "b.txt"]);
+        git_in(root, &["commit", "-q", "-m", "side"]);
+        git_in(root, &["checkout", "-q", "-"]);
+        git_in(root, &["merge", "-q", "--no-ff", "--no-commit", "side"]);
+        assert!(git_operation_in_progress(root), "a merge before its commit");
+        git_in(root, &["merge", "--abort"]);
+        assert!(!git_operation_in_progress(root), "the merge aborted");
     }
 
     // ---- 52-27 (GATE-03, D-36): the supervise gaps gate and the gaps Plan post-check ----
@@ -13388,8 +13467,9 @@ exec '{}' "$@"
         }
     }
 
-    /// D-45 rule 2, D-08: a Validate outcome reads GSD's status once, and that
-    /// one read picks the label, the count and the route. Each row's stub gives
+    /// D-45 rule 2, D-08: a Validate outcome that commits no artifact (#611)
+    /// reads GSD's status once, and that one read picks the label, the count
+    /// and the route. Each row's stub gives
     /// one status at its first read and a different one at any later read.
     /// Control in the same test: approving the supervise row's gate logs
     /// exactly one more read and takes the gap loop over its `gaps_found`, so
