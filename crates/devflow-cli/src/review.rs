@@ -585,7 +585,7 @@ pub(crate) enum ReviewFailure {
     NoResult,
     /// The result is not the D-04 shape; names the field.
     BadResult(String),
-    /// The result's `report` names no file inside the round directory.
+    /// The result's `report` names no readable file inside the round directory.
     NoReport,
     /// Fewer lanes returned a review than the minimum (D-04a).
     TooFewLanes {
@@ -635,7 +635,8 @@ impl ReviewFailure {
             }
             ReviewFailure::BadResult(error) => format!("the review result is invalid: {error}"),
             ReviewFailure::NoReport => {
-                "the review result's report names no file inside the round directory".to_string()
+                "the review result's report names no readable file inside the round directory"
+                    .to_string()
             }
             ReviewFailure::TooFewLanes { returned, min } => {
                 format!("only {returned} review lane(s) returned a review; at least {min} must")
@@ -1926,6 +1927,37 @@ mod tests {
         }
     }
 
+    /// As root, this thread's filesystem uid is nobody until the guard drops,
+    /// so mode bits refuse a read; as anyone else, nothing changes.
+    struct ReadAsNobody(bool);
+
+    impl ReadAsNobody {
+        const NOBODY: u32 = 65534;
+
+        fn when_root(traversed: &[&Path]) -> Self {
+            // SAFETY: geteuid has no preconditions and cannot fail.
+            if unsafe { libc::geteuid() } != 0 {
+                return Self(false);
+            }
+            for path in traversed {
+                std::os::unix::fs::chown(path, Some(Self::NOBODY), Some(Self::NOBODY)).unwrap();
+            }
+            // SAFETY: setfsuid changes only this test thread's filesystem uid;
+            // `Drop` restores it, on a panic too.
+            unsafe { libc::setfsuid(Self::NOBODY) };
+            Self(true)
+        }
+    }
+
+    impl Drop for ReadAsNobody {
+        fn drop(&mut self) {
+            if self.0 {
+                // SAFETY: restores the filesystem uid `when_root` changed.
+                unsafe { libc::setfsuid(0) };
+            }
+        }
+    }
+
     /// #605: a report that exists but cannot be opened for reading fails the
     /// round as no report (D-04). Control: the same file, readable again, is
     /// accepted.
@@ -1948,8 +1980,14 @@ mod tests {
             std::fs::set_permissions(&report, std::fs::Permissions::from_mode(mode)).unwrap();
         };
         set_mode(0o000);
-        // Root opens a mode-000 file, so the refusal cannot be shown there.
-        if std::fs::File::open(&report).is_err() {
+        {
+            // Root reads through mode bits: as root, read as nobody for the
+            // refusal, so the assertion runs in the container gate too.
+            let _unprivileged = ReadAsNobody::when_root(&[dir.path(), &round_dir, &report]);
+            assert!(
+                std::fs::File::open(&report).is_err(),
+                "premise: the report cannot be opened"
+            );
             assert_eq!(
                 parse_json(&round_dir, &json, 2),
                 Err(ReviewFailure::NoReport),
