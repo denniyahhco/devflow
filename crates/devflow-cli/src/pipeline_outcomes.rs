@@ -14543,7 +14543,8 @@ mod tests {
     /// One input of the rule-6 property: GSD's status (`None` for a reader
     /// failure), the recorded PASS head, the current HEAD (`None` for a failed
     /// read), the tree, the trigger, the gate's kind, the run's recorded
-    /// canary refusal and the external review's fact (55.1, D-22).
+    /// canary refusal, the external review's fact and whether the gate
+    /// disclosed the current reviewer versions (55.1, D-22 and D-25).
     #[derive(Debug, Clone)]
     struct PropInput {
         status: Option<GsdStatus>,
@@ -14554,6 +14555,7 @@ mod tests {
         kind: Option<GateKind>,
         canary: Option<String>,
         review: ReviewFact,
+        matching_disclosure: bool,
     }
 
     impl PropInput {
@@ -14593,7 +14595,14 @@ mod tests {
 
         /// The gate file the routers see.
         fn gate(&self) -> GateFile {
-            parity_gate(PhaseId::new(1), Stage::Validate, self.kind)
+            let mut gate = parity_gate(PhaseId::new(1), Stage::Validate, self.kind);
+            if self.matching_disclosure
+                && let ReviewFact::ReviewerChanged { .. } = self.review
+                && let Some((context, _)) = review_gate_context(&self.evidence())
+            {
+                gate.context = context;
+            }
+            gate
         }
     }
 
@@ -14662,18 +14671,38 @@ mod tests {
                 failure: ReviewFailure::Timeout,
             }),
         ];
-        (status, heads, tree, trigger, kind, canary, review).prop_map(
-            |(status, (recorded, current), tree, trigger, kind, canary, review)| PropInput {
-                status,
-                recorded,
-                current,
-                tree,
-                trigger,
-                kind,
-                canary,
-                review,
-            },
+        (
+            status,
+            heads,
+            tree,
+            trigger,
+            kind,
+            canary,
+            review,
+            any::<bool>(),
         )
+            .prop_map(
+                |(
+                    status,
+                    (recorded, current),
+                    tree,
+                    trigger,
+                    kind,
+                    canary,
+                    review,
+                    matching_disclosure,
+                )| PropInput {
+                    status,
+                    recorded,
+                    current,
+                    tree,
+                    trigger,
+                    kind,
+                    canary,
+                    review,
+                    matching_disclosure,
+                },
+            )
     }
 
     /// The route the real dispatch names for `input`: `next_step` after a
@@ -14773,6 +14802,7 @@ mod tests {
                 "finish"
             }
             ReviewFact::BlockingUnderCap(_) => "review_fix",
+            ReviewFact::ReviewerChanged { .. } if !input.matching_disclosure => "reopen",
             _ => "review",
         };
         match &input.trigger {
