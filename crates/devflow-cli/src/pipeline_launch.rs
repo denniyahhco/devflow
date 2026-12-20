@@ -1402,6 +1402,9 @@ pub(crate) fn run_runner(project_root: &Path, phase: PhaseId) -> Result<i32, Cli
 /// `resume` clears the flag and closes the phase's gates under its holder before it
 /// launches, so a pending gate here was left by no launcher, and the runner, which
 /// cannot rebuild the dead waiter's question, names `devflow resume`.
+///
+/// D-11 (review item 7): after a stop, crash or reboot during review, resume
+/// the round directly if the saved Validate PASS still applies.
 fn runner_first_step(state: &mut State) -> Result<Option<StageLaunch>, CliError> {
     if state.gate_pending {
         return Err(CliError::Message(format!(
@@ -1410,6 +1413,13 @@ fn runner_first_step(state: &mut State) -> Result<Option<StageLaunch>, CliError>
             phase = state.phase,
             stage = state.stage
         )));
+    }
+    if state.review_running && state.stage == Stage::Validate {
+        let project_root = state.project_root.clone();
+        if let Some(result) = crate::pipeline_outcomes::resume_review_round(&project_root, state)? {
+            return Ok(result);
+        }
+        commit(state, |state| state.review_running = false)?;
     }
     launch_stage(state, None, None)
 }

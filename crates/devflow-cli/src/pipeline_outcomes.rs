@@ -1839,6 +1839,32 @@ pub(crate) fn evidence_from_reads(
     }
 }
 
+/// Continue an interrupted review when fresh evidence puts the same round
+/// back on the Validate route. An outer `None` leaves the launch to the runner.
+pub(crate) fn resume_review_round(
+    project_root: &Path,
+    state: &mut State,
+) -> Result<Option<Option<StageLaunch>>, CliError> {
+    let evidence = read_evidence(project_root, state);
+    let step = next_step(Trigger::AfterValidate {
+        mode: state.mode,
+        evidence: &evidence,
+    });
+    if !matches!(step, Step::Review { .. }) {
+        return Ok(None);
+    }
+    run_step(
+        project_root,
+        state,
+        Stage::Validate,
+        step,
+        Some(&evidence),
+        LoopBackReason::ReviewFindings,
+        None,
+    )
+    .map(Some)
+}
+
 /// The evidence an answer is routed on, read fresh when the answer is picked
 /// up, never what a gate recorded (D-45 rule 2): GSD's status under the
 /// evidence root, then the D-46 tree read, then the root's HEAD (tree before
