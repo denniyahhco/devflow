@@ -9947,6 +9947,155 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_supervise_reject_after_a_clean_review_reviews_the_fix_delta() {
+        if !in_bounded_child(
+            "pipeline_outcomes::tests::a_supervise_reject_after_a_clean_review_reviews_the_fix_delta",
+        ) {
+            return;
+        }
+        let phase = PhaseId::new(5599);
+        for fix in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let logs = tempfile::tempdir().unwrap();
+            let log = logs.path().join("rounds");
+            let extra = format!(
+                "printf '%s %s %s %s\\n' \"$DEVFLOW_REVIEW_ROUND\" \"$DEVFLOW_REVIEW_FROM\" \"$DEVFLOW_REVIEW_HEAD\" \"${{DEVFLOW_REVIEW_PREVIOUS_REPORT:-none}}\" >> '{}'",
+                log.display()
+            );
+            let (_stub_dir, stub) = stub_review_command_then(false, &extra);
+            let (_gsd, mut state) = review_run(root, phase, Mode::Supervise, &stub);
+            let (first, _) = at_the_validate_gate(
+                root,
+                phase,
+                &reject_answer("tighten the error text"),
+                || {
+                    let _ = handle_validate_outcome(root, &mut state, ValidateOutcome::Passed);
+                },
+            );
+            assert!(
+                first["context"]
+                    .as_str()
+                    .unwrap()
+                    .contains("External review: clean (round 1 of 3)")
+            );
+            assert_eq!(last_loop_back_fix(root, phase).as_deref(), Some("Quick"));
+            let pending = workflow::load_state(root, phase)
+                .unwrap()
+                .review_fix_pending;
+            let mut state = return_to_validate(root, phase, fix);
+            let (second, _) = at_the_validate_gate(root, phase, &approve_answer(), || {
+                let _ = handle_validate_outcome(root, &mut state, ValidateOutcome::Passed);
+            });
+            let text = std::fs::read_to_string(&log).unwrap();
+            let rows: Vec<Vec<_>> = text
+                .lines()
+                .map(|line| line.split_whitespace().collect())
+                .collect();
+            assert_eq!(
+                rows.len(),
+                2,
+                "a Supervise reject must review again: {text}"
+            );
+            assert!(pending);
+            assert!(
+                second["context"]
+                    .as_str()
+                    .unwrap()
+                    .contains("External review: clean (round 2 of 3)")
+            );
+            assert_eq!(rows[1][0], "2");
+            assert_eq!(rows[1][1], rows[0][2]);
+            assert_eq!(rows[1][2], git_in(root, &["rev-parse", "HEAD"]));
+            assert_eq!(rows[1][2] != rows[0][2], fix);
+            assert!(rows[1][3].ends_with("round-1/report.md"));
+            let state = workflow::load_state(root, phase).unwrap();
+            assert!(state.finished);
+            assert_eq!(state.review_reports.len(), 2);
+        }
+    }
+
+    #[test]
+    fn a_diff_touching_the_review_command_gates_before_the_round() {
+        if !in_bounded_child(
+            "pipeline_outcomes::tests::a_diff_touching_the_review_command_gates_before_the_round",
+        ) {
+            return;
+        }
+        let phase = PhaseId::new(5600);
+        for blocking in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let program = "scripts/review-stub.sh";
+            let (_gsd, mut state) = review_run(root, phase, Mode::Auto, Path::new(program));
+            std::fs::create_dir_all(root.join("scripts")).unwrap();
+            let body = format!("#!/bin/sh\n{}", review_result_lines(blocking));
+            let save_version = |version: &str| {
+                devflow_core::test_support::write_executable(
+                    &root.join(program),
+                    &format!("{body}# {version}\n"),
+                );
+                git_in(root, &["add", program]);
+                git_in(root, &["commit", "-qm", version]);
+            };
+            save_version("Base version");
+            git_in(root, &["branch", "fork-base"]);
+            state.base_branch = Some("fork-base".to_string());
+            workflow::save_state(&state).unwrap();
+            save_version("First changed version");
+            let gates = answer_gates_with(
+                root,
+                phase,
+                Stage::Validate,
+                1,
+                |_, gate| {
+                    assert!(
+                        events_named(root, phase, "review_started").is_empty(),
+                        "the reviewer must wait for approval"
+                    );
+                    assert!(
+                        gate["context"]
+                            .as_str()
+                            .unwrap()
+                            .contains("changed a file the review command runs"),
+                        "{gate}"
+                    );
+                    assert!(
+                        gate["context"].as_str().unwrap().contains(program),
+                        "{gate}"
+                    );
+                    approve_answer()
+                },
+                || {
+                    let _ = handle_validate_outcome(root, &mut state, ValidateOutcome::Passed);
+                },
+            );
+            assert_eq!(gates.len(), 1, "the reviewer must wait for approval");
+            let saved = workflow::load_state(root, phase).unwrap();
+            let blob = git_in(root, &["rev-parse", &format!("HEAD:{program}")]);
+            assert_eq!(saved.review_command_ack, [format!("{program} {blob}")]);
+            assert_eq!(events_named(root, phase, "review_started").len(), 1);
+            assert_eq!(saved.finished, !blocking);
+            if blocking {
+                assert_eq!(last_loop_back_fix(root, phase).as_deref(), Some("Quick"));
+                save_version("Second changed version");
+                let mut state = return_to_validate(root, phase, false);
+                let (gate, _) = at_the_validate_gate(root, phase, &abort_answer(), || {
+                    let _ = handle_validate_outcome(root, &mut state, ValidateOutcome::Passed);
+                });
+                assert!(
+                    gate["context"]
+                        .as_str()
+                        .unwrap()
+                        .contains("changed a file the review command runs"),
+                    "{gate}"
+                );
+                assert_eq!(events_named(root, phase, "review_started").len(), 1);
+            }
+        }
+    }
+
     /// 55.1 (D-13, D-22): a failed round opens the failure gate; approving it
     /// runs the same round number again, the failed attempt counts nothing, and
     /// a clean rerun finishes the run.
