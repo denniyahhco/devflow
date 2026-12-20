@@ -260,7 +260,7 @@ copy_review_reports() {
     [ "$(realpath -e -- "$wt/$dir")" = "$wt/$dir" ] ||
         die "expected a regular phase directory at $wt/$dir"
     local round=0 entry round_path src dest resolved last_dest="" last_report="" admissible=0
-    local copied=()
+    local copied=() sources=()
     while IFS= read -r entry; do
         round=$((round + 1))
         last_dest=""
@@ -281,14 +281,26 @@ copy_review_reports() {
         if [ -e "$wt/$dest" ] && [ ! -f "$wt/$dest" ]; then
             die "review report destination is not a regular file: $dest"
         fi
-        if [ -f "$wt/$dest" ] && cmp -s -- "$src" "$wt/$dest" &&
-            git -C "$wt" diff --quiet HEAD -- "$dest" &&
-            git -C "$wt" ls-files --error-unmatch -- "$dest" >/dev/null 2>&1; then
-            continue
+        if [ -f "$wt/$dest" ]; then
+            if cmp -s -- "$src" "$wt/$dest"; then
+                if git -C "$wt" diff --quiet HEAD -- "$dest" &&
+                    git -C "$wt" ls-files --error-unmatch -- "$dest" >/dev/null 2>&1; then
+                    continue
+                fi
+            elif ! git -C "$wt" ls-files --error-unmatch -- "$dest" >/dev/null 2>&1 ||
+                ! git -C "$wt" diff --quiet -- "$dest" ||
+                ! git -C "$wt" diff --cached --quiet HEAD -- "$dest"; then
+                die "review report destination has local edits: $dest"
+            fi
         fi
-        cp -- "$src" "$wt/$dest"
+        sources+=("$src")
         copied+=("$dest")
     done <<< "$entries"
+
+    local i
+    for i in "${!copied[@]}"; do
+        cp -- "${sources[i]}" "$wt/${copied[i]}"
+    done
 
     if [ "${#copied[@]}" -gt 0 ]; then
         for dest in "${copied[@]}"; do

@@ -432,6 +432,24 @@ pub(crate) fn finish_run(
     let cap_approved = permit.over_blocking_review();
     // D-45 rule 1: finishing spends the permit.
     let _ = permit;
+    // D-15 (289-R3): the approve that overrode a blocking result is in the event
+    // log, before the finish it allowed. The report is project-relative and the
+    // titles were bounded when the round was recorded (T-55.1-27).
+    if cap_approved {
+        events::try_emit(
+            project_root,
+            state.phase,
+            "review_cap_approved",
+            serde_json::json!({
+                "round": state.review_reports.len(),
+                "report": state.review_reports.last(),
+                "blocking_findings": state.review_findings,
+            }),
+        )
+        .map_err(|error| {
+            CliError::Message(format!("could not record review cap approval: {error}"))
+        })?;
+    }
     // Operator decision (2026-11-11): a permitted finish wins over a late
     // stop. A stop taken during the advance that reached this finish (after
     // the Validate gate was approved, or while an auto pass advanced) is not
@@ -463,21 +481,6 @@ pub(crate) fn finish_run(
             state.phase,
             "pause_cleared",
             serde_json::json!({ "stage": "validate", "reason": "finished" }),
-        );
-    }
-    // D-15 (289-R3): the approve that overrode a blocking result is in the event
-    // log, before the finish it allowed. The report is project-relative and the
-    // titles were bounded when the round was recorded (T-55.1-27).
-    if cap_approved {
-        events::emit(
-            project_root,
-            state.phase,
-            "review_cap_approved",
-            serde_json::json!({
-                "round": state.review_reports.len(),
-                "report": state.review_reports.last(),
-                "blocking_findings": state.review_findings,
-            }),
         );
     }
     events::emit(
@@ -1151,6 +1154,23 @@ pub(crate) fn run_gate(
     )
 }
 
+/// The gate prompt and its approval intent, held by the waiter across refusals.
+pub(crate) struct GatePrompt<'a> {
+    pub(crate) context: &'a str,
+    pub(crate) event_context: &'a str,
+    pub(crate) retry_review: bool,
+}
+
+impl<'a> From<(&'a str, &'a str)> for GatePrompt<'a> {
+    fn from((context, event_context): (&'a str, &'a str)) -> Self {
+        Self {
+            context,
+            event_context,
+            retry_review: false,
+        }
+    }
+}
+
 /// [`run_gate`] whose `gate_fired` event carries `event_context` instead of the
 /// gate's `context`, for a gate whose context holds text an event must not
 /// carry: GSD's message or git's stderr, which can name absolute paths
@@ -1161,15 +1181,14 @@ pub(crate) fn run_gate_with_event_context(
     state: &mut State,
     stage: Stage,
     kind: impl Into<GateLabel>,
-    context: &str,
-    event_context: &str,
+    prompt: GatePrompt<'_>,
 ) -> Result<Answer, CliError> {
     open_and_await(
         project_root,
         state,
         stage,
         kind.into(),
-        (context, event_context),
+        prompt,
         gate_timeout_secs(),
     )
 }
@@ -1195,7 +1214,7 @@ pub(crate) fn run_gate_with_timeout(
         state,
         stage,
         kind.into(),
-        (context, context),
+        (context, context).into(),
         timeout_secs,
     )
 }
@@ -1389,7 +1408,7 @@ fn notify_question_gate(
 }
 
 /// The body [`run_gate_with_timeout`] and [`run_gate_with_event_context`] share.
-/// `contexts` is the gate's context and the one its `gate_fired` event carries.
+/// The prompt holds the original context and the one its `gate_fired` event carries.
 /// The gate's `label` is required, so no gate opens without a kind (D-39), and
 /// it is written by the same atomic write as the rest of the gate file (52-22).
 ///
@@ -1406,10 +1425,11 @@ fn open_and_await(
     state: &mut State,
     stage: Stage,
     label: GateLabel,
-    contexts: (&str, &str),
+    prompt: GatePrompt<'_>,
     timeout_secs: u64,
 ) -> Result<Answer, CliError> {
-    let (question, question_event) = contexts;
+    let question = prompt.context;
+    let question_event = prompt.event_context;
     let mut context = question.to_string();
     let mut event_context = question_event.to_string();
     // Operator OQ2 (#342): opening a gate clears a pending pause in the commit that
@@ -1599,6 +1619,7 @@ fn open_and_await(
                     project_root,
                     state,
                     &gate_file,
+                    &prompt,
                     &response,
                     decision,
                 );
@@ -4936,6 +4957,29 @@ mod tests {
             events_named(root, "review_cap_approved").is_empty(),
             "control: a finish over a clean round records no cap approval"
         );
+    }
+
+    #[test]
+    fn a_cap_approval_with_an_unwritable_event_log_cannot_finish() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5519);
+        let mut state = with_three_rounds(noted_state(root, phase, Stage::Validate), true);
+        workflow::save_state(&state).unwrap();
+        let log = events::events_path(root);
+        std::fs::create_dir(&log).unwrap();
+
+        let result = finish_run(root, &mut state, test_cap_permit());
+        assert!(!workflow::load_state(root, phase).unwrap().finished);
+        assert!(
+            result.is_err(),
+            "a missing audit event must fail the finish"
+        );
+
+        std::fs::remove_dir(log).unwrap();
+        finish_run(root, &mut state, test_cap_permit()).unwrap();
+        assert!(workflow::load_state(root, phase).unwrap().finished);
+        assert_eq!(events_named(root, "review_cap_approved").len(), 1);
     }
 
     /// A review loop-back names the external review round; every other reason keeps

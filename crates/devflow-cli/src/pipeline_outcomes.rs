@@ -14,8 +14,8 @@
 
 use crate::CliError;
 use crate::pipeline_gate::{
-    LoopBackReason, abort, abort_recorded, finish_run, loop_back_to_code, pause_before_relaunch,
-    run_gate, run_gate_with_event_context, transition,
+    GatePrompt, LoopBackReason, abort, abort_recorded, finish_run, loop_back_to_code,
+    pause_before_relaunch, run_gate, run_gate_with_event_context, transition,
 };
 use crate::pipeline_launch::{
     StageLaunch, close_gate, commit, launch_stage, record_advance_stop, record_relaunch_note,
@@ -1287,16 +1287,18 @@ pub(crate) enum RejectRoute {
 
 /// The route of an approve on `gate` (D-39, D-45 rule 2). Only verification
 /// approvals read fresh evidence. Reviewer-change approvals also require
-/// that the stored disclosure matches that evidence (D-25).
+/// that the original disclosure matches that evidence (D-25).
 pub(crate) fn approve_route(
-    gate: &GateFile,
+    kind: Option<GateKind>,
+    disclosed_context: &str,
     canary_refusal: Option<&str>,
     read: impl FnOnce() -> Evidence,
 ) -> ApproveRoute {
-    let mut route = approve_route_by_kind(gate.gate_kind, canary_refusal, read);
+    let mut route = approve_route_by_kind(kind, canary_refusal, read);
     if let ApproveRoute::Verification { step, evidence } = &mut route
         && matches!(step, Step::Review { acknowledge } if !acknowledge.is_empty())
-        && !review_gate_context(evidence).is_some_and(|(disclosure, _)| disclosure == gate.context)
+        && !review_gate_context(evidence)
+            .is_some_and(|(disclosure, _)| disclosure == disclosed_context)
     {
         *step = Step::Reopen;
     }
@@ -1659,6 +1661,7 @@ pub(crate) fn route_answer(
     project_root: &Path,
     state: &State,
     gate: &GateFile,
+    prompt: &GatePrompt<'_>,
     response: &GateResponse,
     decision: Option<GateDecision>,
 ) -> Answer {
@@ -1680,11 +1683,26 @@ pub(crate) fn route_answer(
                 }
             }
         }
-        GateAction::Advance => {
-            Answer::Approve(approve_route(gate, canary_refusal.as_deref(), || {
-                read_evidence(project_root, state)
-            }))
-        }
+        GateAction::Advance => Answer::Approve(approve_route(
+            gate.gate_kind,
+            prompt.context,
+            canary_refusal.as_deref(),
+            || {
+                let mut evidence = read_evidence(project_root, state);
+                // A failure gate offered a retry. An older accepted round cannot
+                // satisfy it. Keep fresh failures and reviewer changes so their
+                // existing retry and disclosure checks still apply.
+                if prompt.retry_review
+                    && !matches!(
+                        evidence.review,
+                        ReviewFact::Failed { .. } | ReviewFact::ReviewerChanged { .. }
+                    )
+                {
+                    evidence.review = ReviewFact::Due;
+                }
+                evidence
+            },
+        )),
         GateAction::LoopBack { note, .. } => Answer::Reject(reject_route(
             gate,
             canary_refusal.as_deref(),
@@ -2204,6 +2222,8 @@ struct GateOpening {
     context: String,
     /// The context its `gate_fired` event carries.
     event_context: String,
+    /// Whether the gate offered a review retry.
+    retry_review: bool,
     /// The caller's ceiling read, as the answer's reset takes it (F-6).
     ceiling_gate: bool,
 }
@@ -2238,6 +2258,7 @@ fn validate_gate_opening(
             },
             context,
             event_context,
+            retry_review: matches!(evidence.review, ReviewFact::Failed { .. }),
             ceiling_gate: false,
         };
     }
@@ -2256,6 +2277,7 @@ fn validate_gate_opening(
         },
         context,
         event_context,
+        retry_review: false,
         // An ambiguous verdict spends no budget, so answering its gate resets
         // none.
         ceiling_gate: ceiling_gate && verdict != AgentVerdict::Ambiguous,
@@ -2495,7 +2517,11 @@ pub(crate) fn handle_validate_outcome(
                 project_root,
                 state,
                 (Stage::Validate, opening.label),
-                (&opening.context, &opening.event_context),
+                GatePrompt {
+                    context: &opening.context,
+                    event_context: &opening.event_context,
+                    retry_review: opening.retry_review,
+                },
                 opening.ceiling_gate,
             )
         }
@@ -2521,12 +2547,11 @@ pub(crate) fn open_verification_gate(
     project_root: &Path,
     state: &mut State,
     at: (Stage, GateLabel),
-    contexts: (&str, &str),
+    prompt: GatePrompt<'_>,
     ceiling_gate: bool,
 ) -> Result<Option<StageLaunch>, CliError> {
     let (stage, label) = at;
-    let answer =
-        run_gate_with_event_context(project_root, state, stage, label, contexts.0, contexts.1)?;
+    let answer = run_gate_with_event_context(project_root, state, stage, label, prompt)?;
     dispatch_answer(project_root, state, stage, answer, ceiling_gate)
 }
 
@@ -2852,7 +2877,11 @@ fn run_review_step(
                 project_root,
                 state,
                 (Stage::Validate, opening.label),
-                (&opening.context, &opening.event_context),
+                GatePrompt {
+                    context: &opening.context,
+                    event_context: &opening.event_context,
+                    retry_review: opening.retry_review,
+                },
                 opening.ceiling_gate,
             )
         }
@@ -2892,7 +2921,7 @@ pub(crate) fn reopen_verification_gate(
                     not_before: None,
                 },
             ),
-            (&context, &event_context),
+            (context.as_str(), event_context.as_str()).into(),
             false,
         );
     }
@@ -2932,7 +2961,7 @@ pub(crate) fn reopen_verification_gate(
         project_root,
         state,
         (stage, label),
-        (&context, &event_context),
+        (context.as_str(), event_context.as_str()).into(),
         false,
     )
 }
@@ -3182,7 +3211,7 @@ pub(crate) fn handle_gaps_plan_outcome(
                         not_before: None,
                     },
                 ),
-                (&context, &context),
+                (context.as_str(), context.as_str()).into(),
                 ceiling_gate,
             )
         }
@@ -3214,7 +3243,7 @@ pub(crate) fn handle_gaps_plan_outcome(
                 project_root,
                 state,
                 (Stage::Plan, GateKind::ReaderFailure.into()),
-                (&context, &event_context),
+                (context.as_str(), event_context.as_str()).into(),
                 false,
             )
         }
@@ -10233,6 +10262,117 @@ mod tests {
         assert!(saved.finished);
     }
 
+    #[test]
+    fn approving_a_reviewer_change_after_a_refusal_runs_the_round() {
+        if !in_bounded_child(
+            "pipeline_outcomes::tests::approving_a_reviewer_change_after_a_refusal_runs_the_round",
+        ) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5600);
+        let (_gsd, mut state) = review_run(root, phase, Mode::Auto, Path::new("./review.sh"));
+        git_in(root, &["branch", "fork-base"]);
+        state.base_branch = Some("fork-base".to_string());
+        workflow::save_state(&state).unwrap();
+        devflow_core::test_support::write_executable(
+            &root.join("review.sh"),
+            &format!("#!/bin/sh\n{}", review_result_lines(false)),
+        );
+        git_in(root, &["add", "review.sh"]);
+        git_in(root, &["commit", "-qm", "Add reviewer"]);
+
+        let gates = answer_gates_with(
+            root,
+            phase,
+            Stage::Validate,
+            3,
+            |index, _| match index {
+                0 => reject_answer(""),
+                1 => approve_answer(),
+                _ => abort_answer(),
+            },
+            || {
+                handle_validate_outcome(root, &mut state, ValidateOutcome::Passed).unwrap();
+            },
+        );
+        assert!(
+            gates[0].0["context"]
+                .as_str()
+                .unwrap()
+                .contains("acknowledges")
+        );
+        assert!(
+            gates[1].0["context"]
+                .as_str()
+                .unwrap()
+                .contains("was refused")
+        );
+        assert_eq!(events_named(root, phase, "gate_answer_refused").len(), 1);
+        assert_eq!(events_named(root, phase, "review_started").len(), 1);
+        assert_eq!(gates.len(), 2);
+        assert!(workflow::load_state(root, phase).unwrap().finished);
+    }
+
+    #[test]
+    fn approving_a_review_failure_after_a_blocking_round_retries() {
+        if !in_bounded_child(
+            "pipeline_outcomes::tests::approving_a_review_failure_after_a_blocking_round_retries",
+        ) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5600);
+        let (_stub_dir, stub) =
+            stub_review_by_call(&review_result_lines(true), &review_result_lines(false));
+        let (_gsd, mut state) = review_run(root, phase, Mode::Auto, &stub);
+        review_cap_config(root, &stub, 1);
+
+        let gates = answer_gates_with(
+            root,
+            phase,
+            Stage::Validate,
+            2,
+            |index, _| {
+                if index == 0 {
+                    std::fs::remove_file(root.join("devflow.toml")).unwrap();
+                } else {
+                    review_cap_config(root, &stub, 1);
+                }
+                approve_answer()
+            },
+            || {
+                handle_validate_outcome(root, &mut state, ValidateOutcome::Passed).unwrap();
+            },
+        );
+        assert_eq!(gates.len(), 2);
+        assert!(
+            gates[0].0["context"]
+                .as_str()
+                .unwrap()
+                .contains("round 1 of 1 still blocks")
+        );
+        assert!(
+            gates[1].0["context"]
+                .as_str()
+                .unwrap()
+                .contains("failed (config)")
+        );
+        let events = phase_events(root, phase);
+        let retry = events
+            .iter()
+            .position(|event| event["event"] == "review_started" && event["round"] == 2)
+            .unwrap_or_else(|| panic!("expected a new review round: {events:?}"));
+        let finish = events
+            .iter()
+            .position(|event| event["event"] == "workflow_finished")
+            .unwrap();
+        assert!(retry < finish);
+        assert!(events_named(root, phase, "review_cap_approved").is_empty());
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_stop_during_the_review_counts_no_round() {
@@ -13387,6 +13527,14 @@ mod tests {
         }
     }
 
+    fn approve_test_gate(
+        gate: &GateFile,
+        canary_refusal: Option<&str>,
+        read: impl FnOnce() -> Evidence,
+    ) -> ApproveRoute {
+        approve_route(gate.gate_kind, &gate.context, canary_refusal, read)
+    }
+
     /// A reject carrying `note`.
     fn reject_answer(note: &str) -> devflow_core::gates::GateResponse {
         devflow_core::gates::GateResponse {
@@ -13410,7 +13558,7 @@ mod tests {
             root,
             state,
             (stage, label),
-            ("a parity gate", "a parity gate"),
+            ("a parity gate", "a parity gate").into(),
             ceiling_gate,
         );
     }
@@ -14048,7 +14196,7 @@ mod tests {
                         });
                         workflow::save_state(&state).unwrap();
                         let refusal = recorded_canary_refusal(&state);
-                        let route = approve_route(
+                        let route = approve_test_gate(
                             &parity_gate(phase, Stage::Code, kind),
                             refusal.as_deref(),
                             || panic!("{row}: a status-less approve reads no GSD status"),
@@ -14110,7 +14258,7 @@ mod tests {
                         });
                         workflow::save_state(&state).unwrap();
                         let refusal = recorded_canary_refusal(&state);
-                        let route = approve_route(
+                        let route = approve_test_gate(
                             &parity_gate(phase, Stage::Code, kind),
                             refusal.as_deref(),
                             || panic!("{row}: a rate-limit approve reads no GSD status"),
@@ -14150,7 +14298,7 @@ mod tests {
                 }
                 ParityCase::RejectRefused => {
                     let expected = StatusLessStep::PreflightOverride;
-                    let route = approve_route(
+                    let route = approve_test_gate(
                         &parity_gate(PhaseId::new(number), Stage::Code, kind),
                         None,
                         || panic!("{row}: a status-less approve reads no GSD status"),
@@ -14161,7 +14309,7 @@ mod tests {
                     );
                 }
                 ParityCase::Question => {
-                    let route = approve_route(
+                    let route = approve_test_gate(
                         &parity_gate(PhaseId::new(number), Stage::Code, kind),
                         None,
                         || panic!("{row}: a question approve reads no GSD status"),
@@ -14173,7 +14321,7 @@ mod tests {
                     );
                 }
                 ParityCase::NoKind => {
-                    let route = approve_route(
+                    let route = approve_test_gate(
                         &parity_gate(PhaseId::new(number), Stage::Validate, None),
                         None,
                         || panic!("{row}: a kindless approve reads no GSD status"),
@@ -14717,7 +14865,8 @@ mod tests {
             .name()
             .to_string(),
             PropTrigger::Approve => {
-                match approve_route(&input.gate(), input.canary.as_deref(), || input.evidence()) {
+                match approve_test_gate(&input.gate(), input.canary.as_deref(), || input.evidence())
+                {
                     ApproveRoute::Verification { step, .. } => step.name().to_string(),
                     ApproveRoute::StatusLess(step) => step.name().to_string(),
                     ApproveRoute::Refused(_) => "refused".to_string(),
@@ -14959,7 +15108,7 @@ mod tests {
         };
 
         let rate_limit = gate(GateKind::RateLimit);
-        let approve = approve_route(&rate_limit, None, || {
+        let approve = approve_test_gate(&rate_limit, None, || {
             panic!("a rate-limit approve reads no GSD status")
         });
         assert!(
@@ -14983,7 +15132,7 @@ mod tests {
         );
 
         let clean_pass = gate(GateKind::CleanPass);
-        let approve = approve_route(&clean_pass, None, passed_on_head);
+        let approve = approve_test_gate(&clean_pass, None, passed_on_head);
         assert!(
             matches!(
                 &approve,
@@ -15001,7 +15150,7 @@ mod tests {
         );
 
         let preflight = gate(GateKind::Preflight);
-        let approve = approve_route(&preflight, None, || panic!("no GSD read"));
+        let approve = approve_test_gate(&preflight, None, || panic!("no GSD read"));
         assert!(
             matches!(
                 approve,
@@ -15474,6 +15623,7 @@ mod tests {
             root,
             &state,
             &gate,
+            &(gate.context.as_str(), gate.context.as_str()).into(),
             &reject_answer(SIGN_OFF_NOTE),
             Some(GateDecision::SignOff),
         );

@@ -213,7 +213,7 @@ classify_lane() {
     else
         set_outcome "$lane" dropped "no severity markers"
     fi
-    if [ -f "$out" ]; then
+    if [ "${OUTCOME[$lane]}" != dropped ]; then
         CITATIONS[$lane]="$({ grep -aoE "$CITATION_RE" "$out" || true; } | wc -l | tr -d '[:space:]')"
         local line
         while IFS= read -r line; do

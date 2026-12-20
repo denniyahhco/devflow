@@ -6216,12 +6216,12 @@ fn answer_route_lines(
         }
         GateAnswerKind::Approve => {
             let route = match &state {
-                Some(state) => {
-                    approve_route(gate, canary_refusal, || read_evidence(project_root, state))
-                }
+                Some(state) => approve_route(gate.gate_kind, &gate.context, canary_refusal, || {
+                    read_evidence(project_root, state)
+                }),
                 // No state, and the family reads none: its approve reads no
                 // evidence either.
-                None => approve_route(gate, None, unread_evidence),
+                None => approve_route(gate.gate_kind, &gate.context, None, unread_evidence),
             };
             match route {
                 ApproveRoute::Verification { step, evidence } => vec![

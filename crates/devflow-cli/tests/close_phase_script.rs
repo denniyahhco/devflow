@@ -571,6 +571,40 @@ fn pr_refuses_a_directory_at_a_review_report_destination() {
 }
 
 #[test]
+fn pr_validates_later_review_destinations_before_copying() {
+    let fixture = Fixture::new("passed");
+    fixture.write_review_round(1, "first\n");
+    fixture.write_review_round(2, "second\n");
+    fixture.write_review_state(true, &[RUNTIME_R1, RUNTIME_R2]);
+    std::fs::create_dir(fixture.worktree().join(REVIEW_R2)).unwrap();
+
+    let out = fixture.run("pr");
+
+    assert_refused(&out, "review report destination is not a regular file");
+    assert!(!fixture.worktree().join(REVIEW_R1).exists());
+}
+
+#[test]
+fn pr_preserves_locally_edited_review_reports() {
+    let fixture = Fixture::new("passed");
+    fixture.write_review_round(1, "first\n");
+    fixture.write_review_round(2, "second\n");
+    fixture.write_review_state(true, &[RUNTIME_R1, RUNTIME_R2]);
+    let wt = fixture.worktree();
+    let dest = wt.join(REVIEW_R2);
+    std::fs::write(&dest, "previous report\n").unwrap();
+    fixture.git_in(&wt, &["add", REVIEW_R2]);
+    fixture.git_in(&wt, &["commit", "-qm", "Add previous report"]);
+    std::fs::write(&dest, "local edit\n").unwrap();
+
+    let out = fixture.run("pr");
+
+    assert_refused(&out, "review report destination has local edits");
+    assert_eq!(std::fs::read_to_string(&dest).unwrap(), "local edit\n");
+    assert!(!wt.join(REVIEW_R1).exists());
+}
+
+#[test]
 fn pr_copies_only_the_rounds_the_finished_run_accepted() {
     let fixture = Fixture::new("passed");
     for round in [1, 2, 3, 10] {

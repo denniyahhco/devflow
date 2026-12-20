@@ -66,6 +66,7 @@ case "$mode" in
     minor) printf '[MINOR] naming src/a.rs:3\n' ;;
     clean) printf 'Read src/lib.rs:1 and the diff.\n\nNO FINDINGS\n' ;;
     empty) ;;
+    partial_fail) printf '[MAJOR] partial output src/x.rs:4\n'; exit 3 ;;
     fail) printf 'lane crashed\n'; exit 3 ;;
     sleep)
         printf '%s\n' "$$" > "$ctl/$lane.pid.tmp"
@@ -485,6 +486,21 @@ fn critical_or_major_findings_block() {
         ("FAKE_PI", "clean"),
     ]);
     assert_eq!(result["blocking"], true, "a major finding blocks: {result}");
+}
+
+#[test]
+fn a_crashed_lanes_partial_findings_do_not_block() {
+    let fixture = Fixture::new();
+    let result = fixture.run_result(&[
+        ("FAKE_AGY", "clean"),
+        ("FAKE_CODEX", "partial_fail"),
+        ("FAKE_PI", "clean"),
+    ]);
+    assert_dropped(&result, "codex", "exit 3");
+    assert_lane(&result, "agy", "clean");
+    assert_lane(&result, "pi", "clean");
+    assert_eq!(result["blocking"], false, "{result}");
+    assert_eq!(result["blocking_findings"], json!([]), "{result}");
 }
 
 #[test]
