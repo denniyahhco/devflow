@@ -77,6 +77,10 @@ case "$mode" in
     fixed) printf '[FIXED] [CRITICAL] result read before exit src/review.rs:10\nNO FINDINGS\n' ;;
     trailing) printf 'NO FINDINGS\nThat said, the tests could be broader.\n' ;;
     bulleted) printf '  - [MAJOR] gate never opens src/x.rs:4\n' ;;
+    emphasis) printf -- '- [MINOR] naming src/a.rs:3\n**[CRITICAL]** result read before exit src/review.rs:10\n' ;;
+    heading) printf -- '- [MINOR] naming src/a.rs:3\n### [CRITICAL] result read before exit src/review.rs:10\n' ;;
+    numbered) printf -- '- [MINOR] naming src/a.rs:3\n1. [CRITICAL] result read before exit src/review.rs:10\n' ;;
+    starred) printf -- '- [MINOR] naming src/a.rs:3\n* __[MAJOR]__ gate never opens src/x.rs:4\n' ;;
     severityfixed) printf '[CRITICAL] result read before exit \342\200\224 FIXED\n' ;;
     *) printf 'unknown fake mode %s\n' "$mode" >&2; exit 64 ;;
 esac
@@ -486,6 +490,43 @@ fn critical_or_major_findings_block() {
         ("FAKE_PI", "clean"),
     ]);
     assert_eq!(result["blocking"], true, "a major finding blocks: {result}");
+}
+
+/// #605: a blocking severity written with Markdown emphasis, as a heading or
+/// in a numbered or starred list blocks the round, also beside a plain minor
+/// finding. Control: `critical_or_major_findings_block` keeps a round of minor
+/// findings non-blocking.
+#[test]
+fn a_blocking_severity_in_markdown_markup_blocks() {
+    let fixture = Fixture::new();
+    for (mode, title) in [
+        (
+            "emphasis",
+            "agy: [CRITICAL] result read before exit src/review.rs:10",
+        ),
+        (
+            "heading",
+            "agy: [CRITICAL] result read before exit src/review.rs:10",
+        ),
+        (
+            "numbered",
+            "agy: [CRITICAL] result read before exit src/review.rs:10",
+        ),
+        ("starred", "agy: [MAJOR] gate never opens src/x.rs:4"),
+    ] {
+        let result = fixture.run_result(&[
+            ("FAKE_AGY", mode),
+            ("FAKE_CODEX", "clean"),
+            ("FAKE_PI", "clean"),
+        ]);
+        assert_lane(&result, "agy", "findings");
+        assert_eq!(result["blocking"], true, "{mode}: {result}");
+        assert_eq!(
+            result["blocking_findings"],
+            json!([title]),
+            "{mode}: {result}"
+        );
+    }
 }
 
 #[test]

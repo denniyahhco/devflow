@@ -30,9 +30,12 @@ readonly AGY_MODEL="${REVIEW_DIFF_AGY_MODEL:-gemini-4-neon-high}"
 readonly CODEX_MODEL="${REVIEW_DIFF_CODEX_MODEL:-gpt-6.2-sol}"
 readonly PI_MODEL="${REVIEW_DIFF_PI_MODEL:-deepseek-flash}"
 readonly LANE_TIMEOUT="${REVIEW_DIFF_LANE_TIMEOUT:-35m}"
-# A finding line: its first token, after optional blanks and a `- ` bullet, is a severity.
-readonly FINDING_RE='^[[:space:]]*(- )?\[(CRITICAL|MAJOR|MINOR|INFO)\]'
-readonly BLOCKING_RE='^[[:space:]]*(- )?\[(CRITICAL|MAJOR)\]'
+# A finding line: its first token is a severity, after optional blanks, one list
+# or heading marker (`-`, `*`, `+`, `1.`, `1)`, `#`..`######`) and an opening
+# `**` or `__` (#605).
+readonly MARKUP_RE='^[[:space:]]*(([-*+]|[0-9]+[.)]|#{1,6})[[:space:]]+)?(\*\*|__)?'
+readonly FINDING_RE="${MARKUP_RE}\\[(CRITICAL|MAJOR|MINOR|INFO)\\]"
+readonly BLOCKING_RE="${MARKUP_RE}\\[(CRITICAL|MAJOR)\\]"
 readonly CITATION_RE='[A-Za-z0-9_./-]+:[0-9]+'
 readonly PHASE_PATTERN='^[0-9]+(\.[0-9]+)*$'
 
@@ -217,7 +220,8 @@ classify_lane() {
         CITATIONS[$lane]="$({ grep -aoE "$CITATION_RE" "$out" || true; } | wc -l | tr -d '[:space:]')"
         local line
         while IFS= read -r line; do
-            line="$(printf '%s' "$line" | sed -E -e 's/^[[:space:]]*(- )?//' -e 's/[[:space:]]*$//')"
+            line="$(printf '%s' "$line" | sed -E -e "s/${MARKUP_RE}//" \
+                -e 's/^(\[[A-Z]+\])(\*\*|__)/\1/' -e 's/[[:space:]]*$//')"
             BLOCKING_FINDINGS+=("$lane: $line")
         done < <(grep -aE "$BLOCKING_RE" "$out" || true)
     fi
