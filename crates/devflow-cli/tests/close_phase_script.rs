@@ -549,6 +549,28 @@ fn pr_copies_round_reports_into_the_phase_directory_before_the_cut() {
 }
 
 #[test]
+fn pr_refuses_a_directory_at_a_review_report_destination() {
+    let fixture = Fixture::new("passed");
+    fixture.write_review_round(1, "report\n");
+    fixture.write_review_state(true, &[RUNTIME_R1]);
+    let dest = fixture.worktree().join(REVIEW_R1);
+    std::fs::create_dir(&dest).unwrap();
+    std::fs::write(dest.join("unrelated"), "inside the destination\n").unwrap();
+    std::fs::write(fixture.worktree().join("unrelated"), "staged\n").unwrap();
+    fixture.git_in(&fixture.worktree(), &["add", "unrelated"]);
+    let before = fixture.git(&["rev-parse", PHASE_BRANCH]);
+
+    let out = fixture.run("pr");
+    assert_refused(&out, "review report destination is not a regular file");
+    assert_eq!(fixture.git(&["rev-parse", PHASE_BRANCH]), before);
+    assert_eq!(std::fs::read_dir(&dest).unwrap().count(), 1);
+    assert_eq!(
+        fixture.git_in(&fixture.worktree(), &["diff", "--cached", "--name-only"]),
+        "unrelated"
+    );
+}
+
+#[test]
 fn pr_copies_only_the_rounds_the_finished_run_accepted() {
     let fixture = Fixture::new("passed");
     for round in [1, 2, 3, 10] {

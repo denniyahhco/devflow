@@ -278,6 +278,9 @@ copy_review_reports() {
         last_report="$entry"
         admissible=$((admissible + 1))
         [ ! -L "$wt/$dest" ] || die "review report destination is a symlink: $dest"
+        if [ -e "$wt/$dest" ] && [ ! -f "$wt/$dest" ]; then
+            die "review report destination is not a regular file: $dest"
+        fi
         if [ -f "$wt/$dest" ] && cmp -s -- "$src" "$wt/$dest" &&
             git -C "$wt" diff --quiet HEAD -- "$dest" &&
             git -C "$wt" ls-files --error-unmatch -- "$dest" >/dev/null 2>&1; then
@@ -288,6 +291,10 @@ copy_review_reports() {
     done <<< "$entries"
 
     if [ "${#copied[@]}" -gt 0 ]; then
+        for dest in "${copied[@]}"; do
+            [ -f "$wt/$dest" ] && [ ! -L "$wt/$dest" ] ||
+                die "review report destination is not a regular file: $dest"
+        done
         git -C "$wt" add -- "${copied[@]}"
         git -C "$wt" commit -q -m "docs($PHASE): add external review round reports" -- "${copied[@]}"
         printf '==> Review reports: committed %s\n' "${copied[@]}"
