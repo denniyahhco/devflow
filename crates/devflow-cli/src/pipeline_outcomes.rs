@@ -10096,6 +10096,89 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_stop_during_the_review_counts_no_round() {
+        if !in_bounded_child("pipeline_outcomes::tests::a_stop_during_the_review_counts_no_round") {
+            return;
+        }
+        use devflow_core::stop::{StopSource, StopToken};
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5601);
+        let stub_dir = tempfile::tempdir().unwrap();
+        let stub = stub_dir.path().join("review");
+        let started = stub_dir.path().join("started");
+        let calls = stub_dir.path().join("calls");
+        let pid_file = stub_dir.path().join("pid");
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$DEVFLOW_REVIEW_ROUND\" >> '{}'\n{}\nprintf '%s\\n' \"$$\" > '{}'\n: > '{}'\nexec /bin/sleep 30\n",
+            calls.display(),
+            review_result_lines(false),
+            pid_file.display(),
+            started.display(),
+        );
+        devflow_core::test_support::write_executable(&stub, &script);
+        let (_gsd, mut state) = review_run(root, phase, Mode::Auto, &stub);
+        write_review_config(
+            root,
+            &format!(
+                "command = [{:?}]\ntimeout_secs = 30\n",
+                stub.display().to_string()
+            ),
+        );
+        let stale = root.join(format!(".devflow/reviews/phase-{}/round-2", phase.padded()));
+        std::fs::create_dir_all(&stale).unwrap();
+        std::fs::write(stale.join("result.json"), "stale").unwrap();
+        let token = StopToken::for_run();
+        let _guard = crate::pipeline_launch::StopTokenGuard::engage_token(token.clone());
+        let started_at = Instant::now();
+        let stopper = std::thread::spawn(move || {
+            while !started.exists() {
+                assert!(
+                    started_at.elapsed() < Duration::from_secs(30),
+                    "reviewer never started"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let stopped_at = Instant::now();
+            token.request_stop(StopSource::Socket);
+            stopped_at
+        });
+        let result = handle_validate_outcome(root, &mut state, ValidateOutcome::Passed);
+        assert!(stopper.join().unwrap().elapsed() < Duration::from_secs(30));
+        let pgid: i32 = std::fs::read_to_string(pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(pgid > 1);
+        // The fixture owns this process group; signal 0 only probes its existence.
+        assert_eq!(unsafe { libc::kill(-pgid, 0) }, -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ESRCH)
+        );
+        let saved = workflow::load_state(root, phase).unwrap();
+        assert!(
+            saved.review_reports.is_empty(),
+            "a cancelled round must not count its partial result"
+        );
+        assert!(saved.review_running);
+        assert!(result.unwrap().is_none());
+        assert!(!stale.exists());
+        assert_eq!(std::fs::read_to_string(calls).unwrap(), "1\n");
+        let stopped = events_named(root, phase, "advance_stopped");
+        assert_eq!(stopped.len(), 1);
+        assert_eq!(stopped[0]["safe_point"], 5);
+        let finished = events_named(root, phase, "review_finished");
+        assert_eq!(finished.len(), 1);
+        assert_eq!(finished[0]["outcome"], "stopped");
+        assert!(events_named(root, phase, "workflow_finished").is_empty());
+    }
+
     /// 55.1 (D-13, D-22): a failed round opens the failure gate; approving it
     /// runs the same round number again, the failed attempt counts nothing, and
     /// a clean rerun finishes the run.
