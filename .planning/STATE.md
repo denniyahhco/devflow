@@ -6,10 +6,10 @@ current_phase: "55.1"
 current_phase_name: Review loop before a run finishes
 status: executing
 stopped_at: Phase 55.1 verification found gaps
-last_updated: "2026-12-20T05:23:06.776Z"
+last_updated: "2026-12-20T13:50:04.235Z"
 last_activity: 2026-12-20
-last_activity_desc: Completed quick task 261220-09k for the two Phase 55.1 verification gaps
-state_head: 4b8d078bbe662c165b4eb5ee6a8b13fe7c736c02
+last_activity_desc: Completed quick task 261220-c1a for five D-26 review defects
+state_head: e8b969da606d6c589d9e5fc9d621b58a0cbf106b
 progress:
   total_phases: 20
   completed_phases: 1
@@ -182,7 +182,7 @@ change earns 2.0.
 Phase: 55.1 (Review loop before a run finishes) — EXECUTING
 Plan: 7 of 11
 Status: Ready to execute
-Last activity: 2026-12-20 — Completed quick task 261220-09k for the two Phase 55.1 verification gaps
+Last activity: 2026-12-20 — Completed quick task 261220-c1a for five D-26 review defects
 ## Recently Shipped
 
 - **Phase 21 — Operator Legibility & Observability (Complete + Verified +
@@ -709,6 +709,7 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | 261207-rpd | Jev-only stripper: strip only (recommended...) parentheticals; revert abcabb4 widening; amend D-01 rules 1-2 | 2026-12-07 | 2f13458 | [261207-rpd-jev-only-stripper-strip-only-recommended](./quick/261207-rpd-jev-only-stripper-strip-only-recommended/) |
 | 261209-d20 | Record operator decisions of 2026-12-09 in the 54.7 verification and validation reports; re-verify (human_needed) | 2026-12-09 | ea77736 | [261209-d20-record-operator-decisions-2026-12-09-in-](./quick/261209-d20-record-operator-decisions-2026-12-09-in-/) |
 | 261220-09k | Fix Phase 55.1 reviewer approval and report destination verification gaps | 2026-12-20 | 4b8d078 | [261220-09k-fix-phase-55-1-reviewer-approval-and-rep](./quick/261220-09k-fix-phase-55-1-reviewer-approval-and-rep/) |
+| 261220-c1a | Fix five D-26 review defects | 2026-12-20 | e8b969d | [261220-c1a-fix-five-d-26-review-defects](./quick/261220-c1a-fix-five-d-26-review-defects/) |
 
 ## Decisions
 
@@ -1423,6 +1424,7 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 55.1]: [auto] 55.1-08: removed stale dead_code allows on ReviewFlags, check_flags and findings_line; all three are used and clippy -D warnings stays clean
 - [Phase 55.1]: [auto] Use the configured 30-minute workspace gate timeout — A 240-second cap interrupted an otherwise progressing workspace run
 - [Phase 55.1]: [auto] Keep the stale approval fixture at the same HEAD — Switch between committed reviewer versions so Validate PASS stays current while the gate is pending.
+- [Phase 55.1]: [auto] Run D-26 repairs in the existing phase worktree — The operator requested a quick fix tied to the reviewed branch.
 
 ## Roadmap Evolution
 
