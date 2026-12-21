@@ -761,6 +761,32 @@ fn status_prints_the_calibration_lines_once() {
     assert_eq!(count_lines(&two_runs, THRESHOLDS), 1, "{two_runs}");
 }
 
+/// D-02: the `calibration` command is gone, so clap refuses it and the old
+/// records stay as they were.
+#[test]
+fn approve_is_no_longer_a_command() {
+    let fixture = fixture_with("", "");
+    let history = [thresholds_line(0.35, 0.90)];
+    write_history(fixture.root(), &history);
+
+    let output = fixture
+        .devflow()
+        .args(["calibration", "approve", PROPOSAL_ID, "--project"])
+        .arg(fixture.root())
+        .env_remove("DEVFLOW_ANSWERED_BY")
+        .output()
+        .expect("run devflow calibration approve");
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("unrecognized subcommand 'calibration'"),
+        "stdout: {}; stderr: {stderr}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(!output.status.success(), "{stderr}");
+    assert_eq!(calibration_lines(fixture.root()), history);
+}
+
 /// Run `devflow calibration approve <id> --project <root>` in `fixture`,
 /// with `answered_by` as `DEVFLOW_ANSWERED_BY` when given, else unset.
 fn approve(fixture: &AskFixture, id: &str, answered_by: Option<&str>) -> std::process::Output {
