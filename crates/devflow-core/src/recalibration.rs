@@ -5,10 +5,14 @@
 //! module turns the event log into at most one result per question. Everything
 //! here is pure over one read of the log; nothing is written.
 
+use std::collections::HashMap;
+
 use serde_json::Value;
 
 use crate::auto_answer::AutoAnswerConfig;
 use crate::phase_id::PhaseId;
+use crate::question::{AnswererKind, answerer_kind};
+use crate::{corpus, events};
 
 /// What a question's result says about Jev.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,11 +40,113 @@ pub struct JevResult {
     pub kind: JevResultKind,
 }
 
+/// A question's events, each with its place in the log.
+#[derive(Default)]
+struct QuestionEvents<'a> {
+    /// The last `question_asked`, as in the ledger.
+    asked: Option<(usize, &'a Value)>,
+    /// The first answer or close.
+    resolution: Option<(usize, &'a Value)>,
+    /// The operator's last override.
+    operator_override: Option<&'a Value>,
+}
+
 /// The results in `log` for `config.model`, ordered by each question's first
 /// answer. `log` is the project's event log in time order, ties in append
 /// order.
-pub fn results(_log: &[Value], _config: &AutoAnswerConfig) -> Vec<JevResult> {
-    Vec::new()
+///
+/// The operator's effective answer, after every override, decides:
+/// - a test question the operator answered passes on Jev's option and misses
+///   on another;
+/// - a question Jev decided misses on another option and is no result
+///   otherwise, so an override back to Jev's option leaves no miss;
+/// - an answer in the operator's own words is no result: Jev could not have
+///   picked it.
+///
+/// A question of `config.exclude_label_phases` or of a discarded run gives no
+/// result.
+pub fn results(log: &[Value], config: &AutoAnswerConfig) -> Vec<JevResult> {
+    let mut questions: HashMap<(PhaseId, &str), QuestionEvents> = HashMap::new();
+    let mut discarded: Vec<(PhaseId, &str)> = Vec::new();
+    for (position, event) in log.iter().enumerate() {
+        let Some(phase) = PhaseId::from_json(event.get("phase")) else {
+            continue;
+        };
+        let kind = text(event, "event");
+        if kind == Some(events::RUN_DISCARDED) {
+            discarded.extend(text(event, "started_at").map(|run| (phase, run)));
+            continue;
+        }
+        let Some(qid) = text(event, "question_id") else {
+            continue;
+        };
+        let question = questions.entry((phase, qid)).or_default();
+        match kind {
+            Some(events::QUESTION_ASKED) => question.asked = Some((position, event)),
+            Some(events::QUESTION_ANSWERED | events::QUESTION_CLOSED) => {
+                question.resolution.get_or_insert((position, event));
+            }
+            Some(events::QUESTION_OVERRIDDEN)
+                if corpus::is_operator(event.get("overridden_by")) =>
+            {
+                question.operator_override = Some(event);
+            }
+            _ => {}
+        }
+    }
+    let mut results: Vec<JevResult> = questions
+        .into_iter()
+        .filter(|((phase, _), _)| !config.exclude_label_phases.contains(phase))
+        .filter_map(|((phase, qid), question)| {
+            let (asked_at, asked) = question.asked?;
+            let run = text(asked, "run_started_at");
+            if run.is_some_and(|run| discarded.contains(&(phase, run))) {
+                return None;
+            }
+            let (answered_at, answer) = question.resolution?;
+            Some(JevResult {
+                phase,
+                question_id: qid.to_string(),
+                asked_at,
+                answered_at,
+                kind: judge(asked, answer, question.operator_override, &config.model)?,
+            })
+        })
+        .collect();
+    results.sort_by_key(|result| result.answered_at);
+    results
+}
+
+/// What the operator's effective answer says about `model`'s pick, `None`
+/// when it is no result.
+fn judge(
+    asked: &Value,
+    resolution: &Value,
+    operator_override: Option<&Value>,
+    model: &str,
+) -> Option<JevResultKind> {
+    let scored = events::auto_answer_object(asked)?;
+    if text(scored, "model") != Some(model)
+        || text(resolution, "event") != Some(events::QUESTION_ANSWERED)
+    {
+        return None;
+    }
+    let first_answerer = answerer_kind(text(resolution, "answered_by").unwrap_or_default());
+    let is_test = match (text(scored, "outcome")?, first_answerer) {
+        ("audit", AnswererKind::Operator) => true,
+        ("decided", AnswererKind::AutoAnswer) => false,
+        _ => return None,
+    };
+    let effective = operator_override.unwrap_or(resolution).get("answer")?;
+    if text(effective, "option_id")? != text(scored, "top_option")? {
+        return Some(JevResultKind::Miss);
+    }
+    is_test.then_some(JevResultKind::Pass)
+}
+
+/// The string `value` holds under `key`.
+fn text<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
+    value.get(key).and_then(Value::as_str)
 }
 
 #[cfg(test)]
@@ -48,7 +154,6 @@ mod tests {
     use super::JevResultKind::{Miss, Pass};
     use super::*;
     use crate::history::{self, test_fixtures::option_then_own_words_override};
-    use crate::{corpus, events};
     use serde_json::json;
     use tempfile::TempDir;
 
