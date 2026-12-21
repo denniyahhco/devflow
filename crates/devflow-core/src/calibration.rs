@@ -2706,28 +2706,18 @@ mod tests {
             .any(|line| line["proposal_id"] == proposal_id)
     }
 
+    /// An approval no longer moves the thresholds in force (55.2 D-01), so it
+    /// does not move the reference a prepared proposal's cap counts from.
     #[test]
-    fn a_proposal_prepared_before_an_approval_past_its_cap_is_not_written() {
-        let resolve =
-            |root: &Path| crate::config::auto_answer_config_to(root, &mut std::io::sink());
+    fn an_approval_does_not_move_the_cap_of_a_prepared_proposal() {
         let (_dir, root) = a_project_with_pending_p1();
-        let p2 = prepare_proposal(&root, &resolve(&root)).unwrap().unwrap();
+        let config = crate::config::auto_answer_config_to(&root, &mut std::io::sink());
+        let p2 = prepare_proposal(&root, &config).unwrap().unwrap();
         assert_eq!(p2.proposed(), thresholds(0.40, 0.99), "{p2:?}");
 
         approve(&root, FIRST_ID);
-        let refusal = commit_proposal(&root, &p2)
-            .expect_err("P2 was written past the cap")
-            .to_string();
-        assert!(refusal.contains("by more than 0.05"), "{refusal}");
-        assert!(refusal.contains("nothing was written"), "{refusal}");
-        assert!(!holds_proposal(&root, &p2.proposal_id));
-
-        let (_control_dir, control) = a_project_with_pending_p1();
-        let p2 = prepare_proposal(&control, &resolve(&control))
-            .unwrap()
-            .unwrap();
-        assert!(commit_proposal(&control, &p2).unwrap(), "P2 was refused");
-        assert!(holds_proposal(&control, &p2.proposal_id));
+        assert!(commit_proposal(&root, &p2).unwrap(), "P2 was refused");
+        assert!(holds_proposal(&root, &p2.proposal_id));
     }
 
     /// Run `record_if_due` with the configuration resolved before any
@@ -2747,19 +2737,15 @@ mod tests {
         writer.join().unwrap()
     }
 
-    /// An approval appended while `record_if_due` waits on the lock moves the
-    /// reference its cap counts from; the proposal measured before it now
-    /// loosens past the cap and is refused, so a threshold read taken before
-    /// the lock would miss it (D-05).
+    /// An approval appended while `record_if_due` waits on the lock changes no
+    /// threshold in force (55.2 D-01), so the proposal is still appended.
     #[test]
-    fn record_if_due_with_a_pre_approval_config_refuses_past_the_cap() {
+    fn record_if_due_appends_beside_an_approval_made_while_it_waits() {
         let (_dir, root) = a_project_with_pending_p1();
-        let refusal = record_if_due_while_the_lock_is_held(&root, |root| approve(root, FIRST_ID))
-            .expect_err("a proposal past the cap was written")
-            .to_string();
-        assert!(refusal.contains("by more than 0.05"), "{refusal}");
-        assert!(refusal.contains("nothing was written"), "{refusal}");
-        assert_eq!(history_lines(&root).len(), 2, "{:?}", history_lines(&root));
+        let appended =
+            record_if_due_while_the_lock_is_held(&root, |root| approve(root, FIRST_ID)).unwrap();
+        assert!(appended.is_some(), "the proposal was not appended");
+        assert_eq!(history_lines(&root).len(), 3, "{:?}", history_lines(&root));
     }
 
     /// With nothing changed during the wait, the same sequence appends the
@@ -3309,22 +3295,15 @@ mod tests {
 
     #[test]
     fn a_torn_line_cannot_revive_an_earlier_approval() {
-        let (_dir, root) = a_project_with_a_model_change(true);
-        let mut sink = Vec::new();
-        let config = crate::config::auto_answer_config_to(&root, &mut sink);
-        let unavailable = ThresholdSource::Unavailable {
-            reason: auto_answer::UNAVAILABLE_EVENT_LOG,
-        };
-        assert_eq!(config.threshold, None, "{config:?}");
-        assert_eq!(config.pre_check_threshold, None, "{config:?}");
-        assert_eq!(config.threshold_source, unavailable);
-        assert_eq!(config.pre_check_source, unavailable);
-        let warning = String::from_utf8(sink).unwrap();
-        assert!(warning.contains("1 unreadable line(s)"), "{warning}");
-
-        let (_intact_dir, intact) = a_project_with_a_model_change(false);
-        let config = crate::config::auto_answer_config_to(&intact, &mut std::io::sink());
-        assert_eq!(config.threshold, Some(0.92), "{config:?}");
-        assert_eq!(config.threshold_source, ThresholdSource::Default);
+        for torn in [true, false] {
+            let (_dir, root) = a_project_with_a_model_change(torn);
+            let mut sink = Vec::new();
+            let config = crate::config::auto_answer_config_to(&root, &mut sink);
+            assert_eq!(config.threshold, Some(0.92), "{config:?}");
+            assert_eq!(config.pre_check_threshold, Some(0.37), "{config:?}");
+            assert_eq!(config.threshold_source, ThresholdSource::Default);
+            assert_eq!(config.pre_check_source, ThresholdSource::Default);
+            assert_eq!(String::from_utf8(sink).unwrap(), "", "torn: {torn}");
+        }
     }
 }

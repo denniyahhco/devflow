@@ -11,9 +11,8 @@ use std::path::Path;
 use crate::auto_answer::{
     AutoAnswerConfig, DEFAULT_AUDIT_RATE, DEFAULT_MODEL, DEFAULT_PRE_CHECK_THRESHOLD,
     DEFAULT_THRESHOLD, DEFAULT_TIMEOUT_SECS, EscalateReason, ThresholdSource,
-    UNAVAILABLE_CONFIG_ERROR, UNAVAILABLE_EVENT_LOG, UNAVAILABLE_HISTORY,
+    UNAVAILABLE_CONFIG_ERROR,
 };
-use crate::calibration::{self, ProposedThresholds};
 use crate::phase_id::PhaseId;
 use crate::standing_answer::{RuleAnswer, StandingAnswer};
 use crate::state::AgentKind;
@@ -735,7 +734,7 @@ pub fn auto_answer_config_to(
     project_root: &Path,
     err: &mut dyn std::io::Write,
 ) -> AutoAnswerConfig {
-    auto_answer_config_in(project_root, &read_devflow_toml(project_root), err)
+    auto_answer_config_in(&read_devflow_toml(project_root), err)
 }
 
 /// What one read of `devflow.toml` found.
@@ -789,16 +788,13 @@ pub fn question_config_to(project_root: &Path, err: &mut dyn std::io::Write) -> 
     // about it so one read warns once.
     QuestionConfig {
         standing_answers: standing_answer_rules_in(&file, err),
-        auto_answer: auto_answer_config_in(project_root, &file, err),
+        auto_answer: auto_answer_config_in(&file, err),
     }
 }
 
-/// [`auto_answer_config_to`] over an already read `devflow.toml`.
-fn auto_answer_config_in(
-    project_root: &Path,
-    file: &DevflowToml,
-    err: &mut dyn std::io::Write,
-) -> AutoAnswerConfig {
+/// [`auto_answer_config_to`] over an already read `devflow.toml`, the only
+/// file that sets a threshold (55.2 D-01).
+fn auto_answer_config_in(file: &DevflowToml, err: &mut dyn std::io::Write) -> AutoAnswerConfig {
     let table = match file {
         DevflowToml::Missing => return AutoAnswerConfig::default(),
         DevflowToml::Unreadable(error) => {
@@ -843,7 +839,6 @@ fn auto_answer_config_in(
             if table.contains_key("pre_check_threshold") {
                 config.pre_check_source = ThresholdSource::Explicit;
             }
-            apply_calibration(project_root, &mut config, err);
             apply_unmeasured_model(&mut config);
             config
         }
@@ -858,10 +853,11 @@ fn auto_answer_config_in(
 }
 
 /// The `[auto_answer]` keys [`auto_answer_config`] reads.
-const AUTO_ANSWER_KEYS: [&str; 7] = [
+const AUTO_ANSWER_KEYS: [&str; 8] = [
     "enabled",
     "threshold",
     "pre_check_threshold",
+    "impact_threshold",
     "model",
     "timeout_secs",
     "exclude_label_phases",
@@ -897,6 +893,25 @@ fn auto_answer_from_table(table: &toml::Table, err: &mut dyn std::io::Write) -> 
         DEFAULT_PRE_CHECK_THRESHOLD,
         err,
     );
+    if let Some(value) = table.get("impact_threshold") {
+        config.impact_threshold = probability_value(value);
+        config.impact_source = ThresholdSource::Explicit;
+        // No threshold escalates every question Jev would decide, so an invalid
+        // value never turns the impact check off, and Jev keeps scoring (D-13).
+        if config.impact_threshold.is_none() {
+            auto_answer_warning(
+                err,
+                &format!(
+                    "impact_threshold = {value} is not a probability in [0, 1]; every question \
+                     Jev would decide goes to you"
+                ),
+            );
+            config.impact_config_error = true;
+            config.impact_source = ThresholdSource::Unavailable {
+                reason: UNAVAILABLE_CONFIG_ERROR,
+            };
+        }
+    }
     config.audit_rate = audit_rate(table, err);
     let mut escalate_all = false;
     match table.get("model") {
@@ -942,7 +957,7 @@ fn auto_answer_from_table(table: &toml::Table, err: &mut dyn std::io::Write) -> 
     }
     let invalid_threshold = (table.contains_key("threshold") && config.threshold.is_none())
         || (table.contains_key("pre_check_threshold") && config.pre_check_threshold.is_none());
-    // Only the errors whose warning ends `ESCALATE_ALL` stop calibration: an
+    // Only the errors whose warning ends `ESCALATE_ALL` stop scoring: an
     // invalid `timeout_secs` keeps its default and an invalid `audit_rate`
     // audits every question, so Jev keeps scoring (R1-C7).
     if escalate_all || invalid_threshold {
@@ -956,168 +971,28 @@ fn auto_answer_from_table(table: &toml::Table, err: &mut dyn std::io::Write) -> 
     config
 }
 
-/// Put the latest approved calibration for the configured model in force on
-/// each key `devflow.toml` does not set (D-17). Only an approved proposal
-/// applies; the floors bind only the values it sets, since a key explicit in
-/// `devflow.toml` keeps its own value (R3-C1). An approved escalate-all
-/// clears each free key and keeps Jev scoring every question so the window
-/// can refill (OQ1 outcome c). An unreadable history clears each free key
-/// with no scoring: which calibration was approved is unknown (R2-C5). So
-/// does an unreadable event log: the model's calibration epoch, and with it
-/// whether an approval may apply, is unknown (R2-C1). Only an approval of
-/// the current epoch applies (R1-C2).
-fn apply_calibration(
-    project_root: &Path,
-    config: &mut AutoAnswerConfig,
-    err: &mut dyn std::io::Write,
-) {
-    let free_threshold = config.threshold_source != ThresholdSource::Explicit;
-    let free_pre_check = config.pre_check_source != ThresholdSource::Explicit;
-    // A disabled table or two explicit keys cannot be changed by a
-    // calibration, so no file is read (agy S1).
-    if !config.enabled || !(free_threshold || free_pre_check) {
-        return;
-    }
-    let history = match calibration::read_history(project_root) {
-        Ok(history) => history,
-        Err(error) => {
-            calibration_warning(
-                err,
-                &format!("could not read .devflow/calibration.jsonl ({error}); {ESCALATE_ALL}"),
-            );
-            clear_free_keys(config, UNAVAILABLE_HISTORY);
-            return;
-        }
-    };
-    if let Some(damage) = history.damage() {
-        calibration_warning(
-            err,
-            &format!("could not read .devflow/calibration.jsonl ({damage}); {ESCALATE_ALL}"),
-        );
-        clear_free_keys(config, UNAVAILABLE_HISTORY);
-        return;
-    }
-    let epoch = match calibration::current_epoch(project_root, &config.model) {
-        Ok(epoch) => epoch,
-        Err(error) => {
-            calibration_warning(
-                err,
-                &format!(
-                    "could not read .devflow/events.jsonl to find the model's calibration \
-                     epoch ({error}); {ESCALATE_ALL}"
-                ),
-            );
-            clear_free_keys(config, UNAVAILABLE_EVENT_LOG);
-            return;
-        }
-    };
-    let Some(proposal) = calibration::approved(&history, &config.model, epoch.as_deref()) else {
-        return;
-    };
-    // An approval applies only beside the devflow.toml keys it was measured
-    // with, so an edited key never pairs with an unchecked value (R2-C3).
-    let explicit_now = |free: bool, value: Option<f64>| if free { None } else { value };
-    if (
-        proposal.explicit_threshold,
-        proposal.explicit_pre_check_threshold,
-    ) != (
-        explicit_now(free_threshold, config.threshold),
-        explicit_now(free_pre_check, config.pre_check_threshold),
-    ) {
-        calibration_warning(
-            err,
-            &format!(
-                "calibration proposal {} was measured with other devflow.toml thresholds \
-                 than those set now; it is not applied",
-                proposal.proposal_id
-            ),
-        );
-        return;
-    }
-    let source = ThresholdSource::Calibrated {
-        proposal_id: proposal.proposal_id.clone(),
-    };
-    match proposal.proposed() {
-        ProposedThresholds::Thresholds { pre_check, option } => {
-            if calibration::outside_floors(proposal, &calibration::InForce::of(config)).is_some() {
-                calibration_warning(
-                    err,
-                    &format!(
-                        "calibration proposal {} is outside its floor or [0, 1]; it is ignored",
-                        proposal.proposal_id
-                    ),
-                );
-                return;
-            }
-            if free_threshold {
-                config.threshold = Some(option);
-                config.threshold_source = source.clone();
-            }
-            if free_pre_check {
-                config.pre_check_threshold = Some(pre_check);
-                config.pre_check_source = source;
-            }
-        }
-        ProposedThresholds::EscalateAll => {
-            if free_threshold {
-                config.threshold = None;
-                config.threshold_source = source.clone();
-            }
-            if free_pre_check {
-                config.pre_check_threshold = None;
-                config.pre_check_source = source;
-            }
-            if free_threshold || free_pre_check {
-                config.shadow_scoring = Some(EscalateReason::CalibratedEscalateAll);
-            }
-        }
-    }
-}
-
-/// Clear each key `devflow.toml` does not set, with no scoring, naming
-/// `reason` as its source.
-fn clear_free_keys(config: &mut AutoAnswerConfig, reason: &'static str) {
-    let unavailable = ThresholdSource::Unavailable { reason };
-    if config.threshold_source != ThresholdSource::Explicit {
-        config.threshold = None;
-        config.threshold_source = unavailable.clone();
-    }
-    if config.pre_check_source != ThresholdSource::Explicit {
-        config.pre_check_threshold = None;
-        config.pre_check_source = unavailable;
-    }
-}
-
-/// Clear each key still at its code default when the configured model is
-/// not [`DEFAULT_MODEL`], the model the defaults were measured for, and keep
-/// Jev scoring every question so the window can fill (R1-C2). Only a
-/// `Default` source is rewritten: an explicit key, an approved calibration
-/// (an escalate-all included) and an unavailable reason stand (R2-C5).
+/// Clear each threshold still at its code default when the configured model
+/// is not [`DEFAULT_MODEL`], the model the defaults were measured for. Any
+/// such threshold leaves Jev scoring every question and deciding none, so it
+/// decides only when `devflow.toml` sets all three (55.2 D-04).
 fn apply_unmeasured_model(config: &mut AutoAnswerConfig) {
     if config.model == DEFAULT_MODEL {
         return;
     }
-    let mut unmeasured = false;
-    if config.threshold_source == ThresholdSource::Default {
-        config.threshold = None;
-        config.threshold_source = ThresholdSource::Unmeasured;
-        unmeasured = true;
+    for (threshold, source) in [
+        (&mut config.threshold, &mut config.threshold_source),
+        (
+            &mut config.pre_check_threshold,
+            &mut config.pre_check_source,
+        ),
+        (&mut config.impact_threshold, &mut config.impact_source),
+    ] {
+        if *source == ThresholdSource::Default {
+            *threshold = None;
+            *source = ThresholdSource::Unmeasured;
+            config.shadow_scoring = Some(EscalateReason::UnmeasuredModel);
+        }
     }
-    if config.pre_check_source == ThresholdSource::Default {
-        config.pre_check_threshold = None;
-        config.pre_check_source = ThresholdSource::Unmeasured;
-        unmeasured = true;
-    }
-    if unmeasured && config.shadow_scoring.is_none() {
-        config.shadow_scoring = Some(EscalateReason::UnmeasuredModel);
-    }
-}
-
-/// Write one `warning: …` line about the calibration history and its
-/// tracing event.
-fn calibration_warning(err: &mut dyn std::io::Write, message: &str) {
-    tracing::warn!(detail = message, "calibration not applied");
-    let _ = writeln!(err, "warning: {message}");
 }
 
 /// The end of a warning whose value makes triage escalate every question.
@@ -2619,13 +2494,13 @@ recommended = "research"
         format!("[auto_answer]\nenabled = true\n{keys}")
     }
 
-    /// A `thresholds` proposal line for `model`, recorded with no
-    /// `devflow.toml` keys; edit its `explicit_*` fields to pin one.
-    fn thresholds_line(model: &str, pre_check: f64, option: f64) -> Value {
+    /// A `thresholds` proposal line for the default model, recorded with no
+    /// `devflow.toml` keys.
+    fn thresholds_line(pre_check: f64, option: f64) -> Value {
         json!({
             "v": 1, "record": "proposal", "proposal_id": PROPOSAL_ID, "ts": 1,
-            "model": model, "labels_total": 20, "window_labels": 20,
-            "last_label": "20:q20", "outcome": "thresholds",
+            "model": crate::auto_answer::DEFAULT_MODEL, "labels_total": 20,
+            "window_labels": 20, "last_label": "20:q20", "outcome": "thresholds",
             "pre_check_threshold": pre_check, "threshold": option,
             "rule_pre_check": {"choice": "chosen", "threshold": pre_check,
                                "answered": 20, "agreeing": 20},
@@ -2661,11 +2536,6 @@ recommended = "research"
                "ts": 2, "approved_by": "op"})
     }
 
-    /// A proposal line for the default model at `pre_check` / `option`.
-    fn default_model_line(pre_check: f64, option: f64) -> Value {
-        thresholds_line(crate::auto_answer::DEFAULT_MODEL, pre_check, option)
-    }
-
     /// The config for a project whose `devflow.toml` is `toml` and whose
     /// `.devflow/calibration.jsonl` holds `history`, and the warnings.
     fn resolved_with(toml: &str, history: &[Value]) -> (AutoAnswerConfig, String) {
@@ -2679,12 +2549,6 @@ recommended = "research"
         let mut sink = Vec::new();
         let config = auto_answer_config_to(dir.path(), &mut sink);
         (config, String::from_utf8(sink).unwrap())
-    }
-
-    fn calibrated() -> ThresholdSource {
-        ThresholdSource::Calibrated {
-            proposal_id: PROPOSAL_ID.to_string(),
-        }
     }
 
     fn unavailable_config_error() -> ThresholdSource {
@@ -2749,7 +2613,7 @@ recommended = "research"
 
     #[test]
     fn an_approved_escalate_all_record_changes_nothing() {
-        for proposal in [escalate_all_line(), default_model_line(0.35, 0.90)] {
+        for proposal in [escalate_all_line(), thresholds_line(0.35, 0.90)] {
             let history = format!("{proposal}\n{}\n", approval_line());
             let resolved = defaults_beside(|root| {
                 std::fs::write(crate::calibration::calibration_path(root), &history).unwrap();
@@ -2821,95 +2685,10 @@ recommended = "research"
     }
 
     #[test]
-    fn an_approved_calibration_replaces_the_default() {
-        let (config, warnings) = resolved_with(
-            &enabled_with(""),
-            &[default_model_line(0.35, 0.90), approval_line()],
-        );
-        assert_eq!(config.threshold, Some(0.90));
-        assert_eq!(config.pre_check_threshold, Some(0.35));
-        assert_eq!(config.threshold_source, calibrated());
-        assert_eq!(config.pre_check_source, calibrated());
-        assert_eq!(warnings, "");
-    }
-
-    #[test]
-    fn an_explicit_threshold_wins_over_an_approved_calibration() {
-        for pin in [0.95, 0.90] {
-            let mut line = default_model_line(0.35, pin);
-            line["explicit_threshold"] = json!(pin);
-            let (config, warnings) = resolved_with(
-                &enabled_with(&format!("threshold = {pin:?}\n")),
-                &[line, approval_line()],
-            );
-            assert_eq!(config.threshold, Some(pin), "pin {pin}");
-            assert_eq!(
-                config.threshold_source,
-                ThresholdSource::Explicit,
-                "pin {pin}"
-            );
-            assert_eq!(config.pre_check_threshold, Some(0.35), "pin {pin}");
-            assert_eq!(config.pre_check_source, calibrated(), "pin {pin}");
-            assert_eq!(warnings, "", "pin {pin}");
-        }
-    }
-
-    #[test]
-    fn a_pending_proposal_changes_nothing() {
-        let (config, _) = resolved_with(&enabled_with(""), &[default_model_line(0.35, 0.90)]);
-        assert_eq!(config.threshold, Some(0.92));
-        assert_eq!(config.pre_check_threshold, Some(0.37));
-        assert_eq!(config.threshold_source, ThresholdSource::Default);
-        assert_eq!(config.pre_check_source, ThresholdSource::Default);
-    }
-
-    #[test]
-    fn a_calibration_for_another_model_does_not_apply() {
-        let (config, _) = resolved_with(
-            &enabled_with(""),
-            &[thresholds_line("jev-0.0.1", 0.35, 0.90), approval_line()],
-        );
-        assert_eq!(config.threshold, Some(0.92));
-        assert_eq!(config.pre_check_threshold, Some(0.37));
-        assert_eq!(config.threshold_source, ThresholdSource::Default);
-        assert_eq!(config.pre_check_source, ThresholdSource::Default);
-    }
-
-    #[test]
-    fn an_approved_escalate_all_keeps_scoring() {
-        let (config, _) = resolved_with(&enabled_with(""), &[escalate_all_line(), approval_line()]);
-        assert_eq!(config.threshold, None);
-        assert_eq!(config.pre_check_threshold, None);
-        assert_eq!(config.threshold_source, calibrated());
-        assert_eq!(config.pre_check_source, calibrated());
-        assert_eq!(
-            config.shadow_scoring,
-            Some(EscalateReason::CalibratedEscalateAll)
-        );
-        assert!(!config.config_error);
-    }
-
-    #[test]
-    fn an_approved_escalate_all_with_both_thresholds_explicit_changes_nothing() {
-        let mut line = escalate_all_line();
-        line["explicit_threshold"] = json!(0.95);
-        line["explicit_pre_check_threshold"] = json!(0.4);
-        let (config, _) = resolved_with(
-            &enabled_with("threshold = 0.95\npre_check_threshold = 0.4\n"),
-            &[line, approval_line()],
-        );
-        assert_eq!(config.threshold, Some(0.95));
-        assert_eq!(config.pre_check_threshold, Some(0.4));
-        assert_eq!(config.threshold_source, ThresholdSource::Explicit);
-        assert_eq!(config.pre_check_source, ThresholdSource::Explicit);
-        assert_eq!(config.shadow_scoring, None);
-    }
-
-    #[test]
     fn a_config_error_does_not_score() {
         let (config, _) = resolved_with(
             &enabled_with("model = 3\n"),
-            &[default_model_line(0.35, 0.90), approval_line()],
+            &[thresholds_line(0.35, 0.90), approval_line()],
         );
         assert_eq!(config.threshold, None);
         assert_eq!(config.pre_check_threshold, None);
@@ -2943,47 +2722,6 @@ recommended = "research"
     }
 
     #[test]
-    fn an_approved_proposal_below_a_floor_is_ignored() {
-        let (config, warnings) = resolved_with(
-            &enabled_with(""),
-            &[default_model_line(0.35, 0.50), approval_line()],
-        );
-        assert_eq!(config.threshold, Some(0.92));
-        assert_eq!(config.pre_check_threshold, Some(0.37));
-        assert_eq!(config.threshold_source, ThresholdSource::Default);
-        assert_eq!(config.pre_check_source, ThresholdSource::Default);
-        assert_eq!(warnings.lines().count(), 1, "{warnings}");
-        assert!(warnings.contains(PROPOSAL_ID), "{warnings}");
-        assert!(warnings.contains("outside its floor"), "{warnings}");
-    }
-
-    #[test]
-    fn an_explicit_key_below_its_floor_leaves_the_calibrated_key_in_force() {
-        let pinned_at = |option: f64| {
-            let mut line = default_model_line(0.2, option);
-            line["explicit_pre_check_threshold"] = json!(0.2);
-            resolved_with(
-                &enabled_with("pre_check_threshold = 0.2\n"),
-                &[line, approval_line()],
-            )
-        };
-
-        let (config, warnings) = pinned_at(0.97);
-        assert_eq!(config.threshold, Some(0.97));
-        assert_eq!(config.threshold_source, calibrated());
-        assert_eq!(config.pre_check_threshold, Some(0.2));
-        assert_eq!(config.pre_check_source, ThresholdSource::Explicit);
-        assert_eq!(warnings, "");
-
-        let (below, warnings) = pinned_at(0.50);
-        assert_eq!(below.threshold, Some(0.92));
-        assert_eq!(below.threshold_source, ThresholdSource::Default);
-        assert_eq!(warnings.lines().count(), 1, "{warnings}");
-        assert!(warnings.contains(PROPOSAL_ID), "{warnings}");
-        assert!(warnings.contains("outside its floor"), "{warnings}");
-    }
-
-    #[test]
     fn a_config_error_leaves_present_keys_unavailable() {
         let (both, _) = resolved_with(
             &enabled_with("model = 3\nthreshold = 0.95\npre_check_threshold = 0.4\n"),
@@ -3009,122 +2747,6 @@ recommended = "research"
         );
         assert_eq!(valid.threshold_source, ThresholdSource::Explicit);
         assert_eq!(valid.pre_check_source, ThresholdSource::Explicit);
-    }
-
-    #[test]
-    fn an_approval_measured_with_other_explicit_thresholds_is_not_applied() {
-        let toml = enabled_with("pre_check_threshold = 0.4\n");
-        let (config, warnings) =
-            resolved_with(&toml, &[default_model_line(0.95, 0.90), approval_line()]);
-        assert_eq!(config.threshold, Some(0.92));
-        assert_eq!(config.threshold_source, ThresholdSource::Default);
-        assert_eq!(config.pre_check_threshold, Some(0.4));
-        assert_eq!(config.pre_check_source, ThresholdSource::Explicit);
-        assert_eq!(warnings.lines().count(), 1, "{warnings}");
-        assert!(warnings.contains(PROPOSAL_ID), "{warnings}");
-        assert!(
-            warnings.contains("measured with other devflow.toml thresholds"),
-            "{warnings}"
-        );
-
-        let mut pinned = default_model_line(0.4, 0.90);
-        pinned["explicit_pre_check_threshold"] = json!(0.4);
-        let (config, warnings) = resolved_with(&toml, &[pinned, approval_line()]);
-        assert_eq!(config.threshold, Some(0.90));
-        assert_eq!(config.threshold_source, calibrated());
-        assert_eq!(config.pre_check_threshold, Some(0.4));
-        assert_eq!(config.pre_check_source, ThresholdSource::Explicit);
-        assert_eq!(warnings, "");
-    }
-
-    /// The config for a project whose `devflow.toml` is `toml` and whose
-    /// `.devflow/calibration.jsonl` is a directory, and the warnings.
-    fn resolved_with_a_history_directory(toml: &str) -> (AutoAnswerConfig, String) {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("devflow.toml"), toml).unwrap();
-        std::fs::create_dir_all(crate::calibration::calibration_path(dir.path())).unwrap();
-        let mut sink = Vec::new();
-        let config = auto_answer_config_to(dir.path(), &mut sink);
-        (config, String::from_utf8(sink).unwrap())
-    }
-
-    #[test]
-    fn an_unreadable_calibration_history_escalates_without_scoring() {
-        let (config, warnings) = resolved_with_a_history_directory(&enabled_with(""));
-        assert_eq!(warnings.lines().count(), 1, "{warnings}");
-        assert!(
-            warnings.contains("could not read .devflow/calibration.jsonl"),
-            "{warnings}"
-        );
-        let unavailable = ThresholdSource::Unavailable {
-            reason: crate::auto_answer::UNAVAILABLE_HISTORY,
-        };
-        assert_eq!(config.threshold, None);
-        assert_eq!(config.pre_check_threshold, None);
-        assert_eq!(config.threshold_source, unavailable);
-        assert_eq!(config.pre_check_source, unavailable);
-        assert_eq!(config.shadow_scoring, None);
-    }
-
-    #[test]
-    fn an_unreadable_history_line_clears_the_free_keys() {
-        let mut torn = approval_line().to_string();
-        torn.pop();
-        let (config, warnings) = resolved_with(
-            &enabled_with(""),
-            &[default_model_line(0.40, 0.95), Value::String(torn)],
-        );
-        let unavailable = ThresholdSource::Unavailable {
-            reason: crate::auto_answer::UNAVAILABLE_HISTORY,
-        };
-        assert_eq!(config.threshold, None, "{warnings}");
-        assert_eq!(config.pre_check_threshold, None, "{warnings}");
-        assert_eq!(config.threshold_source, unavailable);
-        assert_eq!(config.pre_check_source, unavailable);
-        assert!(
-            warnings.contains("1 unreadable line(s) in .devflow/calibration.jsonl"),
-            "{warnings}"
-        );
-        assert!(
-            warnings.trim_end().ends_with("escalating every question"),
-            "{warnings}"
-        );
-
-        let (whole, whole_warnings) = resolved_with(
-            &enabled_with(""),
-            &[default_model_line(0.40, 0.95), approval_line()],
-        );
-        assert_eq!(whole.threshold, Some(0.95), "{whole_warnings}");
-        assert_eq!(whole.pre_check_threshold, Some(0.40), "{whole_warnings}");
-        assert_eq!(whole.threshold_source, calibrated());
-        assert_eq!(whole.pre_check_source, calibrated());
-    }
-
-    #[test]
-    fn a_disabled_table_reads_no_calibration_file() {
-        let (config, warnings) =
-            resolved_with_a_history_directory("[auto_answer]\nenabled = false\n");
-        assert_eq!(warnings, "");
-        assert_eq!(config.threshold_source, ThresholdSource::Default);
-        assert_eq!(config.pre_check_source, ThresholdSource::Default);
-
-        let (_, warnings) = resolved_with_a_history_directory(&enabled_with(""));
-        assert!(
-            warnings.contains("could not read .devflow/calibration.jsonl"),
-            "{warnings}"
-        );
-    }
-
-    #[test]
-    fn both_explicit_thresholds_read_no_calibration_file() {
-        let (config, warnings) = resolved_with_a_history_directory(&enabled_with(
-            "threshold = 0.95\npre_check_threshold = 0.4\n",
-        ));
-        assert_eq!(warnings, "");
-        assert_eq!(config.threshold, Some(0.95));
-        assert_eq!(config.pre_check_threshold, Some(0.4));
-        assert_eq!(config.threshold_source, ThresholdSource::Explicit);
-        assert_eq!(config.pre_check_source, ThresholdSource::Explicit);
     }
 
     // --- A model the defaults were not measured for (#386, R1-C2) ---
@@ -3199,123 +2821,5 @@ recommended = "research"
         assert_eq!(config.shadow_scoring, None);
         assert_eq!(config.threshold_source, unavailable_config_error());
         assert_eq!(config.pre_check_source, unavailable_config_error());
-    }
-
-    #[test]
-    fn an_unmeasured_model_keeps_an_unreadable_history_as_the_reason() {
-        let (config, _) = resolved_with_a_history_directory(&unmeasured_with(""));
-        let unavailable = ThresholdSource::Unavailable {
-            reason: crate::auto_answer::UNAVAILABLE_HISTORY,
-        };
-        assert_eq!(config.threshold_source, unavailable);
-        assert_eq!(config.pre_check_source, unavailable);
-        assert_eq!(config.shadow_scoring, None);
-
-        // An approved escalate-all for the unmeasured model keeps its source.
-        let mut escalate_all = escalate_all_line();
-        escalate_all["model"] = json!(UNMEASURED_MODEL);
-        let (config, _) = resolved_with(&unmeasured_with(""), &[escalate_all, approval_line()]);
-        assert_eq!(config.threshold_source, calibrated());
-        assert_eq!(config.pre_check_source, calibrated());
-        assert_eq!(
-            config.shadow_scoring,
-            Some(EscalateReason::CalibratedEscalateAll)
-        );
-    }
-
-    // --- Calibration epochs (#386, R1-C2) ---
-
-    /// A `question_asked` event scored by `model`.
-    fn scored_question(qid: &str, ts: u64, model: &str) -> Value {
-        json!({
-            "v": 1, "ts": ts, "phase": 54, "event": "question_asked",
-            "stage": "plan", "question_id": qid, "gate_id": format!("g-{qid}"),
-            "kind": "decision", "question": "Pick a budget",
-            "options": [{"id": "a", "label": "a"}, {"id": "b", "label": "b"}],
-            "auto_answer": {"outcome": "escalated", "reason": "top_probability_below_threshold",
-                            "pre_check": 0.99, "top_option": "a", "top_probability": 0.99,
-                            "model": model},
-        })
-    }
-
-    /// [`resolved_with`] whose event log holds `events`, or is a directory
-    /// when `events` is `None`.
-    fn resolved_with_events(
-        toml: &str,
-        history: &[Value],
-        events: Option<&[Value]>,
-    ) -> (AutoAnswerConfig, String) {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("devflow.toml"), toml).unwrap();
-        std::fs::create_dir_all(dir.path().join(".devflow")).unwrap();
-        let text: String = history.iter().map(|line| format!("{line}\n")).collect();
-        std::fs::write(crate::calibration::calibration_path(dir.path()), text).unwrap();
-        let log = crate::events::events_path(dir.path());
-        match events {
-            Some(events) => {
-                let text: String = events.iter().map(|event| format!("{event}\n")).collect();
-                std::fs::write(log, text).unwrap();
-            }
-            None => std::fs::create_dir_all(log).unwrap(),
-        }
-        let mut sink = Vec::new();
-        let config = auto_answer_config_to(dir.path(), &mut sink);
-        (config, String::from_utf8(sink).unwrap())
-    }
-
-    #[test]
-    fn an_unreadable_event_log_names_no_threshold_source() {
-        let approved = [default_model_line(0.35, 0.90), approval_line()];
-        let (config, warnings) = resolved_with_events(&enabled_with(""), &approved, None);
-        assert_eq!(warnings.lines().count(), 1, "{warnings}");
-        assert!(
-            warnings.contains("could not read .devflow/events.jsonl"),
-            "{warnings}"
-        );
-        let unavailable = ThresholdSource::Unavailable {
-            reason: "the event log is unreadable",
-        };
-        assert_eq!(config.threshold, None);
-        assert_eq!(config.pre_check_threshold, None);
-        assert_eq!(config.threshold_source, unavailable);
-        assert_eq!(config.pre_check_source, unavailable);
-        assert_eq!(config.shadow_scoring, None);
-
-        let (config, _) =
-            resolved_with_events(&enabled_with("threshold = 0.95\n"), &approved, None);
-        assert_eq!(config.threshold, Some(0.95));
-        assert_eq!(config.threshold_source, ThresholdSource::Explicit);
-        assert_eq!(config.pre_check_source, unavailable);
-
-        // A readable log with no other model's question applies the approval.
-        let (config, _) = resolved_with_events(
-            &enabled_with(""),
-            &approved,
-            Some(&[scored_question("q1", 1, crate::auto_answer::DEFAULT_MODEL)]),
-        );
-        assert_eq!(config.threshold_source, calibrated());
-        assert_eq!(config.pre_check_source, calibrated());
-    }
-
-    #[test]
-    fn switching_models_back_revives_no_approval() {
-        let approved = [default_model_line(0.35, 0.90), approval_line()];
-        let default_model = scored_question("q1", 1, crate::auto_answer::DEFAULT_MODEL);
-        let other_model = scored_question("q2", 11, UNMEASURED_MODEL);
-
-        let (config, _) = resolved_with_events(
-            &enabled_with(""),
-            &approved,
-            Some(&[default_model.clone(), other_model]),
-        );
-        assert_eq!(config.threshold_source, ThresholdSource::Default);
-        assert_eq!(config.pre_check_source, ThresholdSource::Default);
-        assert_eq!(config.threshold, crate::auto_answer::DEFAULT_THRESHOLD);
-
-        // Without the other model's question the approval is in force.
-        let (config, _) =
-            resolved_with_events(&enabled_with(""), &approved, Some(&[default_model]));
-        assert_eq!(config.threshold_source, calibrated());
-        assert_eq!(config.pre_check_source, calibrated());
     }
 }
