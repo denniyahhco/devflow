@@ -10249,7 +10249,7 @@ mod tests {
         assert!(!decided.contains("Drop the index?"), "{text}");
         assert!(escalated.contains("Drop the index?"), "{text}");
         assert!(
-            escalated.contains("Jev was unsure: 91% for Keep the cache, needs 85%"),
+            escalated.contains("Jev was unsure: 91%, needs 85%"),
             "{text}"
         );
         assert!(escalated.contains("→ not answered yet"), "{text}");
@@ -10271,7 +10271,8 @@ mod tests {
 
     /// #501 control: `ledger --json` of a fixture with every ledger section, an
     /// override and a fallback is byte-for-byte the JSON it produced before the text
-    /// view was reshaped (pinned on 9bdbbe5, the parent of plan 54.8-30).
+    /// view was reshaped (pinned on 9bdbbe5, the parent of plan 54.8-30), except
+    /// that the open `q-escalated` has carried no `top_option` since 55.2 (D-18).
     #[test]
     fn ledger_json_is_unchanged() {
         let dir = tempfile::tempdir().unwrap();
@@ -10345,7 +10346,8 @@ mod tests {
         assert_eq!(json, PINNED_LEDGER_JSON, "ledger --json changed:\n{json}");
     }
 
-    /// `ledger --json` of [`ledger_json_is_unchanged`]'s fixture as 9bdbbe5 printed it.
+    /// `ledger --json` of [`ledger_json_is_unchanged`]'s fixture as 9bdbbe5 printed it,
+    /// less the open question's `top_option`.
     const PINNED_LEDGER_JSON: &str = r#"{
   "phase": 54,
   "decided": [
@@ -10496,7 +10498,6 @@ mod tests {
       "auto_answer": {
         "outcome": "escalated",
         "pre_check": 0.93,
-        "top_option": "keep",
         "top_probability": 0.91,
         "threshold": 0.85,
         "pre_check_threshold": 0.8,

@@ -1460,19 +1460,23 @@ mod tests {
         assert_eq!(ids(&ledger.audited), ["q-audit"]);
         assert!(ledger.escalated.is_empty(), "{:?}", ids(&ledger.escalated));
         let entry = only_audited(&ledger);
-        for key in ["top_option", "top_probability", "pre_check"] {
-            assert!(
-                entry["auto_answer"].get(key).is_none(),
-                "an open audit shows {key}: {entry:#}"
-            );
-        }
+        assert!(
+            entry["auto_answer"].get("top_option").is_none(),
+            "an open audit shows Jev's pick: {entry:#}"
+        );
+        assert_eq!(entry["auto_answer"]["top_probability"], 0.97, "{entry:#}");
+        assert_eq!(entry["auto_answer"]["pre_check"], 0.9, "{entry:#}");
         let text = render_ledger(&ledger);
         assert!(text.contains("Audited (1)"), "{text}");
         assert!(
             text.contains("audit: open, Jev's pick is hidden until you answer"),
             "{text}"
         );
-        assert!(!text.contains("0.97"), "{text}");
+        assert!(
+            text.contains("top probability 0.97 (threshold 0.92)"),
+            "{text}"
+        );
+        assert!(!text.contains(" for b"), "{text}");
     }
 
     #[test]
@@ -1505,7 +1509,11 @@ mod tests {
     #[test]
     fn an_open_audit_hides_jevs_pick_in_history() {
         let open = render_events(&[audited_asked(10, "q-audit")]);
-        assert!(!open.contains("0.97"), "{open}");
+        assert!(
+            open.contains("top probability 0.97 (threshold 0.92)"),
+            "{open}"
+        );
+        assert!(open.contains("pre-check 0.9 (threshold 0.37)"), "{open}");
         assert!(!open.contains(" for b"), "{open}");
 
         let answered = render_events(&[
@@ -1514,6 +1522,130 @@ mod tests {
         ]);
         assert!(answered.contains("0.97"), "{answered}");
         assert!(answered.contains(" for b"), "{answered}");
+    }
+
+    /// `audited_asked` with Jev's `pick` and another `outcome`; `reason` and
+    /// `impact` only when given.
+    fn scored_asked(
+        ts: u64,
+        question_id: &str,
+        pick: &str,
+        outcome: &str,
+        reason: Option<&str>,
+        impact: Option<f64>,
+    ) -> serde_json::Value {
+        let mut event = audited_asked(ts, question_id);
+        event["auto_answer"]["outcome"] = serde_json::json!(outcome);
+        event["auto_answer"]["top_option"] = serde_json::json!(pick);
+        if let Some(reason) = reason {
+            event["auto_answer"]["reason"] = serde_json::json!(reason);
+        }
+        if let Some(impact) = impact {
+            event["auto_answer"]["impact"] = serde_json::json!(impact);
+        }
+        event
+    }
+
+    /// One scored question per outcome that reaches the ledger, all with
+    /// Jev's pick `b`.
+    fn one_question_per_outcome() -> Vec<serde_json::Value> {
+        let below = Some("top_probability_below_threshold");
+        vec![
+            scored_asked(10, "q-decided", "b", "decided", None, None),
+            scored_asked(20, "q-test", "b", "audit", None, None),
+            scored_asked(30, "q-unsure", "b", "escalated", below, None),
+            scored_asked(
+                40,
+                "q-material",
+                "b",
+                "escalated",
+                Some("material_impact"),
+                Some(0.9),
+            ),
+        ]
+    }
+
+    /// Every entry of the ledger as JSON, by question id.
+    fn entries_by_id(
+        events: &[serde_json::Value],
+    ) -> std::collections::BTreeMap<String, serde_json::Value> {
+        let ledger = ledger_of(events);
+        ledger
+            .decided
+            .iter()
+            .chain(&ledger.standing)
+            .chain(&ledger.audited)
+            .chain(&ledger.escalated)
+            .map(|entry| {
+                let json = serde_json::to_value(entry).unwrap();
+                (entry.question_id.clone(), json)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn an_open_question_hides_jevs_pick() {
+        let mut events = one_question_per_outcome();
+        let open = entries_by_id(&events);
+        assert_eq!(open.len(), 4, "{open:#?}");
+        for (id, entry) in &open {
+            let shown = &entry["auto_answer"];
+            assert!(shown.get("top_option").is_none(), "{id}: {entry:#}");
+            assert_eq!(shown["pre_check"], 0.9, "{id}: {entry:#}");
+            assert_eq!(shown["top_probability"], 0.97, "{id}: {entry:#}");
+            assert_eq!(shown["threshold"], 0.92, "{id}: {entry:#}");
+            assert_eq!(shown["pre_check_threshold"], 0.37, "{id}: {entry:#}");
+        }
+        assert_eq!(open["q-material"]["auto_answer"]["impact"], 0.9);
+        assert_eq!(open["q-material"]["reason"], "material_impact");
+        // The text ledger reads the same entries.
+        let text = render_ledger(&ledger_of(&events));
+        assert!(!text.contains(" for b"), "{text}");
+        assert!(!text.contains(MISSING_FIELD), "{text}");
+
+        for (ts, id) in (50..).zip(open.keys()) {
+            events.push(answered_by(ts, id, "a", "op"));
+        }
+        for (id, entry) in entries_by_id(&events) {
+            assert_eq!(entry["auto_answer"]["top_option"], "b", "{id}: {entry:#}");
+        }
+
+        // Control: with only the recorded pick varied, a decided ask whose
+        // answer was never recorded reads the same, and differs once answered.
+        let decided = |pick: &str, answer: Option<serde_json::Value>| {
+            let mut events = vec![scored_asked(10, "q-1", pick, "decided", None, None)];
+            events.extend(answer);
+            entries_by_id(&events)["q-1"].to_string()
+        };
+        assert_eq!(decided("a", None), decided("b", None));
+        let answer = || Some(answered_by(11, "q-1", "a", "op"));
+        assert_ne!(decided("a", answer()), decided("b", answer()));
+    }
+
+    #[test]
+    fn an_open_question_hides_jevs_pick_in_history() {
+        let mut events = one_question_per_outcome();
+        let open = auto_answer_rows(&render_events(&events));
+        assert_eq!(open.len(), 4, "{open:#?}");
+        for row in &open {
+            assert!(row.contains("pre-check 0.9 (threshold 0.37)"), "{row}");
+            assert!(
+                row.contains("top probability 0.97 (threshold 0.92)"),
+                "{row}"
+            );
+            assert!(!row.contains(" for "), "{row}");
+            assert!(!row.contains(" b"), "{row}");
+            assert!(!row.contains(MISSING_FIELD), "{row}");
+        }
+
+        for (ts, id) in (50..).zip(["q-decided", "q-test", "q-unsure", "q-material"]) {
+            events.push(answered_by(ts, id, "a", "op"));
+        }
+        let settled = auto_answer_rows(&render_events(&events));
+        assert_eq!(settled.len(), 4, "{settled:#?}");
+        for row in &settled {
+            assert!(row.contains("top probability 0.97 for b"), "{row}");
+        }
     }
 
     #[test]
