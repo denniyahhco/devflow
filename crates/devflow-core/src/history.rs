@@ -1060,6 +1060,52 @@ fn attach_artifacts(
     }
 }
 
+/// Event sequences that more than one fold's tests read, so the folds are
+/// checked against the same evidence.
+#[cfg(test)]
+pub(crate) mod test_fixtures {
+    use crate::events;
+    use serde_json::{Value, json};
+
+    /// One test question of phase 53, `q-test`: Jev picked `b`, the operator
+    /// answered with option `a`, then overrode that to their own words. The
+    /// effective answer names no option, so the test has no result (55.2 D-07).
+    pub(crate) fn option_then_own_words_override() -> Vec<Value> {
+        let own_words = json!({"text": "Ninety seconds, and log each retry"});
+        vec![
+            json!({
+                "v": 1, "ts": 10, "phase": 53, "event": events::QUESTION_ASKED,
+                "stage": "code", "question_id": "q-test", "gate_id": "g-1",
+                "kind": "decision", "question": "Which budget?",
+                "options": [
+                    {"id": "a", "label": "Thirty seconds"},
+                    {"id": "b", "label": "Sixty seconds"},
+                ],
+                "context": null, "recommended": "a", "run_started_at": "100",
+                "auto_answer": {
+                    "outcome": "audit", "pre_check": 0.9, "top_option": "b",
+                    "top_probability": 0.97, "threshold": 0.92,
+                    "pre_check_threshold": 0.37, "model": "jev-1.14.0",
+                    "impact": 0.1, "impact_threshold": 0.5,
+                    "audit_draw": 0.04, "audit_rate": 0.1,
+                },
+            }),
+            json!({
+                "v": 1, "ts": 11, "phase": 53, "event": events::QUESTION_ANSWERED,
+                "stage": "code", "question_id": "q-test", "gate_id": "g-1",
+                "answer": {"option_id": "a"}, "answered_by": "operator",
+                "policy": events::ANSWERING_POLICY_OPERATOR_VIA_GATE,
+            }),
+            json!({
+                "v": 1, "ts": 12, "phase": 53, "event": events::QUESTION_OVERRIDDEN,
+                "stage": "code", "question_id": "q-test", "override_id": "o-12",
+                "answer": own_words, "was": {"option_id": "a"},
+                "overridden_by": "operator", "run_started_at": "100",
+            }),
+        ]
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1513,6 +1559,47 @@ mod tests {
         ]);
         assert!(render_ledger(&overridden_to_b).contains("audit: Jev agreed"));
         assert_eq!(only_audited(&overridden_to_b)["jev_agreed"], true);
+    }
+
+    #[test]
+    fn an_own_words_test_answer_is_not_scored() {
+        let own_words = || serde_json::json!({"text": "Ninety seconds"});
+        let in_own_words = ledger_of(&[
+            audited_asked(10, "q-audit"),
+            answered(11, "q-audit", own_words()),
+        ]);
+        assert_eq!(in_own_words.audited[0].jev_agreed, None);
+        let entry = only_audited(&in_own_words);
+        assert!(entry.get("jev_agreed").is_none(), "{entry:#}");
+        let text = render_ledger(&in_own_words);
+        assert!(!text.contains("Jev disagreed"), "{text}");
+
+        // Control: the same question answered with an option is scored.
+        for (option, agreed) in [("b", true), ("a", false)] {
+            let scored = ledger_of(&[
+                audited_asked(10, "q-audit"),
+                answered_by(11, "q-audit", option, "op"),
+            ]);
+            assert_eq!(scored.audited[0].jev_agreed, Some(agreed), "{option}");
+        }
+
+        // The effective answer decides: a scored option overridden to own
+        // words loses its result, and own words overridden to an option gain
+        // one.
+        let sequence = test_fixtures::option_then_own_words_override();
+        let before_override = ledger_of(&sequence[..2]);
+        assert_eq!(before_override.audited[0].jev_agreed, Some(false));
+        let overridden_to_words = ledger_of(&sequence);
+        assert_eq!(overridden_to_words.audited[0].jev_agreed, None);
+        let entry = only_audited(&overridden_to_words);
+        assert!(entry.get("jev_agreed").is_none(), "{entry:#}");
+
+        let overridden_to_option = ledger_of(&[
+            audited_asked(10, "q-audit"),
+            answered(11, "q-audit", own_words()),
+            overridden(12, "q-audit", "b", "a"),
+        ]);
+        assert_eq!(overridden_to_option.audited[0].jev_agreed, Some(true));
     }
 
     #[test]
