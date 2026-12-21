@@ -25660,42 +25660,170 @@ mod tests {
         calibration_status_of(root).1
     }
 
+    /// `root`'s project-level status lines as the default view (or, with `verbose`,
+    /// the verbose view) prints them.
+    fn project_lines_of(root: &Path, verbose: bool) -> Vec<String> {
+        project_lines_for(config::auto_answer_config(root), verbose)
+    }
+
+    /// [`project_lines_of`] for `config`.
+    fn project_lines_for(config: AutoAnswerConfig, verbose: bool) -> Vec<String> {
+        project_status_lines(
+            Path::new("/nonexistent"),
+            Some(&StatusAutoAnswer::Configured(config)),
+            None,
+            verbose,
+        )
+    }
+
+    /// D-04a, D-13: the thresholds line names each value as configured and where it came
+    /// from, always option, then pre-check, then impact, in both views.
     #[test]
-    fn status_names_each_thresholds_source() {
-        let mut config = AutoAnswerConfig::with_thresholds(Some(0.95), Some(0.4));
-        config.threshold_source = devflow_core::auto_answer::ThresholdSource::Explicit;
-        config.pre_check_source = devflow_core::auto_answer::ThresholdSource::Calibrated {
-            proposal_id: CALIBRATION_ID.to_string(),
+    fn status_names_each_threshold_source() {
+        let line_of = |config: &AutoAnswerConfig| {
+            let [brief, verbose] = [false, true].map(|verbose| {
+                project_lines_for(config.clone(), verbose)
+                    .into_iter()
+                    .find(|line| line.contains("auto-answer thresholds:"))
+                    .unwrap_or_else(|| panic!("no thresholds line (verbose: {verbose})"))
+            });
+            assert_eq!(verbose, format!("  {brief}"));
+            brief
         };
-        assert_eq!(
-            thresholds_line(&config),
-            "  auto-answer thresholds: option from devflow.toml, pre-check from calibration \
-             1a2b3c4d5e6f7a8b"
-        );
         let defaults = AutoAnswerConfig::with_thresholds(Some(0.92), Some(0.37));
         assert_eq!(
-            thresholds_line(&defaults),
-            "  auto-answer thresholds: option from default, pre-check from default"
+            line_of(&defaults),
+            "auto-answer thresholds: option 0.92 from default, pre-check 0.37 from default, \
+             impact 0.5 from default"
+        );
+
+        let mut explicit = AutoAnswerConfig::with_thresholds(Some(0.96), Some(0.37));
+        explicit.threshold_source = ThresholdSource::Explicit;
+        assert_eq!(
+            line_of(&explicit),
+            "auto-answer thresholds: option 0.96 from devflow.toml, pre-check 0.37 from default, \
+             impact 0.5 from default"
+        );
+        explicit.threshold = Some(0.375);
+        assert_eq!(
+            line_of(&explicit),
+            "auto-answer thresholds: option 0.375 from devflow.toml, pre-check 0.37 from \
+             default, impact 0.5 from default"
+        );
+
+        let mut invalid = defaults.clone();
+        invalid.impact_threshold = None;
+        invalid.impact_config_error = true;
+        assert_eq!(
+            line_of(&invalid),
+            "auto-answer thresholds: option 0.92 from default, pre-check 0.37 from default, \
+             impact invalid in devflow.toml (every question Jev would decide comes to you)"
+        );
+
+        let mut unmeasured = AutoAnswerConfig::with_thresholds(None, Some(0.4));
+        unmeasured.threshold_source = ThresholdSource::Unmeasured;
+        unmeasured.pre_check_source = ThresholdSource::Explicit;
+        unmeasured.impact_threshold = None;
+        unmeasured.impact_source = ThresholdSource::Unmeasured;
+        assert_eq!(
+            line_of(&unmeasured),
+            "auto-answer thresholds: option unset, pre-check 0.4 from devflow.toml, impact unset"
         );
     }
 
     #[test]
     fn status_names_no_threshold_source_for_a_config_error() {
         let broken = calibration_project("model = 3");
-        let (auto, thresholds, _) = calibration_status_of(broken.path());
         assert_eq!(
-            thresholds,
-            "  auto-answer thresholds: none in force (devflow.toml [auto_answer] has an error)"
+            project_lines_of(broken.path(), false),
+            [
+                "auto-answer: on (Jev), escalating every question (no threshold)",
+                "auto-answer thresholds: none in force (devflow.toml [auto_answer] has an error)",
+            ]
         );
-        assert!(
-            auto.contains("escalating every question (no threshold)"),
-            "{auto}"
-        );
-        let valid = calibration_project("");
+    }
+
+    /// D-04 and its [auto] extension: with a threshold key absent, status says the
+    /// configured model has no default thresholds and which keys to set.
+    #[test]
+    fn status_says_an_unmeasured_model_has_no_thresholds() {
+        let dir = calibration_project(&format!("model = \"{OTHER_MODEL}\""));
+        let config = config::auto_answer_config(dir.path());
         assert_eq!(
-            thresholds_line_of(valid.path()),
-            "  auto-answer thresholds: option from default, pre-check from default"
+            config.shadow_scoring,
+            Some(devflow_core::auto_answer::EscalateReason::UnmeasuredModel)
         );
+        for (verbose, indent) in [(false, ""), (true, "  ")] {
+            let lines = project_lines_of(dir.path(), verbose);
+            assert_eq!(
+                lines[0],
+                format!(
+                    "{indent}auto-answer: on (Jev), every question comes to you: this model has \
+                     no default thresholds; set threshold, pre_check_threshold and \
+                     impact_threshold in devflow.toml"
+                )
+            );
+            assert!(
+                lines
+                    .iter()
+                    .all(|line| !line.contains("jev-") && !line.contains("calibration")),
+                "{lines:#?}"
+            );
+        }
+    }
+
+    /// D-01: a pending proposal and an approval left by an earlier release add no line of
+    /// their own to status and name no action.
+    #[test]
+    fn status_shows_no_proposal_line() {
+        const PENDING_ID: &str = "2b3c4d5e6f7a8b9c";
+        let dir = calibration_project("");
+        write_seeds(dir.path(), &default_seeds(25));
+        let mut pending = proposal_at_099(25);
+        pending["proposal_id"] = serde_json::json!(PENDING_ID);
+        write_calibration_history(
+            dir.path(),
+            &[proposal_at_099(20), approval_json(CALIBRATION_ID), pending],
+        );
+        for verbose in [false, true] {
+            let lines = project_lines_of(dir.path(), verbose);
+            assert_eq!(lines.len(), 2, "{lines:#?}");
+            for line in &lines {
+                assert!(!line.contains("proposal"), "{lines:#?}");
+                assert!(!line.contains("calibration:"), "{lines:#?}");
+                assert!(!line.contains("approve"), "{lines:#?}");
+                assert!(!line.contains(PENDING_ID), "{lines:#?}");
+            }
+        }
+    }
+
+    /// D-06: no project-level status line names the configured model, in either view.
+    #[test]
+    fn status_lines_never_name_the_model_version() {
+        let named = |line: &str| line.contains(CALIBRATION_MODEL) || line.contains(OTHER_MODEL);
+        assert!(named(&format!("auto-answer: on ({OTHER_MODEL})")));
+        let mut invalid_impact = AutoAnswerConfig::with_thresholds(Some(0.92), Some(0.37));
+        invalid_impact.impact_threshold = None;
+        invalid_impact.impact_config_error = true;
+        let mut scoring_only = AutoAnswerConfig::with_thresholds(Some(0.92), Some(0.37));
+        scoring_only.shadow_scoring =
+            Some(devflow_core::auto_answer::EscalateReason::Recalibrating);
+        let other = format!("model = \"{OTHER_MODEL}\"");
+        let configs = [
+            String::new(),
+            "threshold = 0.96".to_string(),
+            "model = 3".to_string(),
+            other.clone(),
+            format!("{other}\nthreshold = 0.9\npre_check_threshold = 0.4"),
+        ]
+        .map(|keys| config::auto_answer_config(calibration_project(&keys).path()));
+        for config in configs.into_iter().chain([invalid_impact, scoring_only]) {
+            for verbose in [false, true] {
+                let lines = project_lines_for(config.clone(), verbose);
+                assert_eq!(lines.len(), 2, "{lines:#?}");
+                assert!(!lines.iter().any(|line| named(line)), "{lines:#?}");
+            }
+        }
     }
 
     #[test]
@@ -26052,52 +26180,6 @@ mod tests {
         );
     }
 
-    /// Every project the status tests above render, each with its status
-    /// lines' text.
-    fn every_calibration_status() -> Vec<String> {
-        let mut rendered = Vec::new();
-        let mut render = |keys: &str, seeds: Vec<Seed>, history: Vec<serde_json::Value>| {
-            let dir = calibration_project(keys);
-            write_seeds(dir.path(), &seeds);
-            if !history.is_empty() {
-                write_calibration_history(dir.path(), &history);
-            }
-            let (auto, thresholds, calibration) = calibration_status_of(dir.path());
-            rendered.extend([auto, thresholds, calibration]);
-        };
-        render("", default_seeds(8), Vec::new());
-        render("", default_seeds(20), Vec::new());
-        render("", held_window_seeds(), Vec::new());
-        render("", default_seeds(25), vec![proposal_at_099(20)]);
-        render(
-            "",
-            default_seeds(25),
-            vec![proposal_at_099(20), approval_json(CALIBRATION_ID)],
-        );
-        render(
-            "",
-            Vec::new(),
-            vec![
-                proposal_json(CALIBRATION_ID, 20, 20, None),
-                approval_json(CALIBRATION_ID),
-            ],
-        );
-        render("model = 3", default_seeds(25), vec![proposal_at_099(20)]);
-        rendered
-    }
-
-    #[test]
-    fn status_lines_never_name_the_model_version() {
-        let rendered = every_calibration_status();
-        assert_eq!(rendered.len(), 21, "{rendered:#?}");
-        for line in &rendered {
-            assert!(!line.contains(CALIBRATION_MODEL), "{line}");
-        }
-        // Control: the check sees a line that names the model.
-        let planted = format!("  calibration: scored by {CALIBRATION_MODEL}");
-        assert!(planted.contains(CALIBRATION_MODEL));
-    }
-
     #[test]
     fn status_does_not_create_the_calibration_file() {
         let dir = calibration_project("");
@@ -26150,6 +26232,20 @@ mod tests {
             .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
             .filter(|line| line["record"] == "proposal")
             .collect()
+    }
+
+    /// D-01: the label an override adds makes no proposal, however many labels there are.
+    #[test]
+    fn an_override_writes_no_proposal() {
+        let dir = override_project(20);
+        override_as_op(dir.path(), AUTO_ANSWERED_QUESTION, &option("b"))
+            .unwrap_or_else(|error| panic!("the override was refused: {error}"));
+        let history = devflow_core::calibration::calibration_path(dir.path());
+        assert!(
+            !history.exists(),
+            "the override wrote {:?}",
+            std::fs::read_to_string(&history)
+        );
     }
 
     #[test]
@@ -26226,28 +26322,6 @@ mod tests {
         });
         text.push_str(&format!("{asked}\n"));
         std::fs::write(&path, text).unwrap();
-    }
-
-    #[test]
-    fn status_says_an_unmeasured_model_has_no_thresholds() {
-        let dir = calibration_project(&format!("model = \"{OTHER_MODEL}\""));
-        let config = config::auto_answer_config(dir.path());
-        assert_eq!(
-            config.shadow_scoring,
-            Some(devflow_core::auto_answer::EscalateReason::UnmeasuredModel)
-        );
-        let (auto, thresholds, _) = calibration_status_of(dir.path());
-        assert_eq!(
-            thresholds,
-            "  auto-answer thresholds: option not measured for this model, pre-check not \
-             measured for this model"
-        );
-        assert_eq!(
-            auto,
-            "  auto-answer: on (Jev), escalating every question and scoring each for calibration"
-        );
-        assert!(!thresholds.contains("jev-"), "{thresholds}");
-        assert!(!auto.contains("jev-"), "{auto}");
     }
 
     #[test]
@@ -26660,18 +26734,6 @@ mod tests {
         // Control: the run itself is still there.
         assert!(brief.contains(&format!("phase {phase} · ")), "{brief}");
         registration.finish();
-    }
-
-    /// `root`'s project-level status lines as the default view (or, with `verbose`,
-    /// the verbose view) prints them.
-    fn project_lines_of(root: &Path, verbose: bool) -> Vec<String> {
-        let config = config::auto_answer_config(root);
-        project_status_lines(
-            root,
-            Some(&StatusAutoAnswer::Configured(config)),
-            None,
-            verbose,
-        )
     }
 
     /// #513 (D-16, the issue's comment): the calibration line says what it counts and
