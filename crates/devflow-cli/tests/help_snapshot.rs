@@ -163,10 +163,18 @@ fn readme_logs_row_says_k_survives_pruning() {
 }
 
 /// Help terms for surface v4.0 removed (D-01, D-03): the Ship and Define stages, the
-/// rate-limit cron arm cut in 52-09/52-10, and the `recover` verb (D-06). Matched
-/// case-insensitively as whole words or phrases, so `shipped`, `relationship`, `undefined`
-/// or `recovery` is not a hit. Later cut plans append to this list.
-const REMOVED_HELP_TERMS: &[&str] = &["Ship", "Define", "cron arm", "recover"];
+/// rate-limit cron arm cut in 52-09/52-10, the `recover` verb (D-06), and the threshold
+/// proposals with their `calibration` command (55.2 D-02). Matched case-insensitively as
+/// whole words or phrases, so `shipped`, `relationship`, `undefined`, `recovery` or
+/// `recalibration` is not a hit. Later cut plans append to this list.
+const REMOVED_HELP_TERMS: &[&str] = &[
+    "Ship",
+    "Define",
+    "cron arm",
+    "recover",
+    "calibration",
+    "threshold proposal",
+];
 
 /// The terms of [`REMOVED_HELP_TERMS`] that `text` names as a whole word or phrase.
 fn removed_terms_in(text: &str) -> Vec<&'static str> {
@@ -198,6 +206,8 @@ fn help_names_no_removed_surface() {
         "a rate limit with no fallback takes the cron arm",
         "does not reset the workflow to define",
         "  recover  Recover or inspect stale/abandoned workflow state",
+        "  calibration  Approve a threshold proposal that auto-answer calibration wrote",
+        "worktree, branches and calibration ids",
     ] {
         assert!(
             !removed_terms_in(planted).is_empty(),
@@ -210,6 +220,7 @@ fn help_names_no_removed_surface() {
         "finished",
         "undefined",
         "recovery",
+        "recalibration",
     ] {
         assert!(
             removed_terms_in(clean).is_empty(),
@@ -218,7 +229,12 @@ fn help_names_no_removed_surface() {
     }
 
     let home = common::HermeticHome::new();
-    for args in [&["--help"][..], &["start", "--help"], &["resume", "--help"]] {
+    for args in [
+        &["--help"][..],
+        &["start", "--help"],
+        &["resume", "--help"],
+        &["status", "--help"],
+    ] {
         let output = common::hermetic_devflow(&home)
             .args(args)
             .output()
