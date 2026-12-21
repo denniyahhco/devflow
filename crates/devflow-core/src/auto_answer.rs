@@ -146,9 +146,9 @@ pub const UNAVAILABLE_HISTORY: &str = "the calibration history is unreadable";
 /// unknown. Status prints it.
 pub const UNAVAILABLE_EVENT_LOG: &str = "the event log is unreadable";
 
-/// Where a threshold in force came from (D-17): an explicit `devflow.toml`
-/// key wins, else the latest approved calibration for the model, else the
-/// code default when the model is [`DEFAULT_MODEL`], else no value.
+/// Where a threshold in force came from: an explicit `devflow.toml` key
+/// wins, else the code default when the model is [`DEFAULT_MODEL`], else no
+/// value (55.2 D-01, D-04).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ThresholdSource {
@@ -156,7 +156,8 @@ pub enum ThresholdSource {
     Default,
     /// The key in `devflow.toml` `[auto_answer]`.
     Explicit,
-    /// The approved calibration proposal `proposal_id`.
+    /// The approved calibration proposal `proposal_id`. No longer constructed:
+    /// no calibration changes a threshold (55.2 D-01).
     Calibrated {
         /// The approved proposal's id.
         proposal_id: String,
@@ -167,8 +168,7 @@ pub enum ThresholdSource {
         reason: &'static str,
     },
     /// No value is in force: the configured model is not the one the code
-    /// defaults were measured for, and no explicit key or approved
-    /// calibration sets one (R1-C2).
+    /// defaults were measured for, and no explicit key sets one (R1-C2).
     Unmeasured,
 }
 
@@ -270,7 +270,8 @@ pub enum EscalateReason {
     /// at least 0.99, so only `accept` would decide it.
     SingleOption,
     /// An approved calibration proposed escalate-all: every question is
-    /// scored and recorded, and none is decided (OQ1 outcome c).
+    /// scored and recorded, and none is decided (OQ1 outcome c). Only event
+    /// logs from before 55.2 carry it: no calibration changes a threshold now.
     CalibratedEscalateAll,
     /// The configured model is not the one the code defaults were measured
     /// for and has no explicit or approved thresholds: every question is

@@ -561,44 +561,6 @@ fn write_history(root: &Path, lines: &[Value]) {
     std::fs::write(path, text).expect("write the calibration history");
 }
 
-/// Ask a two-option `decision` question that Jev scores `a` at accept 0.99 /
-/// top 0.91 in a fixture whose history is `history`; the call's fake.
-fn ask_scored_at_091(history: &[Value]) -> (AskFixture, AskClient, FakeJev) {
-    let fixture = fixture_with("", "");
-    write_history(fixture.root(), history);
-    let fake = FakeJev::serve(vec![scoring_a(0.99, 0.91), routine_impact()]);
-    let mut client = client_for(&fixture, &fake);
-    ask(
-        &mut client,
-        CALL_ID,
-        "decision",
-        "How long should the budget be?",
-        &["a", "b"],
-    );
-    (fixture, client, fake)
-}
-
-#[test]
-fn an_approved_threshold_is_in_force_for_the_next_question() {
-    let (fixture, client, fake) =
-        ask_scored_at_091(&[thresholds_line(0.35, 0.90), approval_line()]);
-
-    let reply = answered(&client, CALL_ID);
-    assert_eq!(reply["answered_by"], "auto:jev", "{reply}");
-    assert_eq!(reply["answer"]["option_id"], "a", "{reply}");
-    assert!(!fixture.gate_path().exists(), "a gate file was written");
-    assert_eq!(fake.request_count(), 2);
-}
-
-#[test]
-fn a_pending_threshold_is_not_in_force() {
-    let (fixture, _client, fake) = ask_scored_at_091(&[thresholds_line(0.35, 0.90)]);
-
-    let gate_id = fixture.wait_for_gate_id();
-    assert!(!gate_id.is_empty());
-    assert_eq!(fake.request_count(), 1);
-}
-
 /// D-01: an escalate-all record the operator once approved changes nothing: a
 /// routine question Jev is sure of is still answered by Jev, and the file is
 /// left as it was.
@@ -645,19 +607,6 @@ fn gated_auto_answer(fixture: &AskFixture) -> Value {
     assert_eq!(asked.len(), 1, "{asked:#?}");
     assert_eq!(asked[0]["gate_id"], gate_id.as_str(), "{asked:#?}");
     asked[0]["auto_answer"].clone()
-}
-
-#[test]
-fn an_approved_escalate_all_scores_and_escalates() {
-    let (fixture, _client, fake) = ask_scored_at_091(&[escalate_all_line(), approval_line()]);
-
-    let auto_answer = gated_auto_answer(&fixture);
-    assert_eq!(
-        auto_answer["reason"], "calibrated_escalate_all",
-        "{auto_answer}"
-    );
-    assert_eq!(auto_answer["top_probability"], 0.91, "{auto_answer}");
-    assert_eq!(fake.request_count(), 1, "the question was not scored");
 }
 
 #[test]
