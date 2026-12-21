@@ -101,6 +101,12 @@ fn material_impact() -> FakeReply {
     FakeReply::json(jev_impact_answer(MODEL, 0.9))
 }
 
+/// A fake Jev reply scoring the question's impact at 0.1, under the 0.5
+/// default, so the question stays Jev's to decide.
+fn routine_impact() -> FakeReply {
+    FakeReply::json(jev_impact_answer(MODEL, 0.1))
+}
+
 /// The two options every question here offers.
 fn options() -> Value {
     json!([
@@ -129,12 +135,10 @@ fn only_question_asked(fixture: &AskFixture) -> Value {
 #[test]
 fn an_above_threshold_question_is_answered_without_a_gate() {
     let fixture = auto_answer_fixture(&AutoAnswerToml::at(0.5));
-    let fake = FakeJev::serve(vec![FakeReply::json(jev_answer(
-        MODEL,
-        0.93,
-        "a",
-        &[("a", 0.9), ("b", 0.1)],
-    ))]);
+    let fake = FakeJev::serve(vec![
+        FakeReply::json(jev_answer(MODEL, 0.93, "a", &[("a", 0.9), ("b", 0.1)])),
+        routine_impact(),
+    ]);
     let mut client = auto_answer_client(&fixture, &fake.url(), AskOverrides::default());
 
     ask(
@@ -180,7 +184,7 @@ fn an_above_threshold_question_is_answered_without_a_gate() {
     assert_eq!(answered.len(), 1, "{answered:#?}");
     assert_eq!(answered[0]["policy"], "auto_answer", "{answered:#?}");
     assert_eq!(answered[0]["answered_by"], "auto:jev", "{answered:#?}");
-    assert_eq!(fake.request_count(), 1, "one Jev request");
+    assert_eq!(fake.request_count(), 2, "a scoring and an impact request");
 }
 
 /// The server's only proxy variable is `HTTP_PROXY`: the fixture's hermetic
@@ -192,7 +196,7 @@ fn an_above_threshold_question_is_answered_without_a_gate() {
 #[test]
 fn an_environment_proxy_never_carries_the_jev_call() {
     let fixture = auto_answer_fixture(&AutoAnswerToml::at(0.5));
-    let target = FakeJev::serve(vec![scoring_a(0.9)]);
+    let target = FakeJev::serve(vec![scoring_a(0.9), routine_impact()]);
     let proxy = FakeJev::serve(vec![FakeReply::json("{}")]);
     let mut env = jev_env(&target.url());
     env.push(("HTTP_PROXY".to_string(), proxy.url()));
@@ -212,7 +216,7 @@ fn an_environment_proxy_never_carries_the_jev_call() {
         "How long should the budget be?",
     );
 
-    // The question is logged once the Jev call has ended, either way, so the
+    // The question is logged once the Jev calls have ended, either way, so the
     // proxy's requests are final here and a gate is never waited on.
     wait_for_questions_asked(&fixture, 1);
     let via_proxy = proxy.requests();
@@ -220,7 +224,7 @@ fn an_environment_proxy_never_carries_the_jev_call() {
         via_proxy.is_empty(),
         "the proxy received the Jev call: {via_proxy:#?}"
     );
-    assert_eq!(target.request_count(), 1, "one Jev request at the target");
+    assert_eq!(target.request_count(), 2, "both Jev requests at the target");
     let reply = client
         .reply(CALL_ID, REPLY_WAIT)
         .expect("auto-answer answers the call");
@@ -268,7 +272,7 @@ fn an_audited_question_goes_to_the_operator_at_a_gate() {
         audit_rate: 1.0,
         ..AutoAnswerToml::at(0.5)
     });
-    let fake = FakeJev::serve(vec![scoring_a(0.99)]);
+    let fake = FakeJev::serve(vec![scoring_a(0.99), routine_impact()]);
     let mut client = auto_answer_client(&fixture, &fake.url(), AskOverrides::default());
     ask(
         &mut client,
@@ -303,7 +307,7 @@ fn an_audited_question_goes_to_the_operator_at_a_gate() {
         answered_lines[0]["policy"], "operator_via_gate",
         "{answered_lines:#?}"
     );
-    assert_eq!(fake.request_count(), 1, "one Jev request");
+    assert_eq!(fake.request_count(), 2, "a scoring and an impact request");
 }
 
 #[test]
@@ -312,7 +316,7 @@ fn with_auditing_off_the_same_question_is_decided_and_its_draw_recorded() {
         audit_rate: 0.0,
         ..AutoAnswerToml::at(0.5)
     });
-    let fake = FakeJev::serve(vec![scoring_a(0.99)]);
+    let fake = FakeJev::serve(vec![scoring_a(0.99), routine_impact()]);
     let mut client = auto_answer_client(&fixture, &fake.url(), AskOverrides::default());
     ask(
         &mut client,
@@ -464,6 +468,138 @@ fn a_material_question_escalates_as_material_impact() {
     );
 }
 
+/// Control of the test above (D-11): the same scoring reply with a routine
+/// impact is decided, and the impact is recorded.
+#[test]
+fn a_routine_question_at_the_same_confidence_is_decided() {
+    let fixture = auto_answer_fixture(&AutoAnswerToml::at(0.96));
+    let fake = FakeJev::serve(vec![scoring_a(0.99), routine_impact()]);
+    let mut client = auto_answer_client(&fixture, &fake.url(), AskOverrides::default());
+    ask(&mut client, CALL_ID, "decision", "Retry the failed step?");
+
+    let answer = answered(&client, CALL_ID);
+    assert_eq!(answer["answered_by"], "auto:jev", "{answer}");
+    assert_eq!(answer["answer"]["option_id"], "a", "{answer}");
+    assert!(!fixture.gate_path().exists(), "a gate file was written");
+    let auto_answer = only_question_asked(&fixture)["auto_answer"].clone();
+    assert_eq!(auto_answer["outcome"], "decided", "{auto_answer}");
+    assert_eq!(auto_answer["impact"], 0.1, "{auto_answer}");
+    assert_eq!(auto_answer["impact_threshold"], 0.5, "{auto_answer}");
+    audit_draw_of(&auto_answer);
+    assert_eq!(fake.request_count(), 2);
+}
+
+/// The fixture's `auto_answer_fallback` lines, once the gate's first one is on
+/// the log.
+fn gated_fallbacks(fixture: &AskFixture) -> Vec<Value> {
+    common::wait_for(
+        || !fixture.events_named("auto_answer_fallback").is_empty(),
+        REPLY_WAIT,
+        "the auto_answer_fallback line",
+    );
+    fixture.events_named("auto_answer_fallback")
+}
+
+/// D-13: an impact call that fails sends the question to the operator with its
+/// confidence scores kept and one fallback line, which carries nothing the
+/// endpoint sent.
+#[test]
+fn an_impact_call_error_escalates() {
+    const PLANTED: &str = "PRIVATE-REPLY-51c0";
+    let fixture = auto_answer_fixture(&AutoAnswerToml::at(0.96));
+    let fake = FakeJev::serve(vec![
+        scoring_a(0.99),
+        FakeReply::status(500, format!("{PLANTED} {TEST_KEY}")),
+    ]);
+    let mut client = auto_answer_client(&fixture, &fake.url(), AskOverrides::default());
+    ask(&mut client, CALL_ID, "decision", "Retry the failed step?");
+
+    let auto_answer = gated_auto_answer(&fixture);
+    assert_eq!(auto_answer["outcome"], "escalated", "{auto_answer}");
+    assert_eq!(
+        auto_answer["reason"], "impact_check_failed",
+        "{auto_answer}"
+    );
+    assert_eq!(
+        auto_answer["impact_failure"], "http_status",
+        "{auto_answer}"
+    );
+    assert!(auto_answer.get("impact").is_none(), "{auto_answer}");
+    assert_eq!(auto_answer["pre_check"], 0.99, "{auto_answer}");
+    assert_eq!(auto_answer["top_option"], "a", "{auto_answer}");
+    assert_eq!(auto_answer["top_probability"], 0.99, "{auto_answer}");
+    let fallbacks = gated_fallbacks(&fixture);
+    assert_eq!(fallbacks[0]["reason"], "http_status", "{fallbacks:#?}");
+    let detail = fallbacks[0]["detail"].as_str().expect("a detail");
+    assert_eq!(detail.matches("impact check:").count(), 1, "{detail}");
+    assert!(detail.starts_with("impact check: "), "{detail}");
+    let log = std::fs::read_to_string(devflow_core::events::events_path(fixture.root()))
+        .expect("read events.jsonl");
+    assert!(!log.contains(PLANTED), "the reply was logged: {log}");
+    assert!(!log.contains(TEST_KEY), "the key was logged: {log}");
+    assert_eq!(fake.request_count(), 2);
+
+    answer_gate(&fixture, &fixture.wait_for_gate_id(), "b");
+    let answer = answered(&client, CALL_ID);
+    assert_ne!(answer["answered_by"], "auto:jev", "{answer}");
+    let fallbacks = fixture.events_named("auto_answer_fallback");
+    assert_eq!(fallbacks.len(), 1, "{fallbacks:#?}");
+    assert!(auto_answers(&fixture).is_empty(), "auto_answer answered");
+}
+
+/// D-12: with every decided question drawn as a test, a material one is still
+/// `material_impact` and was never drawn.
+#[test]
+fn a_material_question_is_never_a_test() {
+    let fixture = auto_answer_fixture(&AutoAnswerToml {
+        audit_rate: 1.0,
+        ..AutoAnswerToml::at(0.96)
+    });
+    let fake = FakeJev::serve(vec![scoring_a(0.99), material_impact()]);
+    let mut client = auto_answer_client(&fixture, &fake.url(), AskOverrides::default());
+    ask(
+        &mut client,
+        CALL_ID,
+        "decision",
+        "Which store backs the ledger?",
+    );
+
+    let auto_answer = gated_auto_answer(&fixture);
+    assert_eq!(auto_answer["outcome"], "escalated", "{auto_answer}");
+    assert_eq!(auto_answer["reason"], "material_impact", "{auto_answer}");
+    assert!(auto_answer.get("audit_draw").is_none(), "{auto_answer}");
+}
+
+/// D-13: the scoring call leaves under 1 s of the shared 2 s budget, so no
+/// impact request is sent, though the fake has a routine reply waiting.
+#[test]
+fn no_impact_call_without_budget() {
+    let fixture = auto_answer_fixture(&AutoAnswerToml {
+        timeout_secs: 2,
+        ..AutoAnswerToml::at(0.96)
+    });
+    let fake = FakeJev::serve(vec![
+        scoring_a(0.99).delayed(Duration::from_millis(1500)),
+        routine_impact(),
+    ]);
+    let mut client = auto_answer_client(&fixture, &fake.url(), AskOverrides::default());
+    ask(&mut client, CALL_ID, "decision", "Retry the failed step?");
+
+    let asked = wait_for_questions_asked(&fixture, 1);
+    let auto_answer = &asked[0]["auto_answer"];
+    assert_eq!(auto_answer["outcome"], "escalated", "{auto_answer}");
+    assert_eq!(
+        auto_answer["reason"], "impact_check_failed",
+        "{auto_answer}"
+    );
+    let fallbacks = gated_fallbacks(&fixture);
+    assert_eq!(fallbacks.len(), 1, "{fallbacks:#?}");
+    assert_eq!(fallbacks[0]["reason"], "ask_budget_spent", "{fallbacks:#?}");
+    let detail = fallbacks[0]["detail"].as_str().expect("a detail");
+    assert!(detail.starts_with("impact check: "), "{detail}");
+    assert_eq!(fake.request_count(), 1, "an impact request was sent");
+}
+
 /// `question_answered` lines whose policy is `auto_answer`.
 fn auto_answers(fixture: &AskFixture) -> Vec<Value> {
     fixture
@@ -531,7 +667,7 @@ fn a_threshold_above_the_models_scores_sends_the_question_to_a_gate() {
 
     // Control: a threshold at the scores decides (D-24's `>=`).
     let control = auto_answer_fixture(&AutoAnswerToml::at(0.99));
-    let fake = FakeJev::serve(vec![scoring_a(0.99)]);
+    let fake = FakeJev::serve(vec![scoring_a(0.99), routine_impact()]);
     let mut client = auto_answer_client(&control, &fake.url(), AskOverrides::default());
     ask(
         &mut client,
@@ -550,7 +686,12 @@ fn a_threshold_above_the_models_scores_sends_the_question_to_a_gate() {
 #[test]
 fn a_zero_threshold_never_opens_a_gate() {
     let fixture = auto_answer_fixture(&AutoAnswerToml::at(0.0));
-    let fake = FakeJev::serve(vec![scoring_a(0.3), scoring_a(0.3)]);
+    let fake = FakeJev::serve(vec![
+        scoring_a(0.3),
+        routine_impact(),
+        scoring_a(0.3),
+        routine_impact(),
+    ]);
     let mut client = auto_answer_client(&fixture, &fake.url(), AskOverrides::default());
 
     for (id, kind) in [(CALL_ID, "discuss"), (SECOND_ID, "decision")] {
@@ -570,7 +711,7 @@ fn a_zero_threshold_never_opens_a_gate() {
         "a gate fired: {:#?}",
         fixture.events()
     );
-    assert_eq!(fake.request_count(), 2);
+    assert_eq!(fake.request_count(), 4);
 }
 
 #[test]
@@ -676,7 +817,7 @@ fn has_key(value: &Value, key: &str) -> bool {
 #[test]
 fn jev_never_sees_the_recommended_option() {
     let fixture = auto_answer_fixture(&AutoAnswerToml::at(0.5));
-    let fake = FakeJev::serve(vec![scoring_a(0.93)]);
+    let fake = FakeJev::serve(vec![scoring_a(0.93), routine_impact()]);
     let mut client = auto_answer_client(&fixture, &fake.url(), AskOverrides::default());
     client.request(
         CALL_ID,
@@ -691,15 +832,17 @@ fn jev_never_sees_the_recommended_option() {
     answered(&client, CALL_ID);
 
     let requests = fake.requests();
-    assert_eq!(requests.len(), 1, "{requests:#?}");
-    let text = String::from_utf8_lossy(&requests[0].body).into_owned();
-    let body: Value = serde_json::from_str(&text).expect("the request is JSON");
-    assert!(!has_key(&body, "recommended"), "a recommended key: {text}");
-    assert!(
-        !text.contains("(Recommended)"),
-        "a recommended marker: {text}"
-    );
-    assert!(text.contains("Keep it"), "the option was sent: {text}");
+    assert_eq!(requests.len(), 2, "{requests:#?}");
+    for request in &requests {
+        let text = String::from_utf8_lossy(&request.body).into_owned();
+        let body: Value = serde_json::from_str(&text).expect("the request is JSON");
+        assert!(!has_key(&body, "recommended"), "a recommended key: {text}");
+        assert!(
+            !text.contains("(Recommended)"),
+            "a recommended marker: {text}"
+        );
+        assert!(text.contains("Keep it"), "the option was sent: {text}");
+    }
     // Control: the question did carry a recommendation, on the log.
     let asked = only_question_asked(&fixture);
     assert!(has_key(&asked, "recommended"), "{asked}");
@@ -865,7 +1008,10 @@ fn a_question_cancelled_during_the_model_call_is_not_decided() {
         timeout_secs: 10,
         ..AutoAnswerToml::at(0.5)
     });
-    let fake = FakeJev::serve(vec![scoring_a(0.93).delayed(Duration::from_secs(3))]);
+    let fake = FakeJev::serve(vec![
+        scoring_a(0.93).delayed(Duration::from_secs(3)),
+        routine_impact(),
+    ]);
     let mut client = auto_answer_client(&fixture, &fake.url(), AskOverrides::default());
     ask(
         &mut client,
@@ -893,7 +1039,7 @@ fn a_question_cancelled_during_the_model_call_is_not_decided() {
         fixture.events()
     );
     assert!(!fixture.gate_path().exists(), "a gate was written");
-    assert_eq!(fake.request_count(), 1);
+    assert_eq!(fake.request_count(), 2);
 }
 
 #[test]
@@ -901,7 +1047,7 @@ fn a_decision_that_cannot_be_recorded_is_not_returned() {
     let fixture = auto_answer_fixture(&AutoAnswerToml::at(0.5));
     std::fs::create_dir_all(devflow_core::events::events_path(fixture.root()))
         .expect("make events.jsonl a directory");
-    let fake = FakeJev::serve(vec![scoring_a(0.93)]);
+    let fake = FakeJev::serve(vec![scoring_a(0.93), routine_impact()]);
     let mut client = auto_answer_client(&fixture, &fake.url(), AskOverrides::default());
     ask(
         &mut client,
@@ -911,7 +1057,7 @@ fn a_decision_that_cannot_be_recorded_is_not_returned() {
     );
 
     fixture.wait_for_gate_id();
-    assert_eq!(fake.request_count(), 1, "Jev was asked");
+    assert_eq!(fake.request_count(), 2, "Jev was asked");
     if let Some(reply) = client.reply(CALL_ID, NO_REPLY_WATCH) {
         assert_ne!(
             reply["result"]["structuredContent"]["answered_by"], "auto:jev",
@@ -1012,7 +1158,7 @@ fn the_request_carries_this_projects_precedents() {
         "q-sibling",
         &format!("How long should the budget be {SIBLING_TOKEN}?"),
     );
-    let fake = FakeJev::serve(vec![scoring_a(0.93)]);
+    let fake = FakeJev::serve(vec![scoring_a(0.93), routine_impact()]);
     let mut client = auto_answer_client(&fixture, &fake.url(), AskOverrides::default());
     ask(
         &mut client,
@@ -1023,7 +1169,7 @@ fn the_request_carries_this_projects_precedents() {
     answered(&client, CALL_ID);
 
     let requests = fake.requests();
-    assert_eq!(requests.len(), 1, "{requests:#?}");
+    assert_eq!(requests.len(), 2, "{requests:#?}");
     let text = String::from_utf8_lossy(&requests[0].body).into_owned();
     let body: Value = serde_json::from_str(&text).expect("the request is JSON");
     let precedents = body["state"]["precedents"]
