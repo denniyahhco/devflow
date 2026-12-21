@@ -492,6 +492,10 @@ fn plain_reason(entry: &LedgerEntry) -> Option<String> {
                 (Some(top), Some(top_label), Some(needs)) => {
                     format!("Jev was unsure: {top} for {top_label}, needs {needs}")
                 }
+                // The fold hides an open question's pick (D-18), not its scores.
+                (Some(top), None, Some(needs)) => {
+                    format!("Jev was unsure: {top}, needs {needs}")
+                }
                 _ => "Jev was unsure of every option".to_string(),
             }
         }
