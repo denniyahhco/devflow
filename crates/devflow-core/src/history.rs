@@ -177,7 +177,7 @@ fn question_rows<'a>(
             rows.push_str(&format!("  options: {}\n", options_line(event)));
             if let Some(scored) = events::auto_answer_object(event) {
                 let open = !key.is_some_and(|key| resolved.contains(key));
-                let shown = if open && is_audit(Some(scored)) {
+                let shown = if open {
                     without_jev_pick(scored)
                 } else {
                     scored.clone()
@@ -466,17 +466,18 @@ pub fn ledger(project_root: &Path, phase: PhaseId) -> Ledger {
             .last()
             .map(|last| last.answer.clone())
             .or_else(|| entry.answer.clone());
+        // Before the category dispatch, so a decided ask whose answer was
+        // never recorded is covered too.
+        let open = entry.answer.is_none() && entry.overrides.is_empty() && entry.closed.is_none();
+        if open {
+            entry.auto_answer = entry.auto_answer.as_ref().map(without_jev_pick);
+        }
         if entry.policy.as_deref() == Some(events::ANSWERING_POLICY_STANDING_ANSWER) {
             standing.push(entry);
             continue;
         }
         if is_audit(entry.auto_answer.as_ref()) {
             entry.jev_agreed = audit_agreement(&entry);
-            let open =
-                entry.answer.is_none() && entry.overrides.is_empty() && entry.closed.is_none();
-            if open {
-                entry.auto_answer = entry.auto_answer.as_ref().map(without_jev_pick);
-            }
             audited.push(entry);
             continue;
         }
@@ -561,9 +562,10 @@ fn apply_event(
 /// operator although Jev would have decided it (D-18).
 const AUDIT_OUTCOME: &str = "audit";
 
-/// The `auto_answer` keys that carry Jev's pick, hidden while an audit is
-/// open so the pick cannot anchor the operator's answer.
-const JEV_PICK_KEYS: [&str; 3] = ["top_option", "top_probability", "pre_check"];
+/// The `auto_answer` keys that name Jev's pick, hidden while any question is
+/// open so the pick cannot anchor the operator's answer. The scores and the
+/// thresholds stay visible (55.2 D-18).
+const JEV_PICK_KEYS: [&str; 1] = ["top_option"];
 
 /// Whether `auto_answer` records an audited question.
 fn is_audit(auto_answer: Option<&serde_json::Value>) -> bool {
@@ -577,9 +579,9 @@ fn is_audit(auto_answer: Option<&serde_json::Value>) -> bool {
 fn without_jev_pick(auto_answer: &serde_json::Value) -> serde_json::Value {
     let mut shown = auto_answer.clone();
     if let Some(fields) = shown.as_object_mut() {
-        for key in JEV_PICK_KEYS {
-            fields.remove(key);
-        }
+        // `retain` keeps the other keys in their recorded order; `remove` may
+        // move the last key into the gap.
+        fields.retain(|key, _| !JEV_PICK_KEYS.contains(&key.as_str()));
     }
     shown
 }
@@ -875,11 +877,18 @@ fn current_policy(policy: &str) -> String {
 
 /// `auto-answer: <outcome>, pre-check .., top probability ..[, model ..]`.
 /// `with_model` is the ledger's (D-03 keeps the pinned model there);
-/// history shows no model.
+/// history shows no model. An object without `top_option` (an open question's
+/// is hidden) gets a line that names no option.
 fn auto_answer_line(auto_answer: &serde_json::Value, with_model: bool) -> String {
     let outcome = text_field(auto_answer, "outcome");
+    let pick = auto_answer
+        .get("top_option")
+        .map(|_| text_field(auto_answer, "top_option"));
     let head = if outcome == "decided" {
-        format!("decided {}", text_field(auto_answer, "top_option"))
+        match &pick {
+            Some(pick) => format!("decided {pick}"),
+            None => outcome,
+        }
     } else if auto_answer.get("reason").is_some() {
         format!("{outcome} {}", text_field(auto_answer, "reason"))
     } else {
@@ -898,9 +907,9 @@ fn auto_answer_line(auto_answer: &serde_json::Value, with_model: bool) -> String
     };
     let top = match auto_answer.get("top_probability") {
         Some(_) => format!(
-            "top probability {} for {} (threshold {})",
+            "top probability {}{} (threshold {})",
             text_field(auto_answer, "top_probability"),
-            text_field(auto_answer, "top_option"),
+            pick.map(|pick| format!(" for {pick}")).unwrap_or_default(),
             text_field(auto_answer, "threshold")
         ),
         None => format!(
