@@ -1180,8 +1180,6 @@ Plans:
 evidence that the calibration in force is not good. Today Jev answers nothing: the approved `escalate_all` proposal of
 2026-12-09 unset its thresholds and the 95% agreement rule has never qualified (#601). Prioritised by the operator
 2026-12-18.
-First step: read the recorded disagreements between Jev and the operator (19 on 2026-12-18; recount first), then the
-operator sets the agreement bar.
 **Redesigned by the operator 2026-12-21** (after the challenge review of the first CONTEXT): no agreement bar and no
 threshold proposals. The operator sets the thresholds by hand (0.96 here), DevFlow tests Jev on a random share of its
 questions, and repeated failures start a recalibration run. See `55.2-CONTEXT.md`.
