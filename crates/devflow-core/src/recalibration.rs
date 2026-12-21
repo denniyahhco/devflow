@@ -40,6 +40,44 @@ pub struct JevResult {
     pub kind: JevResultKind,
 }
 
+/// The most recent results the trigger looks at (D-07).
+pub const TRIGGER_RESULTS: usize = 5;
+
+/// The misses among them that trip it, whether or not there are
+/// [`TRIGGER_RESULTS`] results yet (D-07).
+pub const TRIGGER_MISSES: usize = 2;
+
+/// The results the trigger looks at.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct TriggerWindow {
+    /// At most [`TRIGGER_RESULTS`] results, oldest first.
+    pub results: Vec<JevResult>,
+}
+
+impl TriggerWindow {
+    /// How many of the results are misses.
+    pub fn misses(&self) -> usize {
+        0
+    }
+
+    /// Whether the misses call for a recalibration run.
+    pub fn tripped(&self) -> bool {
+        self.misses() >= TRIGGER_MISSES
+    }
+}
+
+/// The trigger's window over `log`.
+pub fn trigger_window(
+    log: &[Value],
+    config: &AutoAnswerConfig,
+    _previous_run_end: Option<usize>,
+) -> TriggerWindow {
+    TriggerWindow {
+        results: results(log, config),
+    }
+}
+
 /// A question's events, each with its place in the log.
 #[derive(Default)]
 struct QuestionEvents<'a> {
@@ -431,5 +469,240 @@ mod tests {
             fold(&lines, &config()),
             [("early".to_string(), Miss), ("late".to_string(), Pass)]
         );
+    }
+
+    /// A test question, asked at `ts` and answered at once with option `id`.
+    fn tested(qid: &str, ts: u64, id: &str) -> Vec<Value> {
+        vec![
+            asked(qid, ts, "audit"),
+            answered(qid, ts, option(id), OPERATOR),
+        ]
+    }
+
+    /// A test Jev missed.
+    fn missed(qid: &str, ts: u64) -> Vec<Value> {
+        tested(qid, ts, "a")
+    }
+
+    /// A test Jev passed.
+    fn passed(qid: &str, ts: u64) -> Vec<Value> {
+        tested(qid, ts, "b")
+    }
+
+    /// `lines` with `key` of every auto-answer object set to `value`.
+    fn recorded(mut lines: Vec<Value>, key: &str, value: Value) -> Vec<Value> {
+        for line in &mut lines {
+            if let Some(object) = line.get_mut("auto_answer") {
+                object[key] = value.clone();
+            }
+        }
+        lines
+    }
+
+    /// `lines` as a binary before the impact check wrote them.
+    fn unmarked(mut lines: Vec<Value>) -> Vec<Value> {
+        for line in &mut lines {
+            if let Some(object) = line.get_mut("auto_answer") {
+                object.as_object_mut().unwrap().remove("impact_threshold");
+            }
+        }
+        lines
+    }
+
+    /// The questions in the window, oldest first, and whether it trips.
+    fn window(
+        lines: &[Vec<Value>],
+        config: &AutoAnswerConfig,
+        previous_run_end: Option<usize>,
+    ) -> (Vec<String>, bool) {
+        let window = trigger_window(&read(&lines.concat()), config, previous_run_end);
+        let tripped = window.tripped();
+        let questions = window.results.into_iter().map(|result| result.question_id);
+        (questions.collect(), tripped)
+    }
+
+    /// What [`window`] returns for these questions.
+    fn shows(questions: &[&str], tripped: bool) -> (Vec<String>, bool) {
+        (questions.iter().map(ToString::to_string).collect(), tripped)
+    }
+
+    #[test]
+    fn two_misses_trip_in_the_current_window_only() {
+        let at_defaults = config();
+
+        // Two misses trip, with two results or with five; one does not.
+        let two = [missed("q1", 1), missed("q2", 2)];
+        assert_eq!(window(&two, &at_defaults, None), shows(&["q1", "q2"], true));
+        assert_eq!(window(&two[..1], &at_defaults, None), shows(&["q1"], false));
+        let mut five = [
+            missed("q1", 1),
+            passed("q2", 2),
+            passed("q3", 3),
+            passed("q4", 4),
+            missed("q5", 5),
+        ];
+        let all_five = ["q1", "q2", "q3", "q4", "q5"];
+        assert_eq!(window(&five, &at_defaults, None), shows(&all_five, true));
+        five[4] = passed("q5", 5);
+        assert_eq!(window(&five, &at_defaults, None), shows(&all_five, false));
+
+        // A miss six results old is out of the window. Every event shares one
+        // timestamp, so only append order can tell.
+        let six = [
+            missed("q1", 1),
+            passed("q2", 1),
+            passed("q3", 1),
+            passed("q4", 1),
+            passed("q5", 1),
+            missed("q6", 1),
+        ];
+        assert_eq!(
+            window(&six, &at_defaults, None),
+            shows(&["q2", "q3", "q4", "q5", "q6"], false)
+        );
+
+        // The first ask that records an impact threshold, even null, is the
+        // first that counts.
+        let null = missed("q1", 3);
+        let cutover = [
+            unmarked(missed("old1", 1)),
+            unmarked(missed("old2", 2)),
+            recorded(null, "impact_threshold", Value::Null),
+            missed("q2", 4),
+        ];
+        assert_eq!(
+            window(&cutover[..3], &at_defaults, None),
+            shows(&["q1"], false)
+        );
+        assert_eq!(
+            window(&cutover, &at_defaults, None),
+            shows(&["q1", "q2"], true)
+        );
+        assert_eq!(window(&cutover[..2], &at_defaults, None), shows(&[], false));
+
+        // A question asked before a boundary stays out however late its
+        // answer. The previous run ended at the log's third event.
+        let late = [
+            vec![asked("late", 1, "audit")],
+            missed("q1", 2),
+            missed("q2", 3),
+            vec![answered("late", 4, option("a"), OPERATOR)],
+        ];
+        assert_eq!(
+            window(&late, &at_defaults, None),
+            shows(&["q1", "q2", "late"], true)
+        );
+        assert_eq!(window(&late, &at_defaults, Some(2)), shows(&["q2"], false));
+        // The run's end is exclusive: a question asked there is not after it.
+        assert_eq!(window(&late, &at_defaults, Some(3)), shows(&[], false));
+
+        // A question sent for its impact, or scored by another model, is no
+        // result, and another model's thresholds do not end the window.
+        let material = recorded(
+            vec![
+                asked("material", 2, "escalated"),
+                answered("material", 2, option("a"), OPERATOR),
+            ],
+            "reason",
+            json!("material_impact"),
+        );
+        let other_model = recorded(
+            recorded(missed("other", 3), "model", json!("jev-1.15.0")),
+            "threshold",
+            json!(0.5),
+        );
+        let mixed = [missed("q1", 1), material, other_model, missed("q2", 4)];
+        assert_eq!(
+            window(&mixed[..3], &at_defaults, None),
+            shows(&["q1"], false)
+        );
+        assert_eq!(
+            window(&mixed, &at_defaults, None),
+            shows(&["q1", "q2"], true)
+        );
+    }
+
+    #[test]
+    fn a_threshold_change_starts_the_window_again() {
+        for key in ["threshold", "pre_check_threshold"] {
+            let at_defaults = config();
+            let mut moved = config();
+            match key {
+                "threshold" => moved.threshold = Some(0.96),
+                _ => moved.pre_check_threshold = Some(0.96),
+            }
+            let under_moved = |lines| recorded(lines, key, json!(0.96));
+
+            // Not seen in the log yet: the edit alone ends the window.
+            let before = [missed("q1", 1), missed("q2", 2)];
+            assert_eq!(
+                window(&before, &at_defaults, None),
+                shows(&["q1", "q2"], true),
+                "{key}: the control"
+            );
+            assert_eq!(window(&before, &moved, None), shows(&[], false), "{key}");
+
+            // The first question under the new thresholds counts.
+            let after = [
+                before.concat(),
+                under_moved(missed("q3", 3)),
+                under_moved(missed("q4", 4)),
+            ];
+            assert_eq!(
+                window(&after[..2], &moved, None),
+                shows(&["q3"], false),
+                "{key}"
+            );
+            assert_eq!(
+                window(&after, &moved, None),
+                shows(&["q3", "q4"], true),
+                "{key}"
+            );
+
+            // Moved and moved back, seen by a question that is no result.
+            let returned = [
+                missed("q1", 1),
+                under_moved(vec![asked("seen", 2, "escalated")]),
+                missed("q2", 3),
+            ];
+            assert_eq!(
+                window(&returned, &at_defaults, None),
+                shows(&["q2"], false),
+                "{key}: moved back"
+            );
+
+            // Thresholds that were unset are a change too.
+            let unset = [
+                missed("q1", 1),
+                recorded(vec![asked("seen", 2, "escalated")], key, Value::Null),
+                missed("q2", 3),
+            ];
+            assert_eq!(
+                window(&unset, &at_defaults, None),
+                shows(&["q2"], false),
+                "{key}: unset"
+            );
+        }
+    }
+
+    #[test]
+    fn an_audit_rate_of_zero_counts_override_misses_only() {
+        let reversed = |qid: &str, ts| {
+            vec![
+                asked(qid, ts, "decided"),
+                answered(qid, ts, option("b"), JEV),
+                overridden(qid, ts, option("a"), OPERATOR),
+            ]
+        };
+        let lines = [missed("test", 1), reversed("q1", 2), reversed("q2", 3)];
+        let mut no_tests = config();
+        no_tests.audit_rate = 0.0;
+        assert_eq!(
+            window(&lines[..2], &config(), None),
+            shows(&["test", "q1"], true),
+            "the control"
+        );
+        assert_eq!(window(&lines[..2], &no_tests, None), shows(&["q1"], false));
+        assert_eq!(window(&lines, &no_tests, None), shows(&["q1", "q2"], true));
     }
 }
