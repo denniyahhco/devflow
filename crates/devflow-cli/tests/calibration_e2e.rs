@@ -10,7 +10,7 @@ mod common;
 use common::ask_client::{AskClient, AskFixture, AskOverrides};
 use devflow_core::auto_answer::DEFAULT_MODEL;
 use devflow_core::stage::Stage;
-use devflow_core::test_support::{FakeJev, FakeReply, jev_answer};
+use devflow_core::test_support::{FakeJev, FakeReply, jev_answer, jev_impact_answer};
 use serde_json::{Value, json};
 use std::path::Path;
 use std::time::Duration;
@@ -72,6 +72,12 @@ fn scoring_a(accept: f64, top: f64) -> FakeReply {
         "a",
         &[("a", top), ("b", 1.0 - top)],
     ))
+}
+
+/// A fake Jev reply as `DEFAULT_MODEL` scoring a question's impact at 0.1,
+/// under the 0.5 default, so a question Jev would decide is decided.
+fn routine_impact() -> FakeReply {
+    FakeReply::json(jev_impact_answer(DEFAULT_MODEL, 0.1))
 }
 
 /// Ask a `kind` question offering `options` under call `id`.
@@ -369,7 +375,7 @@ fn an_audited_questions_operator_answer_is_a_window_label() {
     // Jev at 0.99 / 0.99 is above the default thresholds, so only the audit
     // sends the question to the operator.
     let audited = audited_fixture("1.0");
-    let fake = FakeJev::serve(vec![scoring_a(0.99, 0.99)]);
+    let fake = FakeJev::serve(vec![scoring_a(0.99, 0.99), routine_impact()]);
     let mut client = client_for(&audited, &fake);
     ask(
         &mut client,
@@ -395,7 +401,7 @@ fn an_audited_questions_operator_answer_is_a_window_label() {
 
     // Control: with no audit the same question is auto-answered, no label.
     let unaudited = audited_fixture("0");
-    let fake = FakeJev::serve(vec![scoring_a(0.99, 0.99)]);
+    let fake = FakeJev::serve(vec![scoring_a(0.99, 0.99), routine_impact()]);
     let mut client = client_for(&unaudited, &fake);
     ask(
         &mut client,
@@ -414,7 +420,7 @@ fn an_audited_questions_operator_answer_is_a_window_label() {
 #[test]
 fn an_operator_override_of_a_rule_answer_is_not_a_window_label() {
     let fixture = fixture_with("", RESEARCH_FIRST);
-    let fake = FakeJev::serve(vec![scoring_a(0.99, 0.99)]);
+    let fake = FakeJev::serve(vec![scoring_a(0.99, 0.99), routine_impact()]);
     let mut client = client_for(&fixture, &fake);
     let (phase, root) = (
         fixture.phase().to_string(),
@@ -466,7 +472,7 @@ fn an_operator_override_of_a_rule_answer_is_not_a_window_label() {
     assert_eq!(auto["answered_by"], "auto:jev", "{auto}");
     assert_eq!(
         fake.request_count(),
-        1,
+        2,
         "the scored question was not scored"
     );
     let q2 = question_id_of(&fixture, scored_question);
@@ -565,12 +571,7 @@ fn write_history(root: &Path, lines: &[Value]) {
 fn ask_scored_at_091(history: &[Value]) -> (AskFixture, AskClient, FakeJev) {
     let fixture = fixture_with("", "");
     write_history(fixture.root(), history);
-    let fake = FakeJev::serve(vec![FakeReply::json(jev_answer(
-        DEFAULT_MODEL,
-        0.99,
-        "a",
-        &[("a", 0.91), ("b", 0.09)],
-    ))]);
+    let fake = FakeJev::serve(vec![scoring_a(0.99, 0.91), routine_impact()]);
     let mut client = client_for(&fixture, &fake);
     ask(
         &mut client,
@@ -591,7 +592,7 @@ fn an_approved_threshold_is_in_force_for_the_next_question() {
     assert_eq!(reply["answered_by"], "auto:jev", "{reply}");
     assert_eq!(reply["answer"]["option_id"], "a", "{reply}");
     assert!(!fixture.gate_path().exists(), "a gate file was written");
-    assert_eq!(fake.request_count(), 1);
+    assert_eq!(fake.request_count(), 2);
 }
 
 #[test]
@@ -811,12 +812,7 @@ fn the_operator_approves_the_pending_proposal() {
         .expect("approved_by is a string");
     assert!(!approved_by.starts_with("agent:"), "{approval}");
 
-    let fake = FakeJev::serve(vec![FakeReply::json(jev_answer(
-        DEFAULT_MODEL,
-        0.99,
-        "a",
-        &[("a", 0.91), ("b", 0.09)],
-    ))]);
+    let fake = FakeJev::serve(vec![scoring_a(0.99, 0.91), routine_impact()]);
     let mut client = client_for(&fixture, &fake);
     ask_budget(&mut client, CALL_ID);
     let reply = answered(&client, CALL_ID);
@@ -838,12 +834,7 @@ fn an_agent_marked_caller_cannot_approve() {
     assert!(stderr.contains("nothing was written"), "{stderr}");
     assert_eq!(std::fs::read(&path).expect("read the history"), before);
 
-    let fake = FakeJev::serve(vec![FakeReply::json(jev_answer(
-        DEFAULT_MODEL,
-        0.99,
-        "a",
-        &[("a", 0.91), ("b", 0.09)],
-    ))]);
+    let fake = FakeJev::serve(vec![scoring_a(0.99, 0.91), routine_impact()]);
     let mut client = client_for(&fixture, &fake);
     ask_budget(&mut client, CALL_ID);
     assert!(!fixture.wait_for_gate_id().is_empty());
@@ -870,7 +861,7 @@ fn an_approval_beside_an_explicit_pre_check_below_its_floor_is_in_force() {
             &[("a", 0.95), ("b", 0.05)],
         ))
     };
-    let fake = FakeJev::serve(vec![at_095(), at_095()]);
+    let fake = FakeJev::serve(vec![at_095(), routine_impact(), at_095()]);
     let mut client = client_for(&fixture, &fake);
 
     ask_budget(&mut client, CALL_ID);
@@ -894,7 +885,7 @@ fn an_approval_beside_an_explicit_pre_check_below_its_floor_is_in_force() {
 
     ask_budget(&mut client, CALL_ID + 1);
     assert!(!fixture.wait_for_gate_id().is_empty());
-    assert_eq!(fake.request_count(), 2);
+    assert_eq!(fake.request_count(), 3);
 }
 
 /// A model the code defaults were not measured for.
@@ -933,7 +924,7 @@ fn an_unmeasured_model_escalates_every_question_and_keeps_scoring() {
 #[test]
 fn the_measured_model_keeps_its_defaults() {
     let fixture = fixture_with("", "");
-    let fake = FakeJev::serve(vec![scoring_a_as(DEFAULT_MODEL)]);
+    let fake = FakeJev::serve(vec![scoring_a_as(DEFAULT_MODEL), routine_impact()]);
     let mut client = client_for(&fixture, &fake);
     ask(
         &mut client,
@@ -947,7 +938,7 @@ fn the_measured_model_keeps_its_defaults() {
     assert_eq!(reply["answered_by"], "auto:jev", "{reply}");
     assert_eq!(reply["answer"]["option_id"], "a", "{reply}");
     assert!(!fixture.gate_path().exists(), "a gate file was written");
-    assert_eq!(fake.request_count(), 1);
+    assert_eq!(fake.request_count(), 2);
 }
 
 /// `devflow status` in a project with 25 labels scored by `DEFAULT_MODEL`,
