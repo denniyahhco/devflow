@@ -1211,8 +1211,8 @@ escalated gate)
      last 5 results stop Jev deciding and start a recalibration run. **Controls:** 1 miss in 5 starts none; an answer
      in the operator's own words is no result; an override of an answer Jev did not decide is no result. (#570)
   3. During a recalibration run every question comes to the operator while Jev only scores; after 20 answered
-     questions `devflow status` shows how often Jev matched at each confidence level, and Jev decides again only on the
-     operator's verb. **Control:** the verb is refused at 19 answers. (#570)
+     questions `devflow status` shows how often Jev matched at each confidence level, and Jev decides again by itself on
+     the thresholds then in `devflow.toml`. **Control:** at 19 answers Jev still only scores. (#570)
   4. A question with material impact on architecture or primary functionality comes to the operator with the reason
      `material_impact`, however confident Jev is. **Controls:** a routine question at the same confidence is still
      decided by Jev; an impact-classifier error escalates, it does not decide. (#437)
