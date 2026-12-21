@@ -10,7 +10,7 @@ mod common;
 
 use common::ask_client::{AskClient, AskFixture, AskOverrides};
 use devflow_core::stage::Stage;
-use devflow_core::test_support::{FakeJev, FakeReply, jev_answer, refused_url};
+use devflow_core::test_support::{FakeJev, FakeReply, jev_answer, jev_impact_answer, refused_url};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
@@ -94,6 +94,11 @@ fn scoring_a(score: f64) -> FakeReply {
         "a",
         &[("a", score), ("b", 1.0 - score)],
     ))
+}
+
+/// A fake Jev reply scoring the question's impact at 0.9, over the 0.5 default.
+fn material_impact() -> FakeReply {
+    FakeReply::json(jev_impact_answer(MODEL, 0.9))
 }
 
 /// The two options every question here offers.
@@ -407,6 +412,56 @@ fn gated_auto_answer(fixture: &AskFixture) -> Value {
     assert_eq!(asked.len(), 1, "one question_asked: {asked:#?}");
     assert_eq!(asked[0]["gate_id"], gate_id.as_str(), "{asked:#?}");
     asked[0]["auto_answer"].clone()
+}
+
+/// D-11: Jev scores the question above both thresholds, and its impact score
+/// sends it to the operator. The object on the log is the one in the gate file.
+#[test]
+fn a_material_question_escalates_as_material_impact() {
+    let fixture = auto_answer_fixture(&AutoAnswerToml::at(0.96));
+    let fake = FakeJev::serve(vec![scoring_a(0.99), material_impact()]);
+    let mut client = auto_answer_client(&fixture, &fake.url(), AskOverrides::default());
+    client.request(
+        CALL_ID,
+        "tools/call",
+        json!({ "name": "devflow_ask", "arguments": {
+            "question": "Which store backs the ledger?", "options": options(),
+            "kind": "decision", "recommended": "a" } }),
+    );
+
+    let asked = wait_for_questions_asked(&fixture, 1);
+    let auto_answer = asked[0]["auto_answer"].clone();
+    assert_eq!(auto_answer["outcome"], "escalated", "{auto_answer}");
+    assert_eq!(auto_answer["reason"], "material_impact", "{auto_answer}");
+    assert_eq!(auto_answer["impact"], 0.9, "{auto_answer}");
+    assert_eq!(auto_answer["impact_threshold"], 0.5, "{auto_answer}");
+    assert_eq!(auto_answer["pre_check"], 0.99, "{auto_answer}");
+    assert_eq!(auto_answer["top_option"], "a", "{auto_answer}");
+    assert_eq!(auto_answer["top_probability"], 0.99, "{auto_answer}");
+    assert_eq!(gated_auto_answer(&fixture), auto_answer);
+    let gate = std::fs::read_to_string(fixture.gate_path()).expect("read the gate file");
+    let gate: Value = serde_json::from_str(&gate).expect("the gate file is JSON");
+    assert_eq!(gate["auto_answer"], auto_answer, "{gate}");
+    assert!(
+        fixture.events_named("auto_answer_fallback").is_empty(),
+        "a fallback was recorded"
+    );
+
+    let requests = fake.requests();
+    assert_eq!(requests.len(), 2, "{requests:#?}");
+    assert_eq!(requests[1].path, "/v1/systemone");
+    let body: Value = serde_json::from_slice(&requests[1].body).expect("the request is JSON");
+    assert_eq!(body["model"], MODEL, "{body}");
+    assert!(!has_key(&body, "recommended"), "{body}");
+    assert!(!has_key(&body, "precedents"), "{body}");
+    let questions = body["questions"].as_object().expect("the questions");
+    assert_eq!(questions.len(), 1, "{body}");
+    assert_eq!(questions["impact"]["type"], "score", "{body}");
+    assert_eq!(
+        questions["impact"]["criteria"].as_array().map(Vec::len),
+        Some(2),
+        "{body}"
+    );
 }
 
 /// `question_answered` lines whose policy is `auto_answer`.
