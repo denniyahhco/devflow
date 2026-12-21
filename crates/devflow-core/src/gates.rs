@@ -772,7 +772,7 @@ impl Gates {
         gate_id: &GateId,
         kind: GateLabel,
         context: &str,
-        question: Option<&QuestionSpec>,
+        question: Option<PublishedQuestion<'_>>,
     ) -> Result<OpenedGate, GateError> {
         let _lock = gate_lock(project_root, phase)?;
         let (_, _, disposal) =
@@ -794,6 +794,19 @@ impl Gates {
         stage: Stage,
         spec: &QuestionSpec,
     ) -> Result<(OpenedGate, WaiterRegistration), GateError> {
+        Self::open_question_registered_with(project_root, phase, stage, spec, None)
+    }
+
+    /// [`open_question_registered`](Self::open_question_registered), the gate
+    /// file also carrying the question's `auto_answer` object under a top-level
+    /// key of that name, published in the same atomic write (Phase 55.2 D-16).
+    pub fn open_question_registered_with(
+        project_root: &Path,
+        phase: PhaseId,
+        stage: Stage,
+        spec: &QuestionSpec,
+        auto_answer: Option<&serde_json::Value>,
+    ) -> Result<(OpenedGate, WaiterRegistration), GateError> {
         let gate_id = GateId::new();
         let registration = Self::register_waiter(project_root, phase, stage, &gate_id)?;
         let context = crate::question::render_question_context(spec);
@@ -804,7 +817,7 @@ impl Gates {
             &gate_id,
             GateKind::Question.into(),
             &context,
-            Some(spec),
+            Some(PublishedQuestion { spec, auto_answer }),
         ) {
             Ok(opened) => opened,
             Err(error) => {
@@ -815,27 +828,26 @@ impl Gates {
         Ok((opened, registration))
     }
 
-    /// [`open_question_registered`](Self::open_question_registered) with the
-    /// question's `auto_answer` object.
-    pub fn open_question_registered_with(
+    /// The `auto_answer` object the stage's gate file carries, when that file is
+    /// the gate `expected_gate_id`; `None` for another gate, no gate file, or a
+    /// gate without the object. The id and the object come from one read, so
+    /// the object is never another gate's.
+    pub fn read_question_auto_answer_for_gate(
         project_root: &Path,
         phase: PhaseId,
         stage: Stage,
-        spec: &QuestionSpec,
-        _auto_answer: Option<&serde_json::Value>,
-    ) -> Result<(OpenedGate, WaiterRegistration), GateError> {
-        Self::open_question_registered(project_root, phase, stage, spec)
-    }
-
-    /// The `auto_answer` object the stage's gate file carries for the gate
-    /// `expected_gate_id`.
-    pub fn read_question_auto_answer_for_gate(
-        _project_root: &Path,
-        _phase: PhaseId,
-        _stage: Stage,
-        _expected_gate_id: &str,
+        expected_gate_id: &str,
     ) -> Result<Option<serde_json::Value>, GateError> {
-        Ok(None)
+        match std::fs::read_to_string(Self::gate_path(project_root, phase, stage)) {
+            Ok(contents) => {
+                let snapshot = serde_json::from_str::<AutoAnswerSnapshot>(&contents)?;
+                Ok(snapshot
+                    .auto_answer
+                    .filter(|_| snapshot.gate_id == expected_gate_id))
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+        }
     }
 
     /// The question spec the stage's gate file carries, or `None` when there is
@@ -1829,8 +1841,9 @@ impl Gates {
         Self::open_gate(project_root, phase, stage, kind, context).map(|gate| gate.path)
     }
 
-    /// Write a gate file under `gate_id`, with `question` under its own top-level
-    /// key when there is one. Disposes of nothing.
+    /// Write a gate file under `gate_id`, with `question`'s spec and auto-answer
+    /// object under their own top-level keys when there are any. Disposes of
+    /// nothing.
     fn write_gate_file(
         project_root: &Path,
         phase: PhaseId,
@@ -1838,7 +1851,7 @@ impl Gates {
         gate_id: &GateId,
         label: GateLabel,
         context: &str,
-        question: Option<&QuestionSpec>,
+        question: Option<PublishedQuestion<'_>>,
     ) -> Result<OpenedGate, GateError> {
         let gate = GateFile {
             phase,
@@ -1854,7 +1867,8 @@ impl Gates {
         info!("writing gate {} for phase {phase}", stage);
         let body = WithQuestion {
             gate: &gate,
-            question,
+            question: question.map(|published| published.spec),
+            auto_answer: question.and_then(|published| published.auto_answer),
         };
         write_atomic(&path, &serde_json::to_string_pretty(&body)?)?;
         Ok(OpenedGate {
@@ -2693,14 +2707,32 @@ const REASON_LEGACY_UNKEYED: &str = "legacy_unkeyed";
 /// The label of a quarantined body that names no usable gate id.
 const NO_GATE_ID_LABEL: &str = "noid";
 
-/// A gate file as written: the [`GateFile`], plus a question gate's spec under
-/// its own key. A reader of [`GateFile`] ignores the extra key.
+/// What a question gate's file carries besides the [`GateFile`].
+#[derive(Clone, Copy)]
+struct PublishedQuestion<'a> {
+    spec: &'a QuestionSpec,
+    auto_answer: Option<&'a serde_json::Value>,
+}
+
+/// A gate file as written: the [`GateFile`], plus a question gate's spec and
+/// its auto-answer object, each under its own key. A reader of [`GateFile`]
+/// ignores the extra keys.
 #[derive(Serialize)]
 struct WithQuestion<'a> {
     #[serde(flatten)]
     gate: &'a GateFile,
     #[serde(skip_serializing_if = "Option::is_none")]
     question: Option<&'a QuestionSpec>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    auto_answer: Option<&'a serde_json::Value>,
+}
+
+/// The `gate_id` and `auto_answer` keys of a gate file, read together.
+#[derive(Deserialize)]
+struct AutoAnswerSnapshot {
+    gate_id: String,
+    #[serde(default)]
+    auto_answer: Option<serde_json::Value>,
 }
 
 /// The `question` key of a gate file, read on its own.

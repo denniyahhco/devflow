@@ -23,7 +23,10 @@
 //! a question's first call is first scored by Jev (Phase 54, TRIAGE-01). A
 //! score at or above both thresholds answers it at once, with no gate, once
 //! both of its event lines are on the log; anything else, including every
-//! failure, sends it down the gate path above unchanged (D-12, D-19).
+//! failure, sends it down the gate path above unchanged (D-12, D-19). A
+//! question the score would answer is first scored for its impact on the
+//! project, and a material one goes to the gate however sure Jev is (Phase
+//! 55.2, D-11). The gate file carries what auto-answer made of its question.
 
 use crate::auto_answer_client::{self, TransportFailure};
 use devflow_core::auto_answer::{AutoAnswerConfig, AutoAnswerOutcome, FallbackReason};
@@ -638,8 +641,9 @@ struct OpenQuestion {
     /// The `auto_answer` object of `question_asked`, set once on the first call
     /// and recorded when the gate opens; `None` when auto-answer did not run.
     auto_answer: Option<Value>,
-    /// Why auto-answer could not score the question, and its detail, recorded as
-    /// `auto_answer_fallback` when the gate opens; `None` for any other outcome.
+    /// Why auto-answer could not score the question or its impact, and the
+    /// detail, recorded as `auto_answer_fallback` when the gate opens; `None`
+    /// for any other outcome.
     fallback: Option<(FallbackReason, String)>,
     /// Why matching standing answers stepped aside, and their names, recorded
     /// as `standing_answer_skipped` once the question's `question_asked` is on
@@ -875,7 +879,24 @@ impl AskServer {
         if !config.enabled || state.auto_answer_off {
             return AutoAnswered::ToGate;
         }
-        let mut outcome = score_question(&self.args, config, &question.spec, question.deadline);
+        // Both model calls share one budget, counted from here (55.2 D-13).
+        let started = Instant::now();
+        let budget = model_budget(config, question.deadline, started);
+        let outcome = score_question(&self.args, config, &question.spec, question.deadline);
+        // The impact check comes before the draw, so a material question is
+        // never sent out as a test (55.2 D-12).
+        let auto_answer::ImpactChecked {
+            mut outcome,
+            impact,
+            fallback: impact_fallback,
+            ..
+        } = auto_answer::check_impact(outcome, config, || {
+            score_impact(
+                config,
+                &question.spec,
+                budget.saturating_sub(started.elapsed()),
+            )
+        });
         // A would-decide question draws once; the draw is recorded whether or
         // not it is audited (D-18).
         let draw = matches!(outcome, AutoAnswerOutcome::Decided { .. })
@@ -883,9 +904,9 @@ impl AskServer {
         if let Some(draw) = draw {
             outcome = auto_answer::apply_audit(outcome, draw, config.audit_rate);
         }
-        let fields_of = |outcome: &AutoAnswerOutcome| match (outcome, draw) {
-            (AutoAnswerOutcome::Decided { .. }, Some(draw)) => {
-                outcome.event_fields_with_draw(config, draw)
+        let fields_of = |outcome: &AutoAnswerOutcome| match outcome {
+            AutoAnswerOutcome::Decided { .. } | AutoAnswerOutcome::Audited { .. } => {
+                outcome.event_fields_checked(config, draw, impact)
             }
             _ => outcome.event_fields(config),
         };
@@ -936,9 +957,10 @@ impl AskServer {
         // Past the deadline the question goes to `hold`, which ends it as
         // timed out before any gate opens.
         question.auto_answer = Some(fields_of(&outcome));
-        if let AutoAnswerOutcome::Fallback { reason, detail } = outcome {
-            question.fallback = Some((reason, detail));
-        }
+        question.fallback = match outcome {
+            AutoAnswerOutcome::Fallback { reason, detail } => Some((reason, detail)),
+            _ => impact_fallback,
+        };
         AutoAnswered::ToGate
     }
 
@@ -1155,8 +1177,13 @@ fn hold_question(args: &AskArgs, question: &mut OpenQuestion, watch: &RunWatch<'
             }
             Err(unanswered) => return CallOutcome::Ended(Err(unanswered)),
         };
-        let (opened, registration) = match Gates::open_question_registered(root, phase, stage, spec)
-        {
+        let (opened, registration) = match Gates::open_question_registered_with(
+            root,
+            phase,
+            stage,
+            spec,
+            question.auto_answer.as_ref(),
+        ) {
             Ok(opened) => opened,
             Err(error) => {
                 return CallOutcome::Ended(Err(Unanswered::Failed(format!(
@@ -1725,6 +1752,42 @@ fn audit_draw(question_id: &str) -> f64 {
     )
 }
 
+/// The time a question may give its model calls from `now`: the configured
+/// timeout, or the time left to `deadline` less [`AUTO_ANSWER_GATE_RESERVE`]
+/// when that is shorter.
+fn model_budget(config: &AutoAnswerConfig, deadline: Instant, now: Instant) -> Duration {
+    let left = deadline
+        .saturating_duration_since(now)
+        .saturating_sub(AUTO_ANSWER_GATE_RESERVE);
+    config.timeout.min(left)
+}
+
+/// Score the impact of `spec`, a question Jev would decide, within `left`
+/// (Phase 55.2 D-11). With less than [`MIN_AUTO_ANSWER_BUDGET`] left no
+/// request is sent; that and every other failure is returned with a detail
+/// that carries neither the key nor the endpoint's reply (D-13).
+fn score_impact(
+    config: &AutoAnswerConfig,
+    spec: &QuestionSpec,
+    left: Duration,
+) -> Result<f64, (FallbackReason, String)> {
+    if left < MIN_AUTO_ANSWER_BUDGET {
+        return Err((
+            FallbackReason::AskBudgetSpent,
+            format!(
+                "{} ms left, under the {} s minimum",
+                left.as_millis(),
+                MIN_AUTO_ANSWER_BUDGET.as_secs()
+            ),
+        ));
+    }
+    let request = auto_answer::impact_request(spec, &config.model);
+    let body = auto_answer_client::endpoint_from_env(left)
+        .and_then(|endpoint| auto_answer_client::post_systemone(&endpoint, &request))
+        .map_err(|failure| (failure.fallback_reason(), failure.to_string()))?;
+    auto_answer::parse_impact_response(&body, &config.model)
+}
+
 /// Score `spec` with Jev under `config`. A `blocking-human` question, an
 /// unset threshold or too little time left sends no request; every failure
 /// is a fallback, which escalates (D-08, D-07, D-19). The call is given at
@@ -1740,10 +1803,7 @@ fn score_question(
     }
     let precedents = corpus::precedents_for(&args.project, config, spec);
     let request = auto_answer::jev_request(spec, &precedents, &config.model);
-    let left = deadline
-        .saturating_duration_since(Instant::now())
-        .saturating_sub(AUTO_ANSWER_GATE_RESERVE);
-    let budget = config.timeout.min(left);
+    let budget = model_budget(config, deadline, Instant::now());
     if budget < MIN_AUTO_ANSWER_BUDGET {
         return AutoAnswerOutcome::Fallback {
             reason: FallbackReason::AskBudgetSpent,

@@ -68,6 +68,21 @@ const ACCEPT_INSTRUCTIONS: &str = "Would the operator accept one of the offered 
 const PICK_INSTRUCTIONS: &str = "Which offered option would this operator choose for \
      `question`, given `context` and how they answered `precedents`?";
 
+/// The instructions of the `impact` question. With [`IMPACT_ROUTINE`] and
+/// [`IMPACT_MATERIAL`] it is the statement [`DEFAULT_IMPACT_THRESHOLD`] was
+/// measured on; another wording needs its own measurement.
+const IMPACT_INSTRUCTIONS: &str = "How much does the operator's answer to `question` affect \
+     the project's architecture or primary functionality?";
+
+/// The `impact` question's level 0.
+const IMPACT_ROUTINE: &str = "Not at all: a local detail or a routine step, such as \
+     proceeding, retrying, waiting, wording or bookkeeping.";
+
+/// The `impact` question's level 1.
+const IMPACT_MATERIAL: &str = "Materially: it shapes the project's architecture (how its \
+     parts, or the plans that build them, are structured) or its primary functionality (what \
+     the product does in its main use).";
+
 /// How far the offered options' probabilities may sum from 1 and still be a
 /// complete distribution: per-value rounding over up to
 /// [`crate::question::MAX_OPTIONS`] values.
@@ -376,7 +391,9 @@ pub enum AutoAnswerOutcome {
 }
 
 impl AutoAnswerOutcome {
-    /// The `auto_answer` object recorded on `question_asked`.
+    /// The `auto_answer` object recorded on `question_asked`. Every object
+    /// carries `impact_threshold`, null when none is in force; one without the
+    /// key was written before the impact check existed.
     pub fn event_fields(&self, config: &AutoAnswerConfig) -> Value {
         let (outcome, reason, scores) = match self {
             AutoAnswerOutcome::Decided { scores, .. } => ("decided", None, Some(scores)),
@@ -404,11 +421,23 @@ impl AutoAnswerOutcome {
             "pre_check_threshold".into(),
             json!(config.pre_check_threshold),
         );
+        fields.insert("impact_threshold".into(), json!(config.impact_threshold));
         let model = scores.map_or(config.model.as_str(), |scores| scores.model.as_str());
         fields.insert("model".into(), json!(model));
         if let AutoAnswerOutcome::Audited { draw, .. } = self {
             fields.insert("audit_draw".into(), json!(draw));
             fields.insert("audit_rate".into(), json!(config.audit_rate));
+        }
+        if let AutoAnswerOutcome::ImpactEscalated {
+            impact, failure, ..
+        } = self
+        {
+            if let Some(impact) = impact {
+                fields.insert("impact".into(), json!(impact));
+            }
+            if let Some(failure) = failure {
+                fields.insert("impact_failure".into(), json!(failure.as_str()));
+            }
         }
         Value::Object(fields)
     }
@@ -417,10 +446,27 @@ impl AutoAnswerOutcome {
     /// question was drawn under, for a would-decide question that was not
     /// audited (D-18).
     pub fn event_fields_with_draw(&self, config: &AutoAnswerConfig, draw: f64) -> Value {
+        self.event_fields_checked(config, Some(draw), None)
+    }
+
+    /// [`Self::event_fields`] plus what the question was put through on the
+    /// way: the `audit_draw` and `audit_rate` when it was drawn, the `impact`
+    /// when it was scored.
+    pub fn event_fields_checked(
+        &self,
+        config: &AutoAnswerConfig,
+        draw: Option<f64>,
+        impact: Option<f64>,
+    ) -> Value {
         let mut fields = self.event_fields(config);
         if let Value::Object(map) = &mut fields {
-            map.insert("audit_draw".into(), json!(draw));
-            map.insert("audit_rate".into(), json!(config.audit_rate));
+            if let Some(draw) = draw {
+                map.insert("audit_draw".into(), json!(draw));
+                map.insert("audit_rate".into(), json!(config.audit_rate));
+            }
+            if let Some(impact) = impact {
+                map.insert("impact".into(), json!(impact));
+            }
         }
         fields
     }
@@ -447,17 +493,7 @@ pub fn apply_audit(outcome: AutoAnswerOutcome, draw: f64, rate: f64) -> AutoAnsw
 /// The Jev request that scores `spec` against `precedents` (D-24). The
 /// recommended option is never sent (D-10).
 pub fn jev_request(spec: &QuestionSpec, precedents: &[Precedent], model: &str) -> Value {
-    let mut state = Map::new();
-    state.insert(
-        "question".into(),
-        json!(strip_recommendation(&spec.question)),
-    );
-    if let Some(context) = spec.context.as_deref().map(strip_recommendation)
-        && has_content(&context)
-    {
-        state.insert("context".into(), json!(context));
-    }
-    state.insert("options".into(), options_state(&spec.options));
+    let mut state = question_state(spec);
     let precedents: Vec<Value> = precedents.iter().map(precedent_state).collect();
     state.insert("precedents".into(), Value::Array(precedents));
     let criteria: Map<String, Value> = spec
@@ -475,42 +511,38 @@ pub fn jev_request(spec: &QuestionSpec, precedents: &[Precedent], model: &str) -
     })
 }
 
-/// The Jev request that scores `spec`'s impact (Phase 55.2 D-11).
-pub fn impact_request(_spec: &QuestionSpec, _model: &str) -> Value {
-    Value::Null
+/// The Jev request that scores `spec`'s impact (Phase 55.2 D-11): one
+/// two-level `score` question over the state [`jev_request`] sends, without
+/// its precedents. The recommended option is never sent (D-10).
+pub fn impact_request(spec: &QuestionSpec, model: &str) -> Value {
+    json!({
+        "model": model,
+        "state": Value::Object(question_state(spec)),
+        "questions": {
+            "impact": {
+                "type": "score",
+                "instructions": IMPACT_INSTRUCTIONS,
+                "criteria": [IMPACT_ROUTINE, IMPACT_MATERIAL],
+            },
+        },
+    })
 }
 
-/// The impact score a Jev response gives.
-pub fn parse_impact_response(
-    _body: &Value,
-    _expected_model: &str,
-) -> Result<f64, (FallbackReason, String)> {
-    Err((FallbackReason::Unparsable, "not implemented".to_string()))
-}
-
-/// What the impact check made of an outcome.
-#[derive(Debug, Clone, PartialEq)]
-#[non_exhaustive]
-pub struct ImpactChecked {
-    /// The outcome after the check.
-    pub outcome: AutoAnswerOutcome,
-    /// The impact score, `None` when none was taken.
-    pub impact: Option<f64>,
-    /// Why the impact call gave no score, and its detail.
-    pub fallback: Option<(FallbackReason, String)>,
-}
-
-/// Check the impact of a question Jev would decide.
-pub fn check_impact(
-    outcome: AutoAnswerOutcome,
-    _config: &AutoAnswerConfig,
-    _call: impl FnOnce() -> Result<f64, (FallbackReason, String)>,
-) -> ImpactChecked {
-    ImpactChecked {
-        outcome,
-        impact: None,
-        fallback: None,
+/// The live question as Jev's `state` carries it: question, context and
+/// options, each without its recommendation.
+fn question_state(spec: &QuestionSpec) -> Map<String, Value> {
+    let mut state = Map::new();
+    state.insert(
+        "question".into(),
+        json!(strip_recommendation(&spec.question)),
+    );
+    if let Some(context) = spec.context.as_deref().map(strip_recommendation)
+        && has_content(&context)
+    {
+        state.insert("context".into(), json!(context));
     }
+    state.insert("options".into(), options_state(&spec.options));
+    state
 }
 
 /// The options as Jev's `state` carries them, each label and description
@@ -717,13 +749,7 @@ pub fn parse_jev_response(
     spec: &QuestionSpec,
     expected_model: &str,
 ) -> Result<JevScores, (FallbackReason, String)> {
-    let model = text_at(body, &["model"])?;
-    if model != expected_model {
-        return Err((
-            FallbackReason::ModelMismatch,
-            format!("the response's `model` is not the configured {expected_model}"),
-        ));
-    }
+    let model = expect_model(body, expected_model)?;
     expect_type(body, "accept", "noul")?;
     expect_type(body, "pick", "choice")?;
     let accept = probability_at(body, &["answers", "accept", "noul"])?;
@@ -745,6 +771,31 @@ pub fn parse_jev_response(
         top_probability,
         model: model.to_string(),
     })
+}
+
+/// The impact score a Jev response gives, in [0, 1]: with two levels it is
+/// the probability of level 1. Anything but a complete `score` answer from
+/// `expected_model` is a failure, whose detail names the field and the
+/// problem, never a value the response supplied.
+pub fn parse_impact_response(
+    body: &Value,
+    expected_model: &str,
+) -> Result<f64, (FallbackReason, String)> {
+    expect_model(body, expected_model)?;
+    expect_type(body, "impact", "score")?;
+    probability_at(body, &["answers", "impact", "score"])
+}
+
+/// The response's `model`, checked to be `expected`.
+fn expect_model<'a>(body: &'a Value, expected: &str) -> Result<&'a str, (FallbackReason, String)> {
+    let model = text_at(body, &["model"])?;
+    if model == expected {
+        return Ok(model);
+    }
+    Err((
+        FallbackReason::ModelMismatch,
+        format!("the response's `model` is not the configured {expected}"),
+    ))
 }
 
 /// Check that `answers.<question>.type` is `expected`.
@@ -866,6 +917,76 @@ pub fn decide(scores: &JevScores, config: &AutoAnswerConfig) -> AutoAnswerOutcom
     AutoAnswerOutcome::Decided {
         option_id: scores.top_option.clone(),
         scores: scores.clone(),
+    }
+}
+
+/// What [`check_impact`] made of an outcome.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct ImpactChecked {
+    /// The outcome after the check.
+    pub outcome: AutoAnswerOutcome,
+    /// The impact score, `None` when none was taken.
+    pub impact: Option<f64>,
+    /// Why the impact call gave no score, and its detail, to record as
+    /// `auto_answer_fallback`.
+    pub fallback: Option<(FallbackReason, String)>,
+}
+
+/// Check the impact of a question Jev would decide (Phase 55.2 D-11): a score
+/// `call` returns at or above the impact threshold escalates it as
+/// `material_impact`, and a failed call as `impact_check_failed` (D-13), as
+/// does an unset impact threshold, without a call. Any outcome other than
+/// `Decided` is returned unchanged and `call` is not run.
+pub fn check_impact(
+    outcome: AutoAnswerOutcome,
+    config: &AutoAnswerConfig,
+    call: impl FnOnce() -> Result<f64, (FallbackReason, String)>,
+) -> ImpactChecked {
+    let AutoAnswerOutcome::Decided { option_id, scores } = outcome else {
+        return ImpactChecked {
+            outcome,
+            impact: None,
+            fallback: None,
+        };
+    };
+    let Some(threshold) = config.impact_threshold else {
+        return ImpactChecked {
+            outcome: AutoAnswerOutcome::ImpactEscalated {
+                reason: EscalateReason::ImpactCheckFailed,
+                scores,
+                impact: None,
+                failure: None,
+            },
+            impact: None,
+            fallback: None,
+        };
+    };
+    match call() {
+        Err((reason, detail)) => ImpactChecked {
+            outcome: AutoAnswerOutcome::ImpactEscalated {
+                reason: EscalateReason::ImpactCheckFailed,
+                scores,
+                impact: None,
+                failure: Some(reason),
+            },
+            impact: None,
+            fallback: Some((reason, format!("impact check: {detail}"))),
+        },
+        Ok(impact) => ImpactChecked {
+            outcome: if reaches(impact, threshold) {
+                AutoAnswerOutcome::ImpactEscalated {
+                    reason: EscalateReason::MaterialImpact,
+                    scores,
+                    impact: Some(impact),
+                    failure: None,
+                }
+            } else {
+                AutoAnswerOutcome::Decided { option_id, scores }
+            },
+            impact: Some(impact),
+            fallback: None,
+        },
     }
 }
 
@@ -1236,10 +1357,22 @@ mod tests {
         let questions = request["questions"].as_object().expect("questions");
         assert_eq!(questions.len(), 1, "{request}");
         assert_eq!(questions["impact"]["type"], "score", "{request}");
-        let criteria = questions["impact"]["criteria"]
-            .as_array()
-            .expect("criteria is an array");
-        assert_eq!(criteria.len(), 2, "{request}");
+        // The statement the 0.5 threshold was measured on, word for word.
+        assert_eq!(
+            questions["impact"]["instructions"],
+            "How much does the operator's answer to `question` affect the project's \
+             architecture or primary functionality?"
+        );
+        assert_eq!(
+            questions["impact"]["criteria"],
+            json!([
+                "Not at all: a local detail or a routine step, such as proceeding, retrying, \
+                 waiting, wording or bookkeeping.",
+                "Materially: it shapes the project's architecture (how its parts, or the plans \
+                 that build them, are structured) or its primary functionality (what the \
+                 product does in its main use).",
+            ])
+        );
     }
 
     #[test]
