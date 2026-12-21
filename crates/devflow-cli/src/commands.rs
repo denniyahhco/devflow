@@ -25405,27 +25405,27 @@ mod tests {
         }
     }
 
-    /// D-01: a pending proposal and an approval left by an earlier release add no line of
-    /// their own to status and name no action.
+    /// D-01: a pending proposal and an approval left by an earlier release change nothing
+    /// in status: it prints what it prints with no calibration history.
     #[test]
     fn status_shows_no_proposal_line() {
         const PENDING_ID: &str = "2b3c4d5e6f7a8b9c";
         let dir = calibration_project("");
         write_labels(dir.path(), 25);
+        let without = [false, true].map(|verbose| project_lines_of(dir.path(), verbose));
         let mut pending = proposal_at_099(25);
         pending["proposal_id"] = serde_json::json!(PENDING_ID);
         write_calibration_history(
             dir.path(),
             &[proposal_at_099(20), approval_json(CALIBRATION_ID), pending],
         );
-        for verbose in [false, true] {
+        for (verbose, without) in [false, true].into_iter().zip(without) {
             let lines = project_lines_of(dir.path(), verbose);
+            assert_eq!(lines, without);
             assert_eq!(lines.len(), 2, "{lines:#?}");
             for line in &lines {
                 assert!(!line.contains("proposal"), "{lines:#?}");
-                assert!(!line.contains("calibration:"), "{lines:#?}");
-                assert!(!line.contains("approve"), "{lines:#?}");
-                assert!(!line.contains(PENDING_ID), "{lines:#?}");
+                assert!(!line.contains("calibration"), "{lines:#?}");
             }
         }
     }
