@@ -655,7 +655,19 @@ commit. A commit made during a gate wait sends approve back to Validate, and so
 does an uncommitted change: a pass counts only on a clean tree, `.planning/`
 included, and the gate names the dirty paths. A Validate that ran over a dirty
 tree records no pass, so cleaning the tree afterwards does not revive one: the
-finish needs another Validate over the clean tree. Approving an
+finish needs another Validate over the clean tree. One case DevFlow settles
+itself: when the agent passes, GSD reports `passed`, and the only uncommitted
+changes are untracked, added or modified files in the phase's own directory
+(`.planning/phases/<phase>/`, where GSD's code review, security audit and
+verifier write), DevFlow commits them through GSD's commit, hooks included,
+before it records the pass, reads GSD's status again on the commit, and writes
+a `validate_artifacts_commit` event; the run routes on that second read.
+DevFlow commits nothing, and the clean-tree rule decides as before, when a
+change sits anywhere else (a staged GSD runtime file included), a file is
+deleted, renamed or unmerged, git quotes a path (a non-ASCII name, a quote, a
+backslash or a control character), a merge, rebase, cherry-pick, revert or
+`git am` is in progress, or GSD resolves a planning directory other than the
+project's own `.planning/`. Approving an
 `ambiguous_verdict` gate no longer advances the run: an ambiguous verdict
 records no Validate pass, so approve over `passed` runs Validate again, and a
 Validate that stays ambiguous can finish only through a later clean pass.
