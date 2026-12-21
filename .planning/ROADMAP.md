@@ -1218,12 +1218,12 @@ escalated gate)
      **Control:** a gate that never reached Jev says so, and an evaluation that returned no score reads differently
      from both. (#545)
 
-**Plans:** 1/12 plans executed
+**Plans:** 2/12 plans executed
 
 Plans:
 **Wave 1**
 - [x] 55.2-01-PLAN.md — Classify material impact and publish the outcome
-- [ ] 55.2-02-PLAN.md — Hide Jev's pick before an answer and exclude own words from test results
+- [x] 55.2-02-PLAN.md — Hide Jev's pick before an answer and exclude own words from test results
 
 **Wave 2** *(blocked on Wave 1 completion)*
 - [ ] 55.2-03-PLAN.md — Remove threshold proposals and read configuration directly
@@ -1453,7 +1453,7 @@ exists to fix, only the (unused-by-HYGIENE-03) plans-total figure.
 | 54.7. Unattended dead ends | 14/14 | Complete    | 2026-12-09 |
 | 54.8. Stop, state and recovery integrity | 51/51 | Complete    | 2026-12-13 |
 | 55.1. Review loop before a run finishes | 11/11 | Complete    | 2026-12-20 |
-| 55.2. Auto-answer reach and calibration on evidence | 1/12 | In Progress | - |
+| 55.2. Auto-answer reach and calibration on evidence | 2/12 | In Progress | - |
 | 56. devflow init and run chaining | 0/0 | Not started | - |
 | 57. Multi-phase chaining | 0/0 | Not started | - |
 
