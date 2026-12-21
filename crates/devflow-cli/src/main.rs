@@ -352,12 +352,6 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Approve a threshold proposal that auto-answer calibration wrote; nothing
-    /// takes effect until the operator approves it.
-    Calibration {
-        #[command(subcommand)]
-        action: CalibrationCmd,
-    },
     /// Remove what a run record names once it is safe: a finished run's recorded
     /// worktree and state when its branch is merged into the base and its worktree
     /// is clean, a dead start's reservation, and a recorded phase's merged branch,
@@ -388,8 +382,7 @@ enum Command {
     /// Show each phase's run: whether it is live, its stage, open gate, fallback and stop
     /// reason.
     Status {
-        /// Print every detail: project root, runner pid, fallback, worktree, branches and
-        /// calibration ids.
+        /// Print every detail: project root, runner pid, fallback, worktree and branches.
         #[arg(long)]
         verbose: bool,
         /// Project root.
@@ -465,20 +458,6 @@ enum LedgerCmd {
         /// A new free-text answer; an empty text is refused.
         #[arg(long)]
         text: Option<String>,
-        /// Project root.
-        #[arg(long, default_value = ".")]
-        project: PathBuf,
-    },
-}
-
-#[derive(Debug, Subcommand)]
-enum CalibrationCmd {
-    /// Put a pending calibration proposal in force. The operator's verb:
-    /// refused for an agent-marked caller, a stale or unknown proposal, or one
-    /// for another model; nothing is written then.
-    Approve {
-        /// The proposal id `devflow status` showed.
-        proposal_id: String,
         /// Project root.
         #[arg(long, default_value = ".")]
         project: PathBuf,
@@ -1032,14 +1011,6 @@ fn run() -> Result<(), CliError> {
             commands::ledger_report(&project_root(project)?, phase, json)
                 .map(|report| println!("{report}"))
         }
-        Command::Calibration {
-            action:
-                CalibrationCmd::Approve {
-                    proposal_id,
-                    project,
-                },
-        } => commands::calibration_approve_report(&project_root(project)?, &proposal_id)
-            .map(|report| println!("{report}")),
         Command::Cleanup { project } => cleanup(&project_root(project)?),
         Command::Discard {
             phase,

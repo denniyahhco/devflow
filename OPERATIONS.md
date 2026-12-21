@@ -45,7 +45,6 @@ Plan → Code → Validate
 | `devflow history [N] [--verbose]` | Show a phase's run grouped by stage at the local clock, with gate causes, one line per question and `devflow logs --phase N --attempt K` for each kept launch output; `--verbose` shows every event with retained capture and review evidence |
 | `devflow ledger <phase> [PROJECT] [--json]` | List a phase's questions from `.devflow/events.jsonl` (no other file is read or written) as an audit you can read at a glance (#501). The first line after the title counts who decided them (`9 questions: 2 by Jev, 1 by standing rule, 6 by you (2 against the recommendation)`). Then one section per way a question was settled, in log order, an empty one left out: **Decided by Jev** (auto-answer decided it), **Standing rule** (a `[[standing_answer]]` rule answered it; see [Standing answers](#standing-answers)), **Answered by you**, **Answered by an agent**, **Answered by another answerer**, **Waiting for you** and **Closed without an answer**. Each question leads with its outcome by option label and who chose it (`→ Stay additive (new types only) · Jev 96%, needs 92%`), with a flag on what deserves a look: a Jev decision within 2 points at or above its threshold (`⚑ at the threshold`, `⚑ near the threshold`) and your answer against the recommendation (`⚑ against the recommendation (<label>)`). Below it, once and in plain words, why auto-answer sent the question to you (`Jev was unsure: 91% for Add OpenCode and Hermes, needs 92%`, `Jev's pre-check failed: 30%, needs 37%`, `every question came to you (calibration: escalate all)`, `only you may answer it (blocking-human)`, `Jev could not answer: it timed out`, …); for a question the audit draw sent to you (see [Auto-answer (Jev)](#auto-answer-jev)), `audit: Jev agreed` or `audit: Jev disagreed: it would have chosen <label>`, `audit: open, Jev's pick is hidden until you answer`, or `audit: answered by agent:<name>, not scored`; each override (`overridden Dec 8 16:00 by you → <label> (was <label>)`); and when it was asked and answered (`asked Dec 8 15:38 · answered 16:09 (31 m)`, `answered at once`), at the local clock. A question's stage and kind show only when they differ between questions; the pre-check shows only when it failed. The view ends with every question id by group and the command that overrides an answer (`devflow ledger override <phase> --question-id <id> --option <option>`), and the id of every past override. A phase with no questions prints `no questions`. `--json` is the full fold, unchanged by the view: four arrays `decided`, `standing`, `audited` and `escalated`, each entry with its question id, stage, kind and gate, the question, the options, the auto-answer object (scores, the pinned model id and the thresholds in force), the escalation `reason` as its code (`pre_check_below_threshold`, `top_probability_below_threshold`, `blocking_human`, `no_threshold`, `single_option`, `not_sendable`, `calibrated_escalate_all`, `unmeasured_model`, an auto-answer fallback reason such as `timeout` or `ledger_unwritable`, or `not_auto_answered`), the answer with its policy and `answered_by`, `jev_agreed` for an audit, and any overrides in log order with the effective (last) answer. A question nobody has answered has no `answer` key at all, not an empty one; a phase with no questions has four empty arrays |
 | `devflow ledger override <phase> --question-id <id> (--option <id> \| --text <answer>) [--project PATH]` | Replace the answer of one answered question in the phase's ledger (D-15, D-18): it appends one `question_overridden` event (`question_id`, `override_id`, `answer`, `was`, `overridden_by`, `run_started_at`) to `.devflow/events.jsonl`, and `devflow ledger` then shows the original answer, the override and the effective answer. Any answered question can be overridden, whoever answered it (auto-answer, a standing answer, the operator or an agent), and again: the last override is the effective answer. The override re-opens the question to the agent: for a question of the phase's current run the next stage DevFlow launches for that run receives it in its prompt; otherwise the reply says it is recorded in the ledger and the corpus and no launch of that run remains to carry it. It is the operator's verb: `overridden_by` is the operator name an unmarked `gate answer` records. **Refuses, writing nothing:** `DEVFLOW_ANSWERED_BY` set (an `agent:` marker included); a question id not in the ledger; a question of a run `devflow discard` removed; a question still open, naming `devflow gate answer <phase> --gate-id <gate id>`; a question closed without an answer; an option the question did not offer; an empty `--text`; and an answer equal to the effective one. `--option` and `--text` are exclusive and one is required. An override the event log cannot take is refused too: it exits non-zero, says the override was not recorded, and acknowledges nothing |
-| `devflow calibration approve <proposal-id> [--project PATH]` | Put a pending auto-answer calibration proposal in force (D-16): it appends one approval line (`record` `approval`, `proposal_id`, `approved_by`, `ts`) to `.devflow/calibration.jsonl`, and from the next question the proposal's thresholds are in force (see [Calibration](#calibration)). It reports the pair now in force and both keys' counts at it, and says when a `devflow.toml` threshold key still wins. It is the operator's verb: `approved_by` is the operator name an unmarked `gate answer` records. It runs under the calibration lock `.devflow/.calibration.lock` that proposals take. **Refuses, writing nothing:** `DEVFLOW_ANSWERED_BY` set (an `agent:` marker included); an id that is not 16 lowercase hex digits; a `devflow.toml` without an enabled `[auto_answer]` table or with an `[auto_answer]` error; an unreadable history, or one with an unreadable line (`the calibration history is damaged (<n> unreadable line(s) in .devflow/calibration.jsonl)`); an unknown id; a proposal for another model than `devflow.toml` configures; an unreadable event log; a proposal made before the model last changed (`proposal <id> was made before the model last changed`); an already-approved proposal; a superseded proposal (naming the pending one); a proposal older than the approved one when none is pending (naming the approved one); a proposal measured with other `devflow.toml` thresholds than those set now (`measured with other devflow.toml thresholds than those set now`, judged by the `devflow.toml` read under the calibration lock, so a pin added while the approval waited is refused); a proposal that sets a threshold outside its floor or [0, 1] (`outside its floor`; only a hand-edited history holds one, because generated proposals stay inside the floors); thresholds in force that cannot be resolved again under the calibration lock (`could not be resolved again under the calibration lock`: `devflow.toml` became unreadable or gained an `[auto_answer]` error, now configures another model, or a calibration source became unreadable while the approval waited; the refusal names the warning of that read, such as `devflow.toml does not parse (...)`); and a proposal that would loosen a threshold by more than 0.05 from the value in force under the calibration lock when it is approved. On success it reports the thresholds of the `devflow.toml` read under the lock. An approval the history cannot take exits non-zero, says it was not recorded, and acknowledges nothing. When a question scored by another model reaches the event log while the approval is written, approve exits non-zero with `the approval of proposal <id> was recorded, but ...`: the line is written, but a new calibration began and it is not in force |
 | `devflow gate list` | Gates awaiting a response |
 | `devflow gate approve <phase> [--stage S] [--note ...] [--gate-id ID]` | Approve a gate — the workflow advances. After the answer it then waits up to 8 s for the run's next stop and exits 0, 1 or 75 like `devflow wait`, printing one line: it opens with the answer taken (`<answer> taken at the <stage> gate <id>`), then, after `; `, the run's next stop as `devflow wait` reports it; when the answer was written but no waiter will act, the line names the repair instead and the verb exits 1. The gate it answered is named only as the answer taken, never reported back as the stop |
 | `devflow gate reject <phase> --note ... [--stage S] [--gate-id ID]` | Reject — the stage is fixed and relaunched; the run stays alive, whatever the note says. After the answer it then waits up to 8 s for the run's next stop and exits 0, 1 or 75 like `devflow wait`, printing one line: it opens with the answer taken (`<answer> taken at the <stage> gate <id>`), then, after `; `, the run's next stop as `devflow wait` reports it; when the answer was written but no waiter will act, the line names the repair instead and the verb exits 1. The gate it answered is named only as the answer taken, never reported back as the stop, and after a refused answer only the gate that reopens is |
@@ -288,126 +287,19 @@ and the status line above, and the old table is never read. Event logs written
 before the rename (`triage` object, `triage:jev`, policy `triage`,
 `triage_fallback`) are still read, so their answers stay out of the labels.
 
-### Calibration
+### Thresholds
 
-Auto-answer measures its two thresholds against your own answers and proposes
-new ones, but nothing changes until you approve a proposal.
+You set the thresholds by hand; DevFlow never changes them. For each of
+`threshold` (option), `pre_check_threshold` and `impact_threshold`, the value in
+force is the `[auto_answer]` key in `devflow.toml`, or the code default when the
+key is absent: 0.92, 0.37 and 0.5.
 
-**Labels.** A label is your answer to a question Jev scored with the
-configured `model`: your answer at its gate, your answer to an audit, or your
-`devflow ledger override` of its answer. A rule answer, an auto-answer, an
-agent's answer (`agent:<name>`) and an answer by an unknown answerer are never
-labels. The window is the last 200 labels; every 20 new labels, DevFlow
-measures the window against the rule (at least 20 answered with 95% agreeing,
-for each key) and writes a proposal.
+The defaults were measured for `jev-1.14.0` and are in force only for it. Any
+other `model` has none: Jev scores each question but every one comes to you,
+until `devflow.toml` sets all three keys.
 
-**Outcomes.** With fewer than 20 labels there is no proposal, and `status`
-shows `calibration: N of 20 labels`. When a pair of thresholds meets the rule,
-the proposal names the lowest pair that does, with each key's counts at it.
-With 20 or more labels and no pair meeting the rule, the proposal is to send
-every question to you while Jev keeps scoring it.
-
-**Guardrails.** A proposal loosens a threshold by at most 0.05 from the value
-in force, and never below the floors 0.90 (option) and 0.30 (pre-check);
-tightening is not bounded. When the rule's pair lies past the cap or a floor
-and no pair within them meets the rule, the window is held: no proposal is
-written, and `status` names the failing key and the counts at the lowest
-allowed pair. The cap is checked again under the calibration lock when a
-proposal is written and when one is approved, against the thresholds in force
-at that moment, so a proposal measured before another approval is not
-written, or not approved, when it would loosen more than 0.05 from the new
-values. The `devflow.toml` pins are checked again there too: a proposal
-measured with other `threshold` or `pre_check_threshold` keys than those read
-under the lock is not written. When the thresholds in force cannot be
-resolved again under the lock (`devflow.toml` unreadable or with an
-`[auto_answer]` error, another model, or an unreadable calibration source),
-no proposal is written and no approval is recorded, and the refusal names
-the warning of that read (for example `devflow.toml does not parse (...)`).
-A proposal refused under the lock (changed pins, the cap after an approval,
-thresholds that cannot be resolved) prints its reason as `could not record a
-calibration proposal (...)` and writes nothing; the next label tries again.
-A proposal that cannot take
-the calibration lock (`.devflow/.calibration.lock`) within 5 s is not
-written either: the ask server prints `could not record a calibration
-proposal (...)` naming the busy lock, and the next label retries it.
-
-**Explicit keys.** A `threshold` or `pre_check_threshold` set in
-`devflow.toml` pins that half of every proposal, which is measured with it. An
-approved calibration applies only while the keys it was measured with are
-unchanged, and `devflow calibration approve` refuses a proposal measured with
-others. The floors bind only the keys a calibration sets, so an explicit key
-below its floor does not stop the other key's approval from taking effect.
-
-**Unweighted audits.** An audited label counts once, though it stands for
-about 1/`audit_rate` auto-answered questions, because the rule stays
-unweighted (D-13): when Jev's accuracy stops rising with its score, the
-window's agreement at a lower threshold can differ from that over every
-question, so read a loosening proposal's counts before you approve it.
-
-**A config error stops calibration.** With an error in `devflow.toml`'s
-`[auto_answer]` table, no proposal is written or approved, and `status` says
-why.
-
-**Files.** `.devflow/calibration.jsonl` holds the proposals and approvals: it
-is append-only, survives `devflow discard` like the event log, and holds no
-question text. `.devflow/.calibration.lock` is the lock every writer of it
-takes, so two writers never both pass a check the other's line would fail.
-
-**Approval.** `devflow calibration approve <proposal-id>` puts the pending
-proposal in force from the next question (see [Commands](#commands) for its
-refusals). It runs under the same lock as proposals, and it is your verb: an
-agent-marked caller is refused. If a question scored by another model reaches
-the event log while the approval is written, approve exits non-zero and says
-the approval was recorded but is not in force, because a new calibration began.
-
-**Precedence.** For each key: an explicit `devflow.toml` value, then the
-approved calibration for the configured model in its current calibration,
-then, only for the model the defaults were measured for (the default
-`model`), the defaults 0.92 (option) and 0.37 (pre-check); any other model has
-no value for the key (see Model change).
-
-**Model change.** The defaults 0.92 and 0.37 were measured for one model and
-are in force only for it. Another model with no explicit or approved threshold
-sends every question to you while Jev scores it (`status` shows the key as
-`not measured for this model`), until a calibration for that model is approved
-or `devflow.toml` sets thresholds. Its first proposal is
-bounded only by the floors 0.90 and 0.30, because no value measured for it is
-in force to cap a step from. Each model change starts a new calibration: the window, proposals
-and approvals of the earlier model stay in the history but never count again,
-even after switching back, and `devflow calibration approve` refuses a
-proposal that was made before the model last changed. A change is seen from
-the first question the new model scores (switching away and back before then
-changes nothing), so switch the model while no question waits at a gate: a
-question queued under the old model is logged when its gate opens and moves
-the start of the new calibration past labels given after the switch. Those
-labels stop counting, which is fail-safe and visible in `status`. An
-unreadable `.devflow/events.jsonl`, or any line in it that is not a JSON
-object, leaves the calibration unknown, so no approved calibration is applied,
-every question goes to you unscored, and `status` names the event log as the
-reason (`event log unreadable (<n> unreadable line(s) in
-.devflow/events.jsonl (lines <a>, <b>, …))`), naming the first five unreadable
-lines by their 1-based numbers. To repair the log, remove or fix those lines
-of `.devflow/events.jsonl`; a torn last line left by a killed writer is safe
-to delete, and an event written after it already starts on its own line. A
-damaged line in `.devflow/calibration.jsonl` is
-treated the same way, since it may be the approval in force: no approved
-calibration is applied, the keys `devflow.toml` does not set send every
-question to you, and `status` shows `history unreadable (<n> unreadable
-line(s) in .devflow/calibration.jsonl)` until the line is repaired or removed.
-It stops proposals as well as approvals: no proposal is written over it, and
-the ask server prints `could not record a calibration proposal (the
-calibration history is damaged (<n> unreadable line(s) in
-.devflow/calibration.jsonl); nothing was written. ...)`; fix or remove the
-named line and the next label writes the proposal.
-
-**In `status`.** With auto-answer on, `status` prints `auto-answer
-thresholds: option from <source>, pre-check from <source>`, where the source is
-`default`, `devflow.toml` or `calibration <id>` (a key with no value measured
-for the model reads `not measured for this model`), and one `calibration:`
-line, counting only the current calibration's labels:
-the pending proposal ending `; approve with devflow calibration approve <id>`,
-the count of new labels since the latest proposal, `N of 20 labels`, the held
-window, or the error that stopped calibration.
+`.devflow/calibration.jsonl`, written by earlier releases, is left in place and
+no longer read, so an old proposal or approval changes nothing.
 
 ## Standing answers
 
