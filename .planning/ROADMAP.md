@@ -1247,6 +1247,8 @@ Plans:
 
 **Wave 8** *(blocked on Wave 7 completion)*
 - [ ] 55.2-10-PLAN.md — Set workspace thresholds and audit rate and update documentation
+
+**Wave 9** *(blocked on Wave 8 completion)*
 - [ ] 55.2-12-PLAN.md — Run phase checks and record the installed-binary procedure for Validate
 
 ### Phase 56: devflow init and run chaining

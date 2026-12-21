@@ -6,10 +6,10 @@ current_phase: "55.2"
 current_phase_name: Auto-answer reach and calibration on evidence
 status: executing
 stopped_at: Phase 55.2 context gathered
-last_updated: "2026-12-21T17:30:49.905Z"
+last_updated: "2026-12-21T19:08:28.425Z"
 last_activity: 2026-12-20
 last_activity_desc: Phase 55.1 complete, transitioned to Phase 55.2
-state_head: 7167158da7de9660c30262eac821e23ed5a425ab
+state_head: 15497642bebc8384754239706b57a24e1d46ea99
 progress:
   total_phases: 20
   completed_phases: 1
@@ -1426,6 +1426,7 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 55.1]: [auto] Keep the stale approval fixture at the same HEAD — Switch between committed reviewer versions so Validate PASS stays current while the gate is pending.
 - [Phase 55.1]: [auto] Run D-26 repairs in the existing phase worktree — The operator requested a quick fix tied to the reviewed branch.
 - [Phase 55.2]: [auto] Use Tier B for the Phase 55.2 plan review — The plans require additive changes to the published Rust API and schedule a minor-release compatibility check during execution.
+- [Phase 55.2]: [auto] Require the reviewed build and verify live ask-server bindings before lowering thresholds — A fresh ask re-reads the project config, and reinstalling leaves an existing ask-server process running its old binary.
 
 ## Roadmap Evolution
 
