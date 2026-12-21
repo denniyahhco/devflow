@@ -48,6 +48,11 @@ pub const DEFAULT_PRE_CHECK_THRESHOLD: Option<f64> = Some(0.37);
 /// `[auto_answer] audit_rate` is absent: 10% (D-18).
 pub const DEFAULT_AUDIT_RATE: f64 = 0.1;
 
+/// The least impact score that sends a would-decide question to the operator
+/// as `material_impact`: the value the operator froze on 2026-12-21 against
+/// the labelled questions (Phase 55.2 D-14).
+pub const DEFAULT_IMPACT_THRESHOLD: f64 = 0.5;
+
 /// 2^-53: scales the top 53 bits of a hash into [0, 1).
 const DRAW_SCALE: f64 = 1.0 / (1u64 << 53) as f64;
 
@@ -103,6 +108,14 @@ pub struct AutoAnswerConfig {
     /// A `devflow.toml` value was invalid and forced escalate-all; calibration
     /// does not run while it is set (R1-C7).
     pub config_error: bool,
+    /// The least impact score that escalates a question Jev would decide
+    /// (Phase 55.2 D-11). `None` escalates every such question unasked.
+    pub impact_threshold: Option<f64>,
+    /// Where [`AutoAnswerConfig::impact_threshold`] came from.
+    pub impact_source: ThresholdSource,
+    /// The impact threshold's `devflow.toml` value was invalid. Confidence
+    /// scoring goes on; [`AutoAnswerConfig::config_error`] is not set by it.
+    pub impact_config_error: bool,
 }
 
 /// Why a threshold key has no value: a `devflow.toml` value forced
@@ -183,6 +196,9 @@ impl AutoAnswerConfig {
             pre_check_source: ThresholdSource::Default,
             shadow_scoring: None,
             config_error: false,
+            impact_threshold: Some(DEFAULT_IMPACT_THRESHOLD),
+            impact_source: ThresholdSource::Default,
+            impact_config_error: false,
         }
     }
 }
@@ -249,6 +265,17 @@ pub enum EscalateReason {
     /// recommendation is removed, or an option id carries a recommendation,
     /// so the question cannot be sent to Jev (D-02).
     NotSendable,
+    /// Jev would have decided, but the question's impact score reached the
+    /// impact threshold (Phase 55.2 D-11).
+    MaterialImpact,
+    /// Jev would have decided, but the question's impact could not be scored
+    /// (Phase 55.2 D-13).
+    ImpactCheckFailed,
+    /// A recalibration run is active: Jev only scores (Phase 55.2 D-08).
+    Recalibrating,
+    /// Whether a recalibration run is active cannot be read, so Jev only
+    /// scores (Phase 55.2 D-09).
+    RecalibrationUnavailable,
 }
 
 impl EscalateReason {
@@ -263,6 +290,10 @@ impl EscalateReason {
             EscalateReason::CalibratedEscalateAll => "calibrated_escalate_all",
             EscalateReason::UnmeasuredModel => "unmeasured_model",
             EscalateReason::NotSendable => "not_sendable",
+            EscalateReason::MaterialImpact => "material_impact",
+            EscalateReason::ImpactCheckFailed => "impact_check_failed",
+            EscalateReason::Recalibrating => "recalibrating",
+            EscalateReason::RecalibrationUnavailable => "recalibration_unavailable",
         }
     }
 }
@@ -331,6 +362,17 @@ pub enum AutoAnswerOutcome {
     /// Jev would have decided, but `draw` fell below the audit rate, so the
     /// question goes to the operator anyway (outcome `audit`, D-18).
     Audited { scores: JevScores, draw: f64 },
+    /// Jev would have decided, but the impact check sends the question to the
+    /// operator (outcome `escalated`, Phase 55.2 D-11, D-13).
+    ImpactEscalated {
+        reason: EscalateReason,
+        scores: JevScores,
+        /// The impact score, `None` when none was taken.
+        impact: Option<f64>,
+        /// Why the impact call gave no score, `None` when it was not made
+        /// because no impact threshold is in force.
+        failure: Option<FallbackReason>,
+    },
 }
 
 impl AutoAnswerOutcome {
@@ -343,6 +385,9 @@ impl AutoAnswerOutcome {
             }
             AutoAnswerOutcome::Fallback { reason, .. } => ("fallback", Some(reason.as_str()), None),
             AutoAnswerOutcome::Audited { scores, .. } => ("audit", None, Some(scores)),
+            AutoAnswerOutcome::ImpactEscalated { reason, scores, .. } => {
+                ("escalated", Some(reason.as_str()), Some(scores))
+            }
         };
         let mut fields = Map::new();
         fields.insert("outcome".into(), json!(outcome));
@@ -428,6 +473,44 @@ pub fn jev_request(spec: &QuestionSpec, precedents: &[Precedent], model: &str) -
             "pick": {"type": "choice", "instructions": PICK_INSTRUCTIONS, "criteria": criteria},
         },
     })
+}
+
+/// The Jev request that scores `spec`'s impact (Phase 55.2 D-11).
+pub fn impact_request(_spec: &QuestionSpec, _model: &str) -> Value {
+    Value::Null
+}
+
+/// The impact score a Jev response gives.
+pub fn parse_impact_response(
+    _body: &Value,
+    _expected_model: &str,
+) -> Result<f64, (FallbackReason, String)> {
+    Err((FallbackReason::Unparsable, "not implemented".to_string()))
+}
+
+/// What the impact check made of an outcome.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct ImpactChecked {
+    /// The outcome after the check.
+    pub outcome: AutoAnswerOutcome,
+    /// The impact score, `None` when none was taken.
+    pub impact: Option<f64>,
+    /// Why the impact call gave no score, and its detail.
+    pub fallback: Option<(FallbackReason, String)>,
+}
+
+/// Check the impact of a question Jev would decide.
+pub fn check_impact(
+    outcome: AutoAnswerOutcome,
+    _config: &AutoAnswerConfig,
+    _call: impl FnOnce() -> Result<f64, (FallbackReason, String)>,
+) -> ImpactChecked {
+    ImpactChecked {
+        outcome,
+        impact: None,
+        fallback: None,
+    }
 }
 
 /// The options as Jev's `state` carries them, each label and description
@@ -991,6 +1074,172 @@ mod tests {
 
     fn is_audited(outcome: &AutoAnswerOutcome) -> bool {
         matches!(outcome, AutoAnswerOutcome::Audited { .. })
+    }
+
+    /// `outcome` checked with impact threshold 0.5 and a call that returns
+    /// `reply`.
+    fn checked(
+        outcome: AutoAnswerOutcome,
+        reply: Result<f64, (FallbackReason, String)>,
+    ) -> ImpactChecked {
+        let config = AutoAnswerConfig::with_thresholds(Some(0.5), Some(0.5));
+        assert_eq!(config.impact_threshold, Some(0.5));
+        check_impact(outcome, &config, || reply)
+    }
+
+    #[test]
+    fn check_impact_escalates_at_the_threshold() {
+        let at = checked(decided(), Ok(0.5));
+        assert_eq!(
+            at.outcome,
+            AutoAnswerOutcome::ImpactEscalated {
+                reason: EscalateReason::MaterialImpact,
+                scores: scores(0.99, 0.99),
+                impact: Some(0.5),
+                failure: None,
+            }
+        );
+        assert_eq!(at.impact, Some(0.5));
+        assert_eq!(at.fallback, None);
+
+        let below = checked(decided(), Ok(0.49));
+        assert_eq!(below.outcome, decided());
+        assert_eq!(below.impact, Some(0.49));
+        assert_eq!(below.fallback, None);
+
+        let config = AutoAnswerConfig::with_thresholds(Some(0.5), Some(0.5));
+        for untouched in [
+            AutoAnswerOutcome::Escalated {
+                reason: EscalateReason::PreCheckBelowThreshold,
+                scores: Some(scores(0.1, 0.99)),
+            },
+            AutoAnswerOutcome::Fallback {
+                reason: FallbackReason::Timeout,
+                detail: "late".to_string(),
+            },
+        ] {
+            let checked = check_impact(untouched.clone(), &config, || {
+                panic!("the impact call ran for {untouched:?}")
+            });
+            assert_eq!(checked.outcome, untouched);
+            assert_eq!(checked.impact, None);
+            assert_eq!(checked.fallback, None);
+        }
+    }
+
+    #[test]
+    fn a_failed_impact_call_escalates_with_one_detail_prefix() {
+        let failure = (FallbackReason::Timeout, "too slow".to_string());
+        let failed = checked(decided(), Err(failure));
+        assert_eq!(
+            failed.outcome,
+            AutoAnswerOutcome::ImpactEscalated {
+                reason: EscalateReason::ImpactCheckFailed,
+                scores: scores(0.99, 0.99),
+                impact: None,
+                failure: Some(FallbackReason::Timeout),
+            }
+        );
+        assert_eq!(
+            failed.fallback,
+            Some((
+                FallbackReason::Timeout,
+                "impact check: too slow".to_string()
+            ))
+        );
+        let config = AutoAnswerConfig::with_thresholds(Some(0.5), Some(0.5));
+        let fields = failed.outcome.event_fields(&config);
+        assert_eq!(fields["impact_failure"], "timeout", "{fields}");
+        assert_eq!(fields["pre_check"], 0.99, "{fields}");
+        assert!(fields.get("impact").is_none(), "{fields}");
+    }
+
+    #[test]
+    fn no_impact_threshold_escalates_without_a_call() {
+        let mut config = AutoAnswerConfig::with_thresholds(Some(0.5), Some(0.5));
+        config.impact_threshold = None;
+        let checked = check_impact(decided(), &config, || panic!("the impact call ran"));
+        assert_eq!(
+            checked.outcome,
+            AutoAnswerOutcome::ImpactEscalated {
+                reason: EscalateReason::ImpactCheckFailed,
+                scores: scores(0.99, 0.99),
+                impact: None,
+                failure: None,
+            }
+        );
+        assert_eq!(checked.fallback, None);
+        let fields = checked.outcome.event_fields(&config);
+        assert_eq!(fields.get("impact_threshold"), Some(&Value::Null));
+        assert!(fields.get("impact_failure").is_none(), "{fields}");
+    }
+
+    /// A Jev impact response from `model` whose answer is `impact`.
+    fn impact_response(model: &str, impact: Value) -> Value {
+        json!({ "model": model, "answers": { "impact": impact } })
+    }
+
+    #[test]
+    fn an_impact_reply_that_is_not_a_score_fails() {
+        let good = json!({"type": "score", "score": 0.73, "confidence": 0.73,
+            "probabilities": {"0": 0.27, "1": 0.73}});
+        assert_eq!(
+            parse_impact_response(&impact_response(MODEL, good.clone()), MODEL),
+            Ok(0.73)
+        );
+        for edge in [0.0, 1.0] {
+            let body = impact_response(MODEL, json!({"type": "score", "score": edge}));
+            assert_eq!(parse_impact_response(&body, MODEL), Ok(edge));
+        }
+
+        const PLANTED: &str = "PRIVATE-REPLY-51c0";
+        for (bad, field) in [
+            (json!({"type": PLANTED, "score": 0.73}), "impact.type"),
+            (json!({"type": "choice", "score": 0.73}), "impact.type"),
+            (json!({"type": "score", "score": 1.5}), "impact.score"),
+            (json!({"type": "score", "score": -0.1}), "impact.score"),
+            (json!({"type": "score", "score": "NaN"}), "impact.score"),
+            (json!({"type": "score", "score": PLANTED}), "impact.score"),
+            (json!({"type": "score"}), "impact.score"),
+        ] {
+            let body = impact_response(MODEL, bad);
+            let (reason, detail) =
+                parse_impact_response(&body, MODEL).expect_err("a malformed reply parsed");
+            assert_eq!(reason, FallbackReason::Unparsable, "{body}");
+            assert!(detail.contains(field), "{detail} names {field}: {body}");
+            assert!(!detail.contains(PLANTED), "the reply is echoed: {detail}");
+            assert!(!detail.contains("1.5"), "the reply is echoed: {detail}");
+        }
+        let missing = json!({ "model": MODEL, "answers": {} });
+        let (reason, _) = parse_impact_response(&missing, MODEL).expect_err("no answer parsed");
+        assert_eq!(reason, FallbackReason::Unparsable);
+        let (reason, detail) = parse_impact_response(&impact_response(PLANTED, good), MODEL)
+            .expect_err("another model's reply parsed");
+        assert_eq!(reason, FallbackReason::ModelMismatch);
+        assert!(!detail.contains(PLANTED), "the reply is echoed: {detail}");
+    }
+
+    #[test]
+    fn impact_request_strips_the_recommendation() {
+        let mut spec = two_options();
+        spec.question = "Which layout? (Recommended: b)".to_string();
+        spec.options[1].label = "Nested (Recommended)".to_string();
+        assert!(spec.recommended.is_some());
+        let request = impact_request(&spec, "jev-9.9.9");
+        assert_eq!(request["model"], "jev-9.9.9", "{request}");
+        assert_no_recommendation(&request, "a recommended option", "impact request");
+        let mut keys = Vec::new();
+        keys_at_any_depth(&request, &mut keys);
+        assert!(!keys.iter().any(|key| key == "precedents"), "{keys:?}");
+        assert_eq!(request["state"]["question"], "Which layout?");
+        assert_eq!(request["state"]["options"][1]["label"], "Nested");
+        let questions = request["questions"].as_object().expect("questions");
+        assert_eq!(questions.len(), 1, "{request}");
+        assert_eq!(questions["impact"]["type"], "score", "{request}");
+        let criteria = questions["impact"]["criteria"]
+            .as_array()
+            .expect("criteria is an array");
+        assert_eq!(criteria.len(), 2, "{request}");
     }
 
     #[test]

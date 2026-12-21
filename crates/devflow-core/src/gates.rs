@@ -815,6 +815,29 @@ impl Gates {
         Ok((opened, registration))
     }
 
+    /// [`open_question_registered`](Self::open_question_registered) with the
+    /// question's `auto_answer` object.
+    pub fn open_question_registered_with(
+        project_root: &Path,
+        phase: PhaseId,
+        stage: Stage,
+        spec: &QuestionSpec,
+        _auto_answer: Option<&serde_json::Value>,
+    ) -> Result<(OpenedGate, WaiterRegistration), GateError> {
+        Self::open_question_registered(project_root, phase, stage, spec)
+    }
+
+    /// The `auto_answer` object the stage's gate file carries for the gate
+    /// `expected_gate_id`.
+    pub fn read_question_auto_answer_for_gate(
+        _project_root: &Path,
+        _phase: PhaseId,
+        _stage: Stage,
+        _expected_gate_id: &str,
+    ) -> Result<Option<serde_json::Value>, GateError> {
+        Ok(None)
+    }
+
     /// The question spec the stage's gate file carries, or `None` when there is
     /// no gate file or the gate carries no question.
     pub fn read_question(
@@ -2799,6 +2822,56 @@ fn unix_secs() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Phase 55.2 D-16: the auto-answer object is published in the gate file
+    /// under its own key, and read back only for the gate it was written for.
+    #[test]
+    fn a_question_gate_publishes_its_auto_answer_outcome() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5521);
+        let stage = Stage::Code;
+        let spec = QuestionSpec {
+            question_id: crate::question::new_question_id(),
+            question: "Pick a layout".to_string(),
+            options: vec![crate::question::QuestionOption {
+                id: "flat".to_string(),
+                label: "Flat".to_string(),
+                description: None,
+            }],
+            context: None,
+            kind: crate::question::QuestionKind::Decision,
+            recommended: None,
+        };
+        let object = serde_json::json!({
+            "outcome": "escalated", "reason": "material_impact", "impact": 0.9,
+        });
+        let read = |gate_id: &str| {
+            Gates::read_question_auto_answer_for_gate(root, phase, stage, gate_id).unwrap()
+        };
+        assert_eq!(read("absent"), None, "no gate file, no object");
+
+        let (opened, registration) =
+            Gates::open_question_registered_with(root, phase, stage, &spec, Some(&object)).unwrap();
+        let text = std::fs::read_to_string(&opened.path).unwrap();
+        assert_eq!(read(opened.gate_id.as_str()), Some(object), "{text}");
+        assert_eq!(read("another-gate"), None, "{text}");
+        assert_eq!(
+            Gates::read_question(root, phase, stage).unwrap(),
+            Some(spec.clone()),
+            "{text}"
+        );
+        let gate: GateFile = serde_json::from_str(&text).unwrap();
+        assert_eq!(gate.gate_id, opened.gate_id.as_str(), "{text}");
+        registration.finish();
+
+        let (plain, registration) =
+            Gates::open_question_registered(root, phase, stage, &spec).unwrap();
+        let text = std::fs::read_to_string(&plain.path).unwrap();
+        assert_eq!(read(plain.gate_id.as_str()), None, "{text}");
+        assert!(!text.contains("auto_answer"), "{text}");
+        registration.finish();
+    }
 
     /// Phase 53: a question gate publishes its spec under the `question` key,
     /// and the spec survives the answer and the claim, neither of which

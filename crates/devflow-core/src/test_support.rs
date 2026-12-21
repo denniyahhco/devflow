@@ -939,6 +939,25 @@ pub fn jev_answer(model: &str, accept: f64, choice: &str, probabilities: &[(&str
     .to_string()
 }
 
+/// A Jev reply to an impact request, in the live shape of a two-level `score`
+/// answer: `score` is the probability of level 1.
+pub fn jev_impact_answer(model: &str, score: f64) -> String {
+    serde_json::json!({
+        "model": model,
+        "answers": {
+            "impact": {
+                "type": "score",
+                "score": score,
+                "confidence": score.max(1.0 - score),
+                "legend": {"0": "not at all", "1": "materially"},
+                "probabilities": {"0": 1.0 - score, "1": score},
+            },
+        },
+        "usage": {"input_tokens": 120, "output_tokens": 4},
+    })
+    .to_string()
+}
+
 /// A live Claude `rate_limit_event`, committed byte for byte (D-14).
 ///
 /// Source: line 11 of
