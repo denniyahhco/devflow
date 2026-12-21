@@ -154,12 +154,7 @@ fn append_events(root: &Path, events: &[Value]) {
 /// `DEFAULT_MODEL` at accept 0.99 / top 0.99 for `a`, each answered `a` by
 /// the operator.
 fn seed_labels(root: &Path, count: usize) {
-    seed_labels_by(root, DEFAULT_MODEL, 0, count);
-}
-
-/// [`seed_labels`] scored by `model`, numbered from `first`.
-fn seed_labels_by(root: &Path, model: &str, first: usize, count: usize) {
-    let events: Vec<Value> = (first..first + count)
+    let events: Vec<Value> = (0..count)
         .flat_map(|n| {
             let qid = format!("{:016x}", 0x00ca_1b00 + n);
             let ts = 1_000 + 10 * n as u64;
@@ -174,7 +169,7 @@ fn seed_labels_by(root: &Path, model: &str, first: usize, count: usize) {
                     "auto_answer": {
                         "outcome": "escalated", "reason": "top_probability_below_threshold",
                         "pre_check": 0.99, "top_option": "a", "top_probability": 0.99,
-                        "model": model,
+                        "model": DEFAULT_MODEL,
                     },
                 }),
                 json!({
@@ -698,69 +693,6 @@ fn a_config_error_writes_no_proposal() {
     assert_eq!(lines[0]["pre_check_threshold"], 0.99, "{lines:#?}");
 }
 
-/// Save a stopped run state for `phase` in `root`, with no runner lock.
-fn save_stopped_state(root: &Path, phase: u32) {
-    let mut state = devflow_core::state::State::new(
-        devflow_core::phase_id::PhaseId::new(phase),
-        devflow_core::state::AgentKind::Claude,
-        devflow_core::mode::Mode::Supervise,
-        root.to_path_buf(),
-    );
-    state.stopped = true;
-    devflow_core::workflow::save_state(&state).expect("save a stopped run state");
-}
-
-/// `devflow status --verbose`'s stdout in `root`; the command must succeed. The row
-/// and indented calibration lines read here are the verbose view's since #513 (D-16).
-fn status_stdout(home: &common::HermeticHome, root: &Path) -> String {
-    let output = common::hermetic_devflow(home)
-        .current_dir(root)
-        .args(["status", "--verbose"])
-        .output()
-        .expect("run devflow status");
-    assert!(
-        output.status.success(),
-        "devflow status failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    String::from_utf8(output.stdout).expect("status prints UTF-8")
-}
-
-/// How many lines of `text` are exactly `line`.
-fn count_lines(text: &str, line: &str) -> usize {
-    text.lines().filter(|candidate| *candidate == line).count()
-}
-
-/// The project-level calibration lines print once per `status` call, with
-/// no run and with two runs (R1-C8).
-#[test]
-fn status_prints_the_calibration_lines_once() {
-    const CALIBRATION: &str = "  calibration: 8 of 20 labels";
-    const THRESHOLDS: &str =
-        "  auto-answer thresholds: option from default, pre-check from default";
-    let home = common::HermeticHome::new();
-    let root = tempfile::tempdir().expect("create the project root");
-    std::fs::write(
-        root.path().join("devflow.toml"),
-        "[auto_answer]\nenabled = true\naudit_rate = 0\n",
-    )
-    .expect("write devflow.toml");
-    seed_labels(root.path(), 8);
-
-    let idle = status_stdout(&home, root.path());
-    assert!(idle.contains("stage: idle"), "{idle}");
-    assert_eq!(count_lines(&idle, CALIBRATION), 1, "{idle}");
-    assert_eq!(count_lines(&idle, THRESHOLDS), 1, "{idle}");
-
-    save_stopped_state(root.path(), 1);
-    save_stopped_state(root.path(), 2);
-    let two_runs = status_stdout(&home, root.path());
-    assert!(two_runs.contains("\nphase 1: "), "{two_runs}");
-    assert!(two_runs.contains("\nphase 2: "), "{two_runs}");
-    assert_eq!(count_lines(&two_runs, CALIBRATION), 1, "{two_runs}");
-    assert_eq!(count_lines(&two_runs, THRESHOLDS), 1, "{two_runs}");
-}
-
 /// D-02: the `calibration` command is gone, so clap refuses it and the old
 /// records stay as they were.
 #[test]
@@ -838,37 +770,4 @@ fn the_measured_model_keeps_its_defaults() {
     assert_eq!(reply["answer"]["option_id"], "a", "{reply}");
     assert!(!fixture.gate_path().exists(), "a gate file was written");
     assert_eq!(fake.request_count(), 2);
-}
-
-/// `devflow status` in a project with 25 labels scored by `DEFAULT_MODEL`,
-/// then 2 scored by `jev-1.15.0`, whose devflow.toml sets `model_key`.
-fn status_after_a_model_change(model_key: &str) -> String {
-    let home = common::HermeticHome::new();
-    let root = tempfile::tempdir().expect("create the project root");
-    std::fs::write(
-        root.path().join("devflow.toml"),
-        format!("[auto_answer]\nenabled = true\naudit_rate = 0\n{model_key}\n"),
-    )
-    .expect("write devflow.toml");
-    seed_labels(root.path(), 25);
-    seed_labels_by(root.path(), UNMEASURED_MODEL, 25, 2);
-    status_stdout(&home, root.path())
-}
-
-#[test]
-fn after_a_model_change_status_counts_only_the_new_models_labels() {
-    let new_model = status_after_a_model_change(&format!("model = \"{UNMEASURED_MODEL}\""));
-    assert_eq!(
-        count_lines(&new_model, "  calibration: 2 of 20 labels"),
-        1,
-        "{new_model}"
-    );
-
-    // Back on the default model, the other model's questions end its epoch.
-    let old_model = status_after_a_model_change("");
-    assert_eq!(
-        count_lines(&old_model, "  calibration: 0 of 20 labels"),
-        1,
-        "{old_model}"
-    );
 }

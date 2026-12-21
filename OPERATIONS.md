@@ -298,6 +298,10 @@ The defaults were measured for `jev-1.14.0` and are in force only for it. Any
 other `model` has none: Jev scores each question but every one comes to you,
 until `devflow.toml` sets all three keys.
 
+With auto-answer on, `devflow status` names each value and where it came from:
+`auto-answer thresholds: option 0.96 from devflow.toml, pre-check 0.37 from
+default, impact 0.5 from default`. A key with no value reads `unset`.
+
 `.devflow/calibration.jsonl`, written by earlier releases, is left in place and
 no longer read, so an old proposal or approval changes nothing.
 
