@@ -387,7 +387,7 @@ pub struct LedgerEntry {
     pub effective_answer: Option<serde_json::Value>,
     /// For an audited question the operator answered: whether the effective
     /// answer is Jev's pick. Absent otherwise, including an audit an agent
-    /// answered.
+    /// answered and one whose effective answer is in the operator's own words.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub jev_agreed: Option<bool>,
 }
@@ -588,7 +588,8 @@ fn without_jev_pick(auto_answer: &serde_json::Value) -> serde_json::Value {
 
 /// Whether an audited question's effective answer is Jev's pick; `None`
 /// unless the operator gave its first answer, since only the operator's
-/// unanchored answer measures Jev (an own-words answer never agrees).
+/// unanchored answer measures Jev, and `None` when the effective answer is in
+/// the operator's own words, which Jev could not have picked (55.2 D-07).
 fn audit_agreement(entry: &LedgerEntry) -> Option<bool> {
     let answered_by = entry.answered_by.as_deref()?;
     if answerer_kind(answered_by) != AnswererKind::Operator {
@@ -596,8 +597,8 @@ fn audit_agreement(entry: &LedgerEntry) -> Option<bool> {
     }
     let effective = entry.effective_answer.as_ref()?;
     let pick = entry.auto_answer.as_ref()?.get("top_option")?.as_str()?;
-    let chosen = effective.get("option_id").and_then(|id| id.as_str());
-    Some(chosen == Some(pick))
+    let chosen = effective.get("option_id")?.as_str()?;
+    Some(chosen == pick)
 }
 
 /// `None` for a question triage decided; otherwise why it was escalated.
