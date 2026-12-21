@@ -599,6 +599,39 @@ fn a_pending_threshold_is_not_in_force() {
     assert_eq!(fake.request_count(), 1);
 }
 
+/// D-01: an escalate-all record the operator once approved changes nothing: a
+/// routine question Jev is sure of is still answered by Jev, and the file is
+/// left as it was.
+#[test]
+fn an_approved_escalate_all_changes_nothing() {
+    let fixture = fixture_with("", "");
+    let history = [escalate_all_line(), approval_line()];
+    write_history(fixture.root(), &history);
+    let fake = FakeJev::serve(vec![scoring_a(0.99, 0.99), routine_impact()]);
+    let mut client = client_for(&fixture, &fake);
+    ask(
+        &mut client,
+        CALL_ID,
+        "decision",
+        "How long should the budget be?",
+        &["a", "b"],
+    );
+
+    // A gate opens instead when the record still applies, so wait for either.
+    common::wait_for(
+        || !fixture.events_named("question_asked").is_empty(),
+        REPLY_WAIT,
+        "the question_asked line",
+    );
+    let asked = fixture.events_named("question_asked");
+    assert_eq!(asked[0]["auto_answer"]["outcome"], "decided", "{asked:#?}");
+    let reply = answered(&client, CALL_ID);
+    assert_eq!(reply["answered_by"], "auto:jev", "{reply}");
+    assert_eq!(reply["answer"]["option_id"], "a", "{reply}");
+    assert!(!fixture.gate_path().exists(), "a gate file was written");
+    assert_eq!(calibration_lines(fixture.root()), history);
+}
+
 /// The `auto_answer` object of the fixture's only `question_asked`, once its
 /// gate has opened.
 fn gated_auto_answer(fixture: &AskFixture) -> Value {

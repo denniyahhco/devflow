@@ -2607,7 +2607,7 @@ recommended = "research"
         );
     }
 
-    // --- The approved calibration in force (#386, D-16, D-17) ---
+    // --- `[auto_answer]` thresholds beside old calibration records ---
 
     use crate::auto_answer::{EscalateReason, ThresholdSource, UNAVAILABLE_CONFIG_ERROR};
     use serde_json::{Value, json};
@@ -2690,6 +2690,133 @@ recommended = "research"
     fn unavailable_config_error() -> ThresholdSource {
         ThresholdSource::Unavailable {
             reason: UNAVAILABLE_CONFIG_ERROR,
+        }
+    }
+
+    // --- The thresholds in force (55.2 D-01, D-04, D-13, D-14) ---
+
+    /// The config and warnings of a project whose `devflow.toml` only enables
+    /// auto-answer, after `prepare` wrote files under its root.
+    fn defaults_beside(prepare: impl FnOnce(&Path)) -> (AutoAnswerConfig, String) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("devflow.toml"), enabled_with("")).unwrap();
+        std::fs::create_dir_all(dir.path().join(".devflow")).unwrap();
+        prepare(dir.path());
+        let mut sink = Vec::new();
+        let config = auto_answer_config_to(dir.path(), &mut sink);
+        (config, String::from_utf8(sink).unwrap())
+    }
+
+    /// The code defaults are in force from source default, Jev may decide, and
+    /// nothing was warned about.
+    fn assert_code_defaults((config, warnings): (AutoAnswerConfig, String), case: &str) {
+        assert_eq!(config.threshold, Some(0.92), "{case}");
+        assert_eq!(config.pre_check_threshold, Some(0.37), "{case}");
+        assert_eq!(config.impact_threshold, Some(0.5), "{case}");
+        for source in [
+            &config.threshold_source,
+            &config.pre_check_source,
+            &config.impact_source,
+        ] {
+            assert_eq!(*source, ThresholdSource::Default, "{case}");
+        }
+        assert_eq!(config.shadow_scoring, None, "{case}");
+        assert_eq!(warnings, "", "{case}");
+    }
+
+    #[test]
+    fn explicit_thresholds_are_in_force() {
+        use crate::auto_answer::reaches;
+        let (config, warnings) = resolved_with(
+            &enabled_with("threshold = 0.96\npre_check_threshold = 0.37\n"),
+            &[escalate_all_line(), approval_line()],
+        );
+        assert_eq!(warnings, "");
+        assert_eq!(config.threshold, Some(0.96));
+        assert_eq!(config.threshold_source, ThresholdSource::Explicit);
+        // A key set to the code default's value is still the file's.
+        assert_eq!(config.pre_check_threshold, Some(0.37));
+        assert_eq!(config.pre_check_source, ThresholdSource::Explicit);
+        assert!(reaches(0.96, config.threshold.unwrap()));
+        assert!(!reaches(0.959, config.threshold.unwrap()));
+        assert!(reaches(0.37, config.pre_check_threshold.unwrap()));
+        assert!(!reaches(0.369, config.pre_check_threshold.unwrap()));
+
+        let (config, _) = resolved_with(&enabled_with("threshold = 0.92\n"), &[]);
+        assert_eq!(config.threshold, Some(0.92));
+        assert_eq!(config.threshold_source, ThresholdSource::Explicit);
+    }
+
+    #[test]
+    fn an_approved_escalate_all_record_changes_nothing() {
+        for proposal in [escalate_all_line(), default_model_line(0.35, 0.90)] {
+            let history = format!("{proposal}\n{}\n", approval_line());
+            let resolved = defaults_beside(|root| {
+                std::fs::write(crate::calibration::calibration_path(root), &history).unwrap();
+            });
+            assert_code_defaults(resolved, &history);
+        }
+    }
+
+    #[test]
+    fn a_damaged_calibration_history_changes_nothing() {
+        assert_code_defaults(defaults_beside(|_| {}), "no file");
+        let history = crate::calibration::calibration_path;
+        assert_code_defaults(
+            defaults_beside(|root| std::fs::write(history(root), "").unwrap()),
+            "an empty file",
+        );
+        assert_code_defaults(
+            defaults_beside(|root| std::fs::create_dir_all(history(root)).unwrap()),
+            "a directory",
+        );
+        let mut torn = approval_line().to_string();
+        torn.pop();
+        let damaged = format!("{}\n{torn}\n", escalate_all_line());
+        let resolved = defaults_beside(|root| std::fs::write(history(root), &damaged).unwrap());
+        assert_code_defaults(resolved, "a torn line");
+        assert_code_defaults(
+            defaults_beside(|root| {
+                std::fs::create_dir_all(crate::events::events_path(root)).unwrap();
+            }),
+            "an unreadable event log",
+        );
+    }
+
+    #[test]
+    fn impact_threshold_is_a_known_key() {
+        let (config, warnings) = resolved_with(&enabled_with("impact_threshold = 0.6\n"), &[]);
+        assert_eq!(warnings, "");
+        assert_eq!(config.impact_threshold, Some(0.6));
+        assert_eq!(config.impact_source, ThresholdSource::Explicit);
+        assert!(!config.impact_config_error);
+        assert_eq!(config.threshold_source, ThresholdSource::Default);
+
+        assert_code_defaults(resolved_with(&enabled_with(""), &[]), "no key");
+    }
+
+    /// D-13: an invalid impact key never turns the impact check off, and it does
+    /// not stop confidence scoring.
+    #[test]
+    fn an_invalid_impact_threshold_keeps_scoring() {
+        for value in ["1.5", "\"high\"", "nan"] {
+            let (config, warnings) =
+                resolved_with(&enabled_with(&format!("impact_threshold = {value}\n")), &[]);
+            assert_eq!(
+                warnings,
+                format!(
+                    "warning: devflow.toml [auto_answer] impact_threshold = {value} is not a \
+                     probability in [0, 1]; every question Jev would decide goes to you\n"
+                )
+            );
+            assert_eq!(config.impact_threshold, None, "{value}");
+            assert!(config.impact_config_error, "{value}");
+            assert!(!config.config_error, "{value}");
+            assert_eq!(config.threshold, Some(0.92), "{value}");
+            assert_eq!(config.pre_check_threshold, Some(0.37), "{value}");
+            assert_eq!(config.threshold_source, ThresholdSource::Default, "{value}");
+            assert_eq!(config.pre_check_source, ThresholdSource::Default, "{value}");
+            assert_eq!(config.shadow_scoring, None, "{value}");
         }
     }
 
@@ -3021,16 +3148,37 @@ recommended = "research"
         assert!(!config.config_error);
     }
 
+    /// D-04, extended to the impact threshold: a default measured for another
+    /// model is never in force, and Jev decides only on three explicit keys.
     #[test]
-    fn explicit_thresholds_win_for_an_unmeasured_model() {
-        let (config, _) = resolved_with(
-            &unmeasured_with("threshold = 0.95\npre_check_threshold = 0.4\n"),
-            &[],
-        );
+    fn an_unmeasured_model_requires_all_three_thresholds() {
+        let two = "threshold = 0.95\npre_check_threshold = 0.4\n";
+        let (config, warnings) = resolved_with(&unmeasured_with(two), &[]);
+        assert_eq!(warnings, "");
+        assert_eq!(config.impact_threshold, None);
+        assert_eq!(config.impact_source, ThresholdSource::Unmeasured);
         assert_eq!(config.threshold, Some(0.95));
         assert_eq!(config.pre_check_threshold, Some(0.4));
-        assert_eq!(config.threshold_source, ThresholdSource::Explicit);
-        assert_eq!(config.pre_check_source, ThresholdSource::Explicit);
+        assert_eq!(config.shadow_scoring, Some(EscalateReason::UnmeasuredModel));
+
+        let (config, _) = resolved_with(&unmeasured_with("impact_threshold = 0.5\n"), &[]);
+        assert_eq!(config.impact_threshold, Some(0.5));
+        assert_eq!(config.threshold, None);
+        assert_eq!(config.shadow_scoring, Some(EscalateReason::UnmeasuredModel));
+
+        let three = format!("{two}impact_threshold = 0.5\n");
+        let (config, warnings) = resolved_with(&unmeasured_with(&three), &[]);
+        assert_eq!(warnings, "");
+        assert_eq!(config.threshold, Some(0.95));
+        assert_eq!(config.pre_check_threshold, Some(0.4));
+        assert_eq!(config.impact_threshold, Some(0.5));
+        for source in [
+            config.threshold_source,
+            config.pre_check_source,
+            config.impact_source,
+        ] {
+            assert_eq!(source, ThresholdSource::Explicit);
+        }
         assert_eq!(config.shadow_scoring, None);
     }
 
