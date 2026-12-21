@@ -498,8 +498,8 @@ pub(crate) fn parse_result(
 
 /// `report`, resolved against `round_dir` when relative and canonicalized,
 /// relative to the canonical `round_dir`. A report that does not exist, is no
-/// regular file, or resolves outside the round directory is
-/// [`ReviewFailure::NoReport`].
+/// regular file, cannot be opened for reading (#605, D-04), or resolves outside
+/// the round directory is [`ReviewFailure::NoReport`].
 fn report_in_round(round_dir: &Path, report: &Path) -> Result<PathBuf, ReviewFailure> {
     let canonical_round = std::fs::canonicalize(round_dir).map_err(|_| ReviewFailure::NoReport)?;
     let canonical_report =
@@ -510,6 +510,8 @@ fn report_in_round(round_dir: &Path, report: &Path) -> Result<PathBuf, ReviewFai
     if inside.as_os_str().is_empty() || !canonical_report.is_file() {
         return Err(ReviewFailure::NoReport);
     }
+    // Opened and dropped: close-out and a later delta review read this file.
+    std::fs::File::open(&canonical_report).map_err(|_| ReviewFailure::NoReport)?;
     Ok(inside.to_path_buf())
 }
 
@@ -583,7 +585,7 @@ pub(crate) enum ReviewFailure {
     NoResult,
     /// The result is not the D-04 shape; names the field.
     BadResult(String),
-    /// The result's `report` names no file inside the round directory.
+    /// The result's `report` names no readable file inside the round directory.
     NoReport,
     /// Fewer lanes returned a review than the minimum (D-04a).
     TooFewLanes {
@@ -633,7 +635,8 @@ impl ReviewFailure {
             }
             ReviewFailure::BadResult(error) => format!("the review result is invalid: {error}"),
             ReviewFailure::NoReport => {
-                "the review result's report names no file inside the round directory".to_string()
+                "the review result's report names no readable file inside the round directory"
+                    .to_string()
             }
             ReviewFailure::TooFewLanes { returned, min } => {
                 format!("only {returned} review lane(s) returned a review; at least {min} must")
@@ -1922,6 +1925,128 @@ mod tests {
                 other => panic!("{bad} is a BadResult: {other:?}"),
             }
         }
+    }
+
+    /// Root reads through mode bits: as root on Linux, hand `owned` to nobody
+    /// and read as nobody on this thread until the guard drops, which hands
+    /// `owned` back. `None`, and nothing changed, for anyone else and for a root
+    /// that cannot switch its filesystem uid, cannot chown to nobody, or whose
+    /// nobody cannot reach the last of `owned` (a private `TMPDIR` above it).
+    /// Modelled on `agent_result`'s `FsuidNobody`; `setfsuid` is Linux-only.
+    #[cfg(target_os = "linux")]
+    struct ReadAsNobody {
+        owned: Vec<PathBuf>,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl ReadAsNobody {
+        fn engage(owned: &[&Path]) -> Option<Self> {
+            const NOBODY: u32 = 65534;
+            // SAFETY: geteuid has no preconditions and cannot fail.
+            if unsafe { libc::geteuid() } != 0 {
+                return None;
+            }
+            // setfsuid reports the previous fsuid, not failure: set it, read it
+            // back with an invalid id (which changes nothing), and restore it.
+            // SAFETY: setfsuid changes only this test thread's filesystem uid,
+            // and it is restored to 0 before this block ends.
+            let took = unsafe {
+                libc::setfsuid(NOBODY);
+                let now = libc::setfsuid(u32::MAX);
+                libc::setfsuid(0);
+                now == NOBODY as libc::c_int
+            };
+            if !took {
+                return None;
+            }
+            // From here `Drop` undoes whatever was done, on an early return too.
+            let mut guard = Self { owned: Vec::new() };
+            for path in owned {
+                std::os::unix::fs::chown(path, Some(NOBODY), Some(NOBODY)).ok()?;
+                guard.owned.push(path.to_path_buf());
+            }
+            // SAFETY: as above; `Drop` restores it.
+            unsafe { libc::setfsuid(NOBODY) };
+            // Nobody must be able to reach the file, so that a refusal is the
+            // mode bits' doing and not a directory above it.
+            std::fs::metadata(owned.last()?).ok()?;
+            Some(guard)
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Drop for ReadAsNobody {
+        fn drop(&mut self) {
+            // SAFETY: restores the filesystem uid `engage` changed.
+            unsafe { libc::setfsuid(0) };
+            // Root needs the tree back to delete it without CAP_DAC_OVERRIDE.
+            for path in &self.owned {
+                let _ = std::os::unix::fs::chown(path, Some(0), Some(0));
+            }
+        }
+    }
+
+    /// #605: a report that exists but cannot be opened for reading fails the
+    /// round as no report (D-04). Control: the same file, readable again, is
+    /// accepted.
+    #[test]
+    fn a_report_that_cannot_be_read_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let round_dir = round_with_report(dir.path());
+        let report = round_dir.join("report.md");
+        let json = serde_json::json!({
+            "blocking": false,
+            "lanes": [
+                {"name": "codex", "outcome": "clean"},
+                {"name": "agy", "outcome": "clean"},
+            ],
+            "report": "report.md",
+        })
+        .to_string();
+        let set_mode = |mode: u32| {
+            std::fs::set_permissions(&report, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        set_mode(0o000);
+        {
+            // Root reads a mode-000 file: on Linux a root run (the container
+            // gate) reads as nobody until the guard drops, so the refusal is
+            // shown there too. `report_in_round` is called directly: it writes
+            // nothing, so nothing is left owned by nobody.
+            #[cfg(target_os = "linux")]
+            let _unprivileged = if std::fs::File::open(&report).is_ok() {
+                ReadAsNobody::engage(&[dir.path(), &round_dir, &report])
+            } else {
+                None
+            };
+            let unreadable = std::fs::File::open(&report).is_err();
+            #[cfg(target_os = "linux")]
+            {
+                // SAFETY: geteuid has no preconditions and cannot fail.
+                let root_unguarded = unsafe { libc::geteuid() } == 0 && _unprivileged.is_none();
+                assert!(
+                    unreadable || root_unguarded,
+                    "the mode-000 report is unreadable"
+                );
+            }
+            if unreadable {
+                assert_eq!(
+                    report_in_round(&round_dir, Path::new("report.md")),
+                    Err(ReviewFailure::NoReport),
+                    "an unreadable report"
+                );
+            }
+        }
+        set_mode(0o644);
+        assert_eq!(
+            report_in_round(&round_dir, Path::new("report.md")),
+            Ok(PathBuf::from("report.md")),
+            "control: the same report, readable"
+        );
+        assert!(
+            parse_json(&round_dir, &json, 2).is_ok(),
+            "control: the round result names it"
+        );
     }
 
     #[test]
