@@ -1182,6 +1182,9 @@ evidence that the calibration in force is not good. Today Jev answers nothing: t
 2026-12-18.
 First step: read the recorded disagreements between Jev and the operator (19 on 2026-12-18; recount first), then the
 operator sets the agreement bar.
+**Redesigned by the operator 2026-12-21** (after the challenge review of the first CONTEXT): no agreement bar and no
+threshold proposals. The operator sets the thresholds by hand (0.96 here), DevFlow tests Jev on a random share of its
+questions, and repeated failures start a recalibration run. See `55.2-CONTEXT.md`.
 **Scope** (operator approved 2026-12-20, from Claude's scope review of the same day):
 - In: #601 and #570; #437, because a lower bar brings back the case the operator ruled on 2026-12-05 (a plan-structure
   question auto-decided at 0.94); #545, so the operator can judge the new bar from the gate itself.
@@ -1198,17 +1201,18 @@ operator sets the agreement bar.
 impact on architecture or primary functionality come to the operator first), #545 (Jev's reason and score on an
 escalated gate)
 **Depends on:** Phase 55.1
-**Success Criteria** (what must be TRUE; wording proposed by Claude 2026-12-20, to be settled in discuss):
+**Success Criteria** (what must be TRUE; 1 to 3 rewritten 2026-12-21 for the redesign, wording by Claude):
 
-  1. The agreement bar is a value the operator sets, not the fixed 95%. With the bar at a value a confidence band
-     meets, Jev decides the questions at or above the resulting threshold. **Control:** on the same labels at 95% no
-     band qualifies and every question still comes to the operator. (#601)
-  2. A calibration proposal whose outcome equals what is in force is logged, needs no approval and leaves
-     `devflow status` with no pending-proposal line. **Control:** a proposal that changes a threshold still shows as
-     pending and waits for `devflow calibration approve`. (#570)
-  3. No proposal is written on a label count alone. One is written when recorded evidence says the calibration in
-     force is not good; which signals count (an operator override of a Jev answer, an audited disagreement) is set
-     in discuss. **Control:** new labels that all agree with Jev produce no proposal. (#570)
+  1. Jev decides the questions it scores at or above the thresholds set in `devflow.toml`. DevFlow writes no
+     threshold proposal and `devflow status` has no pending-proposal line, whatever `.devflow/calibration.jsonl` holds.
+     **Control:** with an approved escalate-all record and no thresholds set in `devflow.toml`, the code defaults
+     govern and the record changes nothing. (#601, #570)
+  2. A random share of the questions Jev would decide comes to the operator without Jev's pick, and 2 misses in the
+     last 5 results stop Jev deciding and start a recalibration run. **Controls:** 1 miss in 5 starts none; an answer
+     in the operator's own words is no result; an override of an answer Jev did not decide is no result. (#570)
+  3. During a recalibration run every question comes to the operator while Jev only scores; after 20 answered
+     questions `devflow status` shows how often Jev matched at each confidence level, and Jev decides again only on the
+     operator's verb. **Control:** the verb is refused at 19 answers. (#570)
   4. A question with material impact on architecture or primary functionality comes to the operator with the reason
      `material_impact`, however confident Jev is. **Controls:** a routine question at the same confidence is still
      decided by Jev; an impact-classifier error escalates, it does not decide. (#437)
