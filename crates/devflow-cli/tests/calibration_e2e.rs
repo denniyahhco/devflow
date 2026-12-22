@@ -1,31 +1,27 @@
-//! End-to-end tests of continual Jev calibration in `devflow __ask` (#386):
-//! the operator's gate answers fill the calibration window, and a due window
-//! writes a proposal to `.devflow/calibration.jsonl` (D-15, D-16).
+//! End-to-end tests of what calibration left behind in `devflow __ask` (#386,
+//! Phase 55.2 D-01): the operator's gate answers are still labels, and neither
+//! they nor an old record in `.devflow/calibration.jsonl` writes a proposal or
+//! changes a threshold.
 //!
 //! No test reaches TypeSafe: the hermetic command drops `TYPESAFE_*`, and
 //! each server here gets `TYPESAFE_BASE_URL` pointing at a [`FakeJev`].
 
 mod common;
 
-use common::ask_client::{AskClient, AskFixture, AskOverrides};
+use common::ask_client::{AskClient, AskFixture};
+use common::jev_ask::{
+    PROPOSAL_ID, REPLY_WAIT, answer_gate, answered, approval_line, ask, ask_recommending,
+    client_for, devflow_as_operator, escalate_all_line, routine_impact, scoring_a, seed_labels,
+    write_history,
+};
 use devflow_core::auto_answer::DEFAULT_MODEL;
 use devflow_core::stage::Stage;
-use devflow_core::test_support::{FakeJev, FakeReply, jev_answer, jev_impact_answer};
+use devflow_core::test_support::{FakeJev, FakeReply, jev_answer};
 use serde_json::{Value, json};
 use std::path::Path;
-use std::time::Duration;
 
 /// The id of the first `devflow_ask` call in these tests.
 const CALL_ID: u64 = 3;
-
-/// The bearer key the fake is sent; not a real key.
-const TEST_KEY: &str = "test-key-not-secret";
-
-/// How long a reply that must come is waited for.
-const REPLY_WAIT: Duration = Duration::from_secs(30);
-
-/// The phase the seeded labels belong to: not the fixture's.
-const SEEDED_PHASE: u32 = 54;
 
 /// The research-first standing answer, as the repository's devflow.toml
 /// carries it.
@@ -48,142 +44,6 @@ fn fixture_with(keys: &str, rest: &str) -> AskFixture {
     fixture
 }
 
-/// The server environment that sends Jev requests to `fake`.
-fn client_for(fixture: &AskFixture, fake: &FakeJev) -> AskClient {
-    let mut client = AskClient::spawn_with(
-        fixture,
-        AskOverrides {
-            env: vec![
-                ("TYPESAFE_BASE_URL".to_string(), fake.url()),
-                ("TYPESAFE_API_KEY".to_string(), TEST_KEY.to_string()),
-            ],
-            ..AskOverrides::default()
-        },
-    );
-    client.handshake();
-    client
-}
-
-/// A fake Jev reply as `DEFAULT_MODEL` picking `a` at `accept` / `top`.
-fn scoring_a(accept: f64, top: f64) -> FakeReply {
-    FakeReply::json(jev_answer(
-        DEFAULT_MODEL,
-        accept,
-        "a",
-        &[("a", top), ("b", 1.0 - top)],
-    ))
-}
-
-/// A fake Jev reply as `DEFAULT_MODEL` scoring a question's impact at 0.1,
-/// under the 0.5 default, so a question Jev would decide is decided.
-fn routine_impact() -> FakeReply {
-    FakeReply::json(jev_impact_answer(DEFAULT_MODEL, 0.1))
-}
-
-/// Ask a `kind` question offering `options` under call `id`.
-fn ask(client: &mut AskClient, id: u64, kind: &str, question: &str, options: &[&str]) {
-    ask_recommending(client, id, kind, question, options, None);
-}
-
-/// [`ask`] with `recommended` set when given.
-fn ask_recommending(
-    client: &mut AskClient,
-    id: u64,
-    kind: &str,
-    question: &str,
-    options: &[&str],
-    recommended: Option<&str>,
-) {
-    let options: Vec<Value> = options
-        .iter()
-        .map(|option| json!({ "id": option, "label": option }))
-        .collect();
-    let mut arguments = json!({ "question": question, "options": options, "kind": kind });
-    if let Some(recommended) = recommended {
-        arguments["recommended"] = json!(recommended);
-    }
-    client.request(
-        id,
-        "tools/call",
-        json!({ "name": "devflow_ask", "arguments": arguments }),
-    );
-}
-
-/// The `structuredContent` of the reply to `id`, waiting for it.
-fn answered(client: &AskClient, id: u64) -> Value {
-    let reply = client.reply(id, REPLY_WAIT).expect("the call replies");
-    assert_ne!(reply["result"]["isError"], true, "{reply}");
-    reply["result"]["structuredContent"].clone()
-}
-
-/// Answer the gate `gate_id` with `option` as the operator.
-fn answer_gate(fixture: &AskFixture, gate_id: &str, option: &str) {
-    let output = fixture
-        .devflow()
-        .args([
-            "gate",
-            "answer",
-            "1",
-            "--gate-id",
-            gate_id,
-            "--option",
-            option,
-        ])
-        .output()
-        .expect("run devflow gate answer");
-    let line = common::the_still_running_line(&output, "1");
-    assert!(
-        !line.contains(gate_id),
-        "the answering call reported the question it answered ({gate_id}): {line}"
-    );
-}
-
-/// Append `events` to the project's event log.
-fn append_events(root: &Path, events: &[Value]) {
-    let path = devflow_core::events::events_path(root);
-    std::fs::create_dir_all(path.parent().expect("the log has a directory"))
-        .expect("create .devflow");
-    let mut text = std::fs::read_to_string(&path).unwrap_or_default();
-    for event in events {
-        text.push_str(&format!("{event}\n"));
-    }
-    std::fs::write(&path, text).expect("write the event log");
-}
-
-/// `count` labels of another phase: `decision` questions scored by
-/// `DEFAULT_MODEL` at accept 0.99 / top 0.99 for `a`, each answered `a` by
-/// the operator.
-fn seed_labels(root: &Path, count: usize) {
-    let events: Vec<Value> = (0..count)
-        .flat_map(|n| {
-            let qid = format!("{:016x}", 0x00ca_1b00 + n);
-            let ts = 1_000 + 10 * n as u64;
-            [
-                json!({
-                    "v": 1, "ts": ts, "phase": SEEDED_PHASE, "event": "question_asked",
-                    "stage": "plan", "question_id": qid, "gate_id": format!("g-{qid}"),
-                    "kind": "decision", "question": "Pick a budget",
-                    "options": [{"id": "a", "label": "Thirty seconds"},
-                                {"id": "b", "label": "Sixty seconds"}],
-                    "context": null, "recommended": "a", "run_started_at": 1,
-                    "auto_answer": {
-                        "outcome": "escalated", "reason": "top_probability_below_threshold",
-                        "pre_check": 0.99, "top_option": "a", "top_probability": 0.99,
-                        "model": DEFAULT_MODEL,
-                    },
-                }),
-                json!({
-                    "v": 1, "ts": ts + 1, "phase": SEEDED_PHASE, "event": "question_answered",
-                    "stage": "plan", "question_id": qid, "gate_id": format!("g-{qid}"),
-                    "answer": {"option_id": "a"}, "policy": "operator_via_gate",
-                    "answered_by": "op",
-                }),
-            ]
-        })
-        .collect();
-    append_events(root, &events);
-}
-
 /// Every line of `.devflow/calibration.jsonl`; empty when there is no file.
 fn calibration_lines(root: &Path) -> Vec<Value> {
     std::fs::read_to_string(devflow_core::calibration::calibration_path(root))
@@ -193,75 +53,27 @@ fn calibration_lines(root: &Path) -> Vec<Value> {
         .collect()
 }
 
-/// A fixture with `seeded` labels whose live `decision` question Jev scores
-/// at accept 0.99 / top 0.91, below the default option threshold 0.92, so a
-/// gate opens; the operator answers it `a`.
-fn answer_a_gated_question_after(seeded: usize) -> AskFixture {
-    let fixture = fixture_with("", "");
-    seed_labels(fixture.root(), seeded);
-    let fake = FakeJev::serve(vec![FakeReply::json(jev_answer(
-        DEFAULT_MODEL,
-        0.99,
-        "a",
-        &[("a", 0.91), ("b", 0.09)],
-    ))]);
-    let mut client = client_for(&fixture, &fake);
-    ask(
-        &mut client,
-        CALL_ID,
-        "decision",
-        "How long should the budget be?",
-        &["a", "b"],
-    );
-    let gate_id = fixture.wait_for_gate_id();
-    answer_gate(&fixture, &gate_id, "a");
-    let reply = answered(&client, CALL_ID);
-    assert_eq!(reply["answer"]["option_id"], "a", "{reply}");
-    assert_eq!(fake.request_count(), 1, "one Jev request");
-    assert_after_reply_work_done(client);
-    fixture
-}
-
-/// Close `client`'s server and wait for it to exit cleanly, so its
-/// after-reply calibration has run before the caller reads its output.
-fn assert_after_reply_work_done(client: AskClient) {
+/// Close `client`'s server and wait for it to exit cleanly, so nothing it does
+/// after a reply is still to come when the caller looks at the files.
+fn assert_server_ended(client: AskClient) {
     let status = client.finish();
     assert!(status.success(), "the ask server exited {status}");
 }
 
-#[test]
-fn the_twentieth_label_writes_a_proposal() {
-    let fixture = answer_a_gated_question_after(19);
-
-    let lines = calibration_lines(fixture.root());
-    assert_eq!(lines.len(), 1, "{lines:#?}");
-    let line = &lines[0];
-    assert_eq!(line["record"], "proposal", "{line}");
-    assert_eq!(line["labels_total"], 20, "{line}");
-    assert_eq!(line["outcome"], "thresholds", "{line}");
-    assert_eq!(line["pre_check_threshold"], 0.99, "{line}");
-    assert_eq!(line["threshold"], 0.91, "{line}");
-    assert_eq!(line["bounded_by"], json!([]), "{line}");
-}
-
-#[test]
-fn the_nineteenth_label_writes_nothing() {
-    let fixture = answer_a_gated_question_after(18);
-
+/// Assert that `root` has no calibration history.
+fn assert_no_proposal(root: &Path) {
     assert!(
-        !devflow_core::calibration::calibration_path(fixture.root()).exists(),
-        "19 labels wrote a calibration file: {:#?}",
-        calibration_lines(fixture.root())
+        !devflow_core::calibration::calibration_path(root).exists(),
+        "a calibration file was written: {:#?}",
+        calibration_lines(root)
     );
 }
 
-/// How long the test waits for a proposal once it releases the calibration
-/// lock, and how often it looks.
-const PROPOSAL_WAIT: Duration = Duration::from_secs(10);
-const PROPOSAL_POLL: Duration = Duration::from_millis(50);
-
+/// The operator's answer is the 20th label, at which earlier releases wrote a
+/// proposal under the calibration lock (D-01). It is sent while another process
+/// holds that lock, and nothing is written once the lock is free.
 #[test]
-fn an_answer_is_sent_before_calibration_takes_its_lock() {
+fn an_answer_needs_no_calibration_lock_and_writes_no_proposal() {
     let fixture = fixture_with("", "");
     let root = fixture.root();
     seed_labels(root, 19);
@@ -275,6 +87,7 @@ fn an_answer_is_sent_before_calibration_takes_its_lock() {
         .open(&lock_path)
         .expect("open the calibration lock");
     lock.lock().expect("hold the calibration lock");
+    // Below the default option threshold 0.92, so a gate opens.
     let fake = FakeJev::serve(vec![scoring_a(0.99, 0.91)]);
     let mut client = client_for(&fixture, &fake);
 
@@ -286,9 +99,8 @@ fn an_answer_is_sent_before_calibration_takes_its_lock() {
         &["a", "b"],
     );
     let gate_id = fixture.wait_for_gate_id();
-    // The lock is released the moment the reply arrives, not after
-    // `devflow gate answer` exits, which can outlast the server's bounded
-    // lock wait on a loaded host.
+    // The lock is freed the moment the reply arrives, so a writer waiting for
+    // it would still get it.
     let reply = std::thread::scope(|scope| {
         let waiter = scope.spawn(|| {
             let reply = answered(&client, CALL_ID);
@@ -299,39 +111,11 @@ fn an_answer_is_sent_before_calibration_takes_its_lock() {
         waiter.join().expect("the reply waiter")
     });
     assert_eq!(reply["answer"]["option_id"], "a", "{reply}");
+    assert_eq!(fake.request_count(), 1, "one Jev request");
 
-    let started = std::time::Instant::now();
-    loop {
-        let lines = calibration_lines(root);
-        if lines
-            .iter()
-            .any(|line| line["record"] == "proposal" && line["labels_total"] == 20)
-        {
-            assert_eq!(lines.len(), 1, "{lines:#?}");
-            break;
-        }
-        assert!(
-            started.elapsed() < PROPOSAL_WAIT,
-            "no proposal was written after the lock was released: the calibration attempt ran \
-             before the answer was sent ({lines:#?})"
-        );
-        std::thread::sleep(PROPOSAL_POLL);
-    }
-}
-
-/// Run `devflow <args>` in `fixture` as the operator; it must succeed.
-fn devflow_as_operator(fixture: &AskFixture, args: &[&str]) {
-    let output = fixture
-        .devflow()
-        .args(args)
-        .env_remove("DEVFLOW_ANSWERED_BY")
-        .output()
-        .expect("run devflow");
-    assert!(
-        output.status.success(),
-        "devflow {args:?} failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert_server_ended(client);
+    assert_eq!(window_of(root).labels_total, 20, "the answer is a label");
+    assert_no_proposal(root);
 }
 
 /// The question id of the `question_asked` line asking `question`.
@@ -507,9 +291,6 @@ fn an_operator_override_of_a_rule_answer_is_not_a_window_label() {
     assert_eq!(window.labels[0].entry_id, format!("events:{q2}"));
 }
 
-/// The proposal id the history fixtures use.
-const PROPOSAL_ID: &str = "a1b2c3d4e5f60718";
-
 /// A `thresholds` proposal line for `DEFAULT_MODEL` at `pre_check` /
 /// `option`, recorded with no `devflow.toml` keys.
 fn thresholds_line(pre_check: f64, option: f64) -> Value {
@@ -528,37 +309,6 @@ fn thresholds_line(pre_check: f64, option: f64) -> Value {
         "in_force_pre_check_threshold": 0.37,
         "explicit_threshold": null, "explicit_pre_check_threshold": null,
     })
-}
-
-/// An `escalate_all` proposal line for `DEFAULT_MODEL`.
-fn escalate_all_line() -> Value {
-    json!({
-        "v": 1, "record": "proposal", "proposal_id": PROPOSAL_ID, "ts": 1,
-        "model": DEFAULT_MODEL, "labels_total": 20, "window_labels": 20,
-        "last_label": "20:q20", "outcome": "escalate_all",
-        "pre_check_threshold": null, "threshold": null,
-        "rule_pre_check": {"choice": "none_qualifies"},
-        "rule_option": {"choice": "not_computed"},
-        "proposed_pre_check": null, "proposed_option": null,
-        "bounded_by": [], "in_force_threshold": 0.92,
-        "in_force_pre_check_threshold": 0.37,
-        "explicit_threshold": null, "explicit_pre_check_threshold": null,
-    })
-}
-
-/// The operator's approval of [`PROPOSAL_ID`], in the Plan 08 format.
-fn approval_line() -> Value {
-    json!({"v": 1, "record": "approval", "proposal_id": PROPOSAL_ID,
-           "ts": 2, "approved_by": "op"})
-}
-
-/// Write `lines` as the project's `.devflow/calibration.jsonl`.
-fn write_history(root: &Path, lines: &[Value]) {
-    let path = devflow_core::calibration::calibration_path(root);
-    std::fs::create_dir_all(path.parent().expect("the history has a directory"))
-        .expect("create .devflow");
-    let text: String = lines.iter().map(|line| format!("{line}\n")).collect();
-    std::fs::write(path, text).expect("write the calibration history");
 }
 
 /// D-01: an escalate-all record the operator once approved changes nothing: a
@@ -630,9 +380,9 @@ fn a_config_error_escalates_without_asking_jev() {
     );
 }
 
-/// A project with `keys` whose 20 seeded labels make a window that is due;
-/// a live `blocking-human` question opens a gate with no Jev request and is
-/// answered `a`.
+/// A project with `keys` and the 20 seeded labels at which earlier releases
+/// wrote a proposal; a live `blocking-human` question opens a gate with no Jev
+/// request and is answered `a`.
 fn answer_a_blocking_human_question_with(keys: &str) -> AskFixture {
     let fixture = fixture_with(keys, "");
     seed_labels(fixture.root(), 20);
@@ -654,25 +404,17 @@ fn answer_a_blocking_human_question_with(keys: &str) -> AskFixture {
         0,
         "a blocking-human question was scored"
     );
-    assert_after_reply_work_done(client);
+    assert_server_ended(client);
     fixture
 }
 
 #[test]
 fn a_config_error_writes_no_proposal() {
     let broken = answer_a_blocking_human_question_with("exclude_label_phases = \"53.1\"");
-    assert!(
-        !devflow_core::calibration::calibration_path(broken.root()).exists(),
-        "a broken config wrote a proposal: {:#?}",
-        calibration_lines(broken.root())
-    );
+    assert_no_proposal(broken.root());
 
     let valid = answer_a_blocking_human_question_with("");
-    let lines = calibration_lines(valid.root());
-    assert_eq!(lines.len(), 1, "{lines:#?}");
-    assert_eq!(lines[0]["labels_total"], 20, "{lines:#?}");
-    assert_eq!(lines[0]["threshold"], 0.99, "{lines:#?}");
-    assert_eq!(lines[0]["pre_check_threshold"], 0.99, "{lines:#?}");
+    assert_no_proposal(valid.root());
 }
 
 /// D-02: the `calibration` command is gone, so clap refuses it and the old
