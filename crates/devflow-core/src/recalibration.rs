@@ -1,20 +1,22 @@
-//! Jev's test results and the recalibration trigger, derived from the recorded
-//! answers (Phase 55.2 D-07).
+//! Jev's test results, the recalibration trigger and the run it starts,
+//! derived from the recorded answers (Phase 55.2 D-07 to D-10).
 //!
 //! DevFlow keeps testing Jev: a share of the questions Jev would decide goes
 //! to the operator, and the operator may override an answer Jev gave. This
 //! module turns the event log into at most one result per question, and says
-//! when the recent ones hold too many misses. Everything here is pure over one
-//! read of the log; nothing is written.
+//! when the recent ones hold too many misses. Jev then only scores until the
+//! operator has answered [`RUN_ANSWERS`] questions. How far a run has got is
+//! derived from the log on every read, never stored.
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
 use crate::auto_answer::AutoAnswerConfig;
 use crate::phase_id::PhaseId;
 use crate::question::{AnswererKind, answerer_kind};
-use crate::{corpus, events};
+use crate::{corpus, events, workflow};
 
 /// What a question's result says about Jev.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -230,6 +232,95 @@ fn judge(
         return Some(JevResultKind::Miss);
     }
     is_test.then_some(JevResultKind::Pass)
+}
+
+/// The recalibration runs' file name under `.devflow/`.
+pub const RECALIBRATION_FILE: &str = "recalibration.jsonl";
+
+/// The recalibration runs: `.devflow/recalibration.jsonl`.
+pub fn recalibration_path(project_root: &Path) -> PathBuf {
+    workflow::devflow_dir(project_root).join(RECALIBRATION_FILE)
+}
+
+/// The key of a question's auto-answer object that names the recalibration
+/// run the question belongs to.
+pub const RECALIBRATION_RUN_ID_KEY: &str = "recalibration_run_id";
+
+/// Mark a question's auto-answer object as belonging to the run `run_id`.
+pub fn bind_to_run(auto_answer: &mut Value, run_id: &str) {
+    if let Value::Object(fields) = auto_answer {
+        fields.insert(RECALIBRATION_RUN_ID_KEY.into(), run_id.into());
+    }
+}
+
+/// The run a question's auto-answer object belongs to, if any.
+pub fn bound_run_id(auto_answer: &Value) -> Option<&str> {
+    text(auto_answer, RECALIBRATION_RUN_ID_KEY)
+}
+
+/// The operator's answers that complete a run (D-09).
+pub const RUN_ANSWERS: usize = 20;
+
+/// Where recalibration stands for the configured model.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub enum RecalibrationState {
+    /// No run is active, and none to show has completed.
+    Inactive,
+    /// Jev only scores.
+    Active(ActiveRun),
+    /// The last run has its answers and Jev decides again. It stays the
+    /// state until another run starts.
+    Complete(CompletedRun),
+    /// The state could not be read or recorded, so Jev may only score. Holds
+    /// why, in words fit for `devflow status`.
+    Unavailable(String),
+}
+
+/// A run that still needs answers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ActiveRun {
+    /// The run's id, for [`bind_to_run`].
+    pub run_id: String,
+    /// The answers it has, of [`RUN_ANSWERS`].
+    pub answered: usize,
+}
+
+/// A run that has its [`RUN_ANSWERS`] answers.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct CompletedRun {
+    /// The run's id.
+    pub run_id: String,
+    /// The phase of the question whose answer completed it.
+    pub phase: PhaseId,
+    /// That question's id.
+    pub question_id: String,
+    /// How often the operator took Jev's option, by pre-check score.
+    pub pre_check: Vec<AgreementRow>,
+    /// The same by top-option probability.
+    pub top_probability: Vec<AgreementRow>,
+}
+
+/// How often the operator took Jev's option among a run's answers that scored
+/// at or above one level. An answer in the operator's own words did not take
+/// it. A table has one row for each score that occurred, highest first.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub struct AgreementRow {
+    /// The level.
+    pub at_or_above: f64,
+    /// The answers that scored at least that.
+    pub answered: usize,
+    /// Those of them that took Jev's option.
+    pub matched: usize,
+}
+
+/// Where recalibration stands, from one read of the project's files. Nothing
+/// is written; an ask is what starts and ends runs.
+pub fn state(_project_root: &Path, _config: &AutoAnswerConfig) -> RecalibrationState {
+    RecalibrationState::Inactive
 }
 
 /// The string `value` holds under `key`.
@@ -754,5 +845,309 @@ mod tests {
         );
         assert_eq!(window(&lines[..2], &no_tests, None), shows(&["q1"], false));
         assert_eq!(window(&lines, &no_tests, None), shows(&["q1", "q2"], true));
+    }
+
+    /// The run the fixtures below belong to.
+    const RUN: &str = "00000000000000a1";
+
+    /// A `run_started` record, after the ask `seed` at ts 1.
+    fn run_started(run_id: &str, model: &str) -> Value {
+        json!({
+            "v": 1, "record": "run_started", "run_id": run_id, "model": model,
+            "after": { "ts": 1, "question_id": "seed" },
+        })
+    }
+
+    /// A `model_changed` record, after the ask `question_id` at `ts`.
+    fn model_changed(run_id: &str, model: &str, ts: u64, question_id: &str) -> Value {
+        json!({
+            "v": 1, "record": "model_changed", "run_id": run_id, "model": model,
+            "after": { "ts": ts, "question_id": question_id },
+        })
+    }
+
+    /// An ask of [`RUN`], scored `pre_check` and `top` for option `b`.
+    fn run_ask(qid: &str, pre_check: f64, top: f64) -> Value {
+        let mut ask = asked(qid, 2, "escalated");
+        let object = &mut ask["auto_answer"];
+        object["reason"] = json!("recalibrating");
+        object["pre_check"] = json!(pre_check);
+        object["top_probability"] = json!(top);
+        bind_to_run(object, RUN);
+        ask
+    }
+
+    /// An ask of [`RUN`] and the operator's answer to it.
+    fn run_answer(qid: &str, answer: Value) -> Vec<Value> {
+        vec![run_ask(qid, 0.9, 0.97), answered(qid, 2, answer, OPERATOR)]
+    }
+
+    /// `seed`, then `count` questions of [`RUN`] the operator answered with
+    /// Jev's option. All but `seed` share a timestamp, so append order decides.
+    fn run_log(count: usize) -> Vec<Value> {
+        let answers = (1..=count).flat_map(|n| run_answer(&format!("q{n}"), option("b")));
+        std::iter::once(asked("seed", 1, "audit"))
+            .chain(answers)
+            .collect()
+    }
+
+    /// `lines` with `key` of every event set to `value`.
+    fn with_field(mut lines: Vec<Value>, key: &str, value: Value) -> Vec<Value> {
+        for line in &mut lines {
+            line[key] = value.clone();
+        }
+        lines
+    }
+
+    /// `lines` moved to phase 55, run `200`.
+    fn in_phase_55(lines: Vec<Value>) -> Vec<Value> {
+        with_field(
+            with_field(lines, "phase", json!(55)),
+            "run_started_at",
+            json!("200"),
+        )
+    }
+
+    /// The state of a project that holds these events and run records.
+    fn state_of(log: &[Value], records: &[Value], config: &AutoAnswerConfig) -> RecalibrationState {
+        let dir = project(log);
+        let text: String = records.iter().map(|record| format!("{record}\n")).collect();
+        std::fs::write(recalibration_path(dir.path()), text).unwrap();
+        state(dir.path(), config)
+    }
+
+    /// The state of [`RUN`] over these events.
+    fn run_state(log: &[Value]) -> RecalibrationState {
+        state_of(log, &[run_started(RUN, MODEL)], &config())
+    }
+
+    /// The state of [`RUN`] with `answered` answers.
+    fn active(answered: usize) -> RecalibrationState {
+        let run_id = RUN.to_string();
+        RecalibrationState::Active(ActiveRun { run_id, answered })
+    }
+
+    fn completed(state: RecalibrationState) -> CompletedRun {
+        match state {
+            RecalibrationState::Complete(run) => run,
+            other => panic!("the run is not complete: {other:?}"),
+        }
+    }
+
+    /// The table of 20 answers with one score, `matched` of them Jev's option.
+    fn one_level(at_or_above: f64, matched: usize) -> Vec<AgreementRow> {
+        vec![AgreementRow {
+            at_or_above,
+            answered: 20,
+            matched,
+        }]
+    }
+
+    #[test]
+    fn nineteen_answers_keep_the_run_active_and_twenty_complete_it() {
+        assert_eq!(run_state(&run_log(0)), active(0));
+        let nineteen = run_log(19);
+        assert_eq!(run_state(&nineteen), active(19));
+
+        // The next answer completes the run, an option or own words, and
+        // names its question. Own words did not take Jev's option.
+        for (answer, matched) in [(option("b"), 20), (option("a"), 19), (own_words(), 19)] {
+            let log = [nineteen.clone(), run_answer("last", answer)].concat();
+            assert_eq!(
+                completed(run_state(&log)),
+                CompletedRun {
+                    run_id: RUN.to_string(),
+                    phase: PhaseId::new(54),
+                    question_id: "last".to_string(),
+                    pre_check: one_level(0.9, matched),
+                    top_probability: one_level(0.97, matched),
+                }
+            );
+        }
+
+        // A second answer to a counted question and an ask without a valid
+        // score count for nothing.
+        let duplicate = answered("q1", 2, option("a"), OPERATOR);
+        let log = [nineteen.clone(), vec![duplicate]].concat();
+        assert_eq!(run_state(&log), active(19), "answered twice");
+        for key in ["pre_check", "top_probability"] {
+            for score in [Value::Null, json!("0.9"), json!(1.5), json!(-0.1)] {
+                let invalid = recorded(run_answer("last", option("b")), key, score.clone());
+                let log = [nineteen.clone(), invalid].concat();
+                assert_eq!(run_state(&log), active(19), "{key} = {score}");
+            }
+        }
+
+        // Later answers leave the completed run as it was.
+        let twenty = run_log(20);
+        let complete = completed(run_state(&twenty));
+        assert_eq!(complete.question_id, "q20");
+        let later = [
+            twenty.clone(),
+            run_answer("q21", option("a")),
+            vec![answered("q1", 2, option("a"), OPERATOR)],
+        ];
+        assert_eq!(completed(run_state(&later.concat())), complete);
+
+        // The same discard takes phase 55's answer out of the run before the
+        // twentieth answer, and changes nothing after it.
+        let discard = with_field(vec![discarded(55, "200")], "ts", json!(2));
+        let first = [
+            nineteen[..1].to_vec(),
+            in_phase_55(run_answer("other", option("a"))),
+            nineteen[1..37].to_vec(),
+        ]
+        .concat();
+        let last = run_answer("last", option("b"));
+        assert_eq!(run_state(&first), active(19), "the control");
+        let before = [first.clone(), discard.clone(), last.clone()].concat();
+        assert_eq!(run_state(&before), active(19), "discarded before");
+        let undiscarded = completed(run_state(&[first.clone(), last.clone()].concat()));
+        assert_eq!(undiscarded.question_id, "last");
+        assert_eq!(undiscarded.pre_check, one_level(0.9, 19));
+        let after = [first, last, discard].concat();
+        assert_eq!(completed(run_state(&after)), undiscarded, "discarded after");
+    }
+
+    #[test]
+    fn a_runs_tables_count_each_score_on_its_own_axis() {
+        // The scores run in opposite directions, and two questions tie on
+        // each: (pre-check, top probability, answer).
+        let own = own_words();
+        let scored = [
+            (0.9, 0.5, option("b")),
+            (0.9, 0.6, own.clone()),
+            (0.7, 0.99, option("b")),
+            (0.4, 0.99, option("a")),
+        ];
+        let mut log = vec![asked("seed", 1, "audit")];
+        for (index, (pre_check, top, answer)) in scored.into_iter().enumerate() {
+            let qid = format!("scored{index}");
+            log.push(run_ask(&qid, pre_check, top));
+            log.push(answered(&qid, 2, answer, OPERATOR));
+        }
+        for index in 0..16 {
+            let qid = format!("low{index}");
+            log.push(run_ask(&qid, 0.0, 1.0));
+            log.push(answered(&qid, 2, own.clone(), OPERATOR));
+        }
+        let run = completed(run_state(&log));
+        let rows = |table: &[AgreementRow]| -> Vec<(f64, usize, usize)> {
+            table
+                .iter()
+                .map(|row| (row.at_or_above, row.matched, row.answered))
+                .collect()
+        };
+        assert_eq!(
+            rows(&run.pre_check),
+            [(0.9, 1, 2), (0.7, 2, 3), (0.4, 2, 4), (0.0, 2, 20)]
+        );
+        assert_eq!(
+            rows(&run.top_probability),
+            [(1.0, 0, 16), (0.99, 1, 18), (0.6, 1, 19), (0.5, 2, 20)]
+        );
+    }
+
+    #[test]
+    fn a_run_counts_only_the_operators_answers_to_its_own_questions() {
+        let counted = run_answer("q", option("b"));
+        let by = |who: &str| vec![counted[0].clone(), answered("q", 2, option("b"), who)];
+        let field = |key, value| recorded(counted.clone(), key, value);
+        let cases = [
+            ("the control", counted.clone(), 1),
+            ("an agent's answer", by(AGENT), 0),
+            ("a standing answer", by("rule:budget"), 0),
+            ("an unknown answerer", by("unknown"), 0),
+            ("no answer", counted[..1].to_vec(), 0),
+            (
+                "an agent's answer the operator overrode",
+                [by(AGENT), vec![overridden("q", 2, option("a"), OPERATOR)]].concat(),
+                0,
+            ),
+            (
+                "closed before the answer",
+                vec![counted[0].clone(), closed("q", 2), counted[1].clone()],
+                0,
+            ),
+            (
+                "an answer that is neither",
+                vec![counted[0].clone(), answered("q", 2, json!({}), OPERATOR)],
+                0,
+            ),
+            ("another model", field("model", json!("jev-1.15.0")), 0),
+            (
+                "another run",
+                field(RECALIBRATION_RUN_ID_KEY, json!("00000000000000a2")),
+                0,
+            ),
+            ("no run", field(RECALIBRATION_RUN_ID_KEY, Value::Null), 0),
+            (
+                "another reason",
+                field("reason", json!("material_impact")),
+                0,
+            ),
+            ("no pick", field("top_option", Value::Null), 0),
+            ("a pick not offered", field("top_option", json!("z")), 0),
+            (
+                "a run discarded before the answer",
+                vec![
+                    counted[0].clone(),
+                    with_field(vec![discarded(54, "100")], "ts", json!(2)).remove(0),
+                    counted[1].clone(),
+                ],
+                0,
+            ),
+            (
+                "another run of the phase discarded",
+                [
+                    counted.clone(),
+                    with_field(vec![discarded(54, "99")], "ts", json!(2)),
+                ]
+                .concat(),
+                1,
+            ),
+        ];
+        for (name, lines, expected) in cases {
+            let log = [vec![asked("seed", 1, "audit")], lines].concat();
+            assert_eq!(run_state(&log), active(expected), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_model_change_ends_the_run_without_a_table() {
+        const OTHER: &str = "jev-1.15.0";
+        let mut other = config();
+        other.model = OTHER.to_string();
+        let started = run_started(RUN, MODEL);
+        let changed = model_changed(RUN, OTHER, 1, "seed");
+        for count in [19, 20] {
+            let log = run_log(count);
+            assert_eq!(
+                state_of(&log, std::slice::from_ref(&started), &other),
+                RecalibrationState::Inactive,
+                "{count} answers, seen from another model"
+            );
+        }
+        // Back on the run's model, an unrecorded change ended nothing, and a
+        // recorded one did, however many answers came in after it.
+        let twenty = run_log(20);
+        completed(run_state(&twenty));
+        for log in [run_log(19), twenty] {
+            let records = [started.clone(), changed.clone()];
+            assert_eq!(
+                state_of(&log, &records, &config()),
+                RecalibrationState::Inactive
+            );
+        }
+
+        // The next run replaces a completed one's table.
+        let second = run_started("00000000000000a2", MODEL);
+        assert_eq!(
+            state_of(&run_log(20), &[started, second], &config()),
+            RecalibrationState::Active(ActiveRun {
+                run_id: "00000000000000a2".to_string(),
+                answered: 0
+            })
+        );
     }
 }
