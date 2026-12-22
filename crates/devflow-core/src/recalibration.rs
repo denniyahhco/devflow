@@ -8,15 +8,16 @@
 //! operator has answered [`RUN_ANSWERS`] questions. How far a run has got is
 //! derived from the log on every read, never stored.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
+use serde::Deserialize;
 use serde_json::Value;
 
-use crate::auto_answer::AutoAnswerConfig;
+use crate::auto_answer::{AutoAnswerConfig, EscalateReason};
 use crate::phase_id::PhaseId;
 use crate::question::{AnswererKind, answerer_kind};
-use crate::{corpus, events, workflow};
+use crate::{calibration, corpus, events, workflow};
 
 /// What a question's result says about Jev.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -319,8 +320,280 @@ pub struct AgreementRow {
 
 /// Where recalibration stands, from one read of the project's files. Nothing
 /// is written; an ask is what starts and ends runs.
-pub fn state(_project_root: &Path, _config: &AutoAnswerConfig) -> RecalibrationState {
-    RecalibrationState::Inactive
+pub fn state(project_root: &Path, config: &AutoAnswerConfig) -> RecalibrationState {
+    // The records are read first: the log read after them holds every ask they
+    // refer to.
+    let derived = read_records(project_root).and_then(|records| {
+        let log = read_log(project_root)?;
+        derive(&records, &log, config)
+    });
+    derived.unwrap_or_else(RecalibrationState::Unavailable)
+}
+
+/// The version of the run records.
+const SCHEMA_VERSION: u64 = 1;
+
+/// One line of [`RECALIBRATION_FILE`], beside its version `v`.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(tag = "record", rename_all = "snake_case")]
+enum Record {
+    /// A run started.
+    RunStarted {
+        run_id: String,
+        /// The configured model, whose scores the run counts.
+        model: String,
+        after: Anchor,
+    },
+    /// The configured model changed while the run was active, which ended it.
+    ModelChanged {
+        run_id: String,
+        /// The model configured instead.
+        model: String,
+        after: Anchor,
+    },
+}
+
+/// The last ask in the log when a record was written. It is looked up on every
+/// read, since a place in the log is good for that read only.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+struct Anchor {
+    ts: u64,
+    question_id: String,
+}
+
+impl Anchor {
+    /// The ask's place in `log`.
+    fn position(&self, log: &[Value]) -> Option<usize> {
+        log.iter().rposition(|event| {
+            text(event, "event") == Some(events::QUESTION_ASKED)
+                && text(event, "question_id") == Some(self.question_id.as_str())
+                && event.get("ts").and_then(Value::as_u64) == Some(self.ts)
+        })
+    }
+}
+
+/// The run records, oldest first; none when there is no file. One this
+/// version cannot read is an error, since it may be the run in force.
+fn read_records(project_root: &Path) -> Result<Vec<Record>, String> {
+    let text = match std::fs::read_to_string(recalibration_path(project_root)) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => return Err(format!("the recalibration file is unreadable ({error})")),
+    };
+    text.lines()
+        .filter(|line| !line.trim().is_empty())
+        .enumerate()
+        .map(|(index, line)| {
+            let line = serde_json::from_str::<Value>(line).ok();
+            line.filter(|line| line.get("v").and_then(Value::as_u64) == Some(SCHEMA_VERSION))
+                .and_then(|line| serde_json::from_value(line).ok())
+                .ok_or_else(|| damaged(index + 1))
+        })
+        .collect()
+}
+
+/// Why the state is unavailable when a run record cannot be used, by its
+/// number from 1. Its content is not repeated.
+fn damaged(record: usize) -> String {
+    format!("the recalibration file has a record DevFlow cannot use (record {record})")
+}
+
+/// The event log, or why it cannot be used.
+fn read_log(project_root: &Path) -> Result<Vec<Value>, String> {
+    calibration::read_log(project_root)
+        .map_err(|error| format!("the event log is unreadable ({error})"))
+}
+
+/// The last run started.
+struct Run<'a> {
+    id: &'a str,
+    model: &'a str,
+    /// Whether a change of model ended it.
+    model_changed: bool,
+}
+
+/// The last run in `records`, or why they cannot be used: each must refer to
+/// an ask in `log`, start a run under a new id, or end the run before it for
+/// another model.
+fn last_run<'a>(records: &'a [Record], log: &[Value]) -> Result<Option<Run<'a>>, String> {
+    let mut run: Option<Run> = None;
+    let mut ids = HashSet::new();
+    for (index, record) in records.iter().enumerate() {
+        let (Record::RunStarted { after, .. } | Record::ModelChanged { after, .. }) = record;
+        let known = after.position(log).is_some();
+        let valid = match record {
+            Record::RunStarted { run_id, model, .. } => {
+                run = Some(Run {
+                    id: run_id,
+                    model,
+                    model_changed: false,
+                });
+                ids.insert(run_id)
+            }
+            Record::ModelChanged { run_id, model, .. } => run
+                .as_mut()
+                .filter(|run| run.id == run_id && run.model != model && !run.model_changed)
+                .map(|run| run.model_changed = true)
+                .is_some(),
+        };
+        if !(known && valid) {
+            return Err(damaged(index + 1));
+        }
+    }
+    Ok(run)
+}
+
+/// Where recalibration stands for `config.model`, from the run records and the
+/// log, ordered as for [`results`].
+fn derive(
+    records: &[Record],
+    log: &[Value],
+    config: &AutoAnswerConfig,
+) -> Result<RecalibrationState, String> {
+    let run = last_run(records, log)?;
+    let Some(run) = run.filter(|run| !run.model_changed && run.model == config.model) else {
+        return Ok(RecalibrationState::Inactive);
+    };
+    let (answers, completed_by) = run_answers(log, &run);
+    Ok(match completed_by {
+        Some(last) => RecalibrationState::Complete(CompletedRun {
+            run_id: run.id.to_string(),
+            phase: last.phase,
+            question_id: last.question_id.to_string(),
+            pre_check: agreement(&answers, |answer| answer.pre_check),
+            top_probability: agreement(&answers, |answer| answer.top_probability),
+        }),
+        None => RecalibrationState::Active(ActiveRun {
+            run_id: run.id.to_string(),
+            answered: answers.len(),
+        }),
+    })
+}
+
+/// One of the operator's answers a run counts.
+#[derive(Clone, Copy)]
+struct RunAnswer<'a> {
+    phase: PhaseId,
+    question_id: &'a str,
+    /// The pipeline run that asked, which `run_discarded` names.
+    asked_by: Option<&'a str>,
+    pre_check: f64,
+    top_probability: f64,
+    /// Whether the operator took Jev's option.
+    matched: bool,
+}
+
+/// The answers `run` counts in `log`, and the one that completed it. The log
+/// is followed in order: a discard takes out the answers of its pipeline run
+/// that are already in, and nothing after the last answer needed is read, so a
+/// completed run never changes.
+fn run_answers<'a>(log: &'a [Value], run: &Run) -> (Vec<RunAnswer<'a>>, Option<RunAnswer<'a>>) {
+    let mut asked: HashMap<(PhaseId, &str), &Value> = HashMap::new();
+    let mut resolved: HashSet<(PhaseId, &str)> = HashSet::new();
+    let mut discarded: HashSet<(PhaseId, Option<&str>)> = HashSet::new();
+    let mut answers: Vec<RunAnswer> = Vec::new();
+    for event in log {
+        let Some(phase) = PhaseId::from_json(event.get("phase")) else {
+            continue;
+        };
+        let kind = text(event, "event");
+        if kind == Some(events::RUN_DISCARDED) {
+            let started_at = text(event, "started_at");
+            if started_at.is_some() {
+                discarded.insert((phase, started_at));
+                answers.retain(|answer| (answer.phase, answer.asked_by) != (phase, started_at));
+            }
+            continue;
+        }
+        let Some(question_id) = text(event, "question_id") else {
+            continue;
+        };
+        let question = (phase, question_id);
+        match kind {
+            Some(events::QUESTION_ASKED) => {
+                asked.insert(question, event);
+            }
+            // As in `results`, the first answer or close is the question's.
+            Some(events::QUESTION_ANSWERED | events::QUESTION_CLOSED)
+                if resolved.insert(question) =>
+            {
+                let answer = asked
+                    .get(&question)
+                    .and_then(|asked| run_answer(question, asked, event, run))
+                    .filter(|answer| !discarded.contains(&(phase, answer.asked_by)));
+                answers.extend(answer);
+                if answers.len() == RUN_ANSWERS {
+                    return (answers, answer);
+                }
+            }
+            _ => {}
+        }
+    }
+    (answers, None)
+}
+
+/// What `run` counts of a question: an ask Jev scored for it, with a pick the
+/// operator was offered, that the operator answered.
+fn run_answer<'a>(
+    (phase, question_id): (PhaseId, &'a str),
+    asked: &'a Value,
+    resolution: &Value,
+    run: &Run,
+) -> Option<RunAnswer<'a>> {
+    let scored = events::auto_answer_object(asked)?;
+    let score = |key| {
+        let score = scored.get(key).and_then(Value::as_f64);
+        score.filter(|score| (0.0..=1.0).contains(score))
+    };
+    let pick = text(scored, "top_option")?;
+    let offered = asked.get("options")?.as_array()?;
+    let counts = bound_run_id(scored) == Some(run.id)
+        && text(scored, "model") == Some(run.model)
+        && text(scored, "reason") == Some(EscalateReason::Recalibrating.as_str())
+        && offered
+            .iter()
+            .any(|option| text(option, "id") == Some(pick))
+        && text(resolution, "event") == Some(events::QUESTION_ANSWERED)
+        && corpus::is_operator(resolution.get("answered_by"));
+    if !counts {
+        return None;
+    }
+    let answer = resolution.get("answer")?;
+    let matched = match text(answer, "option_id") {
+        Some(option) => option == pick,
+        None => {
+            text(answer, "text")?;
+            false
+        }
+    };
+    Some(RunAnswer {
+        phase,
+        question_id,
+        asked_by: text(asked, "run_started_at"),
+        pre_check: score("pre_check")?,
+        top_probability: score("top_probability")?,
+        matched,
+    })
+}
+
+/// The table of `answers` by `score`.
+fn agreement(answers: &[RunAnswer], score: impl Fn(&RunAnswer) -> f64) -> Vec<AgreementRow> {
+    let mut levels: Vec<f64> = answers.iter().map(&score).collect();
+    levels.sort_by(|a, b| b.total_cmp(a));
+    levels.dedup();
+    let row = |at_or_above| {
+        let reached = |answer: &&RunAnswer| score(answer) >= at_or_above;
+        AgreementRow {
+            at_or_above,
+            answered: answers.iter().filter(reached).count(),
+            matched: answers
+                .iter()
+                .filter(reached)
+                .filter(|answer| answer.matched)
+                .count(),
+        }
+    };
+    levels.into_iter().map(row).collect()
 }
 
 /// The string `value` holds under `key`.
