@@ -819,13 +819,19 @@ mod tests {
 
     /// The ledger view of phase 54 over `events`, at UTC, without colour.
     fn view(events: &[Value]) -> Vec<String> {
+        view_with(events, |_| {})
+    }
+
+    /// [`view`], with `change` made to the folded ledger before it is rendered.
+    fn view_with(events: &[Value], change: impl Fn(&mut Ledger)) -> Vec<String> {
         let dir = tempfile::tempdir().unwrap();
         let path = devflow_core::events::events_path(dir.path());
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         let text: String = events.iter().map(|event| format!("{event}\n")).collect();
         std::fs::write(&path, text).unwrap();
         let phase = PhaseId::new(54);
-        let ledger = history::ledger(dir.path(), phase);
+        let mut ledger = history::ledger(dir.path(), phase);
+        change(&mut ledger);
         let times = answer_times(&history::attempt_timeline(dir.path(), phase));
         render_ledger(&ledger, &times, 0, false)
     }
@@ -1194,5 +1200,120 @@ mod tests {
         }
         assert!(!text.contains("Jev disagreed"), "{text}");
         assert!(!text.contains("audit"), "{text}");
+    }
+
+    /// D-18: with everything but the recorded pick held fixed, an open question's text
+    /// is the same for either pick, and its scores and reason still show. Once it is
+    /// answered, the pick shows.
+    #[test]
+    fn the_recorded_pick_cannot_change_open_ledger_text() {
+        const QUESTION: &str = "Which store?";
+        let labels = ["Use the queue", "Use the table"];
+        let below = "top_probability_below_threshold";
+        let text = |outcome: &str, reason: Option<&str>, pick: &str, answer: bool, keep: bool| {
+            let mut object = scored(outcome, reason, pick, 0.91, Some(0.92));
+            if reason == Some("material_impact") {
+                object["impact"] = json!(0.9);
+            }
+            object["impact_threshold"] = json!(0.5);
+            let mut events = vec![asked(
+                T,
+                "plan",
+                "q-1",
+                QUESTION,
+                options(("queue", labels[0]), ("table", labels[1])),
+                json!({"gate_id": "g-1", "auto_answer": object}),
+            )];
+            if answer {
+                events.push(answered(T + 60, "q-1", "queue", "op", "operator_via_gate"));
+            }
+            // `keep` undoes the fold's own hiding, so the view's rule is tested too.
+            let lines = view_with(&events, |ledger| {
+                for entry in ledger.escalated.iter_mut().chain(&mut ledger.audited) {
+                    if let (true, Some(object)) = (keep, entry.auto_answer.as_mut()) {
+                        object["top_option"] = json!(pick);
+                    }
+                }
+            });
+            block(&lines, QUESTION)
+        };
+        let open_scores = "(Jev 91%, needs 92%; pre-check 78%, needs 37%)";
+        let cases = [
+            (
+                "escalated",
+                Some(below),
+                "Jev was unsure: 91%, needs 92%".to_string(),
+            ),
+            (
+                "escalated",
+                Some("material_impact"),
+                "sent to you: material impact (impact 90%, limit 50%; Jev 91%, needs 92%; \
+                 pre-check 78%, needs 37%)"
+                    .to_string(),
+            ),
+            (
+                "escalated",
+                Some("impact_check_failed"),
+                format!("sent to you: impact check failed {open_scores}"),
+            ),
+            (
+                "escalated",
+                Some("recalibrating"),
+                format!("sent to you: recalibration running {open_scores}"),
+            ),
+            (
+                "escalated",
+                Some("recalibration_unavailable"),
+                format!("sent to you: recalibration unavailable {open_scores}"),
+            ),
+            (
+                "audit",
+                None,
+                format!("test: open, Jev's pick is hidden until you answer {open_scores}"),
+            ),
+        ];
+        for (outcome, reason, expected) in &cases {
+            for keep in [false, true] {
+                let open = text(outcome, *reason, "queue", false, keep);
+                assert_eq!(
+                    open,
+                    text(outcome, *reason, "table", false, keep),
+                    "{outcome} {reason:?}, pick kept: {keep}"
+                );
+                for label in labels {
+                    assert!(!open.contains(label), "{label}:\n{open}");
+                }
+                assert!(
+                    open.lines().any(|line| line.trim() == expected.as_str()),
+                    "{expected}:\n{open}"
+                );
+            }
+            // Control: the same two questions differ once they are answered.
+            let settled = |pick: &str| text(outcome, *reason, pick, true, false);
+            assert_ne!(settled("queue"), settled("table"), "{outcome} {reason:?}");
+        }
+        assert!(
+            text("escalated", Some(below), "table", true, false)
+                .contains("Jev was unsure: 91% for Use the table, needs 92%")
+        );
+        assert!(
+            text("escalated", Some("material_impact"), "table", true, false).contains(
+                "sent to you: material impact (impact 90%, limit 50%; Jev 91% for Use the table, \
+                 needs 92%; pre-check 78%, needs 37%)"
+            )
+        );
+
+        // Reasons without scores, and codes from older logs, still read as before.
+        for (reason, expected) in [
+            ("blocking_human", "only you may answer it (blocking-human)"),
+            (
+                "calibrated_escalate_all",
+                "every question came to you (calibration: escalate all)",
+            ),
+            ("a_later_reason", "sent to you: a_later_reason"),
+        ] {
+            let open = text("escalated", Some(reason), "queue", false, false);
+            assert!(open.lines().any(|line| line.trim() == expected), "{open}");
+        }
     }
 }
