@@ -1218,7 +1218,7 @@ escalated gate)
      **Control:** a gate that never reached Jev says so, and an evaluation that returned no score reads differently
      from both. (#545)
 
-**Plans:** 12/12 plans executed
+**Plans:** 12/12 plans complete
 
 Plans:
 **Wave 1**
@@ -1453,7 +1453,7 @@ exists to fix, only the (unused-by-HYGIENE-03) plans-total figure.
 | 54.7. Unattended dead ends | 14/14 | Complete    | 2026-12-09 |
 | 54.8. Stop, state and recovery integrity | 51/51 | Complete    | 2026-12-13 |
 | 55.1. Review loop before a run finishes | 11/11 | Complete    | 2026-12-20 |
-| 55.2. Auto-answer reach and calibration on evidence | 12/12 | In Progress | - |
+| 55.2. Auto-answer reach and calibration on evidence | 12/12 | Complete    | 2026-12-22 |
 | 56. devflow init and run chaining | 0/0 | Not started | - |
 | 57. Multi-phase chaining | 0/0 | Not started | - |
 
