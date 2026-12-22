@@ -1242,40 +1242,46 @@ mod tests {
     }
 
     /// D-18: with everything but the recorded pick held fixed, an open question's text
-    /// is the same for either pick, and its scores and reason still show. Once it is
-    /// answered, the pick shows.
+    /// is the same for either pick, and its scores and reason still show; so is the text
+    /// of one that closed without an answer. Once it is answered, the pick shows.
     #[test]
     fn the_recorded_pick_cannot_change_open_ledger_text() {
         const QUESTION: &str = "Which store?";
         let labels = ["Use the queue", "Use the table"];
         let below = "top_probability_below_threshold";
-        let text = |outcome: &str, reason: Option<&str>, pick: &str, answer: bool, keep: bool| {
-            let mut object = scored(outcome, reason, pick, 0.91, Some(0.92));
-            if reason == Some("material_impact") {
-                object["impact"] = json!(0.9);
-            }
-            object["impact_threshold"] = json!(0.5);
-            let mut events = vec![asked(
-                T,
-                "plan",
-                "q-1",
-                QUESTION,
-                options(("queue", labels[0]), ("table", labels[1])),
-                json!({"gate_id": "g-1", "auto_answer": object}),
-            )];
-            if answer {
-                events.push(answered(T + 60, "q-1", "queue", "op", "operator_via_gate"));
-            }
-            // `keep` undoes the fold's own hiding, so the view's rule is tested too.
-            let lines = view_with(&events, |ledger| {
-                for entry in ledger.escalated.iter_mut().chain(&mut ledger.audited) {
-                    if let (true, Some(object)) = (keep, entry.auto_answer.as_mut()) {
-                        object["top_option"] = json!(pick);
-                    }
-                }
-            });
-            block(&lines, QUESTION)
+        let answer = || Some(answered(T + 60, "q-1", "queue", "op", "operator_via_gate"));
+        let close = || {
+            Some(json!({
+                "v": 1, "ts": T + 60, "phase": 54, "event": "question_closed",
+                "stage": "plan", "question_id": "q-1", "reason": "run_stopped",
+            }))
         };
+        let text =
+            |outcome: &str, reason: Option<&str>, pick: &str, ended: Option<Value>, keep: bool| {
+                let mut object = scored(outcome, reason, pick, 0.91, Some(0.92));
+                if reason == Some("material_impact") {
+                    object["impact"] = json!(0.9);
+                }
+                object["impact_threshold"] = json!(0.5);
+                let mut events = vec![asked(
+                    T,
+                    "plan",
+                    "q-1",
+                    QUESTION,
+                    options(("queue", labels[0]), ("table", labels[1])),
+                    json!({"gate_id": "g-1", "auto_answer": object}),
+                )];
+                events.extend(ended);
+                // `keep` undoes the fold's own hiding, so the view's rule is tested too.
+                let lines = view_with(&events, |ledger| {
+                    for entry in ledger.escalated.iter_mut().chain(&mut ledger.audited) {
+                        if let (true, Some(object)) = (keep, entry.auto_answer.as_mut()) {
+                            object["top_option"] = json!(pick);
+                        }
+                    }
+                });
+                block(&lines, QUESTION)
+            };
         let open_scores = "(Jev 91%, needs 92%; pre-check 78%, needs 37%)";
         let cases = [
             (
@@ -1313,10 +1319,10 @@ mod tests {
         ];
         for (outcome, reason, expected) in &cases {
             for keep in [false, true] {
-                let open = text(outcome, *reason, "queue", false, keep);
+                let open = text(outcome, *reason, "queue", None, keep);
                 assert_eq!(
                     open,
-                    text(outcome, *reason, "table", false, keep),
+                    text(outcome, *reason, "table", None, keep),
                     "{outcome} {reason:?}, pick kept: {keep}"
                 );
                 for label in labels {
@@ -1326,17 +1332,31 @@ mod tests {
                     open.lines().any(|line| line.trim() == expected.as_str()),
                     "{expected}:\n{open}"
                 );
+                let closed = text(outcome, *reason, "queue", close(), keep);
+                assert!(closed.contains("closed (run_stopped)"), "{closed}");
+                assert_eq!(
+                    closed,
+                    text(outcome, *reason, "table", close(), keep),
+                    "closed, {outcome} {reason:?}, pick kept: {keep}"
+                );
             }
             // Control: the same two questions differ once they are answered.
-            let settled = |pick: &str| text(outcome, *reason, pick, true, false);
+            let settled = |pick: &str| text(outcome, *reason, pick, answer(), false);
             assert_ne!(settled("queue"), settled("table"), "{outcome} {reason:?}");
         }
         assert!(
-            text("escalated", Some(below), "table", true, false)
+            text("escalated", Some(below), "table", answer(), false)
                 .contains("Jev was unsure: 91% for Use the table, needs 92%")
         );
         assert!(
-            text("escalated", Some("material_impact"), "table", true, false).contains(
+            text(
+                "escalated",
+                Some("material_impact"),
+                "table",
+                answer(),
+                false
+            )
+            .contains(
                 "sent to you: material impact (impact 90%, limit 50%; Jev 91% for Use the table, \
                  needs 92%; pre-check 78%, needs 37%)"
             )
@@ -1351,7 +1371,7 @@ mod tests {
             ),
             ("a_later_reason", "sent to you: a_later_reason"),
         ] {
-            let open = text("escalated", Some(reason), "queue", false, false);
+            let open = text("escalated", Some(reason), "queue", None, false);
             assert!(open.lines().any(|line| line.trim() == expected), "{open}");
         }
     }

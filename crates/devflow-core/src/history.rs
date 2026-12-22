@@ -1745,6 +1745,45 @@ mod tests {
         }
     }
 
+    /// 55.2 D-18: a close is no answer, so the pick stays hidden, also when a
+    /// late answer follows the close and is ignored. Control: an answer that
+    /// a late close follows shows it.
+    #[test]
+    fn a_closed_question_hides_jevs_pick() {
+        for (first, late, shown) in [
+            (closed(11, "q-1", "run_stopped"), None, false),
+            (
+                closed(11, "q-1", "timed_out"),
+                Some(answered_by(12, "q-1", "b", "op")),
+                false,
+            ),
+            (
+                answered_by(11, "q-1", "b", "op"),
+                Some(closed(12, "q-1", "timed_out")),
+                true,
+            ),
+        ] {
+            for asked in one_question_per_outcome() {
+                let mut asked = asked;
+                asked["question_id"] = serde_json::json!("q-1");
+                let events: Vec<_> = [Some(asked), Some(first.clone()), late.clone()]
+                    .into_iter()
+                    .flatten()
+                    .collect();
+                let entry = &entries_by_id(&events)["q-1"];
+                assert_eq!(
+                    entry["auto_answer"].get("top_option").is_some(),
+                    shown,
+                    "{entry:#}"
+                );
+                assert_eq!(entry["auto_answer"]["top_probability"], 0.97, "{entry:#}");
+                let rows = auto_answer_rows(&render_events(&events));
+                assert_eq!(rows.len(), 1, "{rows:#?}");
+                assert_eq!(rows[0].contains("0.97 for b"), shown, "{rows:#?}");
+            }
+        }
+    }
+
     #[test]
     fn an_agent_answer_to_an_audit_is_not_scored() {
         let by_agent = ledger_of(&[
