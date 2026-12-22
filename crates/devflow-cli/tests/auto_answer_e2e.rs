@@ -1045,8 +1045,13 @@ fn a_question_cancelled_during_the_model_call_is_not_decided() {
 #[test]
 fn a_decision_that_cannot_be_recorded_is_not_returned() {
     let fixture = auto_answer_fixture(&AutoAnswerToml::at(0.5));
-    std::fs::create_dir_all(devflow_core::events::events_path(fixture.root()))
-        .expect("make events.jsonl a directory");
+    // A link into a missing directory reads as no log and cannot be appended
+    // to. An unreadable log would stop Jev deciding before that (55.2 D-09).
+    let log = devflow_core::events::events_path(fixture.root());
+    std::fs::create_dir_all(log.parent().expect("the log has a directory"))
+        .expect("create .devflow");
+    std::os::unix::fs::symlink(fixture.root().join("missing/events.jsonl"), &log)
+        .expect("link events.jsonl into a missing directory");
     let fake = FakeJev::serve(vec![scoring_a(0.93), routine_impact()]);
     let mut client = auto_answer_client(&fixture, &fake.url(), AskOverrides::default());
     ask(
