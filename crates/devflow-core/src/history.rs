@@ -6,7 +6,7 @@ use crate::phase_id::PhaseId;
 use crate::question::{AnswererKind, QuestionChoice, answerer_kind};
 use crate::{agent_result, events, gates, question};
 use serde::Serialize;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
@@ -118,7 +118,7 @@ pub fn render_timeline(timeline: &AttemptTimeline) -> String {
         return format!("no attempts recorded for phase {}", timeline.phase);
     }
 
-    let resolved = resolved_question_ids(timeline);
+    let resolved = first_resolutions(timeline);
     let mut resolved_so_far = HashSet::new();
     let mut rendered = format!("attempt history for phase {}\n", timeline.phase);
     for entry in &timeline.entries {
@@ -144,21 +144,22 @@ pub fn render_timeline(timeline: &AttemptTimeline) -> String {
 /// What history prints for a field an event did not record.
 const MISSING_FIELD: &str = "<missing field>";
 
-/// The `question_id`s some `question_answered` or `question_closed` event
-/// resolves: an asked question outside this set is still open.
-fn resolved_question_ids(timeline: &AttemptTimeline) -> HashSet<&str> {
-    timeline
-        .entries
-        .iter()
-        .filter_map(|entry| entry.event.as_ref())
-        .filter(|event| {
-            matches!(
-                event.get("event").and_then(|kind| kind.as_str()),
-                Some(events::QUESTION_ANSWERED | events::QUESTION_CLOSED)
-            )
-        })
-        .filter_map(|event| event.get("question_id").and_then(|id| id.as_str()))
-        .collect()
+/// How each question ended, by `question_id`: whether the first
+/// `question_answered` or `question_closed` event naming it is an answer. An
+/// asked question it does not hold is still open.
+fn first_resolutions(timeline: &AttemptTimeline) -> HashMap<&str, bool> {
+    let mut answered = HashMap::new();
+    for event in timeline.entries.iter().filter_map(|e| e.event.as_ref()) {
+        let is_answer = match event_kind(event) {
+            Some(events::QUESTION_ANSWERED) => true,
+            Some(events::QUESTION_CLOSED) => false,
+            _ => continue,
+        };
+        if let Some(id) = event.get("question_id").and_then(|id| id.as_str()) {
+            answered.entry(id).or_insert(is_answer);
+        }
+    }
+    answered
 }
 
 /// The indented sub-lines for a question, override, triage fallback,
@@ -166,28 +167,28 @@ fn resolved_question_ids(timeline: &AttemptTimeline) -> HashSet<&str> {
 /// applied; a later one is shown as ignored.
 fn question_rows<'a>(
     event: &'a serde_json::Value,
-    resolved: &HashSet<&str>,
+    resolved: &HashMap<&str, bool>,
     resolved_so_far: &mut HashSet<&'a str>,
 ) -> String {
     let key = event.get("question_id").and_then(|id| id.as_str());
     let id = text_field(event, "question_id");
     match event.get("event").and_then(|kind| kind.as_str()) {
         Some(events::QUESTION_ASKED) => {
+            let ended = key.and_then(|key| resolved.get(key));
             let mut rows = format!("  question {id}: {}\n", text_field(event, "question"));
             rows.push_str(&format!("  options: {}\n", options_line(event)));
             if let Some(scored) = events::auto_answer_object(event) {
-                let open = !key.is_some_and(|key| resolved.contains(key));
-                let shown = if open {
-                    without_jev_pick(scored)
-                } else {
+                let shown = if ended == Some(&true) {
                     scored.clone()
+                } else {
+                    without_jev_pick(scored)
                 };
                 rows.push_str(&format!("  {}\n", auto_answer_line(&shown, false)));
             }
             if event.get("recommended").is_none() {
                 rows.push_str(&format!("  recommended: {MISSING_FIELD}\n"));
             }
-            if !key.is_some_and(|key| resolved.contains(key)) {
+            if ended.is_none() {
                 rows.push_str("  answer: not yet answered\n");
             }
             rows
@@ -358,7 +359,8 @@ pub struct LedgerEntry {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub run_started_at: Option<String>,
     /// The object auto-answer scored for the question: scores and
-    /// thresholds in force. Serialized as `auto_answer`.
+    /// thresholds in force. Serialized as `auto_answer`. Without `top_option`,
+    /// Jev's pick, while the question has no answer, closed or not.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auto_answer: Option<serde_json::Value>,
     /// The standing answer that decided the question, `{name, option_id}`,
@@ -427,7 +429,7 @@ const NOT_AUTO_ANSWERED: &str = "not_auto_answered";
 pub fn ledger(project_root: &Path, phase: PhaseId) -> Ledger {
     let events = phase_events(project_root, phase);
     let mut entries: Vec<LedgerEntry> = Vec::new();
-    let mut positions: std::collections::HashMap<String, usize> = Default::default();
+    let mut positions: HashMap<String, usize> = Default::default();
     for (timestamp, _, event) in &events {
         if event_kind(event) != Some(events::QUESTION_ASKED) {
             continue;
@@ -467,9 +469,9 @@ pub fn ledger(project_root: &Path, phase: PhaseId) -> Ledger {
             .map(|last| last.answer.clone())
             .or_else(|| entry.answer.clone());
         // Before the category dispatch, so a decided ask whose answer was
-        // never recorded is covered too.
-        let open = entry.answer.is_none() && entry.overrides.is_empty() && entry.closed.is_none();
-        if open {
+        // never recorded is covered too. A close is no answer: the rerun asks
+        // the question again.
+        if entry.answer.is_none() {
             entry.auto_answer = entry.auto_answer.as_ref().map(without_jev_pick);
         }
         if entry.policy.as_deref() == Some(events::ANSWERING_POLICY_STANDING_ANSWER) {
@@ -562,9 +564,9 @@ fn apply_event(
 /// operator although Jev would have decided it (D-18).
 const AUDIT_OUTCOME: &str = "audit";
 
-/// The `auto_answer` keys that name Jev's pick, hidden while any question is
-/// open so the pick cannot anchor the operator's answer. The scores and the
-/// thresholds stay visible (55.2 D-18).
+/// The `auto_answer` keys that name Jev's pick, hidden for any question
+/// without an answer, closed or not, so the pick cannot anchor the operator's
+/// answer. The scores and the thresholds stay visible (55.2 D-18).
 const JEV_PICK_KEYS: [&str; 1] = ["top_option"];
 
 /// Whether `auto_answer` records an audited question.
@@ -878,8 +880,8 @@ fn current_policy(policy: &str) -> String {
 
 /// `auto-answer: <outcome>, pre-check .., top probability ..[, model ..]`.
 /// `with_model` is the ledger's (D-03 keeps the pinned model there);
-/// history shows no model. An object without `top_option` (an open question's
-/// is hidden) gets a line that names no option.
+/// history shows no model. An object without `top_option` (an unanswered
+/// question's is hidden) gets a line that names no option.
 fn auto_answer_line(auto_answer: &serde_json::Value, with_model: bool) -> String {
     let outcome = text_field(auto_answer, "outcome");
     let pick = auto_answer

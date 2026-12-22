@@ -135,12 +135,11 @@ fn scored(entry: &LedgerEntry, key: &str) -> Option<f64> {
     entry.auto_answer.as_ref()?.get(key)?.as_f64()
 }
 
-/// The label of Jev's pick, or `None` while the question is open: no text may name the
-/// pick before the question is settled (55.2 D-18), whatever the fold passed on.
+/// The label of Jev's pick, or `None` while the question has no answer: no text may name
+/// the pick before the operator answers (55.2 D-18), whatever the fold passed on. That
+/// holds for a closed question too, since a rerun asks it again.
 fn shown_pick(entry: &LedgerEntry) -> Option<String> {
-    if entry.answer.is_none() && entry.closed.is_none() {
-        return None;
-    }
+    entry.answer.as_ref()?;
     let top = entry.auto_answer.as_ref()?.get("top_option")?.as_str()?;
     Some(label(entry, top))
 }
@@ -500,7 +499,7 @@ fn plain_reason(entry: &LedgerEntry) -> Option<String> {
                 (Some(top), Some(top_label), Some(needs)) => {
                     format!("Jev was unsure: {top} for {top_label}, needs {needs}")
                 }
-                // An open question's pick is hidden (D-18), its scores are not.
+                // An unanswered question's pick is hidden (D-18), its scores are not.
                 (Some(top), None, Some(needs)) => {
                     format!("Jev was unsure: {top}, needs {needs}")
                 }
@@ -558,7 +557,7 @@ pub(crate) fn failure_words(code: &str) -> Option<&'static str> {
 }
 
 /// The entry's scores as [`scores_shown`] prints them, naming Jev's pick only once the
-/// question is settled.
+/// question is answered.
 fn scores(entry: &LedgerEntry) -> String {
     let pick = shown_pick(entry)
         .map(|pick| format!(" for {pick}"))
