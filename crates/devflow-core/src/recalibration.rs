@@ -354,7 +354,8 @@ pub fn state_for_ask(
 ///
 /// `config` was read before the request, so its model may be an earlier one
 /// than an active run's. That run goes on: only [`state_for_ask`] ends a run
-/// for another model.
+/// for another model. Its thresholds and `config_error` are likewise as they
+/// were at the ask: an edit made since does not stop this from starting a run.
 pub fn state_for_decision(
     project_root: &Path,
     config: &AutoAnswerConfig,
