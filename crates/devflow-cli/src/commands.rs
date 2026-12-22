@@ -5753,6 +5753,18 @@ pub(crate) fn gate_answer(
     gate_id: Option<&str>,
     choice: &QuestionChoice,
 ) -> Result<Option<(Confirmation, crate::wait::WaitFrom)>, CliError> {
+    gate_answer_by(project_root, phase, stage, gate_id, choice, answerer()).map(Some)
+}
+
+/// [`gate_answer`] answering as `answerer`, the resolver's result.
+fn gate_answer_by(
+    project_root: &Path,
+    phase: PhaseId,
+    stage: Option<Stage>,
+    gate_id: Option<&str>,
+    choice: &QuestionChoice,
+    answerer: Result<String, CliError>,
+) -> Result<(Confirmation, crate::wait::WaitFrom), CliError> {
     // A malformed id is refused before anything is read (T-50.1-42).
     gate_id.map(GateId::parse).transpose()?;
     let (cursor, launch) = follow_start(project_root, phase);
@@ -5762,18 +5774,18 @@ pub(crate) fn gate_answer(
         stage,
         gate_id,
         choice,
-        answerer(),
+        answerer,
         &cursor,
     )?;
     let answered = confirmation.gate_id().clone();
-    Ok(Some((
+    Ok((
         confirmation,
         crate::wait::WaitFrom::After {
             cursor,
             launch,
             answered: Some(answered),
         },
-    )))
+    ))
 }
 
 /// The command that answers the question gate `gate_id` at `phase`'s `stage`. It names
@@ -26189,6 +26201,262 @@ recalibration: the run ended after 20 answers and Jev resumed on the thresholds 
         .unwrap();
         for text in read() {
             assert!(!text.contains("recalibration"), "{text}");
+        }
+    }
+
+    /// A live run of `phase` waiting at Code for the answer to a question gate that
+    /// carries `auto_answer`, its runner lock and waiter held here.
+    struct WaitingQuestion {
+        phase: PhaseId,
+        question_id: String,
+        gate_id: GateId,
+        _hold: liveness::Hold,
+        _registration: WaiterRegistration,
+    }
+
+    impl WaitingQuestion {
+        fn open(
+            root: &Path,
+            phase: u32,
+            spec: &devflow_core::question::QuestionSpec,
+            auto_answer: &serde_json::Value,
+        ) -> Self {
+            let phase = PhaseId::new(phase);
+            let mut state = State::new(phase, AgentKind::Claude, Mode::Supervise, root.into());
+            state.stage = Stage::Code;
+            state.verification_baseline_captured = true;
+            workflow::save_state(&state).unwrap();
+            let hold = liveness::claim_runner_lock(root, phase).expect("hold the runner lock");
+            let (opened, registration) = Gates::open_question_registered_with(
+                root,
+                phase,
+                Stage::Code,
+                spec,
+                Some(auto_answer),
+            )
+            .unwrap();
+            log_ask(root, phase, &spec.question_id, auto_answer);
+            Self {
+                phase,
+                question_id: spec.question_id.clone(),
+                gate_id: opened.gate_id,
+                _hold: hold,
+                _registration: registration,
+            }
+        }
+
+        /// Write `choice` as `by`, as `gate answer` does: what it then prints from.
+        fn answer(
+            &self,
+            root: &Path,
+            choice: &QuestionChoice,
+            by: &str,
+        ) -> (Confirmation, crate::wait::WaitFrom) {
+            let gate_id = Some(self.gate_id.as_str());
+            gate_answer_by(root, self.phase, None, gate_id, choice, Ok(by.into())).unwrap()
+        }
+
+        /// Log what the question's server records once it took `by`'s answer.
+        fn log_taken(&self, root: &Path, choice: &QuestionChoice, by: &str) {
+            let question = (self.phase, self.question_id.as_str());
+            let answer = serde_json::to_value(choice).unwrap();
+            log_answer(root, question, self.gate_id.as_str(), answer, by);
+        }
+
+        /// The line `gate answer` prints after one look at the run, `during` having run
+        /// at the start of it.
+        fn line(
+            &self,
+            root: &Path,
+            (confirmation, from): &(Confirmation, crate::wait::WaitFrom),
+            during: impl FnOnce(),
+        ) -> String {
+            let mut during = Some(during);
+            let (line, code) = crate::verb_line::answered_line(
+                root,
+                self.phase,
+                confirmation,
+                from,
+                std::time::Instant::now(),
+                &mut |_| {
+                    if let Some(during) = during.take() {
+                        during();
+                    }
+                },
+            );
+            assert_eq!(code, crate::wait::STILL_RUNNING_EXIT_CODE, "{line}");
+            assert_eq!(line.lines().count(), 1, "{line}");
+            assert!(!line.chars().any(char::is_control), "{line:?}");
+            let follow = format!(" taken at the code gate {}; still running", self.gate_id);
+            assert!(line.contains(&follow), "{line}");
+            line
+        }
+    }
+
+    /// 55.2 D-18, D-10, in a process of its own (runner locks are held here): the line
+    /// `gate answer` prints names Jev's pick, its probability and whether the answer
+    /// agrees. It says that the answer ended recalibration only once the log holds the
+    /// answer and the run names that question as its last: not from the written answer
+    /// alone, not for a second answer given at the same time, and never for an agent's.
+    #[test]
+    fn the_twentieth_answer_confirms_the_run_ended() {
+        const NAME: &str = "commands::tests::the_twentieth_answer_confirms_the_run_ended";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            run_runner_liveness_child(NAME, &[]);
+            return;
+        }
+        const ENDED: &str = "; your answer ended recalibration and Jev resumed (its agreement \
+                             table is in `devflow status`)";
+        const UNKNOWN: &str = "; whether your answer ended recalibration is not known yet: see \
+                               `devflow status`";
+        let option = |id: &str| QuestionChoice::Option {
+            option_id: id.to_string(),
+        };
+        let picked = option("budget-300");
+        // A project one answer short of `RUN_ANSWERS` when `answers` is 19.
+        let project_with = |answers: usize| {
+            let (dir, run_id) = recalibrating_project();
+            for n in 0..answers {
+                log_run_answer(dir.path(), &run_id, n);
+            }
+            (dir, run_id)
+        };
+        let says_nothing_more = |line: &str| {
+            assert!(!line.contains("recalibration"), "{line}");
+        };
+
+        // The pick, its probability and the agreement. Only the pick differs between the
+        // first two.
+        let (dir, _run_id) = project_with(0);
+        let root = dir.path();
+        let mut spec = budget_question();
+        spec.options[2].label = "300 s\n\u{1b}[2Jforged".to_string();
+        let mut test = published(&devflow_core::auto_answer::AutoAnswerOutcome::Audited {
+            scores: jev_scores(0.97),
+            draw: 0.05,
+        });
+        let mut confirm = |phase: u32, pick: &str, choice: &QuestionChoice| {
+            test["top_option"] = pick.into();
+            let question = WaitingQuestion::open(root, phase, &spec, &test);
+            let answered = question.answer(root, choice, "op");
+            let line = question.line(root, &answered, || {});
+            says_nothing_more(&line);
+            line
+        };
+        let same = confirm(5581, "budget-120", &option("budget-120"));
+        let other = confirm(5582, "budget-300", &option("budget-120"));
+        let words = QuestionChoice::Text {
+            text: "neither".to_string(),
+        };
+        let own_words = confirm(5583, "budget-120", &words);
+        for (line, start) in [
+            (
+                same,
+                "phase 5581: answer \"budget-120\" (agrees with Jev, which picked \"120 s\" at \
+                 97%) taken at ",
+            ),
+            (
+                other,
+                "phase 5582: answer \"budget-120\" (disagrees with Jev, which picked \"300 s",
+            ),
+            (
+                own_words,
+                "phase 5583: answer \"neither\" (in own words; Jev picked \"120 s\" at 97%) taken \
+                 at ",
+            ),
+        ] {
+            assert!(line.starts_with(start), "`{start}` does not open: {line}");
+        }
+        // A question Jev did not score has nothing to name.
+        let unscored = serde_json::json!({"outcome": "not_reached", "why": "no_threshold"});
+        let question = WaitingQuestion::open(root, 5584, &budget_question(), &unscored);
+        let refused = gate_answer_by(
+            root,
+            question.phase,
+            None,
+            Some(GateId::new().as_str()),
+            &picked,
+            Ok("op".into()),
+        );
+        assert!(refused.is_err(), "a stale gate id has no confirmation");
+        let line = question.line(root, &question.answer(root, &picked, "op"), || {});
+        assert!(!line.contains("Jev"), "{line}");
+        says_nothing_more(&line);
+
+        // The answer that is the 20th, recorded while the verb follows, before the follow
+        // starts, or not before it ends.
+        for recorded in ["during", "before", "never"] {
+            let (dir, run_id) = project_with(19);
+            let root = dir.path();
+            let scored = recalibrating(&run_id, 0.8, 0.97);
+            let question = WaitingQuestion::open(root, 5585, &budget_question(), &scored);
+            let answered = question.answer(root, &picked, "op");
+            let taken = || question.log_taken(root, &picked, "op");
+            if recorded == "before" {
+                taken();
+            }
+            let line = question.line(root, &answered, || {
+                if recorded == "during" {
+                    taken();
+                }
+            });
+            let expected = if recorded == "never" { UNKNOWN } else { ENDED };
+            assert!(line.ends_with(expected), "recorded {recorded}: {line}");
+        }
+
+        // The same answer when it is the 19th, an agent's, or closed without being taken.
+        for (case, answers, by) in [
+            ("nineteenth", 18, "op"),
+            ("agent", 19, "agent:claude"),
+            ("agent, unrecorded", 19, "agent:claude"),
+            ("closed", 19, "op"),
+        ] {
+            let (dir, run_id) = project_with(answers);
+            let root = dir.path();
+            let scored = recalibrating(&run_id, 0.8, 0.97);
+            let question = WaitingQuestion::open(root, 5586, &budget_question(), &scored);
+            let answered = question.answer(root, &picked, by);
+            match case {
+                "agent, unrecorded" => {}
+                "closed" => events::emit(
+                    root,
+                    question.phase,
+                    events::QUESTION_CLOSED,
+                    serde_json::json!({
+                        "stage": "code", "question_id": question.question_id,
+                        "gate_id": question.gate_id.as_str(), "reason": "timed_out",
+                    }),
+                ),
+                _ => question.log_taken(root, &picked, by),
+            }
+            says_nothing_more(&question.line(root, &answered, || {}));
+        }
+
+        // Two answers given at the same time: the one recorded first ended it, whichever
+        // of the two verbs looks first.
+        for first_recorded in [0, 1] {
+            for first_to_look in [0, 1] {
+                let (dir, run_id) = project_with(19);
+                let root = dir.path();
+                let scored = recalibrating(&run_id, 0.8, 0.97);
+                let both = [5587, 5588].map(|phase| {
+                    let question = WaitingQuestion::open(root, phase, &budget_question(), &scored);
+                    let answered = question.answer(root, &picked, "op");
+                    (question, answered)
+                });
+                for at in [first_recorded, 1 - first_recorded] {
+                    both[at].0.log_taken(root, &picked, "op");
+                }
+                for at in [first_to_look, 1 - first_to_look] {
+                    let (question, answered) = &both[at];
+                    let line = question.line(root, answered, || {});
+                    if at == first_recorded {
+                        assert!(line.ends_with(ENDED), "{line}");
+                    } else {
+                        says_nothing_more(&line);
+                    }
+                }
+            }
         }
     }
 

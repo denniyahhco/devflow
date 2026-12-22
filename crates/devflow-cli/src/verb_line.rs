@@ -221,6 +221,25 @@ fn resolved_since(project_root: &Path, phase: PhaseId, gate: &GateId, from: u64)
         })
 }
 
+/// The answering verb's one line and its exit code, after following the run until
+/// `deadline`; `on_read` is [`wait::wait_with`]'s seam.
+pub(crate) fn answered_line(
+    root: &Path,
+    phase: PhaseId,
+    confirmation: &Confirmation,
+    from: &WaitFrom,
+    deadline: std::time::Instant,
+    on_read: &mut dyn FnMut(wait::ReadPhase),
+) -> (String, i32) {
+    match confirmation.pickup {
+        Pickup::NoWaiter => (no_waiter_line(phase, confirmation), 1),
+        Pickup::Live => {
+            let outcome = wait::wait_with(root, phase, from, deadline, on_read);
+            (line(phase, confirmation, &outcome.line), outcome.code)
+        }
+    }
+}
+
 /// Print the answering verb's one line and exit with its code; `None` (an abort, which
 /// printed its own report) returns at once. A written answer nothing will act on prints
 /// [`no_waiter_line`] and exits 1; otherwise the run is followed from `from` for
@@ -234,18 +253,8 @@ pub(crate) fn print_and_exit(
     let Some((confirmation, from)) = answered else {
         return Ok(());
     };
-    let (text, code) = match confirmation.pickup {
-        Pickup::NoWaiter => (no_waiter_line(phase, &confirmation), 1),
-        Pickup::Live => {
-            let outcome = wait::wait(
-                root,
-                phase,
-                &from,
-                std::time::Instant::now() + wait::WAIT_BOUND,
-            );
-            (line(phase, &confirmation, &outcome.line), outcome.code)
-        }
-    };
+    let deadline = std::time::Instant::now() + wait::WAIT_BOUND;
+    let (text, code) = answered_line(root, phase, &confirmation, &from, deadline, &mut |_| {});
     println!("{text}");
     use std::io::Write as _;
     let _ = std::io::stdout().flush();
