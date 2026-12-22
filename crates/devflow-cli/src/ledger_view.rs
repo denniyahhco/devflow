@@ -126,7 +126,7 @@ fn answer_shown(entry: &LedgerEntry, answer: &Value) -> String {
 }
 
 /// A share as a whole percent: `0.96` → `96%`.
-fn percent(share: f64) -> String {
+pub(crate) fn percent(share: f64) -> String {
     format!("{:.0}%", share * 100.0)
 }
 

@@ -43,6 +43,7 @@ use devflow_core::liveness;
 use devflow_core::mode::Mode;
 use devflow_core::phase_id::PhaseId;
 use devflow_core::question::QuestionChoice;
+use devflow_core::recalibration::{self, RecalibrationState};
 use devflow_core::registry;
 use devflow_core::stage::Stage;
 use devflow_core::state::{AgentKind, State};
@@ -4622,9 +4623,15 @@ fn status_report(project_root: &Path, verbose: bool, colour: bool) -> Result<Str
         })
         .collect();
     // devflow.toml is read once per call, not per phase; the project-level
-    // auto-answer and thresholds lines are printed once, right after `project_root:`.
+    // auto-answer, thresholds and recalibration lines are printed once, right after
+    // `project_root:`.
     let base_url = std::env::var("TYPESAFE_BASE_URL").ok();
-    let project_lines = project_status_lines(auto_answer.as_ref(), base_url.as_deref(), verbose);
+    let project_lines = project_status_lines(
+        project_root,
+        auto_answer.as_ref(),
+        base_url.as_deref(),
+        verbose,
+    );
     let auto_answer_config = auto_answer.as_ref().and_then(StatusAutoAnswer::config);
     let states: Vec<State> = rows
         .iter()
@@ -4772,28 +4779,85 @@ fn status_report(project_root: &Path, verbose: bool, colour: bool) -> Result<Str
     Ok(out)
 }
 
-/// `status`'s project-level lines: the auto-answer line, then the thresholds line when
-/// auto-answer is configured and on. Without `verbose` (#513, D-16) they lose their indent.
+/// `status`'s project-level lines: the auto-answer line, then, when auto-answer is
+/// configured and on, the thresholds line and [`recalibration_lines`]. Without `verbose`
+/// (#513, D-16) they lose their indent.
 fn project_status_lines(
+    project_root: &Path,
     auto_answer: Option<&StatusAutoAnswer>,
     base_url: Option<&str>,
     verbose: bool,
 ) -> Vec<String> {
-    let thresholds = auto_answer
+    let on = auto_answer
         .and_then(StatusAutoAnswer::config)
-        .filter(|config| config.enabled)
-        .map(thresholds_line);
+        .filter(|config| config.enabled);
+    let recalibration =
+        on.map(|config| recalibration_lines(&recalibration::state(project_root, config), config));
     project_auto_answer_line(auto_answer, base_url)
         .into_iter()
-        .chain(thresholds)
-        .map(|line| {
-            if verbose {
-                line
-            } else {
-                line.trim_start().to_string()
-            }
+        .chain(on.map(thresholds_line))
+        .chain(recalibration.into_iter().flatten())
+        .map(|line| match line.strip_prefix("  ") {
+            Some(unindented) if !verbose => unindented.to_string(),
+            _ => line,
         })
         .collect()
+}
+
+/// `status`'s lines about recalibration (55.2 D-09, D-10): how many answers an active run
+/// has, a completed run's agreement tables until the next run starts, or why the state
+/// cannot be used; none without a run of the configured model.
+fn recalibration_lines(state: &RecalibrationState, config: &AutoAnswerConfig) -> Vec<String> {
+    let needed = recalibration::RUN_ANSWERS;
+    let run = match state {
+        RecalibrationState::Active(run) => {
+            return vec![format!(
+                "  recalibration: {} of {needed} answers; Jev only scores and decides nothing \
+                 until all {needed} are in",
+                run.answered
+            )];
+        }
+        RecalibrationState::Unavailable(why) => {
+            return vec![format!(
+                "  recalibration: unavailable, so Jev only scores and decides nothing: {why}"
+            )];
+        }
+        RecalibrationState::Complete(run) => run,
+        _ => return Vec::new(),
+    };
+    let ended = if jev_may_decide(config) {
+        " and Jev resumed on the thresholds above"
+    } else {
+        ", but Jev decides nothing on the thresholds above"
+    };
+    let table = |score: &'static str, rows: &[recalibration::AgreementRow]| {
+        let row = |row: &recalibration::AgreementRow| {
+            format!(
+                "      {score} score {} or more: {} of {} ({})",
+                row.at_or_above,
+                row.matched,
+                row.answered,
+                crate::ledger_view::percent(row.matched as f64 / row.answered as f64)
+            )
+        };
+        rows.iter().map(row).collect::<Vec<_>>()
+    };
+    let mut lines = vec![
+        format!("  recalibration: the run ended after {needed} answers{ended}"),
+        "    how often you took Jev's option (an answer in your own words did not):".to_string(),
+    ];
+    lines.extend(table("option", &run.top_probability));
+    lines.extend(table("pre-check", &run.pre_check));
+    lines
+}
+
+/// Whether `config` lets Jev decide a question at all: every threshold is in force and
+/// nothing makes it score only.
+fn jev_may_decide(config: &AutoAnswerConfig) -> bool {
+    config.shadow_scoring.is_none()
+        && config.threshold.is_some()
+        && config.pre_check_threshold.is_some()
+        && config.impact_threshold.is_some()
 }
 
 /// One phase as the default `status` view reads it (#513, D-16).
@@ -25789,12 +25853,15 @@ mod tests {
     /// `root`'s project-level status lines as the default view (or, with `verbose`,
     /// the verbose view) prints them.
     fn project_lines_of(root: &Path, verbose: bool) -> Vec<String> {
-        project_lines_for(config::auto_answer_config(root), verbose)
+        let auto_answer = StatusAutoAnswer::Configured(config::auto_answer_config(root));
+        project_status_lines(root, Some(&auto_answer), None, verbose)
     }
 
-    /// [`project_lines_of`] for `config`.
+    /// [`project_lines_of`] for `config` in a project with no questions.
     fn project_lines_for(config: AutoAnswerConfig, verbose: bool) -> Vec<String> {
-        project_status_lines(Some(&StatusAutoAnswer::Configured(config)), None, verbose)
+        let dir = tempfile::tempdir().unwrap();
+        let auto_answer = StatusAutoAnswer::Configured(config);
+        project_status_lines(dir.path(), Some(&auto_answer), None, verbose)
     }
 
     /// D-04a, D-13: the thresholds line names each value as configured and where it came
