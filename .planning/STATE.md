@@ -5,16 +5,16 @@ milestone_name: milestone (ACTIVE — Session Continuity)
 current_phase: "55.2"
 current_phase_name: Auto-answer reach and calibration on evidence
 status: executing
-stopped_at: Completed 55.2-06-PLAN.md
-last_updated: "2026-12-22T01:05:36.979Z"
+stopped_at: Completed 55.2-07-PLAN.md
+last_updated: "2026-12-22T01:51:28.379Z"
 last_activity: 2026-12-21
 last_activity_desc: Phase 55.2 execution started
-state_head: d953b062c3102911612bd405590282b781b2d37a
+state_head: c3f4f0af3bf8b13e333d149870ffba6ee5ab93c3
 progress:
   total_phases: 20
   completed_phases: 1
   total_plans: 310
-  completed_plans: 304
+  completed_plans: 305
   percent: 5
 last_gate_trip: 54.8-43/1
 ---
@@ -180,7 +180,7 @@ change earns 2.0.
 ## Current Position
 
 Phase: 55.2 (Auto-answer reach and calibration on evidence) — EXECUTING
-Plan: 7 of 12
+Plan: 8 of 12
 Status: Ready to execute
 Last activity: 2026-12-21 — Phase 55.2 execution started
 ## Recently Shipped
@@ -1436,6 +1436,8 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 55.2]: [auto] Recalibration trigger: a question Jev decided is a miss or no result, never a pass (D-07), so untouched decisions cannot push misses out of the last five
 - [Phase 55.2]: [auto] An open test and the four impact and recalibration reasons in the text ledger show every recorded score with its limit, including a passing pre-check, because D-18 as amended asks for them
 - [Phase 55.2]: [auto] Recalibration run records refer to the last question_asked by timestamp and question id, because only asks are bounded by them; a log without that ask makes the state unavailable instead of restarting the count
+- [Phase 55.2]: [auto] The ask server reads recalibration again after the impact check as well as after scoring, because a run started during that call would otherwise not stop the decision
+- [Phase 55.2]: [auto] In an active run a question under a model without thresholds escalates as recalibrating, not unmeasured_model, so it counts for the run (D-09)
 
 ## Roadmap Evolution
 
@@ -1844,11 +1846,12 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 55.2 P04 | 14min | 2 tasks | 2 files |
 | Phase 55.2 P05 | 15min | 2 tasks | 1 files |
 | Phase 55.2 P06 | 20min | 2 tasks | 5 files |
+| Phase 55.2 P07 | 25min | 2 tasks | 7 files |
 
 ## Session
 
-**Last session:** 2026-12-22T01:05:29.501Z
-**Stopped at:** Completed 55.2-06-PLAN.md
+**Last session:** 2026-12-22T01:51:20.655Z
+**Stopped at:** Completed 55.2-07-PLAN.md
 **Resume file:** None
 
 ## Operator Next Steps
