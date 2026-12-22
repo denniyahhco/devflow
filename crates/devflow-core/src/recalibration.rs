@@ -10,6 +10,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde::Deserialize;
 use serde_json::Value;
@@ -319,7 +320,7 @@ pub struct AgreementRow {
 }
 
 /// Where recalibration stands, from one read of the project's files. Nothing
-/// is written; an ask is what starts and ends runs.
+/// is written; [`state_for_ask`] starts and ends runs.
 pub fn state(project_root: &Path, config: &AutoAnswerConfig) -> RecalibrationState {
     // The records are read first: the log read after them holds every ask they
     // refer to.
@@ -328,6 +329,15 @@ pub fn state(project_root: &Path, config: &AutoAnswerConfig) -> RecalibrationSta
         derive(&records, &log, config)
     });
     derived.unwrap_or_else(RecalibrationState::Unavailable)
+}
+
+/// [`state`] for a question Jev is about to score.
+pub fn state_for_ask(
+    project_root: &Path,
+    config: &AutoAnswerConfig,
+    _lock_wait: Duration,
+) -> RecalibrationState {
+    state(project_root, config)
 }
 
 /// The version of the run records.
@@ -1388,11 +1398,10 @@ mod tests {
 
     #[test]
     fn a_model_change_ends_the_run_without_a_table() {
-        const OTHER: &str = "jev-1.15.0";
         let mut other = config();
-        other.model = OTHER.to_string();
+        other.model = OTHER_MODEL.to_string();
         let started = run_started(RUN, MODEL);
-        let changed = model_changed(RUN, OTHER, 1, "seed");
+        let changed = model_changed(RUN, OTHER_MODEL, 1, "seed");
         for count in [19, 20] {
             let log = run_log(count);
             assert_eq!(
@@ -1422,5 +1431,320 @@ mod tests {
                 answered: 0
             })
         );
+    }
+
+    /// Long enough for any lock these tests take.
+    const LOCK_WAIT: Duration = Duration::from_secs(20);
+
+    const OTHER_MODEL: &str = "jev-1.15.0";
+
+    /// The model changed to one with no measured thresholds.
+    fn other_model() -> AutoAnswerConfig {
+        let mut other = AutoAnswerConfig::with_thresholds(None, None);
+        other.model = OTHER_MODEL.to_string();
+        other
+    }
+
+    /// Two tests Jev missed, which call for a run.
+    fn tripped() -> Vec<Value> {
+        [missed("q1", 1), missed("q2", 2)].concat()
+    }
+
+    /// Append `lines` to the project's event log.
+    fn append(root: &Path, lines: &[Value]) {
+        let path = events::events_path(root);
+        let mut text = std::fs::read_to_string(&path).unwrap();
+        text.extend(lines.iter().map(|line| format!("{line}\n")));
+        std::fs::write(path, text).unwrap();
+    }
+
+    /// The run records on disk.
+    fn journal(root: &Path) -> Vec<Value> {
+        std::fs::read_to_string(recalibration_path(root))
+            .unwrap_or_default()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    /// The active run's id, checked to have no answers yet.
+    fn new_run(state: &RecalibrationState) -> String {
+        match state {
+            RecalibrationState::Active(run) => {
+                assert_eq!(run.answered, 0);
+                run.run_id.clone()
+            }
+            other => panic!("no run is active: {other:?}"),
+        }
+    }
+
+    fn unavailable(state: RecalibrationState) -> String {
+        match state {
+            RecalibrationState::Unavailable(reason) => reason,
+            other => panic!("the state is available: {other:?}"),
+        }
+    }
+
+    /// Every file and directory under `root`, with the files' bytes.
+    fn tree(root: &Path) -> Vec<(PathBuf, Option<Vec<u8>>)> {
+        let mut found = Vec::new();
+        let mut directories = vec![root.to_path_buf()];
+        while let Some(directory) = directories.pop() {
+            for entry in std::fs::read_dir(directory).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    directories.push(path.clone());
+                    found.push((path, None));
+                } else {
+                    let bytes = std::fs::read(&path).unwrap();
+                    found.push((path, Some(bytes)));
+                }
+            }
+        }
+        found.sort();
+        found
+    }
+
+    /// Take the calibration lock; dropping the file releases it.
+    fn hold_lock(root: &Path) -> std::fs::File {
+        let lock = std::fs::File::options()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(calibration::calibration_lock_path(root))
+            .unwrap();
+        lock.lock().unwrap();
+        lock
+    }
+
+    /// Whether `count` callers came to wait for the calibration lock of `root`.
+    fn waited_on(root: &Path, count: usize) -> bool {
+        let lock_path = calibration::calibration_lock_path(root);
+        let started = std::time::Instant::now();
+        while started.elapsed() < LOCK_WAIT {
+            let waiters = calibration::CALIBRATION_LOCK_WAITERS.lock().unwrap();
+            if waiters.iter().filter(|path| **path == lock_path).count() == count {
+                return true;
+            }
+            drop(waiters);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        false
+    }
+
+    #[test]
+    fn recalibration_starts_once_under_concurrency_and_fails_safe() {
+        // Two asks that both saw the trigger before either could record it.
+        let dir = project(&tripped());
+        let root = dir.path();
+        let lock = hold_lock(root);
+        let ask = || state_for_ask(root, &config(), LOCK_WAIT);
+        let ([first, second], both_waited) = std::thread::scope(|scope| {
+            let asks = [scope.spawn(ask), scope.spawn(ask)];
+            let both_waited = waited_on(root, 2);
+            drop(lock);
+            (asks.map(|ask| ask.join().unwrap()), both_waited)
+        });
+        let run_id = new_run(&first);
+        assert_eq!(first, second);
+        assert!(both_waited, "both asks read the trigger before a start");
+        let started = json!({
+            "v": 1, "record": "run_started", "run_id": run_id, "model": MODEL,
+            "after": { "ts": 2, "question_id": "q2" },
+        });
+        assert_eq!(journal(root), std::slice::from_ref(&started));
+        assert_eq!(ask(), first, "a later ask joins the run");
+        assert_eq!(journal(root).len(), 1);
+
+        // Only an ask records that the model changed, once, and the run stays
+        // ended when the model comes back, although nothing was scored since.
+        let before = tree(root);
+        assert_eq!(state(root, &other_model()), RecalibrationState::Inactive);
+        assert_eq!(tree(root), before, "a read under the other model");
+        let changed = json!({
+            "v": 1, "record": "model_changed", "run_id": run_id, "model": OTHER_MODEL,
+            "after": { "ts": 2, "question_id": "q2" },
+        });
+        let mut records = vec![started, changed];
+        for _ in 0..2 {
+            assert_eq!(
+                state_for_ask(root, &other_model(), LOCK_WAIT),
+                RecalibrationState::Inactive
+            );
+            assert_eq!(journal(root), records);
+        }
+        assert_eq!(state(root, &config()), RecalibrationState::Inactive);
+        assert_eq!(
+            ask(),
+            RecalibrationState::Inactive,
+            "old misses count again"
+        );
+        assert_eq!(journal(root), records);
+
+        // New misses start another run.
+        append(root, &[missed("q3", 3), missed("q4", 4)].concat());
+        let next = new_run(&ask());
+        assert_ne!(next, run_id);
+        records.push(json!({
+            "v": 1, "record": "run_started", "run_id": next, "model": MODEL,
+            "after": { "ts": 4, "question_id": "q4" },
+        }));
+        assert_eq!(journal(root), records);
+
+        // A read creates nothing, whether or not there is anything to read.
+        for lines in [vec![], tripped()] {
+            let dir = project(&lines);
+            let before = tree(dir.path());
+            assert_eq!(state(dir.path(), &config()), RecalibrationState::Inactive);
+            assert_eq!(tree(dir.path()), before);
+        }
+
+        // Records that cannot be used, and a torn event, are never written
+        // over or read as no run. The reason does not repeat them.
+        let started = |run_id| run_started(run_id, MODEL).to_string();
+        let ended = |run_id| model_changed(run_id, OTHER_MODEL, 1, "q1").to_string();
+        let on_q1 = |line: String| line.replace("seed", "q1");
+        let mut future = run_started(RUN, MODEL);
+        future["v"] = json!(2);
+        let mut no_model = run_started(RUN, MODEL);
+        no_model["model"] = Value::Null;
+        let damaged = [
+            ("torn", vec!["{\"private\":".to_string()]),
+            ("a later version", vec![on_q1(future.to_string())]),
+            (
+                "an unknown record",
+                vec![on_q1(started(RUN)).replace("run_started", "private")],
+            ),
+            ("no model", vec![on_q1(no_model.to_string())]),
+            ("an ask not in the log", vec![started(RUN)]),
+            ("one run twice", vec![on_q1(started(RUN)); 2]),
+            ("a change without a run", vec![ended(RUN)]),
+            (
+                "a change of another run",
+                vec![on_q1(started(RUN)), ended("private")],
+            ),
+            (
+                "two changes of one run",
+                vec![on_q1(started(RUN)), ended(RUN), ended(RUN)],
+            ),
+            (
+                "a change to the same model",
+                vec![
+                    on_q1(started(RUN)),
+                    model_changed(RUN, MODEL, 1, "q1").to_string(),
+                ],
+            ),
+        ];
+        for (name, lines) in damaged {
+            let dir = project(&tripped());
+            let root = dir.path();
+            std::fs::write(recalibration_path(root), lines.join("\n")).unwrap();
+            let before = tree(root);
+            for state in [
+                state(root, &config()),
+                state_for_ask(root, &config(), LOCK_WAIT),
+            ] {
+                let reason = unavailable(state);
+                assert!(
+                    reason.contains("the recalibration file"),
+                    "{name}: {reason}"
+                );
+                assert!(!reason.contains("private"), "{name}: {reason}");
+            }
+            assert_eq!(tree(root), before, "{name}");
+        }
+        let dir = project(&tripped());
+        let root = dir.path();
+        let log = std::fs::read_to_string(events::events_path(root)).unwrap();
+        std::fs::write(events::events_path(root), log + "{\"private\":").unwrap();
+        let before = tree(root);
+        for state in [
+            state(root, &config()),
+            state_for_ask(root, &config(), LOCK_WAIT),
+        ] {
+            let reason = unavailable(state);
+            assert!(reason.contains("the event log is unreadable"), "{reason}");
+            assert!(!reason.contains("private"), "{reason}");
+        }
+        assert_eq!(tree(root), before, "a torn event");
+    }
+
+    #[test]
+    fn a_start_that_could_not_be_recorded_is_retried_without_a_second_run() {
+        // The lock stayed busy for as long as the ask could wait.
+        let dir = project(&tripped());
+        let root = dir.path();
+        workflow::ensure_devflow_dir(&workflow::devflow_dir(root)).unwrap();
+        let ask = |wait| state_for_ask(root, &config(), wait);
+        let lock = hold_lock(root);
+        let reason = unavailable(ask(Duration::from_millis(60)));
+        assert!(reason.contains("lock"), "{reason}");
+        assert!(!recalibration_path(root).exists());
+        drop(lock);
+
+        // The record reached the file, but not durably.
+        crate::durable::fail_next_dir_fsync_of(&workflow::devflow_dir(root));
+        let reason = unavailable(ask(LOCK_WAIT));
+        assert!(reason.contains("could not be recorded"), "{reason}");
+        let records = journal(root);
+        assert_eq!(records.len(), 1);
+
+        let run_id = new_run(&ask(LOCK_WAIT));
+        assert_eq!(records[0]["run_id"], json!(run_id));
+        assert_eq!(journal(root), records);
+    }
+
+    #[test]
+    fn a_new_run_needs_misses_after_the_last_one_ended() {
+        let mut log = run_log(20);
+        log.splice(1..1, [missed("old1", 1), missed("old2", 1)].concat());
+        let dir = project(&log);
+        let root = dir.path();
+        // No newline at the end: the next record still gets its own line.
+        std::fs::write(
+            recalibration_path(root),
+            run_started(RUN, MODEL).to_string(),
+        )
+        .unwrap();
+        let ask = || state_for_ask(root, &config(), LOCK_WAIT);
+
+        append(root, &missed("new1", 3));
+        assert_eq!(completed(ask()).question_id, "q20");
+        assert_eq!(journal(root).len(), 1);
+
+        append(root, &missed("new2", 4));
+        completed(state(root, &config()));
+        let run_id = new_run(&ask());
+        assert_ne!(run_id, RUN);
+        assert_eq!(journal(root).len(), 2);
+    }
+
+    #[test]
+    fn a_question_jev_does_not_score_starts_and_ends_nothing() {
+        // An invalid `model` value reads as the default model.
+        let mut broken = AutoAnswerConfig::with_thresholds(None, None);
+        broken.config_error = true;
+        let other = other_model();
+        let started = run_started(RUN, OTHER_MODEL);
+        let dir = project(&run_log(0));
+        std::fs::write(recalibration_path(dir.path()), format!("{started}\n")).unwrap();
+        assert_eq!(
+            state_for_ask(dir.path(), &broken, LOCK_WAIT),
+            RecalibrationState::Inactive
+        );
+        assert_eq!(journal(dir.path()), [started]);
+        assert_eq!(new_run(&state(dir.path(), &other)), RUN);
+
+        // A model without thresholds starts no run, whatever it missed while
+        // it had them.
+        let dir = project(&recorded(tripped(), "model", json!(OTHER_MODEL)));
+        let mut with_thresholds = config();
+        with_thresholds.model = OTHER_MODEL.to_string();
+        assert_eq!(
+            state_for_ask(dir.path(), &other, LOCK_WAIT),
+            RecalibrationState::Inactive
+        );
+        assert_eq!(journal(dir.path()), Vec::<Value>::new());
+        new_run(&state_for_ask(dir.path(), &with_thresholds, LOCK_WAIT));
     }
 }
