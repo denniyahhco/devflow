@@ -6957,6 +6957,10 @@ fn gate_show_report(
         .and_then(|elapsed| i64::try_from(elapsed.as_secs()).ok())
         .unwrap_or(i64::MAX);
     let mut report = render_gate_show(&gate, question.as_ref(), now);
+    if question.is_some() {
+        let jev = jev_gate_line(project_root, phase, stage, &gate.gate_id);
+        report.push_str(&format!("\n{jev}"));
+    }
     if question.is_none()
         && let Some(lines) = rate_limit_view::gate_rate_limit_lines(project_root, phase, stage, now)
     {
@@ -7055,9 +7059,111 @@ fn render_question_block(spec: &devflow_core::question::QuestionSpec) -> String 
     lines.join("\n")
 }
 
-/// What a question gate says about Jev before it is answered (#545).
-fn jev_gate_line(_root: &Path, _phase: PhaseId, _stage: Stage, _gate_id: &str) -> String {
-    String::new()
+/// The line every view of an unanswered question gate shows about Jev (#545, 55.2
+/// D-17). It comes from the object the gate file carries for `gate_id`, never from the
+/// event log or the gate's context; a gate file that is another gate's by now gives no
+/// scores.
+fn jev_gate_line(project_root: &Path, phase: PhaseId, stage: Stage, gate_id: &str) -> String {
+    match Gates::read_question_auto_answer_for_gate(project_root, phase, stage, gate_id) {
+        Ok(Some(published)) => jev_outcome_line(&published),
+        Ok(None) => "this gate has no record of Jev, so whether Jev saw the question is not known"
+            .to_string(),
+        Err(_) => JEV_RECORD_UNREADABLE.to_string(),
+    }
+}
+
+/// [`jev_gate_line`] for a record that cannot be read or does not add up.
+const JEV_RECORD_UNREADABLE: &str =
+    "this gate's record of Jev cannot be read, so whether Jev saw the question is not known";
+
+/// What a gate's `auto_answer` object says happened: Jev never saw the question, scored
+/// it, could not answer it, or is being tested on it. The scores come with their limits.
+/// Jev's pick is never read here, so no text can depend on it (55.2 D-18).
+fn jev_outcome_line(published: &serde_json::Value) -> String {
+    let text = |key: &str| {
+        published
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+    };
+    let is_number = |key: &str| published.get(key).is_some_and(serde_json::Value::is_number);
+    let scored = is_number("top_probability") && is_number("pre_check");
+    let scores = || crate::ledger_view::scores_shown(published, " for its top option");
+    let never_saw = |code: &str| {
+        never_reached_words(code).map_or_else(
+            || JEV_RECORD_UNREADABLE.to_string(),
+            |why| format!("Jev never saw this question: {why}"),
+        )
+    };
+    match (text("outcome"), scored) {
+        ("not_reached", false) => never_saw(text("why")),
+        ("escalated", false) => never_saw(text("reason")),
+        ("escalated", true) => format!(
+            "Jev scored this question, sent to you: {}{}",
+            escalation_words(published, text("reason")),
+            scores()
+        ),
+        ("audit", true) => format!(
+            "this is a test: Jev's pick is hidden until you answer{}",
+            scores()
+        ),
+        ("fallback", _) => format!(
+            "Jev could not answer, so there is no score: {}",
+            crate::ledger_view::failure_words(text("reason"))
+                .unwrap_or("DevFlow does not know this failure")
+        ),
+        _ => JEV_RECORD_UNREADABLE.to_string(),
+    }
+}
+
+/// Why Jev never saw a question, for the `why` of a `not_reached` object or the `reason`
+/// of an escalation without scores; `None` for any other name.
+fn never_reached_words(code: &str) -> Option<&'static str> {
+    Some(match code {
+        "auto_answer_off_project" => "auto-answer is off for this project",
+        "auto_answer_off_run" => "auto-answer is off for this run",
+        "recommendation_differs" => {
+            "a standing answer sent it to you (its option is not the recommended one)"
+        }
+        "standing_answer_record_failed" => "a standing answer matched it but could not be recorded",
+        "blocking_human" => "only you may answer it (blocking-human)",
+        "not_sendable" => {
+            "it could not be sent to Jev (an empty question or option label once the \
+             recommendation is removed)"
+        }
+        "single_option" => "it has a single option, which Jev does not decide",
+        "no_threshold" => {
+            "no auto-answer threshold is in force (unset, or a configuration error in \
+             devflow.toml)"
+        }
+        _ => return None,
+    })
+}
+
+/// Why a question Jev scored goes to the operator, in the ledger's words.
+fn escalation_words(published: &serde_json::Value, reason: &str) -> String {
+    match reason {
+        "top_probability_below_threshold" => "Jev was unsure".to_string(),
+        "pre_check_below_threshold" => "Jev's pre-check failed".to_string(),
+        "material_impact" => "material impact".to_string(),
+        "impact_check_failed" => {
+            let failure = published
+                .get("impact_failure")
+                .and_then(serde_json::Value::as_str);
+            let why = match failure {
+                Some(code) => crate::ledger_view::failure_words(code),
+                None => Some("no impact threshold is in force"),
+            };
+            why.map_or_else(
+                || "impact check failed".to_string(),
+                |why| format!("impact check failed: {why}"),
+            )
+        }
+        "recalibrating" => "recalibration running".to_string(),
+        "recalibration_unavailable" => "recalibration unavailable".to_string(),
+        "unmeasured_model" => "the model has no measured thresholds yet".to_string(),
+        other => render_gate_context(other, 60),
+    }
 }
 
 /// How long `logs -f` waits, once the agent's exit file is there, for the runner to
