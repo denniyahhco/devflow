@@ -632,6 +632,37 @@ struct OpenGate {
     ask_lock: liveness::Hold,
 }
 
+/// Why Jev never saw a question, for the reasons its gate file records and its
+/// `question_asked` does not (55.2 D-17). `gate show` words each code.
+#[derive(Debug, Clone, Copy)]
+enum NeverReached {
+    /// Auto-answer is off in devflow.toml.
+    OffForProject,
+    /// The run was started with auto-answer off.
+    OffForRun,
+    /// A `recommended` standing answer sent the question to the operator.
+    RecommendationDiffers,
+    /// A standing answer matched, and its answer could not be recorded.
+    StandingAnswerRecordFailed,
+    /// No threshold is in force, so there is nothing to score against.
+    NoThreshold,
+}
+
+impl NeverReached {
+    /// The gate file's `auto_answer` object. It has no scores, no model and no
+    /// thresholds, so nothing that counts Jev's results could read it as one.
+    fn published(self) -> Value {
+        let why = match self {
+            Self::OffForProject => "auto_answer_off_project",
+            Self::OffForRun => "auto_answer_off_run",
+            Self::RecommendationDiffers => "recommendation_differs",
+            Self::StandingAnswerRecordFailed => "standing_answer_record_failed",
+            Self::NoThreshold => "no_threshold",
+        };
+        json!({ "outcome": "not_reached", "why": why })
+    }
+}
+
 /// A question asked and not yet ended. A capped call that reaches its cap
 /// leaves it here, and a re-call carrying its `question_id` takes it back.
 struct OpenQuestion {
@@ -643,6 +674,9 @@ struct OpenQuestion {
     /// The `auto_answer` object of `question_asked`, set once on the first call
     /// and recorded when the gate opens; `None` when auto-answer did not run.
     auto_answer: Option<Value>,
+    /// Why Jev never saw the question, which its gate file then carries in place
+    /// of `auto_answer`.
+    never_reached: Option<NeverReached>,
     /// Why auto-answer could not score the question or its impact, and the
     /// detail, recorded as `auto_answer_fallback` when the gate opens; `None`
     /// for any other outcome.
@@ -716,6 +750,7 @@ impl Worker for AskServer {
                     deadline: control.arrived + Duration::from_secs(self.args.timeout_secs),
                     gate: None,
                     auto_answer: None,
+                    never_reached: None,
                     fallback: None,
                     standing_skip: None,
                 };
@@ -813,7 +848,8 @@ impl AskServer {
     /// sends the question to the operator, never on to Jev.
     /// Rules that step aside are stashed on `question` for its record; a
     /// `recommended` rule whose condition does not hold sends the question to
-    /// the operator (#379).
+    /// the operator (#379). A question that goes to the operator from here
+    /// carries why on its gate (55.2 D-17).
     fn standing_answer(
         &self,
         question: &mut OpenQuestion,
@@ -824,6 +860,7 @@ impl AskServer {
             RuleMatch::Answer { rule, option_id } => (rule, option_id),
             RuleMatch::ToOperator { rules } => {
                 question.standing_skip = Some((SkipReason::RecommendationDiffers, rules));
+                question.never_reached = Some(NeverReached::RecommendationDiffers);
                 return RuleStep::ToGate;
             }
             RuleMatch::Skipped { reason, rules } => {
@@ -851,6 +888,7 @@ impl AskServer {
                      ({error}); asking the operator",
                     question.spec.question_id
                 );
+                question.never_reached = Some(NeverReached::StandingAnswerRecordFailed);
                 RuleStep::ToGate
             }
         }
@@ -862,7 +900,8 @@ impl AskServer {
     /// while a recalibration run is active (55.2 D-08).
     /// A decision is returned only after the call is re-checked (ended,
     /// deadline, run binding) and both of its event lines are appended; every
-    /// other outcome leaves the `auto_answer` object on `question` for its gate.
+    /// other outcome leaves the `auto_answer` object on `question` for its gate,
+    /// or, with auto-answer off, only why Jev never saw it.
     fn auto_answer(
         &self,
         question: &mut OpenQuestion,
@@ -871,11 +910,23 @@ impl AskServer {
         control: &CallControl<'_>,
     ) -> AutoAnswered {
         if !config.enabled || state.auto_answer_off {
+            question.never_reached = Some(if config.enabled {
+                NeverReached::OffForRun
+            } else {
+                NeverReached::OffForProject
+            });
             return AutoAnswered::ToGate;
         }
         let mut config = Cow::Borrowed(config);
         let mut run_id = None;
         let bypass = auto_answer::pre_decide(&question.spec, &config);
+        if let Some(AutoAnswerOutcome::Escalated {
+            reason: EscalateReason::NoThreshold,
+            ..
+        }) = bypass
+        {
+            question.never_reached = Some(NeverReached::NoThreshold);
+        }
         if bypass.is_none() {
             // Before the request, so a run this question starts or ends is on
             // record whatever comes of it.
@@ -1216,12 +1267,14 @@ fn hold_question(args: &AskArgs, question: &mut OpenQuestion, watch: &RunWatch<'
             }
             Err(unanswered) => return CallOutcome::Ended(Err(unanswered)),
         };
+        // Written with the gate, so a lost `question_asked` cannot take it away.
+        let never_reached = question.never_reached.map(NeverReached::published);
         let (opened, registration) = match Gates::open_question_registered_with(
             root,
             phase,
             stage,
             spec,
-            question.auto_answer.as_ref(),
+            never_reached.as_ref().or(question.auto_answer.as_ref()),
         ) {
             Ok(opened) => opened,
             Err(error) => {
