@@ -26196,9 +26196,29 @@ recalibration: the run ended after 20 answers and Jev resumed on the thresholds 
             }
         };
 
+        let toml = |keys: &str| {
+            let text = format!("[auto_answer]\nenabled = true\n{keys}\n");
+            std::fs::write(root.join("devflow.toml"), text).unwrap();
+        };
+        let assert_other_model_shows_none = || {
+            toml(&format!(
+                "model = \"{OTHER_MODEL}\"\nthreshold = 0.92\npre_check_threshold = 0.37\n\
+                 impact_threshold = 0.5"
+            ));
+            for text in read() {
+                assert!(!text.contains("recalibration"), "{text}");
+                assert!(!text.contains("or more"), "{text}");
+            }
+        };
+
         for n in 0..19 {
             log_run_answer(root, &run_id, n);
         }
+        assert_shows(ACTIVE);
+        // The next question would record that the other model ends the run; status only
+        // reads, so the run goes on under its own.
+        assert_other_model_shows_none();
+        toml("");
         assert_shows(ACTIVE);
         assert!(!read()[0].contains("or more"), "a table before the 20th");
 
@@ -26207,10 +26227,6 @@ recalibration: the run ended after 20 answers and Jev resumed on the thresholds 
         assert!(!read()[0].contains("19 of 20"));
 
         // The impact key alone keeps Jev from deciding, so it has not resumed.
-        let toml = |keys: &str| {
-            let text = format!("[auto_answer]\nenabled = true\n{keys}\n");
-            std::fs::write(root.join("devflow.toml"), text).unwrap();
-        };
         toml("impact_threshold = 7");
         for text in read() {
             assert!(text.contains("the run ended after 20 answers, but Jev decides nothing"));
@@ -26222,14 +26238,7 @@ recalibration: the run ended after 20 answers and Jev resumed on the thresholds 
         }
 
         // Another model has its own thresholds and no run.
-        toml(&format!(
-            "model = \"{OTHER_MODEL}\"\nthreshold = 0.92\npre_check_threshold = 0.37\n\
-             impact_threshold = 0.5"
-        ));
-        for text in read() {
-            assert!(!text.contains("recalibration"), "{text}");
-            assert!(!text.contains("or more"), "{text}");
-        }
+        assert_other_model_shows_none();
 
         toml("");
         let records = devflow_core::recalibration::recalibration_path(root);
