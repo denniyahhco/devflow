@@ -209,7 +209,7 @@ fn epoch_boundary(log: &[Value], model: &str) -> Option<(usize, String)> {
 /// fail-safe direction, and the next read sees the whole line. A final
 /// line with no newline is not skipped, since a crash-torn last line has
 /// none either.
-fn read_log(project_root: &Path) -> std::io::Result<Vec<Value>> {
+pub(crate) fn read_log(project_root: &Path) -> std::io::Result<Vec<Value>> {
     let (log, unreadable) = corpus::read_events_strict(project_root)?;
     if !unreadable.is_empty() {
         return Err(std::io::Error::new(
