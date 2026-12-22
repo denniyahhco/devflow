@@ -9979,6 +9979,90 @@ mod tests {
         );
     }
 
+    /// 55.2 D-18: a question that closed without an answer keeps Jev's pick hidden, since
+    /// the rerun asks it again: whichever option Jev picked for it, `ledger`, `ledger
+    /// --json` and `history --verbose` read the same beside the open rerun, and still
+    /// after the rerun is answered. Control: the answered rerun's own pick shows.
+    #[test]
+    fn a_closed_question_hides_jevs_pick_from_its_rerun() {
+        const PHASE: u32 = 5530;
+        let views = |closed_pick: &str, rerun_answered: bool| {
+            let dir = tempfile::tempdir().unwrap();
+            let asked = |ts: u64, qid: &str, pick: &str| {
+                serde_json::json!({
+                    "v": 1, "ts": ts, "phase": PHASE, "event": "question_asked",
+                    "stage": "code", "question_id": qid, "gate_id": format!("g-{qid}"),
+                    "kind": "decision", "question": "Which budget?",
+                    "options": [
+                        {"id": "a", "label": "Thirty"}, {"id": "b", "label": "Sixty"},
+                    ],
+                    "context": null, "recommended": null, "run_started_at": "100",
+                    "auto_answer": {
+                        "outcome": "escalated", "reason": "top_probability_below_threshold",
+                        "pre_check": 0.78, "top_option": pick, "top_probability": 0.91,
+                        "threshold": 0.96, "pre_check_threshold": 0.37,
+                        "impact_threshold": 0.5, "model": "jev-test",
+                    },
+                })
+            };
+            let mut log = vec![
+                asked(10, "q-closed", closed_pick),
+                serde_json::json!({
+                    "v": 1, "ts": 20, "phase": PHASE, "event": "question_closed",
+                    "stage": "code", "question_id": "q-closed", "gate_id": "g-q-closed",
+                    "reason": "run_stopped", "closed_by": null,
+                }),
+                asked(30, "q-rerun", "b"),
+            ];
+            if rerun_answered {
+                log.push(serde_json::json!({
+                    "v": 1, "ts": 40, "phase": PHASE, "event": "question_answered",
+                    "stage": "code", "question_id": "q-rerun", "gate_id": "g-q-rerun",
+                    "answer": {"option_id": "a"}, "policy": "operator_via_gate",
+                    "answered_by": "op",
+                }));
+            }
+            let path = events::events_path(dir.path());
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let text: String = log.iter().map(|line| format!("{line}\n")).collect();
+            std::fs::write(path, text).unwrap();
+            let phase = PhaseId::new(PHASE);
+            [
+                ("ledger", ledger_report(dir.path(), phase, false).unwrap()),
+                (
+                    "ledger --json",
+                    ledger_report(dir.path(), phase, true).unwrap(),
+                ),
+                (
+                    "history --verbose",
+                    crate::history_view::read_history(dir.path(), phase, true, 0, false).join("\n"),
+                ),
+            ]
+        };
+        let named = |text: &str| {
+            ["for Sixty", "\"top_option\"", "0.91 for b"]
+                .iter()
+                .map(|pick| text.matches(pick).count())
+                .sum::<usize>()
+        };
+        let mut leaks = Vec::new();
+        for rerun_answered in [false, true] {
+            // The answered rerun names its own pick once.
+            let expected = usize::from(rerun_answered);
+            let picked_b = views("b", rerun_answered);
+            for ((command, text), (_, other)) in picked_b.iter().zip(&views("a", rerun_answered)) {
+                assert!(text.contains("run_stopped"), "{command}: {text}");
+                if named(text) != expected || text != other {
+                    leaks.push(format!(
+                        "`{command}` names the closed question's pick (rerun answered: \
+                         {rerun_answered}):\n{text}"
+                    ));
+                }
+            }
+        }
+        assert!(leaks.is_empty(), "{}", leaks.join("\n\n"));
+    }
+
     /// #501 control: `ledger --json` of a fixture with every ledger section, an
     /// override and a fallback is byte-for-byte the JSON it produced before the text
     /// view was reshaped (pinned on 9bdbbe5, the parent of plan 54.8-30), except
