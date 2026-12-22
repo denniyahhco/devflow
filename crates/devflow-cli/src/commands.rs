@@ -4939,7 +4939,8 @@ fn brief_gate_lines(project_root: &Path, gate: &OpenGate, several: bool, now: u6
         .and_then(|id| Gates::waiter_status(project_root, phase, stage, &id).ok())
         .is_some_and(|waiter| waiter == WaiterStatus::Live);
     if live_waiter && let Ok(Some(question)) = Gates::read_question(project_root, phase, stage) {
-        return question_lines(phase, stage, &question, several);
+        let jev = jev_gate_line(project_root, phase, stage, &gate.gate_id);
+        return question_lines(phase, stage, &question, &jev, several);
     }
     let read_at = i64::try_from(now).unwrap_or(i64::MAX);
     let live = rate_limit_view::live_context(&gate.context, gate.not_before, read_at);
@@ -4961,13 +4962,15 @@ fn brief_gate_lines(project_root: &Path, gate: &OpenGate, several: bool, now: u6
     lines
 }
 
-/// A question gate's text, lettered options and its one answer command, as the default
-/// view prints them (#513, D-16, D-17). The command names the recommended option's
+/// A question gate's text, lettered options, line about Jev (`jev`, from
+/// [`jev_gate_line`]) and its one answer command, as the default view prints them
+/// (#513, D-16, D-17; #545). The command names the recommended option's
 /// letter, else a placeholder; a question that offers no letters is answered by id.
 fn question_lines(
     phase: PhaseId,
     stage: Stage,
     question: &devflow_core::question::QuestionSpec,
+    jev: &str,
     several: bool,
 ) -> Vec<String> {
     let safe = |text: &str| render_gate_context(text, usize::MAX);
@@ -4978,6 +4981,11 @@ fn question_lines(
         .collect();
     lines.extend(
         crate::question_letters::option_lines(question, &safe)
+            .into_iter()
+            .map(|line| format!("  {line}")),
+    );
+    lines.extend(
+        wrap_words(jev, STATUS_WRAP_COLUMNS - 2)
             .into_iter()
             .map(|line| format!("  {line}")),
     );
@@ -5188,9 +5196,10 @@ fn banner_answer_lines(project_root: &Path, gate: &OpenGate) -> String {
                     .iter()
                     .map(|line| format!("  {line}\n"))
                     .collect();
+                let jev = jev_gate_line(project_root, phase, stage, &gate.gate_id);
                 format!(
-                    "  options:\n{options}  answer:  devflow gate answer {phase} --stage {stage} \
-                     --gate-id {} (--option <{}> | --text <answer>)\n",
+                    "  options:\n{options}  {jev}\n  answer:  devflow gate answer {phase} \
+                     --stage {stage} --gate-id {} (--option <{}> | --text <answer>)\n",
                     gate.gate_id,
                     ids.join("|")
                 )
