@@ -807,6 +807,22 @@ mod tests {
         lines.get(at + 1).map_or("", |line| line.trim())
     }
 
+    /// The lines of the entry that asks `question`, joined.
+    fn block(lines: &[String], question: &str) -> String {
+        let at = lines
+            .iter()
+            .position(|line| line.contains(question))
+            .unwrap_or_else(|| panic!("no line holds {question:?}:\n{}", lines.join("\n")));
+        let more = lines[at + 1..]
+            .iter()
+            .take_while(|line| line.starts_with("    "));
+        std::iter::once(&lines[at])
+            .chain(more)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
     /// #501 item 1: the ledger opens with who decided what.
     #[test]
     fn the_summary_line_counts_who_decided() {
@@ -999,11 +1015,12 @@ mod tests {
         );
     }
 
-    /// An audited question reads whether Jev agreed and stays in the section of who
-    /// answered it; an open one hides Jev's pick; an override shows beside the
-    /// original answer, and its id joins the ids at the end.
+    /// A test question (wire outcome `audit`) reads whether Jev agreed and stays in the
+    /// section of who answered it; an open one shows Jev's scores and hides its pick;
+    /// an override shows beside the original answer, and its id joins the ids at the
+    /// end.
     #[test]
-    fn an_audit_and_an_override_read_in_plain_words() {
+    fn audit_and_override_lines() {
         let opts = options(("research", "Research first"), ("skip", "Skip research"));
         let audit = |top: &str| scored("audit", None, top, 0.97, Some(0.92));
         let mut events = vec![
@@ -1047,8 +1064,9 @@ mod tests {
         let lines = view(&events);
         let text = lines.join("\n");
         for expected in [
-            "audit: Jev disagreed: it would have chosen Skip research (97%)",
-            "audit: open, Jev's pick is hidden until you answer",
+            "test: Jev disagreed: it would have chosen Skip research (97%)",
+            "test: open, Jev's pick is hidden until you answer (Jev 97%, needs 92%; \
+             pre-check 78%, needs 37%)",
             "overridden Dec 8 14:06 by you → Drop the cache (was Keep the cache)",
             "past overrides: o-1 (q-cache)",
         ] {
@@ -1061,9 +1079,88 @@ mod tests {
             text.contains("→ Research first · you   ⚑ against the recommendation (Skip research)"),
             "{text}"
         );
+        assert_eq!(text.matches("97%").count(), 2, "{text}");
+        let open = block(&lines, "Research again?");
         assert!(
-            !text.contains("97%") || text.matches("97%").count() == 1,
-            "an open audit shows Jev's pick:\n{text}"
+            !open.contains("Skip research"),
+            "an open test shows Jev's pick:\n{open}"
         );
+    }
+
+    /// D-05, D-07: a question sent out as a test says so. An open one shows Jev's
+    /// scores and names no option, a matching option reads as agreement, and an answer
+    /// in the operator's own words has no result, given at once or by override.
+    #[test]
+    fn a_test_and_own_words_read_without_a_disagreement() {
+        let opts = || options(("research", "Research first"), ("skip", "Skip research"));
+        let test = |ts: u64, id: &str, question: &str| {
+            asked(
+                ts,
+                "plan",
+                id,
+                question,
+                opts(),
+                json!({"gate_id": id, "auto_answer": scored("audit", None, "skip", 0.97, Some(0.92))}),
+            )
+        };
+        let own_words = json!({"text": "Only the API part"});
+        let mut in_own_words = answered(T + 210, "q-words", "", "op", "operator_via_gate");
+        in_own_words["answer"] = own_words.clone();
+        let lines = view(&[
+            test(T, "q-open", "Still open?"),
+            test(T + 100, "q-agreed", "Same option?"),
+            answered(T + 110, "q-agreed", "skip", "op", "operator_via_gate"),
+            test(T + 200, "q-words", "In own words?"),
+            in_own_words,
+            test(T + 300, "q-changed", "Changed to own words?"),
+            answered(T + 310, "q-changed", "research", "op", "operator_via_gate"),
+            json!({
+                "v": 1, "ts": T + 320, "phase": 54, "event": "question_overridden",
+                "stage": "plan", "question_id": "q-changed", "override_id": "o-1",
+                "answer": own_words, "was": {"option_id": "research"},
+                "overridden_by": "op", "run_started_at": "100",
+            }),
+            test(T + 400, "q-agent", "Answered by an agent?"),
+            answered(
+                T + 410,
+                "q-agent",
+                "research",
+                "agent:helper",
+                "operator_via_gate",
+            ),
+        ]);
+        let text = lines.join("\n");
+
+        let open = block(&lines, "Still open?");
+        assert!(
+            open.contains(
+                "test: open, Jev's pick is hidden until you answer (Jev 97%, needs 92%; \
+                 pre-check 78%, needs 37%)"
+            ),
+            "{open}"
+        );
+        for option in ["Research first", "Skip research", "research", "skip"] {
+            assert!(!open.contains(option), "{option}:\n{open}");
+        }
+
+        let no_result = "test: answered in the operator's own words; no result";
+        for (question, expected) in [
+            ("Same option?", "test: Jev agreed (97%)"),
+            ("In own words?", no_result),
+            ("Changed to own words?", no_result),
+            // Control: an agent's answer still names who gave it.
+            (
+                "Answered by an agent?",
+                "test: answered by agent:helper, not scored",
+            ),
+        ] {
+            let entry = block(&lines, question);
+            assert!(
+                entry.lines().any(|line| line.trim() == expected),
+                "{expected}:\n{entry}"
+            );
+        }
+        assert!(!text.contains("Jev disagreed"), "{text}");
+        assert!(!text.contains("audit"), "{text}");
     }
 }
