@@ -17,6 +17,12 @@ fallback_agents = ["codex"]
 [auto_answer]
 enabled = true
 exclude_label_phases = ["53.1", "53.2"]
+# Set by hand (Phase 55.2 D-01, D-03, D-06); DevFlow never changes them. The
+# option threshold is above the 0.92 default; the pre-check is the default,
+# written out. A quarter of the questions Jev would decide come here as a test.
+threshold = 0.96
+pre_check_threshold = 0.37
+audit_rate = 0.25
 
 # Standing answer (#379): GSD's plan-phase asks "Research before planning
 # Phase N: ...?"; take its recommendation when it is research. This is the
