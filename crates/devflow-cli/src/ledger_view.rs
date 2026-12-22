@@ -351,7 +351,7 @@ struct View<'a> {
 
 impl View<'_> {
     /// One question: its text, its outcome with any flag, why it came to the
-    /// operator, an audit, any override, an answer hint, and when it was asked and
+    /// operator, a test's result, any override, an answer hint, and when it was asked and
     /// answered.
     fn entry(&self, lines: &mut Vec<String>, item: &Item<'_>) {
         let entry = item.entry;
@@ -532,10 +532,34 @@ fn plain_reason(entry: &LedgerEntry) -> Option<String> {
     })
 }
 
-/// The audit line of a question the audit draw sent to the operator although Jev
-/// would have decided it: whether Jev agreed with the operator (and what it would
-/// have chosen when it did not), that its pick stays hidden while the question is
-/// open, or that an answer not the operator's is not scored.
+/// Jev's recorded scores against their limits, in parentheses with a leading space:
+/// ` (Jev 97%, needs 92%; pre-check 78%, needs 37%)`. Empty when none was recorded.
+fn scores(entry: &LedgerEntry) -> String {
+    let score = |name: &str, key: &str, limit_key: &str| {
+        let shown = format!("{name} {}", percent(scored(entry, key)?));
+        Some(match scored(entry, limit_key) {
+            Some(limit) => format!("{shown}, needs {}", percent(limit)),
+            None => shown,
+        })
+    };
+    let shown: Vec<String> = [
+        score("Jev", "top_probability", "threshold"),
+        score("pre-check", "pre_check", "pre_check_threshold"),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if shown.is_empty() {
+        return String::new();
+    }
+    format!(" ({})", shown.join("; "))
+}
+
+/// The line of a test question, one Jev would have decided that the random draw sent
+/// to the operator (wire outcome `audit`): whether Jev agreed with the operator (and
+/// what it would have chosen when it did not), its scores without its pick while the
+/// question is open, that an answer in the operator's own words has no result (55.2
+/// D-07), or that an answer not the operator's is not scored.
 fn audit(item: &Item<'_>) -> Option<String> {
     let entry = item.entry;
     let scored_object = entry.auto_answer.as_ref()?;
@@ -550,17 +574,25 @@ fn audit(item: &Item<'_>) -> Option<String> {
         .map(|top| format!(" ({})", percent(top)))
         .unwrap_or_default();
     let by = safe(entry.answered_by.as_deref().unwrap_or("unknown"), 40);
+    let own_words = entry
+        .effective_answer
+        .as_ref()
+        .is_some_and(|answer| answer.get("text").is_some());
     Some(match (entry.jev_agreed, pick, item.settled) {
-        (Some(true), _, _) => format!("audit: Jev agreed{share}"),
+        (Some(true), _, _) => format!("test: Jev agreed{share}"),
         (Some(false), Some(pick), _) => {
-            format!("audit: Jev disagreed: it would have chosen {pick}{share}")
+            format!("test: Jev disagreed: it would have chosen {pick}{share}")
         }
-        (Some(false), None, _) => "audit: Jev disagreed".to_string(),
-        (None, _, Settled::Waiting) => {
-            "audit: open, Jev's pick is hidden until you answer".to_string()
+        (Some(false), None, _) => "test: Jev disagreed".to_string(),
+        (None, _, Settled::Waiting) => format!(
+            "test: open, Jev's pick is hidden until you answer{}",
+            scores(entry)
+        ),
+        (None, _, Settled::Closed) => "test: closed".to_string(),
+        (None, _, Settled::You) if own_words => {
+            "test: answered in the operator's own words; no result".to_string()
         }
-        (None, _, Settled::Closed) => "audit: closed".to_string(),
-        (None, _, _) => format!("audit: answered by {by}, not scored"),
+        (None, _, _) => format!("test: answered by {by}, not scored"),
     })
 }
 
