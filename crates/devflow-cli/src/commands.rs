@@ -4791,8 +4791,11 @@ fn project_status_lines(
     let on = auto_answer
         .and_then(StatusAutoAnswer::config)
         .filter(|config| config.enabled);
-    let recalibration =
-        on.map(|config| recalibration_lines(&recalibration::state(project_root, config), config));
+    let recalibration = on.map(|config| {
+        let state = recalibration::state(project_root, config);
+        let run_due = recalibration::run_due(project_root, config);
+        recalibration_lines(&state, run_due, config)
+    });
     project_auto_answer_line(auto_answer, base_url)
         .into_iter()
         .chain(on.map(thresholds_line))
@@ -4804,11 +4807,21 @@ fn project_status_lines(
         .collect()
 }
 
-/// `status`'s lines about recalibration (55.2 D-09, D-10): how many answers an active run
-/// has, a completed run's agreement tables until the next run starts, or why the state
-/// cannot be used; none without a run of the configured model.
-fn recalibration_lines(state: &RecalibrationState, config: &AutoAnswerConfig) -> Vec<String> {
+/// `status`'s lines about recalibration (55.2 D-08 to D-10): that a run is due, how many
+/// answers an active run has, a completed run's agreement tables until the next run
+/// starts, or why the state cannot be used; none without a run of the configured model.
+fn recalibration_lines(
+    state: &RecalibrationState,
+    run_due: bool,
+    config: &AutoAnswerConfig,
+) -> Vec<String> {
     let needed = recalibration::RUN_ANSWERS;
+    // Both come from their own read, and a run may have started between them.
+    let run_due = run_due && !matches!(state, RecalibrationState::Active(_));
+    let mut lines = Vec::new();
+    if run_due {
+        lines.push("  recalibration: due; the next question Jev scores starts a run".to_string());
+    }
     let run = match state {
         RecalibrationState::Active(run) => {
             return vec![format!(
@@ -4823,12 +4836,16 @@ fn recalibration_lines(state: &RecalibrationState, config: &AutoAnswerConfig) ->
             )];
         }
         RecalibrationState::Complete(run) => run,
-        _ => return Vec::new(),
+        _ => return lines,
     };
-    let ended = if jev_may_decide(config) {
-        " and Jev resumed on the thresholds above"
+    let ended = if run_due {
+        format!("the last run ended after {needed} answers")
+    } else if jev_may_decide(config) {
+        format!("the run ended after {needed} answers and Jev resumed on the thresholds above")
     } else {
-        ", but Jev decides nothing on the thresholds above"
+        format!(
+            "the run ended after {needed} answers, but Jev decides nothing on the thresholds above"
+        )
     };
     let table = |score: &'static str, rows: &[recalibration::AgreementRow]| {
         let row = |row: &recalibration::AgreementRow| {
@@ -4842,10 +4859,10 @@ fn recalibration_lines(state: &RecalibrationState, config: &AutoAnswerConfig) ->
         };
         rows.iter().map(row).collect::<Vec<_>>()
     };
-    let mut lines = vec![
-        format!("  recalibration: the run ended after {needed} answers{ended}"),
+    lines.push(format!("  recalibration: {ended}"));
+    lines.push(
         "    how often you took Jev's option (an answer in your own words did not):".to_string(),
-    ];
+    );
     lines.extend(table("option", &run.top_probability));
     lines.extend(table("pre-check", &run.pre_check));
     lines
@@ -26351,8 +26368,7 @@ recalibration: the run ended after 20 answers and Jev resumed on the thresholds 
     /// started, or with a `devflow.toml` error, under which none starts, no run is due.
     #[test]
     fn status_says_that_a_recalibration_run_is_due() {
-        const DUE: &str = "recalibration: due after 2 misses; the next question Jev scores starts \
-                           a run";
+        const DUE: &str = "recalibration: due; the next question Jev scores starts a run\n";
         let config_of = config::auto_answer_config;
         let start = |root: &Path| {
             let wait = std::time::Duration::from_secs(5);
@@ -26376,7 +26392,7 @@ recalibration: the run ended after 20 answers and Jev resumed on the thresholds 
         }
         assert!(matches!(start(root), RecalibrationState::Active(_)));
         for text in read(root) {
-            assert!(!text.contains("due after"), "{text}");
+            assert!(!text.contains("recalibration: due"), "{text}");
             assert!(text.contains("recalibration: 0 of 20 answers"), "{text}");
         }
 
@@ -26386,7 +26402,7 @@ recalibration: the run ended after 20 answers and Jev resumed on the thresholds 
             log_run_answer(root, &run_id, n);
         }
         for text in read(root) {
-            assert!(!text.contains("due after"), "{text}");
+            assert!(!text.contains("recalibration: due"), "{text}");
             assert!(text.contains("and Jev resumed"), "{text}");
         }
         log_two_misses(root, "again");
@@ -26404,7 +26420,7 @@ recalibration: the run ended after 20 answers and Jev resumed on the thresholds 
         }
         std::fs::write(
             root.join("devflow.toml"),
-            "[auto_answer]\nenabled = true\naudit_rate = 7\n",
+            "[auto_answer]\nenabled = true\nthreshold = 7\n",
         )
         .unwrap();
         assert!(
@@ -26412,7 +26428,7 @@ recalibration: the run ended after 20 answers and Jev resumed on the thresholds 
             "control: the file has an error"
         );
         for text in read(root) {
-            assert!(!text.contains("due after"), "{text}");
+            assert!(!text.contains("recalibration: due"), "{text}");
         }
     }
 

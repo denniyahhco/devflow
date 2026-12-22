@@ -367,9 +367,13 @@ overrides:
 
 **Two misses in five.** When two of the last five results are misses, the next
 question Jev would score starts a recalibration run; two misses are enough even
-before there are five results. The count is per model and starts again when a
-recalibration run ends and when `threshold` or `pre_check_threshold` changes.
-Questions asked before the first build with this rule never count.
+before there are five results. A question Jev is still scoring or checking for
+impact when the second miss comes is not decided either: it comes to you, starts
+the run if no other question has, and counts for it. Until a question has started
+the run, `devflow status` shows `recalibration: due; the next question Jev scores
+starts a run`. The count is per model and starts again when a recalibration run
+ends and when `threshold` or `pre_check_threshold` changes. Questions asked
+before the first build with this rule never count.
 
 **The recalibration run.** Jev stops deciding and only scores: every question it
 scores comes to you as `recalibrating`, with no impact call and no test draw,
