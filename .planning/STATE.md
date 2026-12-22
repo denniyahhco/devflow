@@ -5,16 +5,16 @@ milestone_name: milestone (ACTIVE — Session Continuity)
 current_phase: "55.2"
 current_phase_name: Auto-answer reach and calibration on evidence
 status: executing
-stopped_at: Completed 55.2-04-PLAN.md
-last_updated: "2026-12-22T00:07:00.902Z"
+stopped_at: Completed 55.2-05-PLAN.md
+last_updated: "2026-12-22T00:21:48.397Z"
 last_activity: 2026-12-21
 last_activity_desc: Phase 55.2 execution started
-state_head: 9bbc8ceadcaf41bdb533ed9ad04f003bc261a6a6
+state_head: 6ee9807c687017cf23b420caa82108e51c524df2
 progress:
   total_phases: 20
   completed_phases: 1
   total_plans: 310
-  completed_plans: 302
+  completed_plans: 303
   percent: 5
 last_gate_trip: 54.8-43/1
 ---
@@ -180,7 +180,7 @@ change earns 2.0.
 ## Current Position
 
 Phase: 55.2 (Auto-answer reach and calibration on evidence) — EXECUTING
-Plan: 5 of 12
+Plan: 6 of 12
 Status: Ready to execute
 Last activity: 2026-12-21 — Phase 55.2 execution started
 ## Recently Shipped
@@ -1434,6 +1434,7 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 55.2]: [auto] Plan 03: three devflow-core calibration tests that needed an approval to move the thresholds now assert it does not (D-01), instead of being deleted
 - [Phase 55.2]: [auto] Plan 03: an invalid impact_threshold has source Unavailable (devflow.toml has an error), like the other two keys
 - [Phase 55.2]: [auto] Recalibration trigger: a question Jev decided is a miss or no result, never a pass (D-07), so untouched decisions cannot push misses out of the last five
+- [Phase 55.2]: [auto] An open test and the four impact and recalibration reasons in the text ledger show every recorded score with its limit, including a passing pre-check, because D-18 as amended asks for them
 
 ## Roadmap Evolution
 
@@ -1840,11 +1841,12 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 55.2 P02 | 25 min | 2 tasks | 3 files |
 | Phase 55.2 P03 | 30min | 3 tasks | 10 files |
 | Phase 55.2 P04 | 14min | 2 tasks | 2 files |
+| Phase 55.2 P05 | 15min | 2 tasks | 1 files |
 
 ## Session
 
-**Last session:** 2026-12-22T00:06:52.878Z
-**Stopped at:** Completed 55.2-04-PLAN.md
+**Last session:** 2026-12-22T00:21:27.798Z
+**Stopped at:** Completed 55.2-05-PLAN.md
 **Resume file:** None
 
 ## Operator Next Steps
