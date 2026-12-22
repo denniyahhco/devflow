@@ -320,7 +320,8 @@ pub struct AgreementRow {
 }
 
 /// Where recalibration stands, from one read of the project's files. Nothing
-/// is written; [`state_for_ask`] starts and ends runs.
+/// is written; [`state_for_ask`] and [`state_for_decision`] record runs. A run
+/// that is due but not on record yet is not part of it: [`run_due`] tells.
 pub fn state(project_root: &Path, config: &AutoAnswerConfig) -> RecalibrationState {
     match read(project_root, config) {
         Ok((state, _)) => state,
@@ -344,13 +345,48 @@ pub fn state_for_ask(
     config: &AutoAnswerConfig,
     lock_wait: Duration,
 ) -> RecalibrationState {
+    state_after_recording(project_root, config, lock_wait, |_| true)
+}
+
+/// [`state_for_ask`] for a question Jev has scored and may decide: a miss since
+/// the request may have tripped the trigger, and then this records the run and
+/// the question counts for it.
+///
+/// `config` was read before the request, so its model may be an earlier one
+/// than an active run's. That run goes on: only [`state_for_ask`] ends a run
+/// for another model.
+pub fn state_for_decision(
+    project_root: &Path,
+    config: &AutoAnswerConfig,
+    lock_wait: Duration,
+) -> RecalibrationState {
+    state_after_recording(project_root, config, lock_wait, |due| {
+        matches!(due, Due::Start)
+    })
+}
+
+/// Whether the trigger calls for a run that no question has recorded yet, so
+/// the next one Jev scores starts it. Nothing is written. `false` when the
+/// files cannot be read, which [`state`] reports, and with a `devflow.toml`
+/// error, under which no run starts.
+pub fn run_due(project_root: &Path, config: &AutoAnswerConfig) -> bool {
+    !config.config_error && matches!(read(project_root, config), Ok((_, Some(Due::Start))))
+}
+
+/// The state after recording what is due, if `records` takes it.
+fn state_after_recording(
+    project_root: &Path,
+    config: &AutoAnswerConfig,
+    lock_wait: Duration,
+    records: impl Fn(&Due) -> bool,
+) -> RecalibrationState {
     match read(project_root, config) {
-        Ok((state, due)) if due.is_none() || config.config_error => return state,
-        Ok(_) => {}
+        Ok((_, Some(due))) if records(&due) && !config.config_error => {}
+        Ok((state, _)) => return state,
         Err(reason) => return RecalibrationState::Unavailable(reason),
     }
     let locked = calibration::try_with_calibration_lock(project_root, lock_wait, || {
-        record_due(project_root, config)
+        record_due(project_root, config, records)
     });
     match locked {
         Ok(Some(Ok(state))) => state,
@@ -365,17 +401,18 @@ fn unrecorded(why: impl std::fmt::Display) -> String {
     format!("recalibration could not be recorded ({why})")
 }
 
-/// Record what is due by the files as they are now, and return the state after
-/// it. The caller holds the calibration lock. Another ask may have recorded it
+/// Record what is due by the files as they are now, if `records` takes it, and
+/// return the state after it. The caller holds the calibration lock. Another ask may have recorded it
 /// since the caller looked, and then this one joins that run.
 fn record_due(
     project_root: &Path,
     config: &AutoAnswerConfig,
+    records: impl Fn(&Due) -> bool,
 ) -> Result<RecalibrationState, String> {
     let mut journal = read_journal(project_root)?;
     let log = read_log(project_root)?;
     let (state, due) = derive(&journal.records, &log, config)?;
-    let Some(due) = due else {
+    let Some(due) = due.filter(records) else {
         return Ok(state);
     };
     let after = Anchor::last(&log).ok_or("the event log holds no question")?;
@@ -1826,6 +1863,56 @@ mod tests {
         let run_id = new_run(&ask(LOCK_WAIT));
         assert_eq!(records[0]["run_id"], json!(run_id));
         assert_eq!(journal(root), records);
+    }
+
+    #[test]
+    fn a_decision_records_the_run_a_miss_made_due_and_ends_no_other() {
+        // One miss: nothing is due, and the decision writes nothing.
+        let dir = project(&missed("q1", 1));
+        let root = dir.path();
+        let decide = |wait| state_for_decision(root, &config(), wait);
+        assert!(!run_due(root, &config()));
+        assert_eq!(decide(LOCK_WAIT), RecalibrationState::Inactive);
+        assert!(!recalibration_path(root).exists());
+
+        // The second makes a run due, which a read only tells.
+        append(root, &missed("q2", 2));
+        let before = tree(root);
+        assert!(run_due(root, &config()));
+        assert_eq!(state(root, &config()), RecalibrationState::Inactive);
+        assert_eq!(tree(root), before);
+        let mut broken = config();
+        broken.config_error = true;
+        assert!(!run_due(root, &broken), "no run starts under an error");
+
+        // A lock that stays busy keeps Jev from deciding all the same.
+        workflow::ensure_devflow_dir(&workflow::devflow_dir(root)).unwrap();
+        let lock = hold_lock(root);
+        let reason = unavailable(decide(Duration::from_millis(60)));
+        assert!(reason.contains("lock"), "{reason}");
+        drop(lock);
+
+        let run_id = new_run(&decide(LOCK_WAIT));
+        assert!(!run_due(root, &config()), "the run is on record");
+        let records = journal(root);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0]["run_id"], json!(run_id));
+
+        // A question asked before `model` changed leaves the run alone.
+        // Control: the next question to be scored ends it.
+        assert_eq!(
+            state_for_decision(root, &other_model(), LOCK_WAIT),
+            RecalibrationState::Inactive
+        );
+        assert_eq!(journal(root), records);
+        assert!(!run_due(root, &other_model()));
+        state_for_ask(root, &other_model(), LOCK_WAIT);
+        assert_eq!(journal(root).len(), 2);
+
+        // Files that cannot be read are `state`'s to report.
+        std::fs::write(recalibration_path(root), "not a record\n").unwrap();
+        assert!(!run_due(root, &config()));
+        unavailable(decide(LOCK_WAIT));
     }
 
     #[test]

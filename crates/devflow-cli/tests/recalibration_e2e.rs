@@ -1136,6 +1136,7 @@ fn legacy_proposals_and_old_results_cannot_change_recalibration() {
     let active = |answers: usize| {
         format!("{answers} of 20 answers; Jev only scores and decides nothing until all 20 are in")
     };
+    let due = || Some("due; the next question Jev scores starts a run".to_string());
     let ended = || {
         Some("the run ended after 20 answers and Jev resumed on the thresholds above".to_string())
     };
@@ -1153,14 +1154,14 @@ fn legacy_proposals_and_old_results_cannot_change_recalibration() {
         (
             "At two misses in five?",
             Some("PPPMM"),
-            None,
+            due(),
             "recalibrating",
         ),
         ("Under another model?", None, None, "audit"),
         // The first run ended there, and shows no table.
         ("Back at the first model?", None, None, "audit"),
         ("At one miss since?", None, None, "audit"),
-        ("At two misses since?", None, None, "recalibrating"),
+        ("At two misses since?", None, due(), "recalibrating"),
         (
             "At nineteen answers?",
             None,

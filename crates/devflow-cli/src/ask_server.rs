@@ -940,7 +940,7 @@ impl AskServer {
         let outcome = match bypass {
             Some(outcome) => outcome,
             None => match score_question(&self.args, &config, &question.spec, question.deadline) {
-                Ok(scores) => self.decide_now(&scores, &mut config, &mut run_id),
+                Ok(scores) => self.decide_now(&scores, &mut config, &mut run_id, question.deadline),
                 Err((reason, detail)) => AutoAnswerOutcome::Fallback { reason, detail },
             },
         };
@@ -959,7 +959,7 @@ impl AskServer {
             )
         });
         if let AutoAnswerOutcome::Decided { scores, .. } = &outcome {
-            outcome = self.decide_now(scores, &mut config, &mut run_id);
+            outcome = self.decide_now(scores, &mut config, &mut run_id, question.deadline);
         }
         // A would-decide question draws once; the draw is recorded whether or
         // not it is audited (D-18).
@@ -1039,16 +1039,21 @@ impl AskServer {
     }
 
     /// Decide `scores` by where recalibration stands now: a run may have
-    /// started while a request to Jev was out (55.2 D-08). Nothing is read
-    /// again for a question that is only scored already.
+    /// started, or a miss made one due, while a request to Jev was out (55.2
+    /// D-08). A run that is due is recorded here, waiting for the calibration
+    /// lock no longer than the question's `deadline` allows, and the question
+    /// counts for it. Nothing is read again for a question that is only scored
+    /// already.
     fn decide_now(
         &self,
         scores: &JevScores,
         config: &mut Cow<'_, AutoAnswerConfig>,
         run_id: &mut Option<String>,
+        deadline: Instant,
     ) -> AutoAnswerOutcome {
         if config.shadow_scoring.is_none() {
-            let standing = recalibration::state(&self.args.project, config);
+            let lock_wait = model_budget(config, deadline, Instant::now());
+            let standing = recalibration::state_for_decision(&self.args.project, config, lock_wait);
             *run_id = only_score(config, standing);
         }
         auto_answer::decide(scores, config)
