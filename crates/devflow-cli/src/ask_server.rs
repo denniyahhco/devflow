@@ -886,12 +886,13 @@ impl AskServer {
         // Both model calls share one budget, counted from here (55.2 D-13).
         let started = Instant::now();
         let budget = model_budget(&config, question.deadline, started);
-        let outcome = bypass.unwrap_or_else(|| {
-            match score_question(&self.args, &config, &question.spec, question.deadline) {
-                Ok(scores) => auto_answer::decide(&scores, &config),
+        let outcome = match bypass {
+            Some(outcome) => outcome,
+            None => match score_question(&self.args, &config, &question.spec, question.deadline) {
+                Ok(scores) => self.decide_now(&scores, &mut config, &mut run_id),
                 Err((reason, detail)) => AutoAnswerOutcome::Fallback { reason, detail },
-            }
-        });
+            },
+        };
         // The impact check comes before the draw, so a material question is
         // never sent out as a test (55.2 D-12).
         let auto_answer::ImpactChecked {
@@ -906,6 +907,9 @@ impl AskServer {
                 budget.saturating_sub(started.elapsed()),
             )
         });
+        if let AutoAnswerOutcome::Decided { scores, .. } = &outcome {
+            outcome = self.decide_now(scores, &mut config, &mut run_id);
+        }
         // A would-decide question draws once; the draw is recorded whether or
         // not it is audited (D-18).
         let draw = matches!(outcome, AutoAnswerOutcome::Decided { .. })
@@ -981,6 +985,22 @@ impl AskServer {
             _ => impact_fallback,
         };
         AutoAnswered::ToGate
+    }
+
+    /// Decide `scores` by where recalibration stands now: a run may have
+    /// started while a request to Jev was out (55.2 D-08). Nothing is read
+    /// again for a question that is only scored already.
+    fn decide_now(
+        &self,
+        scores: &JevScores,
+        config: &mut Cow<'_, AutoAnswerConfig>,
+        run_id: &mut Option<String>,
+    ) -> AutoAnswerOutcome {
+        if config.shadow_scoring.is_none() {
+            let standing = recalibration::state(&self.args.project, config);
+            *run_id = only_score(config, standing);
+        }
+        auto_answer::decide(scores, config)
     }
 
     /// Hold `question` for this call: open its gate if it has none, wait for
