@@ -98,9 +98,9 @@ pub(crate) static CALIBRATION_LOCK_WAITERS: std::sync::Mutex<Vec<PathBuf>> =
 
 /// [`with_calibration_lock`] that waits at most `wait` for the lock, trying
 /// it every [`CALIBRATION_LOCK_POLL`]. `Ok(None)` when it stayed busy, so `f`
-/// did not run. Proposal writes use it; `devflow calibration approve`, the
-/// operator's verb, keeps the blocking wait.
-fn try_with_calibration_lock<T>(
+/// did not run. Proposal writes and recalibration runs use it; `devflow
+/// calibration approve`, the operator's verb, keeps the blocking wait.
+pub(crate) fn try_with_calibration_lock<T>(
     project_root: &Path,
     wait: Duration,
     f: impl FnOnce() -> T,

@@ -12,13 +12,13 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::auto_answer::{AutoAnswerConfig, EscalateReason};
 use crate::phase_id::PhaseId;
-use crate::question::{AnswererKind, answerer_kind};
-use crate::{calibration, corpus, events, workflow};
+use crate::question::{self, AnswererKind, answerer_kind};
+use crate::{calibration, corpus, durable, events, workflow};
 
 /// What a question's result says about Jev.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -322,29 +322,98 @@ pub struct AgreementRow {
 /// Where recalibration stands, from one read of the project's files. Nothing
 /// is written; [`state_for_ask`] starts and ends runs.
 pub fn state(project_root: &Path, config: &AutoAnswerConfig) -> RecalibrationState {
-    // The records are read first: the log read after them holds every ask they
-    // refer to.
-    let derived = read_records(project_root).and_then(|records| {
-        let log = read_log(project_root)?;
-        derive(&records, &log, config)
-    });
-    derived.unwrap_or_else(RecalibrationState::Unavailable)
+    match read(project_root, config) {
+        Ok((state, _)) => state,
+        Err(reason) => RecalibrationState::Unavailable(reason),
+    }
 }
 
-/// [`state`] for a question Jev is about to score.
+/// [`state`] for a question Jev is about to score, after recording what the
+/// question brings about: that the configured model is no longer the active
+/// run's, which ends the run, or that the trigger calls for a new one.
+///
+/// Call it before the request to Jev, so the record stands whatever comes of
+/// the request. It holds the calibration lock while it checks again and
+/// writes, waiting at most `lock_wait` for it, and not at all when there is
+/// nothing to record. A record that could not be written leaves the state
+/// [`RecalibrationState::Unavailable`] for this question; the next one tries
+/// again. With a `devflow.toml` error Jev scores nothing, so nothing is
+/// recorded.
 pub fn state_for_ask(
     project_root: &Path,
     config: &AutoAnswerConfig,
-    _lock_wait: Duration,
+    lock_wait: Duration,
 ) -> RecalibrationState {
-    state(project_root, config)
+    match read(project_root, config) {
+        Ok((state, due)) if due.is_none() || config.config_error => return state,
+        Ok(_) => {}
+        Err(reason) => return RecalibrationState::Unavailable(reason),
+    }
+    let locked = calibration::try_with_calibration_lock(project_root, lock_wait, || {
+        record_due(project_root, config)
+    });
+    match locked {
+        Ok(Some(Ok(state))) => state,
+        Ok(Some(Err(reason))) => RecalibrationState::Unavailable(reason),
+        Ok(None) => RecalibrationState::Unavailable(unrecorded("the calibration lock stayed busy")),
+        Err(error) => RecalibrationState::Unavailable(unrecorded(error)),
+    }
+}
+
+/// Why the state is unavailable when a run or its end could not be recorded.
+fn unrecorded(why: impl std::fmt::Display) -> String {
+    format!("recalibration could not be recorded ({why})")
+}
+
+/// Record what is due by the files as they are now, and return the state after
+/// it. The caller holds the calibration lock. Another ask may have recorded it
+/// since the caller looked, and then this one joins that run.
+fn record_due(
+    project_root: &Path,
+    config: &AutoAnswerConfig,
+) -> Result<RecalibrationState, String> {
+    let mut journal = read_journal(project_root)?;
+    let log = read_log(project_root)?;
+    let (state, due) = derive(&journal.records, &log, config)?;
+    let Some(due) = due else {
+        return Ok(state);
+    };
+    let after = Anchor::last(&log).ok_or("the event log holds no question")?;
+    let model = config.model.clone();
+    let record = match due {
+        Due::Start => Record::RunStarted {
+            run_id: question::new_question_id(),
+            model,
+            after,
+        },
+        Due::ModelChange { run_id } => Record::ModelChanged {
+            run_id,
+            model,
+            after,
+        },
+    };
+    journal.append(project_root, record).map_err(unrecorded)?;
+    derive(&journal.records, &log, config).map(|(state, _)| state)
+}
+
+/// The state and what an ask has to record, from one read of the project's
+/// files.
+fn read(
+    project_root: &Path,
+    config: &AutoAnswerConfig,
+) -> Result<(RecalibrationState, Option<Due>), String> {
+    // The records are read first: the log read after them holds every ask they
+    // refer to.
+    let journal = read_journal(project_root)?;
+    let log = read_log(project_root)?;
+    derive(&journal.records, &log, config)
 }
 
 /// The version of the run records.
 const SCHEMA_VERSION: u64 = 1;
 
 /// One line of [`RECALIBRATION_FILE`], beside its version `v`.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "record", rename_all = "snake_case")]
 enum Record {
     /// A run started.
@@ -365,13 +434,25 @@ enum Record {
 
 /// The last ask in the log when a record was written. It is looked up on every
 /// read, since a place in the log is good for that read only.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 struct Anchor {
     ts: u64,
     question_id: String,
 }
 
 impl Anchor {
+    /// The last ask in `log`.
+    fn last(log: &[Value]) -> Option<Anchor> {
+        log.iter().rev().find_map(|event| {
+            let is_ask = text(event, "event") == Some(events::QUESTION_ASKED);
+            is_ask.then_some(())?;
+            Some(Anchor {
+                ts: event.get("ts")?.as_u64()?,
+                question_id: text(event, "question_id")?.to_string(),
+            })
+        })
+    }
+
     /// The ask's place in `log`.
     fn position(&self, log: &[Value]) -> Option<usize> {
         log.iter().rposition(|event| {
@@ -382,15 +463,38 @@ impl Anchor {
     }
 }
 
-/// The run records, oldest first; none when there is no file. One this
-/// version cannot read is an error, since it may be the run in force.
-fn read_records(project_root: &Path) -> Result<Vec<Record>, String> {
+/// The run records, oldest first, and the file's text.
+struct Journal {
+    text: String,
+    records: Vec<Record>,
+}
+
+impl Journal {
+    /// Add `record` and write the file whole. The caller holds the calibration
+    /// lock and read the journal under it.
+    fn append(&mut self, project_root: &Path, record: Record) -> std::io::Result<()> {
+        let mut line = serde_json::to_value(&record)?;
+        line["v"] = SCHEMA_VERSION.into();
+        if !self.text.is_empty() && !self.text.ends_with('\n') {
+            self.text.push('\n');
+        }
+        self.text.push_str(&format!("{line}\n"));
+        self.records.push(record);
+        let path = recalibration_path(project_root);
+        Ok(durable::replace_durably(&path, self.text.as_bytes())?)
+    }
+}
+
+/// The run records, none when there is no file. One this version cannot read
+/// is an error, since it may be the run in force.
+fn read_journal(project_root: &Path) -> Result<Journal, String> {
     let text = match std::fs::read_to_string(recalibration_path(project_root)) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(error) => return Err(format!("the recalibration file is unreadable ({error})")),
     };
-    text.lines()
+    let records = text
+        .lines()
         .filter(|line| !line.trim().is_empty())
         .enumerate()
         .map(|(index, line)| {
@@ -399,7 +503,8 @@ fn read_records(project_root: &Path) -> Result<Vec<Record>, String> {
                 .and_then(|line| serde_json::from_value(line).ok())
                 .ok_or_else(|| damaged(index + 1))
         })
-        .collect()
+        .collect::<Result<_, _>>()?;
+    Ok(Journal { text, records })
 }
 
 /// Why the state is unavailable when a run record cannot be used, by its
@@ -418,8 +523,8 @@ fn read_log(project_root: &Path) -> Result<Vec<Value>, String> {
 struct Run<'a> {
     id: &'a str,
     model: &'a str,
-    /// Whether a change of model ended it.
-    model_changed: bool,
+    /// Where in the log a change of model ended it.
+    model_changed_at: Option<usize>,
 }
 
 /// The last run in `records`, or why they cannot be used: each must refer to
@@ -430,54 +535,79 @@ fn last_run<'a>(records: &'a [Record], log: &[Value]) -> Result<Option<Run<'a>>,
     let mut ids = HashSet::new();
     for (index, record) in records.iter().enumerate() {
         let (Record::RunStarted { after, .. } | Record::ModelChanged { after, .. }) = record;
-        let known = after.position(log).is_some();
+        let Some(position) = after.position(log) else {
+            return Err(damaged(index + 1));
+        };
         let valid = match record {
             Record::RunStarted { run_id, model, .. } => {
                 run = Some(Run {
                     id: run_id,
                     model,
-                    model_changed: false,
+                    model_changed_at: None,
                 });
                 ids.insert(run_id)
             }
             Record::ModelChanged { run_id, model, .. } => run
                 .as_mut()
-                .filter(|run| run.id == run_id && run.model != model && !run.model_changed)
-                .map(|run| run.model_changed = true)
+                .filter(|run| {
+                    run.id == run_id && run.model != model && run.model_changed_at.is_none()
+                })
+                .map(|run| run.model_changed_at = Some(position))
                 .is_some(),
         };
-        if !(known && valid) {
+        if !valid {
             return Err(damaged(index + 1));
         }
     }
     Ok(run)
 }
 
-/// Where recalibration stands for `config.model`, from the run records and the
-/// log, ordered as for [`results`].
+/// What an ask has to record.
+enum Due {
+    /// The trigger calls for a run.
+    Start,
+    /// The active run's model is no longer the configured one.
+    ModelChange { run_id: String },
+}
+
+/// Where recalibration stands for `config.model`, and what an ask has to
+/// record, from the run records and the log, ordered as for [`results`].
 fn derive(
     records: &[Record],
     log: &[Value],
     config: &AutoAnswerConfig,
-) -> Result<RecalibrationState, String> {
-    let run = last_run(records, log)?;
-    let Some(run) = run.filter(|run| !run.model_changed && run.model == config.model) else {
-        return Ok(RecalibrationState::Inactive);
-    };
-    let (answers, completed_by) = run_answers(log, &run);
-    Ok(match completed_by {
-        Some(last) => RecalibrationState::Complete(CompletedRun {
-            run_id: run.id.to_string(),
-            phase: last.phase,
-            question_id: last.question_id.to_string(),
-            pre_check: agreement(&answers, |answer| answer.pre_check),
-            top_probability: agreement(&answers, |answer| answer.top_probability),
-        }),
-        None => RecalibrationState::Active(ActiveRun {
-            run_id: run.id.to_string(),
-            answered: answers.len(),
-        }),
-    })
+) -> Result<(RecalibrationState, Option<Due>), String> {
+    let mut state = RecalibrationState::Inactive;
+    let mut ended_at = None;
+    if let Some(run) = last_run(records, log)? {
+        let own_model = run.model == config.model;
+        let run_id = run.id.to_string();
+        ended_at = run.model_changed_at;
+        if ended_at.is_none() {
+            let (answers, completed_at) = run_answers(log, &run);
+            let Some((position, last)) = completed_at else {
+                let answered = answers.len();
+                return Ok(if own_model {
+                    let run = ActiveRun { run_id, answered };
+                    (RecalibrationState::Active(run), None)
+                } else {
+                    (state, Some(Due::ModelChange { run_id }))
+                });
+            };
+            ended_at = Some(position);
+            if own_model {
+                state = RecalibrationState::Complete(CompletedRun {
+                    run_id,
+                    phase: last.phase,
+                    question_id: last.question_id.to_string(),
+                    pre_check: agreement(&answers, |answer| answer.pre_check),
+                    top_probability: agreement(&answers, |answer| answer.top_probability),
+                });
+            }
+        }
+    }
+    let tripped = trigger_window(log, config, ended_at).tripped();
+    Ok((state, tripped.then_some(Due::Start)))
 }
 
 /// One of the operator's answers a run counts.
@@ -493,16 +623,20 @@ struct RunAnswer<'a> {
     matched: bool,
 }
 
-/// The answers `run` counts in `log`, and the one that completed it. The log
+/// The answers `run` counts in `log`, and the one that completed it with its
+/// place there. The log
 /// is followed in order: a discard takes out the answers of its pipeline run
 /// that are already in, and nothing after the last answer needed is read, so a
 /// completed run never changes.
-fn run_answers<'a>(log: &'a [Value], run: &Run) -> (Vec<RunAnswer<'a>>, Option<RunAnswer<'a>>) {
+fn run_answers<'a>(
+    log: &'a [Value],
+    run: &Run,
+) -> (Vec<RunAnswer<'a>>, Option<(usize, RunAnswer<'a>)>) {
     let mut asked: HashMap<(PhaseId, &str), &Value> = HashMap::new();
     let mut resolved: HashSet<(PhaseId, &str)> = HashSet::new();
     let mut discarded: HashSet<(PhaseId, Option<&str>)> = HashSet::new();
     let mut answers: Vec<RunAnswer> = Vec::new();
-    for event in log {
+    for (position, event) in log.iter().enumerate() {
         let Some(phase) = PhaseId::from_json(event.get("phase")) else {
             continue;
         };
@@ -533,7 +667,7 @@ fn run_answers<'a>(log: &'a [Value], run: &Run) -> (Vec<RunAnswer<'a>>, Option<R
                     .filter(|answer| !discarded.contains(&(phase, answer.asked_by)));
                 answers.extend(answer);
                 if answers.len() == RUN_ANSWERS {
-                    return (answers, answer);
+                    return (answers, answer.map(|answer| (position, answer)));
                 }
             }
             _ => {}
@@ -1535,7 +1669,7 @@ mod tests {
     #[test]
     fn recalibration_starts_once_under_concurrency_and_fails_safe() {
         // Two asks that both saw the trigger before either could record it.
-        let dir = project(&tripped());
+        let dir = project(&[missed("q0", 1), tripped()].concat());
         let root = dir.path();
         let lock = hold_lock(root);
         let ask = || state_for_ask(root, &config(), LOCK_WAIT);
