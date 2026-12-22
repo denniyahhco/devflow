@@ -89,7 +89,7 @@ fn sent_to_you(entry: &LedgerEntry) -> Settled {
 }
 
 /// `text` terminal-safe on one line, cut to `max` characters with `…`.
-fn safe(text: &str, max: usize) -> String {
+pub(crate) fn safe(text: &str, max: usize) -> String {
     let clean = render_gate_context(text.trim(), usize::MAX);
     if clean.chars().count() <= max {
         return clean;

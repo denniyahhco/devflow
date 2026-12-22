@@ -26,7 +26,7 @@ use crate::preflight::{
 };
 use crate::run_ownership::{LivenessKeep, same_path};
 use crate::staleness::{enforce_this_build_staleness, run_git_stdout};
-use crate::verb_line::{Confirmation, Pickup, answer_taken};
+use crate::verb_line::{Confirmation, Pickup, RecalibratingQuestion, ScoredAnswer, answer_taken};
 use devflow_core::agent;
 use devflow_core::agent_result;
 use devflow_core::agents;
@@ -42,7 +42,7 @@ use devflow_core::history;
 use devflow_core::liveness;
 use devflow_core::mode::Mode;
 use devflow_core::phase_id::PhaseId;
-use devflow_core::question::QuestionChoice;
+use devflow_core::question::{AnswererKind, QuestionChoice, answerer_kind};
 use devflow_core::recalibration::{self, RecalibrationState};
 use devflow_core::registry;
 use devflow_core::stage::Stage;
@@ -4853,7 +4853,7 @@ fn recalibration_lines(state: &RecalibrationState, config: &AutoAnswerConfig) ->
 
 /// Whether `config` lets Jev decide a question at all: every threshold is in force and
 /// nothing makes it score only.
-fn jev_may_decide(config: &AutoAnswerConfig) -> bool {
+pub(crate) fn jev_may_decide(config: &AutoAnswerConfig) -> bool {
     config.shadow_scoring.is_none()
         && config.threshold.is_some()
         && config.pre_check_threshold.is_some()
@@ -5931,8 +5931,51 @@ fn gate_answer_report_by(
         pickup.1,
         path.display()
     );
-    let confirmation = Confirmation::new(answer_taken(choice), stage, observed, pickup.0);
+    let jev = gate_text
+        .as_deref()
+        .and_then(|text| scored_answer(text, &spec, choice, &responded_by));
+    let confirmation =
+        Confirmation::new(answer_taken(choice), stage, observed, pickup.0).with_jev(jev);
     Ok((report, confirmation))
+}
+
+/// How many characters of the label of Jev's pick an answer's confirmation shows.
+const PICK_LABEL_CHARS: usize = 60;
+
+/// What `choice`, given by `answerer` to the question `spec` of the gate file `text`,
+/// means for Jev (55.2 D-18): its pick, the pick's probability and whether the answer
+/// agrees, and, for the operator's answer in a recalibration run, that run. `None` when
+/// the gate records no pick the question offers.
+fn scored_answer(
+    text: &str,
+    spec: &devflow_core::question::QuestionSpec,
+    choice: &QuestionChoice,
+    answerer: &str,
+) -> Option<ScoredAnswer> {
+    let gate: serde_json::Value = serde_json::from_str(text).ok()?;
+    let published = gate.get(events::AUTO_ANSWER_KEY)?;
+    let top_option = published.get("top_option")?.as_str()?;
+    let probability = published.get("top_probability")?.as_f64()?;
+    let pick = spec.options.iter().find(|o| o.id == top_option)?;
+    let pick = format!(
+        "picked \"{}\" at {}",
+        crate::ledger_view::safe(&pick.label, PICK_LABEL_CHARS),
+        crate::ledger_view::percent(probability)
+    );
+    let pick = match choice {
+        QuestionChoice::Option { option_id } if option_id == top_option => {
+            format!("agrees with Jev, which {pick}")
+        }
+        QuestionChoice::Option { .. } => format!("disagrees with Jev, which {pick}"),
+        QuestionChoice::Text { .. } => format!("in own words; Jev {pick}"),
+    };
+    let recalibrates = recalibration::bound_run_id(published)
+        .filter(|_| answerer_kind(answerer) == AnswererKind::Operator)
+        .map(|run_id| RecalibratingQuestion {
+            run_id: run_id.to_string(),
+            question_id: spec.question_id.clone(),
+        });
+    Some(ScoredAnswer { pick, recalibrates })
 }
 
 /// The question the gate file `text` carries, or `None` when it carries none or
@@ -26330,7 +26373,7 @@ recalibration: the run ended after 20 answers and Jev resumed on the thresholds 
         let (dir, _run_id) = project_with(0);
         let root = dir.path();
         let mut spec = budget_question();
-        spec.options[2].label = "300 s\n\u{1b}[2Jforged".to_string();
+        spec.options[2].label = format!("300 s\n\u{1b}[2J{}", "forged ".repeat(20));
         let mut test = published(&devflow_core::auto_answer::AutoAnswerOutcome::Audited {
             scores: jev_scores(0.97),
             draw: 0.05,
@@ -26357,7 +26400,8 @@ recalibration: the run ended after 20 answers and Jev resumed on the thresholds 
             ),
             (
                 other,
-                "phase 5582: answer \"budget-120\" (disagrees with Jev, which picked \"300 s",
+                "phase 5582: answer \"budget-120\" (disagrees with Jev, which picked \"300 s  [2Jforged \
+                 forged forged forged forged forged forged…\" at 97%) taken at ",
             ),
             (
                 own_words,

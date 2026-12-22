@@ -7,13 +7,19 @@
 //! as the run's next stop. When the answer was written but no waiter will act, the
 //! line names the repair instead of a follow, and the verb exits 1. `gate abort`
 //! keeps its own report and does not come here.
+//!
+//! For a question Jev scored, the answer is followed by Jev's pick in parentheses, and
+//! the line ends by saying so when that answer ended a recalibration run (55.2 D-18,
+//! D-10).
 
 use crate::CliError;
 use crate::wait::{self, LogCursor, WaitFrom};
+use devflow_core::config;
 use devflow_core::events;
 use devflow_core::gates::{GateId, Gates, WaiterStatus};
 use devflow_core::phase_id::PhaseId;
 use devflow_core::question::QuestionChoice;
+use devflow_core::recalibration::{self, RecalibrationState};
 use devflow_core::stage::Stage;
 use std::path::Path;
 
@@ -37,6 +43,26 @@ pub(crate) struct Confirmation {
     stage: Stage,
     gate_id: GateId,
     pickup: Pickup,
+    /// What the answer means for Jev, for a question Jev scored.
+    jev: Option<ScoredAnswer>,
+}
+
+/// What an answer to a question Jev scored adds to the verb's line (55.2 D-18, D-10).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ScoredAnswer {
+    /// Jev's pick, its probability and whether the answer agrees with it.
+    pub(crate) pick: String,
+    /// The question, when the answer may be the one that ends a recalibration run.
+    pub(crate) recalibrates: Option<RecalibratingQuestion>,
+}
+
+/// A question the operator answered for a recalibration run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RecalibratingQuestion {
+    /// The run's id.
+    pub(crate) run_id: String,
+    /// The question's id.
+    pub(crate) question_id: String,
 }
 
 impl Confirmation {
@@ -48,7 +74,13 @@ impl Confirmation {
             stage,
             gate_id,
             pickup,
+            jev: None,
         }
+    }
+
+    /// This confirmation with what the answer means for Jev.
+    pub(crate) fn with_jev(self, jev: Option<ScoredAnswer>) -> Self {
+        Self { jev, ..self }
     }
 
     /// The gate the answer was written to.
@@ -75,10 +107,12 @@ pub(crate) fn answer_taken(choice: &QuestionChoice) -> String {
     format!("answer \"{echo}\"")
 }
 
-/// The confirmation's opening: `phase N: <taken> taken at the <stage> gate <id>`.
-fn confirmation_clause(phase: PhaseId, confirmation: &Confirmation) -> String {
+/// The confirmation's opening: `phase N: <taken> taken at the <stage> gate <id>`, with
+/// ` (<jev>)` after `<taken>` when there is something to say about Jev.
+fn confirmation_clause(phase: PhaseId, confirmation: &Confirmation, jev: Option<&str>) -> String {
+    let jev = jev.map(|jev| format!(" ({jev})")).unwrap_or_default();
     format!(
-        "phase {phase}: {} taken at the {} gate {}",
+        "phase {phase}: {}{jev} taken at the {} gate {}",
         confirmation.taken, confirmation.stage, confirmation.gate_id
     )
 }
@@ -88,15 +122,17 @@ fn confirmation_clause(phase: PhaseId, confirmation: &Confirmation) -> String {
 pub(crate) fn line(phase: PhaseId, confirmation: &Confirmation, follow_line: &str) -> String {
     let prefix = format!("phase {phase}: ");
     let rest = follow_line.strip_prefix(&prefix).unwrap_or(follow_line);
-    format!("{}; {rest}", confirmation_clause(phase, confirmation))
+    let jev = confirmation.jev.as_ref().map(|jev| jev.pick.as_str());
+    format!("{}; {rest}", confirmation_clause(phase, confirmation, jev))
 }
 
 /// The verb's one line when the answer was written but no waiter will act: the
-/// confirmation, then the repair. It has no still-running clause.
+/// confirmation, then the repair. It has no still-running clause, and says nothing about
+/// Jev: the answer reached nobody, so the question may be asked again (55.2 D-18).
 pub(crate) fn no_waiter_line(phase: PhaseId, confirmation: &Confirmation) -> String {
     format!(
         "{}; no registered waiter will act on it: {}",
-        confirmation_clause(phase, confirmation),
+        confirmation_clause(phase, confirmation, None),
         crate::commands::no_waiter_repair(phase)
     )
 }
@@ -192,9 +228,30 @@ const PICKUP_RECHECK_TICK: std::time::Duration = std::time::Duration::from_milli
 /// #554). An unreadable log reads as no such event; a log shorter than `from` is read
 /// whole; a line that is not JSON (or not UTF-8) is skipped.
 fn resolved_since(project_root: &Path, phase: PhaseId, gate: &GateId, from: u64) -> bool {
+    gate_events_since(project_root, phase, gate, from)
+        .iter()
+        .any(|event| match event["event"].as_str() {
+            Some("gate_resolved" | events::QUESTION_ANSWERED) => true,
+            // A question that ended any other way (timed out, its run stopped)
+            // took no answer: its close set an unread one aside.
+            Some(events::QUESTION_CLOSED) => {
+                event["reason"] == crate::ask_server::ABORTED_BY_OPERATOR_REASON
+            }
+            _ => false,
+        })
+}
+
+/// The events of `phase` naming `gate` at or after byte `from` of the log, in log order,
+/// read as [`resolved_since`] says.
+fn gate_events_since(
+    project_root: &Path,
+    phase: PhaseId,
+    gate: &GateId,
+    from: u64,
+) -> Vec<serde_json::Value> {
     use std::io::{Read as _, Seek as _};
     let Ok(mut file) = std::fs::File::open(events::events_path(project_root)) else {
-        return false;
+        return Vec::new();
     };
     let from = match file.metadata() {
         Ok(metadata) if metadata.len() >= from => from,
@@ -202,27 +259,70 @@ fn resolved_since(project_root: &Path, phase: PhaseId, gate: &GateId, from: u64)
     };
     let mut log = Vec::new();
     if file.seek(std::io::SeekFrom::Start(from)).is_err() || file.read_to_end(&mut log).is_err() {
-        return false;
+        return Vec::new();
     }
     log.split(|byte| *byte == b'\n')
         .filter_map(|line| serde_json::from_slice::<serde_json::Value>(line).ok())
-        .any(|event| {
-            phase.matches_json(event.get("phase"))
-                && event["gate_id"] == gate.as_str()
-                && match event["event"].as_str() {
-                    Some("gate_resolved" | events::QUESTION_ANSWERED) => true,
-                    // A question that ended any other way (timed out, its run stopped)
-                    // took no answer: its close set an unread one aside.
-                    Some(events::QUESTION_CLOSED) => {
-                        event["reason"] == crate::ask_server::ABORTED_BY_OPERATOR_REASON
-                    }
-                    _ => false,
-                }
-        })
+        .filter(|event| phase.matches_json(event.get("phase")) && event["gate_id"] == gate.as_str())
+        .collect()
+}
+
+/// What the line ends with when the answer just followed may have ended a recalibration
+/// run (55.2 D-10); empty when it did not. The written answer proves nothing: the run
+/// ends with a `question_answered` on the log, and [`recalibration::state`] names the
+/// question whose answer it was.
+fn recalibration_clause(
+    project_root: &Path,
+    phase: PhaseId,
+    confirmation: &Confirmation,
+    from: &WaitFrom,
+) -> &'static str {
+    const UNKNOWN: &str = "; whether your answer ended recalibration is not known yet: see \
+                           `devflow status`";
+    let recalibrates = confirmation.jev.as_ref().map(|jev| &jev.recalibrates);
+    let Some(Some(question)) = recalibrates else {
+        return "";
+    };
+    let from = match from {
+        WaitFrom::After { cursor, .. } => cursor.read_offset(project_root),
+        WaitFrom::Now => 0,
+    };
+    let events = gate_events_since(project_root, phase, &confirmation.gate_id, from);
+    let taken = events
+        .iter()
+        .find_map(|event| match event["event"].as_str()? {
+            events::QUESTION_ANSWERED => Some(true),
+            events::QUESTION_CLOSED => Some(false),
+            _ => None,
+        });
+    match taken {
+        None => return UNKNOWN,
+        Some(false) => return "",
+        Some(true) => {}
+    }
+    let config = config::auto_answer_config(project_root);
+    match recalibration::state(project_root, &config) {
+        RecalibrationState::Complete(run)
+            if run.run_id == question.run_id
+                && run.phase == phase
+                && run.question_id == question.question_id =>
+        {
+            if crate::commands::jev_may_decide(&config) {
+                "; your answer ended recalibration and Jev resumed (its agreement table is in \
+                 `devflow status`)"
+            } else {
+                "; your answer ended recalibration, but Jev decides nothing on the thresholds in \
+                 force (see `devflow status`)"
+            }
+        }
+        RecalibrationState::Unavailable(_) => UNKNOWN,
+        _ => "",
+    }
 }
 
 /// The answering verb's one line and its exit code, after following the run until
-/// `deadline`; `on_read` is [`wait::wait_with`]'s seam.
+/// `deadline`; `on_read` is [`wait::wait_with`]'s seam. The follow gives the question's
+/// server the time to record the answer, so [`recalibration_clause`] is read after it.
 pub(crate) fn answered_line(
     root: &Path,
     phase: PhaseId,
@@ -235,7 +335,9 @@ pub(crate) fn answered_line(
         Pickup::NoWaiter => (no_waiter_line(phase, confirmation), 1),
         Pickup::Live => {
             let outcome = wait::wait_with(root, phase, from, deadline, on_read);
-            (line(phase, confirmation, &outcome.line), outcome.code)
+            let mut line = line(phase, confirmation, &outcome.line);
+            line.push_str(recalibration_clause(root, phase, confirmation, from));
+            (line, outcome.code)
         }
     }
 }
@@ -675,6 +777,43 @@ mod tests {
         assert!(line.contains("no registered waiter will act"), "{line}");
         assert!(line.contains("devflow resume --phase 7"), "{line}");
         assert!(!line.contains("still running"), "{line}");
+    }
+
+    /// 55.2 D-18: a written answer nothing will act on says nothing about Jev, since the
+    /// question may be asked again, and nothing about recalibration. Control: the line of
+    /// a taken answer names the pick.
+    #[test]
+    fn a_written_answer_with_no_waiter_does_not_name_jevs_pick() {
+        let dir = tempfile::tempdir().expect("scratch project");
+        let line_of = |pickup| {
+            let confirmation = confirmation(pickup).with_jev(Some(ScoredAnswer {
+                pick: "agrees with Jev".to_string(),
+                recalibrates: Some(RecalibratingQuestion {
+                    run_id: "run".to_string(),
+                    question_id: "question".to_string(),
+                }),
+            }));
+            let now = std::time::Instant::now();
+            let phase = PhaseId::new(PHASE);
+            answered_line(
+                dir.path(),
+                phase,
+                &confirmation,
+                &WaitFrom::Now,
+                now,
+                &mut |_| {},
+            )
+            .0
+        };
+        let line = line_of(Pickup::NoWaiter);
+        assert!(line.contains("no registered waiter will act"), "{line}");
+        assert!(
+            !line.contains("Jev") && !line.contains("recalibration"),
+            "{line}"
+        );
+        let control = line_of(Pickup::Live);
+        assert!(control.contains("(agrees with Jev) taken at"), "{control}");
+        assert!(control.contains("recalibration"), "{control}");
     }
 
     /// `print_and_exit` with a written answer nothing will act on prints the no-waiter
