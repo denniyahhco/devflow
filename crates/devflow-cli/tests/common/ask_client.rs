@@ -224,6 +224,11 @@ impl AskClient {
         }
     }
 
+    /// The server's process id.
+    pub fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
     /// Close the server's stdin, as a client that has gone leaves it.
     pub fn close_stdin(&mut self) {
         drop(self.stdin.take());
