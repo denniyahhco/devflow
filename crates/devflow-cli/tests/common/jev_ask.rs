@@ -15,13 +15,18 @@ pub const TEST_KEY: &str = "test-key-not-secret";
 /// How long a reply that must come is waited for.
 pub const REPLY_WAIT: Duration = Duration::from_secs(30);
 
-/// The server environment that sends Jev requests to `fake`.
+/// A `devflow __ask` that sends its Jev requests to `fake`, past its handshake.
 pub fn client_for(fixture: &AskFixture, fake: &FakeJev) -> AskClient {
+    client_at(fixture, fake.url())
+}
+
+/// [`client_for`] with the Jev endpoint at `url`.
+pub fn client_at(fixture: &AskFixture, url: String) -> AskClient {
     let mut client = AskClient::spawn_with(
         fixture,
         AskOverrides {
             env: vec![
-                ("TYPESAFE_BASE_URL".to_string(), fake.url()),
+                ("TYPESAFE_BASE_URL".to_string(), url),
                 ("TYPESAFE_API_KEY".to_string(), TEST_KEY.to_string()),
             ],
             ..AskOverrides::default()
