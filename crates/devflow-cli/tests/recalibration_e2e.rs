@@ -20,7 +20,7 @@ use devflow_core::recalibration::{
     self, RUN_ANSWERS, RecalibrationState, bound_run_id, recalibration_path,
 };
 use devflow_core::stage::Stage;
-use devflow_core::test_support::{FakeJev, FakeReply, jev_answer};
+use devflow_core::test_support::{FakeJev, FakeReply, jev_answer, jev_impact_answer};
 use devflow_core::{calibration, config};
 use serde_json::{Value, json};
 use std::io::{Read, Write};
@@ -155,19 +155,31 @@ fn answers_of_the_run(root: &Path) -> usize {
 /// Append `count` questions of another phase, each with `auto_answer` and
 /// answered `option` by the operator, named after `name`.
 fn seed_answers(root: &Path, name: &str, count: usize, auto_answer: &Value, option: &str) {
+    seed_answers_at(root, 1_000, name, count, auto_answer, option);
+}
+
+/// [`seed_answers`] whose questions are all asked and answered at `ts`.
+fn seed_answers_at(
+    root: &Path,
+    ts: u64,
+    name: &str,
+    count: usize,
+    auto_answer: &Value,
+    option: &str,
+) {
     let events: Vec<Value> = (0..count)
         .flat_map(|n| {
             let question_id = format!("{name}{n}");
             [
                 json!({
-                    "v": 1, "ts": 1_000 + n, "phase": SEEDED_PHASE, "event": "question_asked",
+                    "v": 1, "ts": ts, "phase": SEEDED_PHASE, "event": "question_asked",
                     "stage": "plan", "question_id": question_id, "kind": "decision",
                     "question": format!("Seeded {name} {n}?"),
                     "options": [{"id": "a", "label": "a"}, {"id": "b", "label": "b"}],
                     "run_started_at": "1", "auto_answer": auto_answer,
                 }),
                 json!({
-                    "v": 1, "ts": 1_000 + n, "phase": SEEDED_PHASE,
+                    "v": 1, "ts": ts, "phase": SEEDED_PHASE,
                     "event": "question_answered", "stage": "plan", "question_id": question_id,
                     "answer": {"option_id": option}, "policy": "operator_via_gate",
                     "answered_by": "op",
@@ -820,4 +832,387 @@ fn assert_counts_for_nothing(fixture: &AskFixture, not_reached: &Value) {
     assert_eq!(after(not_reached), 0, "{not_reached}");
     assert_eq!(recalibration::results(&log_with(&test), &config).len(), 1);
     assert_eq!(after(&test), 2);
+}
+
+/// What a release before 55.2 left in a project.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Legacy {
+    None,
+    /// An approved escalate-all proposal, the labels at which the next proposal is due,
+    /// and two tests the operator answered against Jev.
+    Approved,
+    /// The same with a damaged line in the calibration history.
+    Damaged,
+}
+
+impl Legacy {
+    /// Write it to `root`.
+    fn leave_in(self, root: &Path) {
+        if self == Legacy::None {
+            return;
+        }
+        let two_misses = legacy_test();
+        seed_answers_at(root, LEGACY_TS, "legacy", 2, &two_misses, "b");
+        // 20 labels had the last proposal; the next one is due at the 40th.
+        seed_labels(root, 39);
+        write_history(root, &[escalate_all_line(), approval_line()]);
+        if self == Legacy::Damaged {
+            let mut history = std::fs::OpenOptions::new()
+                .append(true)
+                .open(calibration::calibration_path(root))
+                .expect("open the history");
+            writeln!(history, "{{\"record\": \"approval\", \"propos").expect("damage it");
+        }
+    }
+}
+
+/// When the legacy tests were asked: after the labels, which [`seed_labels`] puts at
+/// 1,000 to 1,380. The labels record no threshold, so any test before them is out of the
+/// trigger's window for that reason alone.
+const LEGACY_TS: u64 = 1_500;
+
+/// When this release's seeded tests were asked.
+const CURRENT_TS: u64 = 2_000;
+
+/// The object of a test an earlier release recorded: it has no impact threshold.
+fn legacy_test() -> Value {
+    json!({
+        "outcome": "audit", "pre_check": 0.99, "top_option": "a", "top_probability": 0.99,
+        "threshold": 0.92, "pre_check_threshold": 0.37, "model": DEFAULT_MODEL,
+        "audit_draw": 0.0, "audit_rate": 1.0,
+    })
+}
+
+/// The results the trigger looks at in `log`, oldest first: `P` a pass, `M` a miss.
+fn window_letters(root: &Path, mut log: Vec<Value>) -> String {
+    log.sort_by_key(|event| event["ts"].as_u64());
+    let config = config::auto_answer_config(root);
+    let window = recalibration::trigger_window(&log, &config, None);
+    let letter = |result: &recalibration::JevResult| match result.kind {
+        recalibration::JevResultKind::Pass => 'P',
+        recalibration::JevResultKind::Miss => 'M',
+        other => panic!("an unknown result: {other:?}"),
+    };
+    window.results.iter().map(letter).collect()
+}
+
+/// One question of [`ask_through_two_runs`]: how things stood before it, and what
+/// became of it.
+#[derive(Clone, Debug, PartialEq)]
+struct Step {
+    question: &'static str,
+    /// [`window_letters`] before the question.
+    window: String,
+    /// What `status` says about auto-answer before the question.
+    status: Vec<String>,
+    /// The kinds of the recalibration records before the question.
+    records: Vec<Value>,
+    /// The requests Jev got for the question.
+    requests: usize,
+    /// The question's `auto_answer` object; its draw and its run's id only as `true`.
+    decision: Value,
+}
+
+impl Step {
+    /// `question`, about to be asked in `fixture`.
+    fn before(fixture: &AskFixture, question: &'static str) -> Self {
+        let output = fixture
+            .devflow()
+            .args(["status", "--verbose"])
+            .output()
+            .expect("run devflow status");
+        let status = String::from_utf8(output.stdout).expect("status prints UTF-8");
+        assert!(output.status.success(), "{status}");
+        Self {
+            question,
+            window: window_letters(fixture.root(), fixture.events()),
+            status: status
+                .lines()
+                .skip_while(|line| !line.starts_with("  auto-answer"))
+                .take_while(|line| line.starts_with("  "))
+                .map(String::from)
+                .collect(),
+            records: run_records(fixture.root())
+                .iter()
+                .map(|record| record["record"].clone())
+                .collect(),
+            requests: 0,
+            decision: Value::Null,
+        }
+    }
+
+    /// Why the question went where it did: its reason, or its outcome without one.
+    fn reason(&self) -> &str {
+        let text = |key: &str| self.decision[key].as_str();
+        text("reason").or(text("outcome")).unwrap_or_default()
+    }
+
+    /// What `status` says about recalibration, its first line.
+    fn recalibration(&self) -> Option<&str> {
+        self.status
+            .iter()
+            .find_map(|line| line.strip_prefix("  recalibration: "))
+    }
+}
+
+/// Check that legacy data changed nothing: `with` it, each question saw the same window
+/// and status and ended as it did `without`.
+fn legacy_changes_nothing(with: &[Step], without: &[Step]) -> Result<(), String> {
+    assert_eq!(with.len(), without.len());
+    for (with, without) in with.iter().zip(without) {
+        let question = with.question;
+        if with.window != without.window {
+            return Err(format!(
+                "{question}: the window is {:?}, without legacy data {:?}",
+                with.window, without.window
+            ));
+        }
+        if with != without {
+            return Err(format!(
+                "{question}: {with:#?}\nwithout legacy data: {without:#?}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Ask the same questions of a project with `legacy` data: up to two misses, into a run
+/// the model change ends, back to the first model, and through a second run to its 20th
+/// answer. Jev scores every question alike; only its impact differs.
+fn ask_through_two_runs(legacy: Legacy) -> Vec<Step> {
+    const EVERY_ONE_A_TEST: &str = "timeout_secs = 5\naudit_rate = 1.0";
+    let fixture = fixture_with(EVERY_ONE_A_TEST);
+    let root = fixture.root();
+    legacy.leave_in(root);
+    let history = || std::fs::read_to_string(calibration::calibration_path(root)).ok();
+    let before = history();
+    assert_eq!(before.is_some(), legacy != Legacy::None);
+
+    let scored = || scoring_a(0.99, 0.99);
+    let material = || FakeReply::json(jev_impact_answer(DEFAULT_MODEL, 0.9));
+    let other_model = [
+        FakeReply::json(jev_answer(
+            UNMEASURED_MODEL,
+            0.99,
+            "a",
+            &[("a", 0.99), ("b", 0.01)],
+        )),
+        FakeReply::json(jev_impact_answer(UNMEASURED_MODEL, 0.1)),
+    ];
+    let replies = [
+        vec![scored(), routine_impact()],
+        vec![scored(), material()],
+        vec![scored(), routine_impact()],
+        vec![scored()],
+        other_model.into(),
+        vec![scored(), routine_impact()],
+        vec![scored(), routine_impact()],
+        vec![scored()],
+        vec![scored()],
+        vec![scored(), routine_impact()],
+        vec![scored(), material()],
+    ];
+    let fake = FakeJev::serve(replies.concat());
+    let mut client = client_for(&fixture, &fake);
+    let mut steps: Vec<Step> = Vec::new();
+    // Asks `question`, and answers it with `option` if it comes to the operator.
+    let mut ask_next = |question: &'static str, option: &str| -> Value {
+        let mut step = Step::before(&fixture, question);
+        let id = CALL_ID + steps.len() as u64;
+        let requests = fake.request_count();
+        ask_routine(&mut client, id, question);
+        let event = asked(&fixture, question);
+        if let Some(gate_id) = event["gate_id"].as_str() {
+            answer(&fixture, gate_id, option);
+        }
+        answered(&client, id);
+        step.requests = fake.request_count() - requests;
+        step.decision = event["auto_answer"].clone();
+        for key in ["audit_draw", recalibration::RECALIBRATION_RUN_ID_KEY] {
+            if let Some(value) = step.decision.get_mut(key) {
+                *value = true.into();
+            }
+        }
+        steps.push(step);
+        event["auto_answer"].clone()
+    };
+
+    let first_test = ask_next("The first test?", "b");
+    ask_next("A material one among tests?", "b");
+    seed_answers_at(root, CURRENT_TS, "pass", 4, &first_test, "a");
+    ask_next("At one miss in five?", "b");
+    ask_next("At two misses in five?", "a");
+
+    configure(
+        &fixture,
+        &format!(
+            "{EVERY_ONE_A_TEST}\nmodel = \"{UNMEASURED_MODEL}\"\nthreshold = 0.92\n\
+             pre_check_threshold = 0.37\nimpact_threshold = 0.5"
+        ),
+    );
+    ask_next("Under another model?", "b");
+    configure(&fixture, EVERY_ONE_A_TEST);
+    ask_next("Back at the first model?", "b");
+    ask_next("At one miss since?", "b");
+    let scored_for_the_run = ask_next("At two misses since?", "a");
+
+    // Asked now, so they come after the model change on the log too.
+    let now = asked(&fixture, "At two misses since?")["ts"].as_u64();
+    let now = now.expect("the event has a time");
+    seed_answers_at(root, now, "run", RUN_ANSWERS - 2, &scored_for_the_run, "a");
+    configure(&fixture, "timeout_secs = 5\naudit_rate = 0");
+    ask_next("At nineteen answers?", "b");
+    ask_next("At twenty answers?", "a");
+    ask_next("A material one after the run?", "a");
+
+    let decided = asked(&fixture, "At twenty answers?");
+    let question_id = decided["question_id"].as_str().expect("a question id");
+    let phase = fixture.phase().to_string();
+    let to_b = ["--question-id", question_id, "--option", "b"];
+    devflow_as_operator(
+        &fixture,
+        &[&["ledger", "override", phase.as_str()][..], &to_b].concat(),
+    );
+    steps.push(Step::before(&fixture, "After the override"));
+
+    assert_eq!(history(), before, "{legacy:?}: the history changed");
+    steps
+}
+
+/// D-01, D-07 to D-12: what an earlier release left, an approved proposal, a damaged
+/// history, labels and test results, changes no threshold, result, run or decision. The
+/// same questions go the same way with and without it, and the way is the one this
+/// release's own evidence calls for.
+#[test]
+fn legacy_proposals_and_old_results_cannot_change_recalibration() {
+    let all = [Legacy::None, Legacy::Approved, Legacy::Damaged];
+    let [clean, approved, damaged] = std::thread::scope(|scope| {
+        all.map(|legacy| scope.spawn(move || ask_through_two_runs(legacy)))
+            .map(|run| run.join().expect("ask through two runs"))
+    });
+
+    let active = |answers: usize| {
+        format!("{answers} of 20 answers; Jev only scores and decides nothing until all 20 are in")
+    };
+    let ended = || {
+        Some("the run ended after 20 answers and Jev resumed on the thresholds above".to_string())
+    };
+    // Each question's window (none once a run has ended: `window_letters` does not know
+    // where), what `status` said about recalibration, and why it went where it did.
+    let expected = [
+        ("The first test?", Some(""), None, "audit"),
+        (
+            "A material one among tests?",
+            Some("M"),
+            None,
+            "material_impact",
+        ),
+        ("At one miss in five?", Some("PPPPM"), None, "audit"),
+        (
+            "At two misses in five?",
+            Some("PPPMM"),
+            None,
+            "recalibrating",
+        ),
+        ("Under another model?", None, None, "audit"),
+        // The first run ended there, and shows no table.
+        ("Back at the first model?", None, None, "audit"),
+        ("At one miss since?", None, None, "audit"),
+        ("At two misses since?", None, None, "recalibrating"),
+        (
+            "At nineteen answers?",
+            None,
+            Some(active(19)),
+            "recalibrating",
+        ),
+        ("At twenty answers?", None, ended(), "decided"),
+        (
+            "A material one after the run?",
+            None,
+            ended(),
+            "material_impact",
+        ),
+        // With no tests, the one result is the overridden decision.
+        ("After the override", Some("M"), ended(), ""),
+    ];
+    assert_eq!(clean.len(), expected.len());
+    for (step, (question, window, recalibration, reason)) in clean.iter().zip(&expected) {
+        assert_eq!(step.question, *question);
+        if let Some(window) = window {
+            assert_eq!(step.window, *window, "{question}");
+        }
+        assert_eq!(step.recalibration(), recalibration.as_deref(), "{question}");
+        assert_eq!(step.reason(), *reason, "{question}: {step:#?}");
+    }
+    let last = clean.last().expect("the last step");
+    let records = ["run_started", "model_changed", "run_started"];
+    assert_eq!(last.records, records);
+    assert_eq!(
+        clean[0].status[1],
+        "  auto-answer thresholds: option 0.92 from default, pre-check 0.37 from default, \
+         impact 0.5 from default"
+    );
+
+    // D-11, D-12: Jev scored both alike. The routine question it decides was drawn, the
+    // material one was not, also while every drawn question was a test.
+    let step = |question: &str| {
+        let decision = clean.iter().find(|step| step.question == question);
+        &decision.expect("the question was asked").decision
+    };
+    let routine = step("At twenty answers?");
+    assert_eq!(routine["audit_draw"], true, "{routine}");
+    for question in [
+        "A material one among tests?",
+        "A material one after the run?",
+    ] {
+        let material = step(question);
+        for key in ["pre_check", "top_option", "top_probability", "threshold"] {
+            assert_eq!(material[key], routine[key], "{key}: {material}");
+        }
+        assert_eq!(material["impact"], 0.9, "{material}");
+        assert!(material.get("audit_draw").is_none(), "{material}");
+    }
+
+    // Control: with one legacy result taken as current, the first test's miss is the
+    // second, and the check says so. The same result as it was recorded is not counted.
+    let old_result_and_the_first_test = |old: &Value| {
+        let project = tempfile::tempdir().expect("a project");
+        seed_answers_at(project.path(), LEGACY_TS, "legacy", 1, old, "b");
+        seed_answers_at(
+            project.path(),
+            CURRENT_TS,
+            "first",
+            1,
+            step("The first test?"),
+            "b",
+        );
+        let log = std::fs::read_to_string(devflow_core::events::events_path(project.path()))
+            .expect("read the log")
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("an event"))
+            .collect();
+        window_letters(project.path(), log)
+    };
+    let mut taken_as_current = legacy_test();
+    taken_as_current["impact_threshold"] = 0.5.into();
+    assert_eq!(old_result_and_the_first_test(&legacy_test()), "M");
+    let mut planted = clean.clone();
+    planted[1].window = old_result_and_the_first_test(&taken_as_current);
+    let refused = legacy_changes_nothing(&planted, &clean).expect_err("a legacy result");
+    assert_eq!(
+        refused,
+        "A material one among tests?: the window is \"MM\", without legacy data \"M\""
+    );
+    // Two misses start a run, so the decision changes too.
+    planted[1].window = clean[1].window.clone();
+    planted[1].decision = step("At two misses in five?").clone();
+    let refused = legacy_changes_nothing(&planted, &clean).expect_err("a changed decision");
+    assert!(
+        refused.starts_with("A material one among tests?: ") && refused.contains("recalibrating"),
+        "{refused}"
+    );
+
+    for (legacy, with) in [(Legacy::Approved, approved), (Legacy::Damaged, damaged)] {
+        legacy_changes_nothing(&with, &clean).unwrap_or_else(|why| panic!("{legacy:?}: {why}"));
+    }
 }
