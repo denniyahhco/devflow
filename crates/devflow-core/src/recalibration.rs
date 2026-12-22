@@ -1,9 +1,11 @@
-//! Jev's test results, derived from the recorded answers (Phase 55.2 D-07).
+//! Jev's test results and the recalibration trigger, derived from the recorded
+//! answers (Phase 55.2 D-07).
 //!
 //! DevFlow keeps testing Jev: a share of the questions Jev would decide goes
 //! to the operator, and the operator may override an answer Jev gave. This
-//! module turns the event log into at most one result per question. Everything
-//! here is pure over one read of the log; nothing is written.
+//! module turns the event log into at most one result per question, and says
+//! when the recent ones hold too many misses. Everything here is pure over one
+//! read of the log; nothing is written.
 
 use std::collections::HashMap;
 
@@ -58,7 +60,8 @@ pub struct TriggerWindow {
 impl TriggerWindow {
     /// How many of the results are misses.
     pub fn misses(&self) -> usize {
-        0
+        let missed = |result: &&JevResult| result.kind == JevResultKind::Miss;
+        self.results.iter().filter(missed).count()
     }
 
     /// Whether the misses call for a recalibration run.
@@ -67,15 +70,62 @@ impl TriggerWindow {
     }
 }
 
-/// The trigger's window over `log`.
+/// The trigger's window over `log`, ordered as for [`results`]: the last
+/// [`TRIGGER_RESULTS`] results for questions asked
+/// - at or after the cutover, the first ask that records an
+///   `impact_threshold`, null or not;
+/// - after `previous_run_end`, the place in `log` where the last
+///   recalibration run ended;
+/// - after the last question that recorded another option or pre-check
+///   threshold for the model than `config` has now.
+///
+/// A question's ask decides whether it is in the window, so a late answer to
+/// an old question stays out. A threshold changed and changed back between two
+/// questions leaves no trace in the log and does not restart the window.
 pub fn trigger_window(
     log: &[Value],
     config: &AutoAnswerConfig,
-    _previous_run_end: Option<usize>,
+    previous_run_end: Option<usize>,
 ) -> TriggerWindow {
-    TriggerWindow {
-        results: results(log, config),
-    }
+    let start = window_start(log, config, previous_run_end);
+    let mut results = results(log, config);
+    results.retain(|result| start.is_some_and(|start| result.asked_at >= start));
+    let older = results.len().saturating_sub(TRIGGER_RESULTS);
+    results.drain(..older);
+    TriggerWindow { results }
+}
+
+/// The first place in `log` whose question may count, `None` before the
+/// cutover.
+fn window_start(
+    log: &[Value],
+    config: &AutoAnswerConfig,
+    previous_run_end: Option<usize>,
+) -> Option<usize> {
+    let asks = || {
+        log.iter().enumerate().filter_map(|(position, event)| {
+            (text(event, "event") == Some(events::QUESTION_ASKED))
+                .then(|| events::auto_answer_object(event))
+                .flatten()
+                .map(|scored| (position, scored))
+        })
+    };
+    let (cutover, _) = asks().find(|(_, scored)| scored.get("impact_threshold").is_some())?;
+    let threshold = |scored: &Value, key| scored.get(key).and_then(Value::as_f64);
+    let last_changed = asks().rfind(|(_, scored)| {
+        text(scored, "model") == Some(config.model.as_str())
+            && (threshold(scored, "threshold") != config.threshold
+                || threshold(scored, "pre_check_threshold") != config.pre_check_threshold)
+    });
+    let after = |position: usize| position + 1;
+    [
+        Some(cutover),
+        previous_run_end.map(after),
+        last_changed.map(|(position, _)| after(position)),
+    ]
+    .into_iter()
+    .flatten()
+    .max()
 }
 
 /// A question's events, each with its place in the log.
@@ -102,7 +152,7 @@ struct QuestionEvents<'a> {
 ///   picked it.
 ///
 /// A question of `config.exclude_label_phases` or of a discarded run gives no
-/// result.
+/// result, and with `config.audit_rate` 0 no test does.
 pub fn results(log: &[Value], config: &AutoAnswerConfig) -> Vec<JevResult> {
     let mut questions: HashMap<(PhaseId, &str), QuestionEvents> = HashMap::new();
     let mut discarded: Vec<(PhaseId, &str)> = Vec::new();
@@ -147,7 +197,7 @@ pub fn results(log: &[Value], config: &AutoAnswerConfig) -> Vec<JevResult> {
                 question_id: qid.to_string(),
                 asked_at,
                 answered_at,
-                kind: judge(asked, answer, question.operator_override, &config.model)?,
+                kind: judge(asked, answer, question.operator_override, config)?,
             })
         })
         .collect();
@@ -155,23 +205,23 @@ pub fn results(log: &[Value], config: &AutoAnswerConfig) -> Vec<JevResult> {
     results
 }
 
-/// What the operator's effective answer says about `model`'s pick, `None`
-/// when it is no result.
+/// What the operator's effective answer says about the configured model's
+/// pick, `None` when it is no result.
 fn judge(
     asked: &Value,
     resolution: &Value,
     operator_override: Option<&Value>,
-    model: &str,
+    config: &AutoAnswerConfig,
 ) -> Option<JevResultKind> {
     let scored = events::auto_answer_object(asked)?;
-    if text(scored, "model") != Some(model)
+    if text(scored, "model") != Some(config.model.as_str())
         || text(resolution, "event") != Some(events::QUESTION_ANSWERED)
     {
         return None;
     }
     let first_answerer = answerer_kind(text(resolution, "answered_by").unwrap_or_default());
     let is_test = match (text(scored, "outcome")?, first_answerer) {
-        ("audit", AnswererKind::Operator) => true,
+        ("audit", AnswererKind::Operator) if config.audit_rate > 0.0 => true,
         ("decided", AnswererKind::AutoAnswer) => false,
         _ => return None,
     };
