@@ -9,8 +9,9 @@ mod common;
 
 use common::ask_client::{AskClient, AskFixture};
 use common::jev_ask::{
-    REPLY_WAIT, SEEDED_PHASE, answered, append_events, approval_line, ask, client_at, client_for,
-    devflow_as_operator, escalate_all_line, routine_impact, scoring_a, seed_labels, write_history,
+    REPLY_WAIT, SEEDED_PHASE, answered, append_events, approval_line, ask, ask_recommending,
+    client_at, client_for, devflow_as_operator, escalate_all_line, routine_impact, scoring_a,
+    seed_labels, write_history,
 };
 use devflow_core::auto_answer::DEFAULT_MODEL;
 use devflow_core::gates::{GateId, Gates};
@@ -68,17 +69,29 @@ fn asked(fixture: &AskFixture, question: &str) -> Value {
     find().expect("the event was there")
 }
 
+/// The open gate's file.
+fn gate_file(fixture: &AskFixture) -> Value {
+    let text = std::fs::read_to_string(fixture.gate_path()).expect("read the gate file");
+    serde_json::from_str(&text).expect("the gate file is JSON")
+}
+
 /// The gate of `question`: its id, and its `auto_answer` object, which the
 /// event and the gate file must both carry.
 fn gated(fixture: &AskFixture, question: &str) -> (String, Value) {
+    let (gate_id, auto_answer) = asked_and_gated(fixture, question);
+    let gate = gate_file(fixture);
+    assert_eq!(gate["auto_answer"], auto_answer, "{gate}");
+    (gate_id, auto_answer)
+}
+
+/// The gate of `question`: its id, and the `auto_answer` object of its event.
+fn asked_and_gated(fixture: &AskFixture, question: &str) -> (String, Value) {
     let event = asked(fixture, question);
     let gate_id = event["gate_id"]
         .as_str()
         .unwrap_or_else(|| panic!("no gate opened for {question:?}: {event}"));
-    let text = std::fs::read_to_string(fixture.gate_path()).expect("read the gate file");
-    let gate: Value = serde_json::from_str(&text).expect("the gate file is JSON");
+    let gate = gate_file(fixture);
     assert_eq!(gate["gate_id"], gate_id, "{gate}");
-    assert_eq!(gate["auto_answer"], event["auto_answer"], "{gate}");
     (gate_id.to_string(), event["auto_answer"].clone())
 }
 
@@ -323,7 +336,7 @@ fn questions_jev_is_never_sent_leave_recalibration_alone() {
         fixture.edit_state(|state| state.auto_answer_off = true);
         let (call, question) = (next(), format!("Off for the run, {when}?"));
         ask_routine(client, call, &question);
-        let (gate_id, auto_answer) = gated(&fixture, &question);
+        let (gate_id, auto_answer) = asked_and_gated(&fixture, &question);
         assert_eq!(auto_answer, Value::Null);
         answer(&fixture, &gate_id, "a");
         answered(client, call);
@@ -566,4 +579,245 @@ fn two_ask_processes_share_one_run() {
     let records = run_records(root);
     assert_eq!(records.len(), 1, "{records:#?}");
     assert_eq!(records[0]["run_id"], run_ids[0].as_str(), "{records:#?}");
+}
+
+/// What `devflow gate show` says about Jev on the open gate: its last line.
+fn shown_about_jev(fixture: &AskFixture) -> String {
+    let output = fixture
+        .devflow()
+        .args(["gate", "show", "1"])
+        .output()
+        .expect("run devflow gate show");
+    let text = String::from_utf8(output.stdout).expect("gate show prints UTF-8");
+    assert!(output.status.success(), "{text}");
+    text.lines().last().unwrap_or_default().to_string()
+}
+
+/// How one question comes to the operator without a score.
+struct Unscored {
+    /// The `[auto_answer]` keys and any other tables of `devflow.toml`.
+    toml: &'static str,
+    /// Whether the run was started with auto-answer off.
+    off_for_the_run: bool,
+    /// The question's kind, options and recommendation.
+    ask: (&'static str, &'static [&'static str], Option<&'static str>),
+    /// Whether the event log can be appended to.
+    log_writable: bool,
+    /// The outcome, and the `why` or `reason`, the gate file must carry.
+    published: (&'static str, &'static str),
+    /// Whether the question's event carries the gate's object too.
+    on_the_event: bool,
+    /// The line `gate show` ends with.
+    shown: &'static str,
+    /// The requests Jev gets.
+    requests: usize,
+}
+
+/// #545, 55.2 D-17: the gate file itself says why Jev never saw a question, from the
+/// moment it opens, so a question whose `question_asked` could not be logged says it too.
+/// Jev is sent nothing. A question Jev was sent and could not score reads differently.
+/// A reason only the gate carries stays off the question's event, and could not count as
+/// a test result, an answer of a run or the first question of this release if it were on
+/// it.
+#[test]
+fn never_reached_provenance_is_published_with_the_gate() {
+    const ROUTINE: (&str, &[&str], Option<&str>) = ("decision", &["a", "b"], None);
+    const OFF: &str = "[auto_answer]\nenabled = false";
+    const ON: &str = "[auto_answer]\nenabled = true\ntimeout_secs = 5";
+    const RULE: &str = "[auto_answer]\nenabled = true\n[[standing_answer]]\nname = \"always-a\"\n\
+                        question_prefix = \"Who\"\noption = \"a\"";
+    const RECOMMENDED_RULE: &str = "[auto_answer]\nenabled = true\n[[standing_answer]]\n\
+                                    name = \"as-advised\"\nquestion_prefix = \"Who\"\n\
+                                    recommended = \"a\"";
+    let case = |toml, published, shown| Unscored {
+        toml,
+        off_for_the_run: false,
+        ask: ROUTINE,
+        log_writable: true,
+        published,
+        on_the_event: false,
+        shown,
+        requests: 0,
+    };
+    let off = case(
+        OFF,
+        ("not_reached", "auto_answer_off_project"),
+        "Jev never saw this question: auto-answer is off for this project",
+    );
+    let no_threshold = |toml| {
+        case(
+            toml,
+            ("not_reached", "no_threshold"),
+            "Jev never saw this question: no auto-answer threshold is in force (unset, or a \
+             configuration error in devflow.toml)",
+        )
+    };
+    let cases = [
+        Unscored {
+            log_writable: false,
+            ..case(off.toml, off.published, off.shown)
+        },
+        off,
+        Unscored {
+            off_for_the_run: true,
+            ..case(
+                ON,
+                ("not_reached", "auto_answer_off_run"),
+                "Jev never saw this question: auto-answer is off for this run",
+            )
+        },
+        Unscored {
+            ask: ("decision", &["a", "b"], Some("b")),
+            ..case(
+                RECOMMENDED_RULE,
+                ("not_reached", "recommendation_differs"),
+                "Jev never saw this question: a standing answer sent it to you (its option is \
+                 not the recommended one)",
+            )
+        },
+        Unscored {
+            log_writable: false,
+            ..case(
+                RULE,
+                ("not_reached", "standing_answer_record_failed"),
+                "Jev never saw this question: a standing answer matched it but could not be \
+                 recorded",
+            )
+        },
+        Unscored {
+            on_the_event: true,
+            ..no_threshold("[auto_answer]\nenabled = true\nmodel = 3")
+        },
+        Unscored {
+            ask: ("blocking-human", &["a", "b"], None),
+            on_the_event: true,
+            ..case(
+                ON,
+                ("escalated", "blocking_human"),
+                "Jev never saw this question: only you may answer it (blocking-human)",
+            )
+        },
+        Unscored {
+            ask: ("decision", &["recommended", "b"], None),
+            on_the_event: true,
+            ..case(
+                ON,
+                ("escalated", "not_sendable"),
+                "Jev never saw this question: it could not be sent to Jev (an empty question or \
+                 option label once the recommendation is removed)",
+            )
+        },
+        Unscored {
+            ask: ("decision", &["a"], None),
+            on_the_event: true,
+            ..case(
+                ON,
+                ("escalated", "single_option"),
+                "Jev never saw this question: it has a single option, which Jev does not decide",
+            )
+        },
+        Unscored {
+            on_the_event: true,
+            requests: 1,
+            ..case(
+                ON,
+                ("fallback", "http_status"),
+                "Jev could not answer, so there is no score: the endpoint answered with an \
+                 error status",
+            )
+        },
+    ];
+    for case in cases {
+        let (outcome, why) = case.published;
+        let fixture = AskFixture::new(Stage::Code);
+        let root = fixture.root();
+        std::fs::write(root.join("devflow.toml"), case.toml).expect("write devflow.toml");
+        fixture.edit_state(|state| state.auto_answer_off = case.off_for_the_run);
+        if !case.log_writable {
+            // A link into a missing directory reads as no log and cannot be
+            // appended to.
+            let log = devflow_core::events::events_path(root);
+            std::os::unix::fs::symlink(root.join("missing/events.jsonl"), log)
+                .expect("link events.jsonl into a missing directory");
+        }
+        let fake = FakeJev::serve(vec![FakeReply::status(500, "")]);
+        let mut client = client_for(&fixture, &fake);
+        let (kind, options, recommended) = case.ask;
+        let question = "Who sees this?";
+        ask_recommending(&mut client, CALL_ID, kind, question, options, recommended);
+        let gate_id = fixture.wait_for_gate_id();
+
+        let published = gate_file(&fixture)["auto_answer"].clone();
+        let key = match outcome {
+            "not_reached" => "why",
+            _ => "reason",
+        };
+        assert_eq!(published["outcome"], outcome, "{why}: {published}");
+        assert_eq!(published[key], why, "{published}");
+        assert!(published.get("top_probability").is_none(), "{published}");
+        assert_eq!(shown_about_jev(&fixture), case.shown);
+        assert_eq!(fake.request_count(), case.requests, "{why}");
+
+        if !case.log_writable {
+            assert!(fixture.events().is_empty(), "{why}: the log took a line");
+            continue;
+        }
+        let event = asked(&fixture, question);
+        assert_eq!(event["gate_id"], gate_id.as_str(), "{event}");
+        assert_eq!(
+            event.get("auto_answer").is_some(),
+            case.on_the_event,
+            "{why}: {event}"
+        );
+        answer(&fixture, &gate_id, options[0]);
+        answered(&client, CALL_ID);
+        if outcome == "not_reached" {
+            assert_counts_for_nothing(&fixture, &published);
+        }
+    }
+}
+
+/// Assert that the fixture's one answered question, were its event to carry the gate's
+/// object `not_reached`, is no result and does not begin the trigger's count. Control: a
+/// scored test in its place is one and does.
+fn assert_counts_for_nothing(fixture: &AskFixture, not_reached: &Value) {
+    let mut config =
+        devflow_core::auto_answer::AutoAnswerConfig::with_thresholds(Some(0.92), Some(0.37));
+    config.audit_rate = 1.0;
+    // The operator's answer is `a`; a miss needs another pick.
+    let test = json!({
+        "outcome": "audit", "pre_check": 0.99, "top_option": "b", "top_probability": 0.99,
+        "threshold": 0.92, "pre_check_threshold": 0.37, "impact_threshold": 0.5,
+        "model": DEFAULT_MODEL, "audit_draw": 0.0, "audit_rate": 1.0, "impact": 0.1,
+    });
+    let log_with = |object: &Value| {
+        let mut events = fixture.events();
+        for event in &mut events {
+            if event["event"] == "question_asked" {
+                event["auto_answer"] = object.clone();
+            }
+        }
+        events
+    };
+    // A test from before this release: its event has no impact threshold, so it counts
+    // only when a question before it began the count.
+    let mut earlier_test = test.clone();
+    earlier_test
+        .as_object_mut()
+        .expect("the test is an object")
+        .remove("impact_threshold");
+    let after = |object: &Value| {
+        let mut log = log_with(object);
+        log.extend(log_with(&earlier_test).into_iter().map(|mut event| {
+            event["question_id"] = "later".into();
+            event
+        }));
+        recalibration::trigger_window(&log, &config, None)
+            .results
+            .len()
+    };
+    assert!(recalibration::results(&log_with(not_reached), &config).is_empty());
+    assert_eq!(after(not_reached), 0, "{not_reached}");
+    assert_eq!(recalibration::results(&log_with(&test), &config).len(), 1);
+    assert_eq!(after(&test), 2);
 }
