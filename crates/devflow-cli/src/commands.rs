@@ -7204,8 +7204,8 @@ fn render_question_block(spec: &devflow_core::question::QuestionSpec) -> String 
     lines.join("\n")
 }
 
-/// The line every view of an unanswered question gate shows about Jev (#545, 55.2
-/// D-17). It comes from the object the gate file carries for `gate_id`, never from the
+/// The line `gate show` and both views of `status` show about Jev for an unanswered
+/// question gate (#545, 55.2 D-17); `gate list` does not. It comes from the object the gate file carries for `gate_id`, never from the
 /// event log or the gate's context; a gate file that is another gate's by now gives no
 /// scores.
 fn jev_gate_line(project_root: &Path, phase: PhaseId, stage: Stage, gate_id: &str) -> String {
@@ -7252,6 +7252,9 @@ fn jev_outcome_line(published: &serde_json::Value) -> String {
             "this is a test: Jev's pick is hidden until you answer{}",
             scores()
         ),
+        ("fallback", _) if text("reason") == "ledger_unwritable" => {
+            crate::ledger_view::ANSWER_NOT_RECORDED.to_string()
+        }
         ("fallback", _) => format!(
             "Jev could not answer, so there is no score: {}",
             crate::ledger_view::failure_words(text("reason"))
@@ -7291,19 +7294,7 @@ fn escalation_words(published: &serde_json::Value, reason: &str) -> String {
         "top_probability_below_threshold" => "Jev was unsure".to_string(),
         "pre_check_below_threshold" => "Jev's pre-check failed".to_string(),
         "material_impact" => "material impact".to_string(),
-        "impact_check_failed" => {
-            let failure = published
-                .get("impact_failure")
-                .and_then(serde_json::Value::as_str);
-            let why = match failure {
-                Some(code) => crate::ledger_view::failure_words(code),
-                None => Some("no impact threshold is in force"),
-            };
-            why.map_or_else(
-                || "impact check failed".to_string(),
-                |why| format!("impact check failed: {why}"),
-            )
-        }
+        "impact_check_failed" => crate::ledger_view::impact_failure_words(published),
         "recalibrating" => "recalibration running".to_string(),
         "recalibration_unavailable" => "recalibration unavailable".to_string(),
         "unmeasured_model" => "the model has no measured thresholds yet".to_string(),
@@ -13172,6 +13163,11 @@ mod tests {
             (
                 Some(serde_json::json!({"outcome": "fallback", "reason": "raw provider text"})),
                 "Jev could not answer, so there is no score: DevFlow does not know this failure",
+            ),
+            // Jev answered, so the line does not say that it could not.
+            (
+                Some(failed(FallbackReason::LedgerUnwritable)),
+                "Jev's answer could not be recorded, so it was not used",
             ),
             // No record, or one that does not add up: never shown as scored or as skipped.
             (None, no_record),

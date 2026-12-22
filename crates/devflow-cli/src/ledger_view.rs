@@ -511,7 +511,11 @@ fn plain_reason(entry: &LedgerEntry) -> Option<String> {
             _ => "Jev's pre-check failed".to_string(),
         },
         "material_impact" => format!("sent to you: material impact{}", scores(entry)),
-        "impact_check_failed" => format!("sent to you: impact check failed{}", scores(entry)),
+        "impact_check_failed" => {
+            let words = entry.auto_answer.as_ref().map(impact_failure_words);
+            let words = words.unwrap_or_else(|| "impact check failed".to_string());
+            format!("sent to you: {words}{}", scores(entry))
+        }
         "recalibrating" => format!("sent to you: recalibration running{}", scores(entry)),
         "recalibration_unavailable" => {
             format!("sent to you: recalibration unavailable{}", scores(entry))
@@ -532,6 +536,7 @@ fn plain_reason(entry: &LedgerEntry) -> Option<String> {
             .to_string(),
         "not_auto_answered" => "auto-answer did not score it".to_string(),
         "escalated" | "fallback" => "auto-answer sent it to you".to_string(),
+        "ledger_unwritable" => ANSWER_NOT_RECORDED.to_string(),
         other => match failure_words(other) {
             Some(words) => fallback(words),
             None => format!("sent to you: {}", safe(other, 60)),
@@ -539,8 +544,27 @@ fn plain_reason(entry: &LedgerEntry) -> Option<String> {
     })
 }
 
+/// Why a question Jev answered came to the operator all the same: the event log could
+/// not take the answer (`FallbackReason::LedgerUnwritable`). The gate shows the same words.
+pub(crate) const ANSWER_NOT_RECORDED: &str =
+    "Jev's answer could not be recorded, so it was not used";
+
+/// That the impact check of an `auto_answer` object failed, and why. The gate shows the
+/// same words.
+pub(crate) fn impact_failure_words(auto_answer: &Value) -> String {
+    let why = match auto_answer.get("impact_failure").and_then(Value::as_str) {
+        Some(code) => failure_words(code),
+        None => Some("no impact threshold is in force"),
+    };
+    why.map_or_else(
+        || "impact check failed".to_string(),
+        |why| format!("impact check failed: {why}"),
+    )
+}
+
 /// Why Jev gave no answer, in plain words, for a recorded `FallbackReason` name; `None`
-/// for a name this version does not know. The gate shows the same words.
+/// for a name this version does not know, and for `ledger_unwritable`, where it gave one
+/// ([`ANSWER_NOT_RECORDED`]). The gate shows the same words.
 pub(crate) fn failure_words(code: &str) -> Option<&'static str> {
     Some(match code {
         "no_api_key" => "no API key is set",
@@ -551,7 +575,6 @@ pub(crate) fn failure_words(code: &str) -> Option<&'static str> {
         "unparsable" => "its reply could not be read",
         "model_mismatch" => "the reply named another model",
         "ask_budget_spent" => "the ask's time budget ran out",
-        "ledger_unwritable" => "the decision could not be recorded",
         _ => return None,
     })
 }
@@ -1262,6 +1285,9 @@ mod tests {
                     object["impact"] = json!(0.9);
                 }
                 object["impact_threshold"] = json!(0.5);
+                if reason == Some("impact_check_failed") {
+                    object["impact_failure"] = json!("timeout");
+                }
                 let mut events = vec![asked(
                     T,
                     "plan",
@@ -1298,7 +1324,7 @@ mod tests {
             (
                 "escalated",
                 Some("impact_check_failed"),
-                format!("sent to you: impact check failed {open_scores}"),
+                format!("sent to you: impact check failed: it timed out {open_scores}"),
             ),
             (
                 "escalated",
@@ -1369,6 +1395,10 @@ mod tests {
                 "every question came to you (calibration: escalate all)",
             ),
             ("a_later_reason", "sent to you: a_later_reason"),
+            (
+                "ledger_unwritable",
+                "Jev's answer could not be recorded, so it was not used",
+            ),
         ] {
             let open = text("escalated", Some(reason), "queue", None, false);
             assert!(open.lines().any(|line| line.trim() == expected), "{open}");
