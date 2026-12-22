@@ -141,8 +141,8 @@ pub fn mine_project(
 /// numbers of the lines that were not a JSON object (a torn last line while another process appends,
 /// or garbage). Blank lines are neither. A missing log is an empty one; any
 /// other read error is returned. For readers whose wrong answer on an
-/// unreadable log would loosen or revive a calibration: the calibration
-/// window here, and the epoch, status and approval that read through it.
+/// unreadable log could let Jev decide when it must not: the recalibration
+/// state, through `calibration::read_log`, and the calibration window here.
 pub(crate) fn read_events_strict(project_root: &Path) -> std::io::Result<(Vec<Value>, Vec<usize>)> {
     let text = match std::fs::read_to_string(events::events_path(project_root)) {
         Ok(text) => text,

@@ -394,9 +394,10 @@ a table.
 the next one starts: for each option score and each pre-check score that
 occurred, how often you took Jev's option at that score or above, for example
 `option score 0.97 or more: 10 of 10 (100%)`. An answer in your own words counts
-as not taking it. The table is only for you to read: nothing in it changes a
-threshold, and DevFlow suggests none. If it says Jev is wrong too often at your
-threshold, raise `threshold` in `devflow.toml`.
+as not taking it. The table uses your first answer to each question; a later
+override does not change it. The table is only for you to read: nothing in it
+changes a threshold, and DevFlow suggests none. If it says Jev is wrong too
+often at your threshold, raise `threshold` in `devflow.toml`.
 
 **When recalibration is unavailable.** The run's records are in
 `.devflow/recalibration.jsonl`, and the answers are counted from

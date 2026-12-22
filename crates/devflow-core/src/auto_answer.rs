@@ -118,10 +118,12 @@ pub struct AutoAnswerConfig {
     /// Where [`AutoAnswerConfig::pre_check_threshold`] came from (D-17).
     pub pre_check_source: ThresholdSource,
     /// When set, score and record every question and decide none, escalating
-    /// with this reason, so the calibration window can refill (OQ1 outcome c).
+    /// with this reason: the model has no measured thresholds (55.2 D-04), a
+    /// recalibration run is active, or whether one is cannot be read (55.2
+    /// D-08, D-09).
     pub shadow_scoring: Option<EscalateReason>,
-    /// A `devflow.toml` value was invalid and forced escalate-all; calibration
-    /// does not run while it is set (R1-C7).
+    /// A `devflow.toml` value was invalid and forced escalate-all: no question
+    /// is sent to Jev and no recalibration run starts while it is set (R1-C7).
     pub config_error: bool,
     /// The least impact score that escalates a question Jev would decide
     /// (Phase 55.2 D-11). `None` escalates every such question unasked.
@@ -137,13 +139,14 @@ pub struct AutoAnswerConfig {
 /// escalate-all. Status prints it.
 pub const UNAVAILABLE_CONFIG_ERROR: &str = "devflow.toml [auto_answer] has an error";
 
-/// Why a threshold key has no value: the calibration history could not be
-/// read, so which calibration was approved is unknown. Status prints it.
+/// Why a threshold key had no value while approved calibrations set
+/// thresholds: the calibration history could not be read. Unused since 55.2:
+/// no threshold comes from it (D-01).
 pub const UNAVAILABLE_HISTORY: &str = "the calibration history is unreadable";
 
-/// Why a threshold key has no value: the event log could not be read, so
-/// the model's calibration epoch, and with it which approval may apply, is
-/// unknown. Status prints it.
+/// Why a threshold key had no value while approved calibrations set
+/// thresholds: the event log could not be read, so the model's calibration
+/// epoch was unknown. Unused since 55.2 (D-01).
 pub const UNAVAILABLE_EVENT_LOG: &str = "the event log is unreadable";
 
 /// Where a threshold in force came from: an explicit `devflow.toml` key
@@ -274,8 +277,8 @@ pub enum EscalateReason {
     /// logs from before 55.2 carry it: no calibration changes a threshold now.
     CalibratedEscalateAll,
     /// The configured model is not the one the code defaults were measured
-    /// for and has no explicit or approved thresholds: every question is
-    /// scored and escalated so the calibration window can fill (R1-C2).
+    /// for, and `devflow.toml` does not set all three thresholds: every
+    /// question is scored and none is decided (R1-C2, 55.2 D-04).
     UnmeasuredModel,
     /// The question's text or an option label is empty once the
     /// recommendation is removed, or an option id carries a recommendation,
