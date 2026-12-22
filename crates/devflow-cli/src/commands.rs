@@ -7055,6 +7055,11 @@ fn render_question_block(spec: &devflow_core::question::QuestionSpec) -> String 
     lines.join("\n")
 }
 
+/// What a question gate says about Jev before it is answered (#545).
+fn jev_gate_line(_root: &Path, _phase: PhaseId, _stage: Stage, _gate_id: &str) -> String {
+    String::new()
+}
+
 /// How long `logs -f` waits, once the agent's exit file is there, for the runner to
 /// leave the followed stage before it prints the run's state line anyway.
 const POST_EXIT_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
@@ -12625,13 +12630,18 @@ mod tests {
         phase: PhaseId,
         stage: Stage,
     ) -> (devflow_core::gates::OpenedGate, WaiterRegistration) {
+        Gates::open_question_registered(root, phase, stage, &budget_question()).unwrap()
+    }
+
+    /// The question [`open_budget_question`] opens.
+    fn budget_question() -> devflow_core::question::QuestionSpec {
         use devflow_core::question::{QuestionKind, QuestionOption, QuestionSpec};
         let option = |id: &str, label: &str, description: Option<&str>| QuestionOption {
             id: id.to_string(),
             label: label.to_string(),
             description: description.map(str::to_string),
         };
-        let spec = QuestionSpec {
+        QuestionSpec {
             question_id: devflow_core::question::new_question_id(),
             question: "Pick a budget".to_string(),
             options: vec![
@@ -12642,8 +12652,246 @@ mod tests {
             context: Some("the probe needs a bound".to_string()),
             kind: QuestionKind::Decision,
             recommended: Some("budget-120".to_string()),
+        }
+    }
+
+    /// The `auto_answer` object the ask server publishes for a question with the
+    /// thresholds 0.92 and 0.37, an impact limit of 0.5 and `outcome`.
+    fn published(outcome: &devflow_core::auto_answer::AutoAnswerOutcome) -> serde_json::Value {
+        outcome.event_fields(&jev_config())
+    }
+
+    fn jev_config() -> AutoAnswerConfig {
+        AutoAnswerConfig::with_thresholds(Some(0.92), Some(0.37))
+    }
+
+    /// Jev's scores with `budget-300` as its pick.
+    fn jev_scores(top_probability: f64) -> devflow_core::auto_answer::JevScores {
+        devflow_core::auto_answer::JevScores {
+            accept: 0.78,
+            top_option: "budget-300".to_string(),
+            top_probability,
+            model: "jev-1.14.0".to_string(),
+        }
+    }
+
+    /// #545 (55.2 D-17, D-18): `gate show` says in one line, after the question,
+    /// whether Jev never saw it, scored it, is being tested on it or could not answer
+    /// it, with the scores and limits and without the pick. It reads the gate file
+    /// only: no event was logged here, and the context is past the display cut.
+    #[test]
+    fn gate_show_distinguishes_jev_outcomes() {
+        use devflow_core::auto_answer::AutoAnswerOutcome as Outcome;
+        use devflow_core::auto_answer::FallbackReason;
+        let skipped = |reason| {
+            published(&Outcome::Escalated {
+                reason,
+                scores: None,
+            })
         };
-        Gates::open_question_registered(root, phase, stage, &spec).unwrap()
+        let scored = |reason, top| {
+            published(&Outcome::Escalated {
+                reason,
+                scores: Some(jev_scores(top)),
+            })
+        };
+        let not_reached = |why: &str| serde_json::json!({"outcome": "not_reached", "why": why});
+        let failed = |reason| {
+            published(&Outcome::Fallback {
+                reason,
+                detail: "raw provider text".to_string(),
+            })
+        };
+        let impact = |reason, impact, failure| {
+            published(&Outcome::ImpactEscalated {
+                reason,
+                scores: jev_scores(0.97),
+                impact,
+                failure,
+            })
+        };
+        let mut no_impact_limit = jev_config();
+        no_impact_limit.impact_threshold = None;
+        let no_record = "this gate has no record of Jev, so whether Jev saw the question is not \
+                         known";
+        let unreadable = "this gate's record of Jev cannot be read, so whether Jev saw the \
+                          question is not known";
+
+        let cases: Vec<(Option<serde_json::Value>, &str)> = vec![
+            // Never reached.
+            (
+                Some(not_reached("auto_answer_off_project")),
+                "Jev never saw this question: auto-answer is off for this project",
+            ),
+            (
+                Some(not_reached("auto_answer_off_run")),
+                "Jev never saw this question: auto-answer is off for this run",
+            ),
+            (
+                Some(not_reached("recommendation_differs")),
+                "Jev never saw this question: a standing answer sent it to you (its option is \
+                 not the recommended one)",
+            ),
+            (
+                Some(not_reached("standing_answer_record_failed")),
+                "Jev never saw this question: a standing answer matched it but could not be \
+                 recorded",
+            ),
+            (
+                Some(not_reached("no_threshold")),
+                "Jev never saw this question: no auto-answer threshold is in force (unset, or a \
+                 configuration error in devflow.toml)",
+            ),
+            (
+                Some(skipped(EscalateReason::NoThreshold)),
+                "Jev never saw this question: no auto-answer threshold is in force (unset, or a \
+                 configuration error in devflow.toml)",
+            ),
+            (
+                Some(skipped(EscalateReason::BlockingHuman)),
+                "Jev never saw this question: only you may answer it (blocking-human)",
+            ),
+            (
+                Some(skipped(EscalateReason::NotSendable)),
+                "Jev never saw this question: it could not be sent to Jev (an empty question or \
+                 option label once the recommendation is removed)",
+            ),
+            (
+                Some(skipped(EscalateReason::SingleOption)),
+                "Jev never saw this question: it has a single option, which Jev does not decide",
+            ),
+            // Scored, and sent to the operator.
+            (
+                Some(scored(EscalateReason::TopProbabilityBelowThreshold, 0.91)),
+                "Jev scored this question, sent to you: Jev was unsure (Jev 91% for its top \
+                 option, needs 92%; pre-check 78%, needs 37%)",
+            ),
+            (
+                Some(scored(EscalateReason::PreCheckBelowThreshold, 0.97)),
+                "Jev scored this question, sent to you: Jev's pre-check failed (Jev 97% for its \
+                 top option, needs 92%; pre-check 78%, needs 37%)",
+            ),
+            (
+                Some(impact(EscalateReason::MaterialImpact, Some(0.9), None)),
+                "Jev scored this question, sent to you: material impact (impact 90%, limit 50%; \
+                 Jev 97% for its top option, needs 92%; pre-check 78%, needs 37%)",
+            ),
+            (
+                Some(impact(
+                    EscalateReason::ImpactCheckFailed,
+                    None,
+                    Some(FallbackReason::Timeout),
+                )),
+                "Jev scored this question, sent to you: impact check failed: it timed out (Jev \
+                 97% for its top option, needs 92%; pre-check 78%, needs 37%)",
+            ),
+            (
+                Some(
+                    Outcome::ImpactEscalated {
+                        reason: EscalateReason::ImpactCheckFailed,
+                        scores: jev_scores(0.97),
+                        impact: None,
+                        failure: None,
+                    }
+                    .event_fields(&no_impact_limit),
+                ),
+                "Jev scored this question, sent to you: impact check failed: no impact threshold \
+                 is in force (Jev 97% for its top option, needs 92%; pre-check 78%, needs 37%)",
+            ),
+            (
+                Some(scored(EscalateReason::Recalibrating, 0.97)),
+                "Jev scored this question, sent to you: recalibration running (Jev 97% for its \
+                 top option, needs 92%; pre-check 78%, needs 37%)",
+            ),
+            (
+                Some(scored(EscalateReason::RecalibrationUnavailable, 0.97)),
+                "Jev scored this question, sent to you: recalibration unavailable (Jev 97% for \
+                 its top option, needs 92%; pre-check 78%, needs 37%)",
+            ),
+            (
+                Some(scored(EscalateReason::UnmeasuredModel, 0.97)),
+                "Jev scored this question, sent to you: the model has no measured thresholds yet \
+                 (Jev 97% for its top option, needs 92%; pre-check 78%, needs 37%)",
+            ),
+            // A test, scored like any other.
+            (
+                Some(
+                    Outcome::Audited {
+                        scores: jev_scores(0.97),
+                        draw: 0.05,
+                    }
+                    .event_fields_checked(&jev_config(), Some(0.05), Some(0.1)),
+                ),
+                "this is a test: Jev's pick is hidden until you answer (impact 10%, limit 50%; \
+                 Jev 97% for its top option, needs 92%; pre-check 78%, needs 37%)",
+            ),
+            // Asked, without a score.
+            (
+                Some(failed(FallbackReason::Timeout)),
+                "Jev could not answer, so there is no score: it timed out",
+            ),
+            (
+                Some(failed(FallbackReason::Unparsable)),
+                "Jev could not answer, so there is no score: its reply could not be read",
+            ),
+            (
+                Some(serde_json::json!({"outcome": "fallback", "reason": "raw provider text"})),
+                "Jev could not answer, so there is no score: DevFlow does not know this failure",
+            ),
+            // No record, or one that does not add up: never shown as scored or as skipped.
+            (None, no_record),
+            (
+                Some(serde_json::json!({"outcome": "escalated"})),
+                unreadable,
+            ),
+            (
+                Some(serde_json::json!({"outcome": "audit", "top_probability": 0.97})),
+                unreadable,
+            ),
+            (Some(serde_json::json!("scored")), unreadable),
+        ];
+        let stage = Stage::Code;
+        for (at, (auto_answer, expected)) in (1..).zip(cases) {
+            let dir = tempfile::tempdir().unwrap();
+            let (root, phase) = (dir.path(), PhaseId::new(5520 + at));
+            let mut spec = budget_question();
+            spec.context = Some("c".repeat(GATE_CONTEXT_DISPLAY_CHARS * 4));
+            let (opened, registration) = Gates::open_question_registered_with(
+                root,
+                phase,
+                stage,
+                &spec,
+                auto_answer.as_ref(),
+            )
+            .unwrap();
+            assert!(
+                !events::events_path(root).exists(),
+                "control: nothing was logged, so the line can only come from the gate"
+            );
+
+            let shown = gate_show_report(root, phase, Some(stage)).unwrap();
+
+            let line = shown.lines().last().unwrap_or_default();
+            assert_eq!(line, expected, "{auto_answer:?}: {shown}");
+            assert!(!shown.contains("raw provider text"), "{shown}");
+            for option in &spec.options {
+                assert!(
+                    !line.contains(&option.id) && !line.contains(&option.label),
+                    "the line names the option `{}`: {line}",
+                    option.id
+                );
+            }
+            // The scores of one gate are never shown for another.
+            assert_eq!(
+                jev_gate_line(root, phase, stage, opened.gate_id.as_str()),
+                expected
+            );
+            assert_eq!(
+                jev_gate_line(root, phase, stage, GateId::new().as_str()),
+                no_record
+            );
+            registration.finish();
+        }
     }
 
     /// A `std::io::Write` that appends to a buffer shared with the test, for
