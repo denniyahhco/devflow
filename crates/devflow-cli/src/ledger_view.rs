@@ -135,6 +135,16 @@ fn scored(entry: &LedgerEntry, key: &str) -> Option<f64> {
     entry.auto_answer.as_ref()?.get(key)?.as_f64()
 }
 
+/// The label of Jev's pick, or `None` while the question is open: no text may name the
+/// pick before the question is settled (55.2 D-18), whatever the fold passed on.
+fn shown_pick(entry: &LedgerEntry) -> Option<String> {
+    if entry.answer.is_none() && entry.closed.is_none() {
+        return None;
+    }
+    let top = entry.auto_answer.as_ref()?.get("top_option")?.as_str()?;
+    Some(label(entry, top))
+}
+
 /// Who settled the item, in plain words: `Jev 96%, needs 92%`, `standing rule
 /// research-first`, `you`, `agent claude`.
 fn who(item: &Item<'_>) -> String {
@@ -471,12 +481,6 @@ fn flag(item: &Item<'_>) -> Option<String> {
 fn plain_reason(entry: &LedgerEntry) -> Option<String> {
     let code = entry.reason.as_deref()?;
     let share = |key: &str| scored(entry, key).map(percent);
-    let top_label = entry
-        .auto_answer
-        .as_ref()
-        .and_then(|scored| scored.get("top_option"))
-        .and_then(Value::as_str)
-        .map(|top| label(entry, top));
     let fallback = |words: &str| {
         let detail = entry
             .fallback
@@ -488,11 +492,15 @@ fn plain_reason(entry: &LedgerEntry) -> Option<String> {
     };
     Some(match code {
         "top_probability_below_threshold" => {
-            match (share("top_probability"), top_label, share("threshold")) {
+            match (
+                share("top_probability"),
+                shown_pick(entry),
+                share("threshold"),
+            ) {
                 (Some(top), Some(top_label), Some(needs)) => {
                     format!("Jev was unsure: {top} for {top_label}, needs {needs}")
                 }
-                // The fold hides an open question's pick (D-18), not its scores.
+                // An open question's pick is hidden (D-18), its scores are not.
                 (Some(top), None, Some(needs)) => {
                     format!("Jev was unsure: {top}, needs {needs}")
                 }
@@ -503,6 +511,12 @@ fn plain_reason(entry: &LedgerEntry) -> Option<String> {
             (Some(pre), Some(needs)) => format!("Jev's pre-check failed: {pre}, needs {needs}"),
             _ => "Jev's pre-check failed".to_string(),
         },
+        "material_impact" => format!("sent to you: material impact{}", scores(entry)),
+        "impact_check_failed" => format!("sent to you: impact check failed{}", scores(entry)),
+        "recalibrating" => format!("sent to you: recalibration running{}", scores(entry)),
+        "recalibration_unavailable" => {
+            format!("sent to you: recalibration unavailable{}", scores(entry))
+        }
         "calibrated_escalate_all" => {
             "every question came to you (calibration: escalate all)".to_string()
         }
@@ -533,18 +547,23 @@ fn plain_reason(entry: &LedgerEntry) -> Option<String> {
 }
 
 /// Jev's recorded scores against their limits, in parentheses with a leading space:
-/// ` (Jev 97%, needs 92%; pre-check 78%, needs 37%)`. Empty when none was recorded.
+/// ` (impact 90%, limit 50%; Jev 97% for Use the table, needs 92%; pre-check 78%, needs
+/// 37%)`, the pick only once the question is settled. Empty when none was recorded.
 fn scores(entry: &LedgerEntry) -> String {
-    let score = |name: &str, key: &str, limit_key: &str| {
-        let shown = format!("{name} {}", percent(scored(entry, key)?));
+    let score = |name: &str, key: &str, of: &str, limit_word: &str, limit_key: &str| {
+        let shown = format!("{name} {}{of}", percent(scored(entry, key)?));
         Some(match scored(entry, limit_key) {
-            Some(limit) => format!("{shown}, needs {}", percent(limit)),
+            Some(limit) => format!("{shown}, {limit_word} {}", percent(limit)),
             None => shown,
         })
     };
+    let pick = shown_pick(entry)
+        .map(|pick| format!(" for {pick}"))
+        .unwrap_or_default();
     let shown: Vec<String> = [
-        score("Jev", "top_probability", "threshold"),
-        score("pre-check", "pre_check", "pre_check_threshold"),
+        score("impact", "impact", "", "limit", "impact_threshold"),
+        score("Jev", "top_probability", &pick, "needs", "threshold"),
+        score("pre-check", "pre_check", "", "needs", "pre_check_threshold"),
     ]
     .into_iter()
     .flatten()
@@ -566,10 +585,7 @@ fn audit(item: &Item<'_>) -> Option<String> {
     if scored_object.get("outcome").and_then(Value::as_str) != Some("audit") {
         return None;
     }
-    let pick = scored_object
-        .get("top_option")
-        .and_then(Value::as_str)
-        .map(|top| label(entry, top));
+    let pick = shown_pick(entry);
     let share = scored(entry, "top_probability")
         .map(|top| format!(" ({})", percent(top)))
         .unwrap_or_default();
