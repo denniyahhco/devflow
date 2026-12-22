@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::phase_id::PhaseId;
-use crate::{agent_result, calibration, events, gates::Gates, workflow};
+use crate::{agent_result, calibration, events, gates::Gates, recalibration, workflow};
 
 const SCOPED_DOCS: &[&str] = &[
     "README.md",
@@ -337,6 +337,15 @@ fn gitignore_covers_all_devflow_paths() {
         (
             "calibration::calibration_lock_path",
             calibration::calibration_lock_path(root),
+        ),
+        (
+            "recalibration::recalibration_path",
+            recalibration::recalibration_path(root),
+        ),
+        (
+            "a temp file of recalibration::recalibration_path",
+            recalibration::recalibration_path(root)
+                .with_file_name(format!(".{}.123.1.tmp", recalibration::RECALIBRATION_FILE)),
         ),
     ];
     let ignore = std::fs::read_to_string(workspace_root().join(".gitignore"))

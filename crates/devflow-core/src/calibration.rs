@@ -93,7 +93,8 @@ const CALIBRATION_LOCK_POLL: Duration = Duration::from_millis(50);
 /// busy and are about to wait for it. Tests read it to act while a writer is
 /// known to be waiting, so a change lands during the wait, not after a sleep.
 #[cfg(test)]
-static CALIBRATION_LOCK_WAITERS: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+pub(crate) static CALIBRATION_LOCK_WAITERS: std::sync::Mutex<Vec<PathBuf>> =
+    std::sync::Mutex::new(Vec::new());
 
 /// [`with_calibration_lock`] that waits at most `wait` for the lock, trying
 /// it every [`CALIBRATION_LOCK_POLL`]. `Ok(None)` when it stayed busy, so `f`
