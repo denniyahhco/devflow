@@ -470,10 +470,21 @@ fn holding_replies(fake: &FakeJev, marker: &'static str) -> (String, Arc<Mutex<(
     (url, hold)
 }
 
+/// Who records the run in [`ask_across_the_second_miss`].
+#[derive(Clone, Copy, PartialEq)]
+enum Starts {
+    /// Another question, asked after the second miss.
+    AnotherAsk,
+    /// The held question itself: no other is asked after the second miss.
+    TheHeldAsk,
+}
+
 /// Ask one question whose reply containing `marker`, its `requests`th, comes
-/// only after another ask has started a run. Assert that the question goes to
-/// the operator, scored for that run, with no further request.
-fn ask_across_the_start_of_a_run(marker: &'static str, requests: usize) {
+/// only after the operator has made the second miss and, with
+/// [`Starts::AnotherAsk`], another ask has started the run. Assert that the
+/// question goes to the operator, scored for the run, with no further request,
+/// and that its answer counts towards the run.
+fn ask_across_the_second_miss(marker: &'static str, requests: usize, starts: Starts) {
     // The held request outlives the asks and the override made meanwhile.
     let fixture = fixture_with("timeout_secs = 60\naudit_rate = 0");
     let root = fixture.root();
@@ -525,29 +536,60 @@ fn ask_across_the_start_of_a_run(marker: &'static str, requests: usize) {
     assert!(!recalibration_path(root).exists(), "a run started early");
 
     override_to_b("Decided next?");
-    ask_routine(&mut other, CALL_ID + 2, "The one that starts the run?");
-    let (gate_id, auto_answer) = gated(&fixture, "The one that starts the run?");
-    let run_id = assert_scored_for_a_run(&auto_answer);
+    let mut answers_before = 0;
+    if starts == Starts::AnotherAsk {
+        ask_routine(&mut other, CALL_ID + 2, "The one that starts the run?");
+        let (gate_id, auto_answer) = gated(&fixture, "The one that starts the run?");
+        assert_scored_for_a_run(&auto_answer);
+        // The stage has one gate at a time, so this one makes room.
+        answer(&fixture, &gate_id, "a");
+        answered(&other, CALL_ID + 2);
+        answers_before = 1;
+    } else {
+        assert!(
+            !recalibration_path(root).exists(),
+            "nothing has read it yet"
+        );
+    }
 
     drop(held);
-    // The stage has one gate at a time, so this one makes room.
-    answer(&fixture, &gate_id, "a");
     let event = asked(&fixture, "Held at Jev?");
-    assert_eq!(assert_scored_for_a_run(&event["auto_answer"]), run_id);
+    let run_id = assert_scored_for_a_run(&event["auto_answer"]);
     assert_eq!(fake.request_count(), requests, "{event}");
+    let records = run_records(root);
+    assert_eq!(records.len(), 1, "{records:#?}");
+    assert_eq!(records[0]["run_id"], run_id.as_str(), "{records:#?}");
+    let (gate_id, _) = gated(&fixture, "Held at Jev?");
+    answer(&fixture, &gate_id, "a");
+    answered(&client, CALL_ID);
+    assert_eq!(answers_of_the_run(root), answers_before + 1);
 }
 
 /// D-08: a run that starts while Jev scores a question keeps the question from
 /// being decided, checked for impact or drawn as a test.
 #[test]
 fn an_in_flight_ask_escalates_when_recalibration_starts_before_decision() {
-    ask_across_the_start_of_a_run("\"pick\"", 1);
+    ask_across_the_second_miss("\"pick\"", 1, Starts::AnotherAsk);
 }
 
 /// The same for a run that starts during the impact check.
 #[test]
 fn a_run_that_starts_during_the_impact_check_stops_the_decision() {
-    ask_across_the_start_of_a_run("\"impact\"", 2);
+    ask_across_the_second_miss("\"impact\"", 2, Starts::AnotherAsk);
+}
+
+/// D-08: a second miss while Jev scores a question stops its decision, though
+/// no other question has recorded the run yet: this one does, and counts for
+/// it.
+#[test]
+fn a_miss_while_jev_scores_stops_the_decision() {
+    ask_across_the_second_miss("\"pick\"", 1, Starts::TheHeldAsk);
+}
+
+/// The same for a second miss during the impact check.
+#[test]
+fn a_miss_during_the_impact_check_stops_the_decision() {
+    ask_across_the_second_miss("\"impact\"", 2, Starts::TheHeldAsk);
 }
 
 /// Two ask processes that both find a run due start one between them: both
