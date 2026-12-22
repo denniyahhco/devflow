@@ -26165,24 +26165,29 @@ mod tests {
         object
     }
 
-    /// A project with an active recalibration run and no answers in it yet, started by
-    /// two tests the operator answered against Jev; and the run's id.
-    fn recalibrating_project() -> (tempfile::TempDir, String) {
+    /// Log two tests of Jev, named after `name`, that the operator answered against it.
+    fn log_two_misses(root: &Path, name: &str) {
         use devflow_core::auto_answer::AutoAnswerOutcome;
-        use devflow_core::recalibration::{RecalibrationState, state_for_ask};
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        std::fs::write(root.join("devflow.toml"), "[auto_answer]\nenabled = true\n").unwrap();
         let test = published(&AutoAnswerOutcome::Audited {
             scores: jev_scores(0.97),
             draw: 0.05,
         });
         let phase = PhaseId::new(RECALIBRATED_PHASE);
-        for qid in ["q-miss-1", "q-miss-2"] {
-            log_ask(root, phase, qid, &test);
+        for qid in [1, 2].map(|n| format!("q-{name}-{n}")) {
+            log_ask(root, phase, &qid, &test);
             let answer = serde_json::json!({"option_id": "budget-30"});
-            log_answer(root, (phase, qid), "g", answer, "op");
+            log_answer(root, (phase, &qid), "g", answer, "op");
         }
+    }
+
+    /// A project with an active recalibration run and no answers in it yet, started by
+    /// two tests the operator answered against Jev; and the run's id.
+    fn recalibrating_project() -> (tempfile::TempDir, String) {
+        use devflow_core::recalibration::{RecalibrationState, state_for_ask};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("devflow.toml"), "[auto_answer]\nenabled = true\n").unwrap();
+        log_two_misses(root, "miss");
         let config = config::auto_answer_config(root);
         match state_for_ask(root, &config, std::time::Duration::from_secs(5)) {
             RecalibrationState::Active(run) => (dir, run.run_id),
@@ -26337,6 +26342,77 @@ recalibration: the run ended after 20 answers and Jev resumed on the thresholds 
         .unwrap();
         for text in read() {
             assert!(!text.contains("recalibration"), "{text}");
+        }
+    }
+
+    /// 55.2 D-08: between the miss that trips the trigger and the question that records
+    /// the run, `status` says a run is due, and after an earlier run no longer that Jev
+    /// resumed; the earlier run's table stays. It writes nothing. Controls: with the run
+    /// started, or with a `devflow.toml` error, under which none starts, no run is due.
+    #[test]
+    fn status_says_that_a_recalibration_run_is_due() {
+        const DUE: &str = "recalibration: due after 2 misses; the next question Jev scores starts \
+                           a run";
+        let config_of = config::auto_answer_config;
+        let start = |root: &Path| {
+            let wait = std::time::Duration::from_secs(5);
+            recalibration::state_for_ask(root, &config_of(root), wait)
+        };
+        let read = |root: &Path| {
+            let before = files_under(root);
+            let views = [false, true].map(|verbose| status_report(root, verbose, false).unwrap());
+            assert_eq!(files_under(root), before, "status wrote a file");
+            views
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("devflow.toml"), "[auto_answer]\nenabled = true\n").unwrap();
+        for text in read(root) {
+            assert!(!text.contains("recalibration"), "{text}");
+        }
+        log_two_misses(root, "miss");
+        for text in read(root) {
+            assert!(text.contains(DUE), "{text}");
+        }
+        assert!(matches!(start(root), RecalibrationState::Active(_)));
+        for text in read(root) {
+            assert!(!text.contains("due after"), "{text}");
+            assert!(text.contains("recalibration: 0 of 20 answers"), "{text}");
+        }
+
+        let (dir, run_id) = recalibrating_project();
+        let root = dir.path();
+        for n in 0..20 {
+            log_run_answer(root, &run_id, n);
+        }
+        for text in read(root) {
+            assert!(!text.contains("due after"), "{text}");
+            assert!(text.contains("and Jev resumed"), "{text}");
+        }
+        log_two_misses(root, "again");
+        for text in read(root) {
+            assert!(text.contains(DUE), "{text}");
+            assert!(!text.contains("resumed"), "{text}");
+            assert!(
+                text.contains("recalibration: the last run ended after 20 answers\n"),
+                "{text}"
+            );
+            assert!(
+                text.contains("option score 0.97 or more: 10 of 10"),
+                "{text}"
+            );
+        }
+        std::fs::write(
+            root.join("devflow.toml"),
+            "[auto_answer]\nenabled = true\naudit_rate = 7\n",
+        )
+        .unwrap();
+        assert!(
+            config_of(root).config_error,
+            "control: the file has an error"
+        );
+        for text in read(root) {
+            assert!(!text.contains("due after"), "{text}");
         }
     }
 
