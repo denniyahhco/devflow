@@ -532,37 +532,60 @@ fn plain_reason(entry: &LedgerEntry) -> Option<String> {
                            once the recommendation is removed)"
             .to_string(),
         "not_auto_answered" => "auto-answer did not score it".to_string(),
-        "no_api_key" => fallback("no API key is set"),
-        "endpoint_refused" => fallback("the endpoint is not an allowed host"),
-        "unreachable" => fallback("the endpoint could not be reached"),
-        "timeout" => fallback("it timed out"),
-        "http_status" => fallback("the endpoint answered with an error status"),
-        "unparsable" => fallback("its reply could not be read"),
-        "model_mismatch" => fallback("the reply named another model"),
-        "ask_budget_spent" => fallback("the ask's time budget ran out"),
-        "ledger_unwritable" => fallback("the decision could not be recorded"),
         "escalated" | "fallback" => "auto-answer sent it to you".to_string(),
-        other => format!("sent to you: {}", safe(other, 60)),
+        other => match failure_words(other) {
+            Some(words) => fallback(words),
+            None => format!("sent to you: {}", safe(other, 60)),
+        },
     })
 }
 
-/// Jev's recorded scores against their limits, in parentheses with a leading space:
-/// ` (impact 90%, limit 50%; Jev 97% for Use the table, needs 92%; pre-check 78%, needs
-/// 37%)`, the pick only once the question is settled. Empty when none was recorded.
+/// Why Jev gave no answer, in plain words, for a recorded `FallbackReason` name; `None`
+/// for a name this version does not know. The gate shows the same words.
+pub(crate) fn failure_words(code: &str) -> Option<&'static str> {
+    Some(match code {
+        "no_api_key" => "no API key is set",
+        "endpoint_refused" => "the endpoint is not an allowed host",
+        "unreachable" => "the endpoint could not be reached",
+        "timeout" => "it timed out",
+        "http_status" => "the endpoint answered with an error status",
+        "unparsable" => "its reply could not be read",
+        "model_mismatch" => "the reply named another model",
+        "ask_budget_spent" => "the ask's time budget ran out",
+        "ledger_unwritable" => "the decision could not be recorded",
+        _ => return None,
+    })
+}
+
+/// The entry's scores as [`scores_shown`] prints them, naming Jev's pick only once the
+/// question is settled.
 fn scores(entry: &LedgerEntry) -> String {
+    let pick = shown_pick(entry)
+        .map(|pick| format!(" for {pick}"))
+        .unwrap_or_default();
+    entry
+        .auto_answer
+        .as_ref()
+        .map(|auto_answer| scores_shown(auto_answer, &pick))
+        .unwrap_or_default()
+}
+
+/// The scores an `auto_answer` object records against their limits, in parentheses with
+/// a leading space: ` (impact 90%, limit 50%; Jev 97% for Use the table, needs 92%;
+/// pre-check 78%, needs 37%)`, where `of` is the ` for Use the table`. Empty when none
+/// was recorded. It never reads the pick, so the caller decides whether to name it.
+pub(crate) fn scores_shown(auto_answer: &Value, of: &str) -> String {
+    let number = |key: &str| auto_answer.get(key).and_then(Value::as_f64);
     let score = |name: &str, key: &str, of: &str, limit_word: &str, limit_key: &str| {
-        let shown = format!("{name} {}{of}", percent(scored(entry, key)?));
-        Some(match scored(entry, limit_key) {
+        let shown = format!("{name} {}{of}", percent(number(key)?));
+        Some(match number(limit_key) {
             Some(limit) => format!("{shown}, {limit_word} {}", percent(limit)),
             None => shown,
         })
     };
-    let pick = shown_pick(entry)
-        .map(|pick| format!(" for {pick}"))
-        .unwrap_or_default();
     let shown: Vec<String> = [
         score("impact", "impact", "", "limit", "impact_threshold"),
-        score("Jev", "top_probability", &pick, "needs", "threshold"),
+        score("Jev", "top_probability", of, "needs", "threshold"),
         score("pre-check", "pre_check", "", "needs", "pre_check_threshold"),
     ]
     .into_iter()
