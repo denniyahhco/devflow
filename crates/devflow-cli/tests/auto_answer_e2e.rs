@@ -579,7 +579,7 @@ fn no_impact_call_without_budget() {
         ..AutoAnswerToml::at(0.96)
     });
     let fake = FakeJev::serve(vec![
-        scoring_a(0.99).delayed(Duration::from_millis(1500)),
+        scoring_a(0.99).delayed(Duration::from_millis(1050)),
         routine_impact(),
     ]);
     let mut client = auto_answer_client(&fixture, &fake.url(), AskOverrides::default());
