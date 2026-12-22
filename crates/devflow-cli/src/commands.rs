@@ -13000,6 +13000,131 @@ mod tests {
         }
     }
 
+    /// The default status lines, the verbose status banner and `gate show` for the one
+    /// open gate under `root`.
+    fn gate_views(root: &Path) -> [String; 3] {
+        let open = Gates::list_open(root);
+        let [gate] = open.as_slice() else {
+            panic!("one gate is open: {open:?}");
+        };
+        [
+            brief_gate_lines(root, gate, false, 10_000).join("\n"),
+            render_pending_gate_banner(root, &open, 10_000).unwrap(),
+            gate_show_report(root, gate.phase, Some(gate.stage)).unwrap(),
+        ]
+    }
+
+    /// #545 (55.2 D-17, D-18), in a process of its own: both status views and `gate
+    /// show` print Jev's scores for an open question, and the same bytes whichever
+    /// option Jev picked. Only the pick differs between the two gate files: the gate's
+    /// id, time, options, reason, scores and context are the same. Controls: a gate from
+    /// before 55.2 says it has no record, and an approval gate says nothing about Jev.
+    #[test]
+    fn the_pick_never_changes_pre_answer_text() {
+        const NAME: &str = "commands::tests::the_pick_never_changes_pre_answer_text";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            run_runner_liveness_child(NAME, &[]);
+            return;
+        }
+        use devflow_core::auto_answer::AutoAnswerOutcome as Outcome;
+        // The default view wraps its lines, so texts are compared as words.
+        let words = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let scores = "Jev 97% for its top option, needs 92%; pre-check 78%, needs 37%)";
+        let checked = |reason, impact| Outcome::ImpactEscalated {
+            reason,
+            scores: jev_scores(0.97),
+            impact,
+            failure: None,
+        };
+        let mut no_impact_limit = jev_config();
+        no_impact_limit.impact_threshold = None;
+        let cases = [
+            (
+                Outcome::Audited {
+                    scores: jev_scores(0.97),
+                    draw: 0.05,
+                }
+                .event_fields(&jev_config()),
+                "this is a test: Jev's pick is hidden until you answer (",
+            ),
+            (
+                published(&Outcome::Escalated {
+                    reason: EscalateReason::Recalibrating,
+                    scores: Some(jev_scores(0.97)),
+                }),
+                "sent to you: recalibration running (",
+            ),
+            (
+                published(&checked(EscalateReason::MaterialImpact, Some(0.9))),
+                "sent to you: material impact (impact 90%, limit 50%; ",
+            ),
+            (
+                checked(EscalateReason::ImpactCheckFailed, None).event_fields(&no_impact_limit),
+                "sent to you: impact check failed: no impact threshold is in force (",
+            ),
+        ];
+        let stage = Stage::Code;
+        let mut spec = budget_question();
+        spec.context = Some("c".repeat(GATE_CONTEXT_DISPLAY_CHARS * 4));
+        for (at, (auto_answer, reason)) in (1..).zip(cases) {
+            let repo = tempfile::tempdir().unwrap();
+            let (root, phase) = (repo.path(), PhaseId::new(5560 + at));
+            let (_opened, registration) =
+                Gates::open_question_registered_with(root, phase, stage, &spec, Some(&auto_answer))
+                    .unwrap();
+            let path = Gates::gate_path(root, phase, stage);
+            let mut gate: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            // Long ago, so the age reads the same in both rounds.
+            gate["timestamp"] = "4000".into();
+            let mut round = |pick: &str| {
+                gate["auto_answer"]["top_option"] = pick.into();
+                std::fs::write(&path, gate.to_string()).unwrap();
+                gate_views(root)
+            };
+
+            let first = round("budget-300");
+            let second = round("budget-30");
+
+            assert_eq!(first, second, "the pick changed a view");
+            for view in &first {
+                assert!(
+                    words(view).contains(&format!("{reason}{scores}")),
+                    "no `{reason}{scores}` in: {view}"
+                );
+            }
+            registration.finish();
+        }
+
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        let (_opened, registration) = open_budget_question(root, PhaseId::new(5570), stage);
+        for view in gate_views(root) {
+            assert!(
+                words(&view).contains("this gate has no record of Jev"),
+                "a gate without the object: {view}"
+            );
+        }
+        registration.finish();
+
+        let repo = tempfile::tempdir().unwrap();
+        let (root, phase) = (repo.path(), PhaseId::new(5571));
+        Gates::write_gate(
+            root,
+            phase,
+            stage,
+            devflow_core::gates::GateKind::StageFailure,
+            "stage code failed",
+        )
+        .unwrap();
+        let gate_id = GateId::parse(&Gates::list_open(root)[0].gate_id).unwrap();
+        let waiter = Gates::register_waiter(root, phase, stage, &gate_id).unwrap();
+        for view in gate_views(root) {
+            assert!(!view.contains("Jev"), "an approval gate: {view}");
+        }
+        drop(waiter);
+    }
+
     /// A `std::io::Write` that appends to a buffer shared with the test, for
     /// capturing what a tracing subscriber writes.
     #[derive(Clone)]
