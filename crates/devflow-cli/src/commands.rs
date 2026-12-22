@@ -25918,6 +25918,213 @@ mod tests {
         }
     }
 
+    /// The phase of the questions a recalibration fixture has asked already.
+    const RECALIBRATED_PHASE: u32 = 5519;
+
+    /// Log [`budget_question`] asked in `phase` as `qid`, with `auto_answer`.
+    fn log_ask(root: &Path, phase: PhaseId, qid: &str, auto_answer: &serde_json::Value) {
+        let asked = serde_json::json!({
+            "stage": "code", "question_id": qid, "kind": "decision",
+            "options": budget_question().options, "run_started_at": "1",
+            "auto_answer": auto_answer,
+        });
+        events::emit(root, phase, events::QUESTION_ASKED, asked);
+    }
+
+    /// Log `answer` to question `qid` of `phase`, given by `by` at the gate `gate_id`.
+    fn log_answer(
+        root: &Path,
+        (phase, qid): (PhaseId, &str),
+        gate_id: &str,
+        answer: serde_json::Value,
+        by: &str,
+    ) {
+        let answered = serde_json::json!({
+            "stage": "code", "question_id": qid, "gate_id": gate_id, "answer": answer,
+            "policy": "operator_via_gate", "answered_by": by,
+        });
+        events::emit(root, phase, events::QUESTION_ANSWERED, answered);
+    }
+
+    /// The `auto_answer` object of a question Jev scored, with `budget-300` as its
+    /// pick, for the recalibration run `run_id`.
+    fn recalibrating(run_id: &str, pre_check: f64, top_probability: f64) -> serde_json::Value {
+        let mut scores = jev_scores(top_probability);
+        scores.accept = pre_check;
+        let mut object = published(&devflow_core::auto_answer::AutoAnswerOutcome::Escalated {
+            reason: EscalateReason::Recalibrating,
+            scores: Some(scores),
+        });
+        devflow_core::recalibration::bind_to_run(&mut object, run_id);
+        object
+    }
+
+    /// A project with an active recalibration run and no answers in it yet, started by
+    /// two tests the operator answered against Jev; and the run's id.
+    fn recalibrating_project() -> (tempfile::TempDir, String) {
+        use devflow_core::auto_answer::AutoAnswerOutcome;
+        use devflow_core::recalibration::{RecalibrationState, state_for_ask};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("devflow.toml"), "[auto_answer]\nenabled = true\n").unwrap();
+        let test = published(&AutoAnswerOutcome::Audited {
+            scores: jev_scores(0.97),
+            draw: 0.05,
+        });
+        let phase = PhaseId::new(RECALIBRATED_PHASE);
+        for qid in ["q-miss-1", "q-miss-2"] {
+            log_ask(root, phase, qid, &test);
+            let answer = serde_json::json!({"option_id": "budget-30"});
+            log_answer(root, (phase, qid), "g", answer, "op");
+        }
+        let config = config::auto_answer_config(root);
+        match state_for_ask(root, &config, std::time::Duration::from_secs(5)) {
+            RecalibrationState::Active(run) => (dir, run.run_id),
+            other => panic!("no run is active: {other:?}"),
+        }
+    }
+
+    /// Ask and answer the `n`th question of the run `run_id`: ten at 0.97 that all took
+    /// Jev's option, five at 0.91 where one took another, five at 0.6 where one is
+    /// in the operator's own words. The pre-check is 0.5 for the first eight, then 0.8.
+    fn log_run_answer(root: &Path, run_id: &str, n: usize) {
+        let top_probability = match n {
+            0..10 => 0.97,
+            10..15 => 0.91,
+            _ => 0.6,
+        };
+        let answer = match n {
+            10 => serde_json::json!({"option_id": "budget-30"}),
+            15 => serde_json::json!({"text": "neither"}),
+            _ => serde_json::json!({"option_id": "budget-300"}),
+        };
+        let phase = PhaseId::new(RECALIBRATED_PHASE);
+        let qid = format!("q-run-{n}");
+        let pre_check = if n < 8 { 0.5 } else { 0.8 };
+        log_ask(
+            root,
+            phase,
+            &qid,
+            &recalibrating(run_id, pre_check, top_probability),
+        );
+        log_answer(root, (phase, &qid), "g", answer, "op");
+    }
+
+    /// Every file under `dir` with its bytes.
+    fn files_under(dir: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+        let mut files = std::collections::BTreeMap::new();
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                files.extend(files_under(&path));
+            } else {
+                files.insert(path.clone(), std::fs::read(&path).unwrap());
+            }
+        }
+        files
+    }
+
+    /// 55.2 D-09, D-10: `status` counts an active recalibration run's answers and says
+    /// Jev only scores; once the 20th is in it says the run ended and Jev resumed, with
+    /// how often the operator took Jev's option at or above each score, for each score
+    /// on its own. It names no threshold to set, writes nothing, shows no table for
+    /// another model, and says why when the run's records cannot be read.
+    #[test]
+    fn status_shows_the_recalibration_table() {
+        const ACTIVE: &str = "recalibration: 19 of 20 answers; Jev only scores and decides \
+                              nothing until all 20 are in";
+        const COMPLETE: &str = "\
+recalibration: the run ended after 20 answers and Jev resumed on the thresholds above
+  how often you took Jev's option (an answer in your own words did not):
+    option score 0.97 or more: 10 of 10 (100%)
+    option score 0.91 or more: 14 of 15 (93%)
+    option score 0.6 or more: 18 of 20 (90%)
+    pre-check score 0.8 or more: 10 of 12 (83%)
+    pre-check score 0.5 or more: 18 of 20 (90%)
+";
+        const UNAVAILABLE: &str = "recalibration: unavailable, so Jev only scores and decides \
+                                   nothing: the recalibration file has a record DevFlow cannot \
+                                   use (record 1)";
+        let (dir, run_id) = recalibrating_project();
+        let root = dir.path();
+        // Both views, read twice: the same text, and no file written or changed.
+        let read = || {
+            let before = files_under(root);
+            let views = [false, true].map(|verbose| {
+                let text = status_report(root, verbose, false).unwrap();
+                assert_eq!(status_report(root, verbose, false).unwrap(), text);
+                text
+            });
+            assert_eq!(files_under(root), before, "status wrote a file");
+            views
+        };
+        let assert_shows = |expected: &str| {
+            let [brief, verbose] = read();
+            let indented: String = expected.lines().map(|line| format!("  {line}\n")).collect();
+            for (text, expected) in [
+                (brief, format!("{}\n", expected.trim_end())),
+                (verbose, indented),
+            ] {
+                assert!(text.contains(&expected), "no `{expected}` in: {text}");
+                assert!(
+                    text.contains("auto-answer thresholds: option 0.92"),
+                    "{text}"
+                );
+                assert!(!text.contains("proposal"), "{text}");
+            }
+        };
+
+        for n in 0..19 {
+            log_run_answer(root, &run_id, n);
+        }
+        assert_shows(ACTIVE);
+        assert!(!read()[0].contains("or more"), "a table before the 20th");
+
+        log_run_answer(root, &run_id, 19);
+        assert_shows(COMPLETE);
+        assert!(!read()[0].contains("19 of 20"));
+
+        // The impact key alone keeps Jev from deciding, so it has not resumed.
+        let toml = |keys: &str| {
+            let text = format!("[auto_answer]\nenabled = true\n{keys}\n");
+            std::fs::write(root.join("devflow.toml"), text).unwrap();
+        };
+        toml("impact_threshold = 7");
+        for text in read() {
+            assert!(text.contains("the run ended after 20 answers, but Jev decides nothing"));
+            assert!(!text.contains("resumed"), "{text}");
+            assert!(
+                text.contains("option score 0.97 or more: 10 of 10"),
+                "{text}"
+            );
+        }
+
+        // Another model has its own thresholds and no run.
+        toml(&format!(
+            "model = \"{OTHER_MODEL}\"\nthreshold = 0.92\npre_check_threshold = 0.37\n\
+             impact_threshold = 0.5"
+        ));
+        for text in read() {
+            assert!(!text.contains("recalibration"), "{text}");
+            assert!(!text.contains("or more"), "{text}");
+        }
+
+        toml("");
+        let records = devflow_core::recalibration::recalibration_path(root);
+        std::fs::write(records, "not a record\n").unwrap();
+        assert_shows(UNAVAILABLE);
+
+        // Off, Jev neither scores nor decides, so there is nothing to say.
+        std::fs::write(
+            root.join("devflow.toml"),
+            "[auto_answer]\nenabled = false\n",
+        )
+        .unwrap();
+        for text in read() {
+            assert!(!text.contains("recalibration"), "{text}");
+        }
+    }
+
     /// D-06: no project-level status line names the configured model, in either view.
     #[test]
     fn status_lines_never_name_the_model_version() {
