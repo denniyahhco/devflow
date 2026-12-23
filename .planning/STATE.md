@@ -6,10 +6,10 @@ current_phase: 56
 current_phase_name: devflow init and run chaining
 status: planning
 stopped_at: Phase 55.2 complete, ready to plan Phase 56
-last_updated: "2026-12-23T15:29:07.266Z"
+last_updated: "2026-12-23T19:02:29.202Z"
 last_activity: 2026-12-23
 last_activity_desc: Phase 55.2 complete, transitioned to Phase 56
-state_head: 2c8e71ec7b622bdd4207deef9b854a97caf06089
+state_head: afe69d2adf3d36f2180aa73d33b37696244fbd1e
 progress:
   total_phases: 20
   completed_phases: 1
@@ -182,7 +182,7 @@ change earns 2.0.
 Phase: 56 — devflow init and run chaining
 Plan: Not started
 Status: Ready to plan
-Last activity: 2026-12-23 - Completed quick task 261223-dk6: Fix seven Phase 55.2 external-review findings (1, 2, 3, 6, 9, 11, 12), each with a failing-first regression test (#627)
+Last activity: 2026-12-23 - Completed quick task 261223-iog: Fix WR-03 (#630), a devflow.toml error no longer drops a due recalibration run; IN-06 and IN-07 text corrected
 ## Recently Shipped
 
 - **Phase 21 — Operator Legibility & Observability (Complete + Verified +
@@ -711,6 +711,7 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | 261220-09k | Fix Phase 55.1 reviewer approval and report destination verification gaps | 2026-12-20 | 4b8d078 | [261220-09k-fix-phase-55-1-reviewer-approval-and-rep](./quick/261220-09k-fix-phase-55-1-reviewer-approval-and-rep/) |
 | 261220-c1a | Fix five D-26 review defects | 2026-12-20 | e8b969d | [261220-c1a-fix-five-d-26-review-defects](./quick/261220-c1a-fix-five-d-26-review-defects/) |
 | 261223-dk6 | Fix seven Phase 55.2 external-review findings (1, 2, 3, 6, 9, 11, 12), each with a failing-first regression test (#627) | 2026-12-23 | 2c8e71e | [261223-dk6-fix-seven-external-review-findings-each-](./quick/261223-dk6-fix-seven-external-review-findings-each-/) |
+| 261223-iog | Fix WR-03 (#630): a devflow.toml error no longer drops a due recalibration run; correct OPERATIONS.md (IN-06) and the corpus.rs comment (IN-07) | 2026-12-23 | afe69d2 | [261223-iog-fix-wr-03-630-a-devflow-toml-error-no-lo](./quick/261223-iog-fix-wr-03-630-a-devflow-toml-error-no-lo/) |
 
 ## Decisions
 
