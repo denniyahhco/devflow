@@ -310,6 +310,54 @@ fn the_next_ask_decides_after_answer_twenty() {
     assert_eq!(run_records(root).len(), 1, "the run's end is not a record");
 }
 
+/// D-07, #630: an error in `devflow.toml` is no threshold change. After two misses, a
+/// question asked under it and the file as it was before, the next question starts the
+/// run that was due. Control: the same with no error, where only a question Jev is never
+/// sent can come between without starting the run itself.
+#[test]
+fn a_config_error_does_not_make_the_trigger_forget_misses() {
+    // Tests count as results, and in effect no question is drawn as one.
+    const SETTINGS: &str = "timeout_secs = 5\naudit_rate = 1e-9";
+    let cases = [
+        ("", "blocking-human", "blocking_human"),
+        ("model = 3", "decision", "no_threshold"),
+        (
+            "exclude_label_phases = \"53.1\"",
+            "decision",
+            "no_threshold",
+        ),
+        ("threshold = 1.5", "decision", "no_threshold"),
+        ("pre_check_threshold = 1.5", "decision", "no_threshold"),
+    ];
+    let after_the_repair = cases.map(|(error, kind, reason)| {
+        let fixture = fixture_with(&format!("{SETTINGS}\n{error}"));
+        let root = fixture.root();
+        seed_two_misses(root, DEFAULT_MODEL, 0.92);
+        let fake = FakeJev::serve(vec![scoring_a(0.99, 0.99), routine_impact()]);
+        let mut client = client_for(&fixture, &fake);
+
+        let during = "One under these settings?";
+        ask(&mut client, CALL_ID, kind, during, &["a", "b"]);
+        let (gate_id, auto_answer) = asked_and_gated(&fixture, during);
+        assert_never_scored(&auto_answer, reason);
+        let thresholds = ["threshold", "pre_check_threshold"].map(|key| &auto_answer[key]);
+        let unset = thresholds.iter().any(|value| value.is_null());
+        assert_eq!(unset, !error.is_empty(), "{error}: {auto_answer}");
+        answer(&fixture, &gate_id, "a");
+        answered(&client, CALL_ID);
+        assert_eq!(run_records(root), Vec::<Value>::new(), "{error}");
+
+        configure(&fixture, SETTINGS);
+        let after = "One after the repair?";
+        ask_routine(&mut client, CALL_ID + 1, after);
+        let auto_answer = asked(&fixture, after)["auto_answer"].clone();
+        let why = auto_answer.get("reason").unwrap_or(&auto_answer["outcome"]);
+        (error, why.as_str().expect("a word").to_string())
+    });
+    let recalibrating = cases.map(|(error, ..)| (error, "recalibrating".to_string()));
+    assert_eq!(after_the_repair, recalibrating);
+}
+
 /// Questions Jev is never sent keep their way: with a run due they do not
 /// start it, and in a run they do not count (D-08).
 #[test]
