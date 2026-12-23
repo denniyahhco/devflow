@@ -81,7 +81,9 @@ impl TriggerWindow {
 /// - after `previous_run_end`, the place in `log` where the last
 ///   recalibration run ended;
 /// - after the last question that recorded another option or pre-check
-///   threshold for the model than `config` has now.
+///   threshold for the model than `config` has now. One that lacks either
+///   threshold and that Jev did not score is no such question: an error in
+///   `devflow.toml` clears a threshold without anyone having changed it.
 ///
 /// A question's ask decides whether it is in the window, so a late answer to
 /// an old question stays out. A threshold changed and changed back between two
@@ -115,14 +117,16 @@ fn window_start(
         })
     };
     let (cutover, _) = asks().find(|(_, scored)| scored.get("impact_threshold").is_some())?;
-    let threshold = |scored: &Value, key| scored.get(key).and_then(Value::as_f64);
+    let number = |scored: &Value, key| scored.get(key).and_then(Value::as_f64);
     let last_changed = asks().rfind(|(_, scored)| {
+        let option = number(scored, "threshold");
+        let pre_check = number(scored, "pre_check_threshold");
+        let unscored = number(scored, "pre_check").is_none();
+        let says_nothing = unscored && (option.is_none() || pre_check.is_none());
         text(scored, "model") == Some(config.model.as_str())
-            && !(same_threshold(threshold(scored, "threshold"), config.threshold)
-                && same_threshold(
-                    threshold(scored, "pre_check_threshold"),
-                    config.pre_check_threshold,
-                ))
+            && !says_nothing
+            && !(same_threshold(option, config.threshold)
+                && same_threshold(pre_check, config.pre_check_threshold))
     });
     let after = |position: usize| position + 1;
     [
