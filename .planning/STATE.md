@@ -6,10 +6,10 @@ current_phase: 56
 current_phase_name: devflow init and run chaining
 status: planning
 stopped_at: Phase 55.2 complete, ready to plan Phase 56
-last_updated: "2026-12-22T21:05:13.367Z"
-last_activity: 2026-12-22
+last_updated: "2026-12-23T15:29:07.266Z"
+last_activity: 2026-12-23
 last_activity_desc: Phase 55.2 complete, transitioned to Phase 56
-state_head: d56bb831f025d157e3a93a2b324c7939a9051816
+state_head: 2c8e71ec7b622bdd4207deef9b854a97caf06089
 progress:
   total_phases: 20
   completed_phases: 1
@@ -182,7 +182,7 @@ change earns 2.0.
 Phase: 56 — devflow init and run chaining
 Plan: Not started
 Status: Ready to plan
-Last activity: 2026-12-22 — Phase 55.2 complete, transitioned to Phase 56
+Last activity: 2026-12-23 - Completed quick task 261223-dk6: Fix seven Phase 55.2 external-review findings (1, 2, 3, 6, 9, 11, 12), each with a failing-first regression test (#627)
 ## Recently Shipped
 
 - **Phase 21 — Operator Legibility & Observability (Complete + Verified +
@@ -710,6 +710,7 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | 261209-d20 | Record operator decisions of 2026-12-09 in the 54.7 verification and validation reports; re-verify (human_needed) | 2026-12-09 | ea77736 | [261209-d20-record-operator-decisions-2026-12-09-in-](./quick/261209-d20-record-operator-decisions-2026-12-09-in-/) |
 | 261220-09k | Fix Phase 55.1 reviewer approval and report destination verification gaps | 2026-12-20 | 4b8d078 | [261220-09k-fix-phase-55-1-reviewer-approval-and-rep](./quick/261220-09k-fix-phase-55-1-reviewer-approval-and-rep/) |
 | 261220-c1a | Fix five D-26 review defects | 2026-12-20 | e8b969d | [261220-c1a-fix-five-d-26-review-defects](./quick/261220-c1a-fix-five-d-26-review-defects/) |
+| 261223-dk6 | Fix seven Phase 55.2 external-review findings (1, 2, 3, 6, 9, 11, 12), each with a failing-first regression test (#627) | 2026-12-23 | 2c8e71e | [261223-dk6-fix-seven-external-review-findings-each-](./quick/261223-dk6-fix-seven-external-review-findings-each-/) |
 
 ## Decisions
 
@@ -1442,6 +1443,7 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 55.2]: [auto] 55.2-09: the answer line says recalibration ended only once the run's own event is in the log; otherwise it says that is not known yet
 - [Phase 55.2]: [auto] 55.2-09: a never-reached reason is written on the gate only, never in question_asked, so nothing that counts events can count it
 - [Phase 55.2]: [auto] 55.2-10: devflow.toml sets option 0.96, pre-check 0.37 and audit_rate 0.25; impact_threshold is left at the measured default 0.5, since the plan names three keys only
+- [Phase 55.2]: [auto] quick 261223-dk6: filed #627 as the tracking issue for the seven external-review findings; the commit guard refuses a fix commit that names no issue and the global rule requires issue plus attribution before a fix
 
 ## Roadmap Evolution
 
