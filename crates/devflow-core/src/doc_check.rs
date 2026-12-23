@@ -1155,6 +1155,25 @@ fn operator_docs_document_the_review_loop() {
     );
 }
 
+/// When a model change ends a recalibration run (Phase 55.2 D-09), in the words
+/// OPERATIONS.md must use: a question that is not sent to Jev does not end it.
+const MODEL_CHANGE_ENDS_THE_RUN: &str =
+    "Changing `model` ends the run at the next question Jev scores";
+
+#[test]
+fn operations_md_says_which_question_ends_a_run_after_a_model_change() {
+    let one_line = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        !one_line("Changing `model` ends the run at the next question, without\na table.")
+            .contains(MODEL_CHANGE_ENDS_THE_RUN),
+        "planted control: any next question is not enough"
+    );
+    assert!(
+        one_line(&read_doc("OPERATIONS.md")).contains(MODEL_CHANGE_ENDS_THE_RUN),
+        "OPERATIONS.md does not say {MODEL_CHANGE_ENDS_THE_RUN:?}"
+    );
+}
+
 /// The lines of `text` from the line equal to `heading` up to, not
 /// including, the next line starting with `## `, or to the end. `None` when no
 /// line equals `heading`.

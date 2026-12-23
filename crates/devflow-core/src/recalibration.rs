@@ -336,12 +336,10 @@ pub struct AgreementRow {
 
 /// Where recalibration stands, from one read of the project's files. Nothing
 /// is written; [`state_for_ask`] and [`state_for_decision`] record runs. A run
-/// that is due but not on record yet is not part of it: [`run_due`] tells.
+/// that is due but not on record yet is not part of it: [`state_and_run_due`]
+/// tells.
 pub fn state(project_root: &Path, config: &AutoAnswerConfig) -> RecalibrationState {
-    match read(project_root, config) {
-        Ok((state, _)) => state,
-        Err(reason) => RecalibrationState::Unavailable(reason),
-    }
+    state_and_run_due(project_root, config).0
 }
 
 /// [`state`] for a question Jev is about to score, after recording what the
@@ -381,12 +379,21 @@ pub fn state_for_decision(
     })
 }
 
-/// Whether the trigger calls for a run that no question has recorded yet, so
-/// the next one Jev scores starts it. Nothing is written. `false` when the
-/// files cannot be read, which [`state`] reports, and with a `devflow.toml`
-/// error, under which no run starts.
-pub fn run_due(project_root: &Path, config: &AutoAnswerConfig) -> bool {
-    !config.config_error && matches!(read(project_root, config), Ok((_, Some(Due::Start))))
+/// [`state`], and whether the trigger calls for a run that no question has
+/// recorded yet, so the next one Jev scores starts it, both from one read.
+/// Nothing is written. No run is due when the files cannot be read, which the
+/// state says, nor with a `devflow.toml` error, under which none starts.
+pub fn state_and_run_due(
+    project_root: &Path,
+    config: &AutoAnswerConfig,
+) -> (RecalibrationState, bool) {
+    match read(project_root, config) {
+        Ok((state, due)) => {
+            let run_due = !config.config_error && matches!(due, Some(Due::Start));
+            (state, run_due)
+        }
+        Err(reason) => (RecalibrationState::Unavailable(reason), false),
+    }
 }
 
 /// The state after recording what is due, if `records` takes it.
@@ -1683,6 +1690,10 @@ mod tests {
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect()
+    }
+
+    fn run_due(root: &Path, config: &AutoAnswerConfig) -> bool {
+        state_and_run_due(root, config).1
     }
 
     /// The active run's id, checked to have no answers yet.
