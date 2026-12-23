@@ -142,7 +142,7 @@ pub fn mine_project(
 /// or garbage). Blank lines are neither. A missing log is an empty one; any
 /// other read error is returned. For readers whose wrong answer on an
 /// unreadable log could let Jev decide when it must not: the recalibration
-/// state, through `calibration::read_log`, and the calibration window here.
+/// state, through `calibration::read_log`.
 pub(crate) fn read_events_strict(project_root: &Path) -> std::io::Result<(Vec<Value>, Vec<usize>)> {
     let text = match std::fs::read_to_string(events::events_path(project_root)) {
         Ok(text) => text,
