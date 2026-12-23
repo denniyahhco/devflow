@@ -4352,13 +4352,18 @@ fn auto_answer_line(
 
 /// `status`'s project-level thresholds line (55.2 D-04a): each threshold as configured
 /// and where it came from, always option, then pre-check, then impact. An invalid impact
-/// key is named (D-13); a `devflow.toml` error that leaves no threshold in force reads
-/// `none in force (<reason>)`.
+/// key is named (D-13), also after a `devflow.toml` error that leaves no threshold in
+/// force, which reads `none in force (<reason>)`.
 fn thresholds_line(config: &AutoAnswerConfig) -> String {
     if let ThresholdSource::Unavailable { reason } = &config.threshold_source
         && config.threshold_source == config.pre_check_source
     {
-        return format!("  auto-answer thresholds: none in force ({reason})");
+        let impact = if config.impact_config_error {
+            "; impact invalid in devflow.toml"
+        } else {
+            ""
+        };
+        return format!("  auto-answer thresholds: none in force ({reason}){impact}");
     }
     let impact = if config.impact_config_error {
         "invalid in devflow.toml (every question Jev would decide comes to you)".to_string()
@@ -4792,8 +4797,7 @@ fn project_status_lines(
         .and_then(StatusAutoAnswer::config)
         .filter(|config| config.enabled);
     let recalibration = on.map(|config| {
-        let state = recalibration::state(project_root, config);
-        let run_due = recalibration::run_due(project_root, config);
+        let (state, run_due) = recalibration::state_and_run_due(project_root, config);
         recalibration_lines(&state, run_due, config)
     });
     project_auto_answer_line(auto_answer, base_url)
@@ -4816,8 +4820,6 @@ fn recalibration_lines(
     config: &AutoAnswerConfig,
 ) -> Vec<String> {
     let needed = recalibration::RUN_ANSWERS;
-    // Both come from their own read, and a run may have started between them.
-    let run_due = run_due && !matches!(state, RecalibrationState::Active(_));
     let mut lines = Vec::new();
     if run_due {
         lines.push("  recalibration: due; the next question Jev scores starts a run".to_string());
@@ -26083,6 +26085,26 @@ mod tests {
         );
     }
 
+    /// D-13: `status` names an invalid impact key also when an invalid option or
+    /// pre-check key leaves no threshold in force. Control: a valid impact key is not named.
+    #[test]
+    fn status_names_an_invalid_impact_key_beside_another_error() {
+        const NONE: &str =
+            "auto-answer thresholds: none in force (devflow.toml [auto_answer] has an error)";
+        for key in ["threshold = 7", "pre_check_threshold = \"x\""] {
+            let line_with = |impact: &str| {
+                let project = calibration_project(&format!("{key}\nimpact_threshold = {impact}"));
+                project_lines_of(project.path(), false).remove(1)
+            };
+            assert_eq!(
+                line_with("7"),
+                format!("{NONE}; impact invalid in devflow.toml"),
+                "{key}"
+            );
+            assert_eq!(line_with("0.5"), NONE, "{key}");
+        }
+    }
+
     /// D-04 and its [auto] extension: with a threshold key absent, status says the
     /// configured model has no default thresholds and which keys to set.
     #[test]
@@ -26426,6 +26448,59 @@ recalibration: the run ended after 20 answers and Jev resumed on the thresholds 
         for text in read(root) {
             assert!(!text.contains("recalibration: due"), "{text}");
         }
+    }
+
+    /// 55.2 D-08: `status` takes the run and whether one is due from one read. Here a
+    /// question starts the run that is due as soon as the run records have been read once;
+    /// what is printed is what that read saw. Control: read again, the run is active.
+    #[test]
+    fn status_takes_the_run_and_whether_one_is_due_from_one_read() {
+        let (dir, run_id) = recalibrating_project();
+        let root = dir.path();
+        for n in 0..20 {
+            log_run_answer(root, &run_id, n);
+        }
+        log_two_misses(root, "again");
+        let records = recalibration::recalibration_path(root);
+        let before = std::fs::read(&records).unwrap();
+        let config = config::auto_answer_config(root);
+        let wait = std::time::Duration::from_secs(5);
+        let started = recalibration::state_for_ask(root, &config, wait);
+        assert!(matches!(started, RecalibrationState::Active(_)));
+        let after = root.join("after");
+        std::fs::rename(&records, &after).unwrap();
+
+        // The first reader of a FIFO gets `before`; by then the path leads to `after`.
+        let made = std::process::Command::new("mkfifo").arg(&records).status();
+        assert!(made.expect("run mkfifo").success());
+        let lines = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let mut first = std::fs::File::options().write(true).open(&records).unwrap();
+                std::fs::rename(&after, &records).unwrap();
+                std::io::Write::write_all(&mut first, &before).unwrap();
+            });
+            project_lines_of(root, false)
+        });
+        let of_the_run = |lines: &[String]| -> Vec<String> {
+            let said = lines
+                .iter()
+                .filter(|line| line.starts_with("recalibration: "));
+            said.cloned().collect()
+        };
+        assert_eq!(
+            of_the_run(&lines),
+            [
+                "recalibration: due; the next question Jev scores starts a run",
+                "recalibration: the last run ended after 20 answers",
+            ]
+        );
+        assert_eq!(
+            of_the_run(&project_lines_of(root, false)),
+            [
+                "recalibration: 0 of 20 answers; Jev only scores and decides nothing until all \
+                 20 are in"
+            ]
+        );
     }
 
     /// A live run of `phase` waiting at Code for the answer to a question gate that

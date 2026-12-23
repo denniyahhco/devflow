@@ -375,7 +375,8 @@ if no other question has, and counts for it. Until a question has started
 the run, `devflow status` shows `recalibration: due; the next question Jev scores
 starts a run`. The count is per model and starts again when a recalibration run
 ends and when `threshold` or `pre_check_threshold` changes. Questions asked
-before the first build with this rule never count.
+before the first build with this rule never count. No run starts for a model that
+lacks one of its three thresholds ([Thresholds](#thresholds)).
 
 **The recalibration run.** Jev stops deciding and only scores: every question it
 scores comes to you as `recalibrating`, with no impact call and no test draw,
@@ -388,8 +389,8 @@ The run ends by itself at the 20th answer, and the next question is decided
 again on the thresholds in `devflow.toml`. The line of that `devflow gate
 answer` says `your answer ended recalibration and Jev resumed`; when the answer
 is not on record yet as the command returns, it says that is not known yet and
-names `devflow status`. Changing `model` ends the run at the next question, without
-a table.
+names `devflow status`. Changing `model` ends the run at the next question Jev
+scores, without a table.
 
 **The agreement table.** Once the run has ended, `devflow status` shows it until
 the next one starts: for each option score and each pre-check score that
