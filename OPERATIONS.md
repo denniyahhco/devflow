@@ -375,8 +375,10 @@ if no other question has, and counts for it. Until a question has started
 the run, `devflow status` shows `recalibration: due; the next question Jev scores
 starts a run`. The count is per model and starts again when a recalibration run
 ends and when `threshold` or `pre_check_threshold` changes. Questions asked
-before the first build with this rule never count. No run starts for a model that
-lacks one of its three thresholds ([Thresholds](#thresholds)).
+before the first build with this rule never count. A model with no default
+thresholds starts no run until `devflow.toml` sets all three
+([Thresholds](#thresholds)). An invalid `impact_threshold` does not stop a due
+run.
 
 **The recalibration run.** Jev stops deciding and only scores: every question it
 scores comes to you as `recalibrating`, with no impact call and no test draw,
