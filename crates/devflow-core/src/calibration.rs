@@ -8,6 +8,11 @@
 //! rule's result means: under [`TRIGGER_LABELS`] labels no proposal, a
 //! qualifying pair is proposed, and with none qualifying escalate-all is
 //! proposed.
+//!
+//! Since 55.2 DevFlow makes, approves and reads no proposal: the thresholds
+//! are set by hand (D-01), and [`crate::recalibration`] tests Jev instead. The
+//! public items stay for users of the crate; DevFlow itself uses only the
+//! calibration lock and the strict read of the event log.
 
 use std::collections::HashMap;
 use std::fs::OpenOptions;
@@ -54,10 +59,10 @@ pub fn calibration_lock_path(project_root: &Path) -> PathBuf {
 
 /// Take the calibration lock, an exclusive `flock` on
 /// `.devflow/.calibration.lock`, run `f` while it is held, and release it.
-/// Every read-check-append of `.devflow/calibration.jsonl` runs inside it
-/// (proposals here, approvals in Plan 10), so two writers cannot both pass a
-/// check the other's line would fail. A `flock` belongs to an open file
-/// description, so two threads that each open the file exclude each other.
+/// Every read-check-append of `.devflow/calibration.jsonl` belongs inside it,
+/// so two writers cannot both pass a check the other's line would fail. A
+/// `flock` belongs to an open file description, so two threads that each open
+/// the file exclude each other.
 pub fn with_calibration_lock<T>(project_root: &Path, f: impl FnOnce() -> T) -> std::io::Result<T> {
     workflow::ensure_devflow_dir(&workflow::devflow_dir(project_root))?;
     let file = OpenOptions::new()
@@ -81,25 +86,24 @@ pub fn with_calibration_lock<T>(project_root: &Path, f: impl FnOnce() -> T) -> s
 }
 
 /// How long a proposal write waits for a busy calibration lock before it
-/// gives up; the next label retries it (WR-02). It stays above the 2 s the
+/// gives up; the next call retries it. It stays above the 2 s the
 /// overlapping-writer tests hold the lock, so their second writer still gets
-/// it, and bounds how long another process holding the lock can stall the
-/// ask server.
+/// it.
 const CALIBRATION_LOCK_WAIT: Duration = Duration::from_secs(5);
-/// How often a waiting proposal write tries the calibration lock again.
+/// How often a waiting writer tries the calibration lock again.
 const CALIBRATION_LOCK_POLL: Duration = Duration::from_millis(50);
 
 /// The lock paths of [`try_with_calibration_lock`] calls that found the lock
 /// busy and are about to wait for it. Tests read it to act while a writer is
 /// known to be waiting, so a change lands during the wait, not after a sleep.
 #[cfg(test)]
-static CALIBRATION_LOCK_WAITERS: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+pub(crate) static CALIBRATION_LOCK_WAITERS: std::sync::Mutex<Vec<PathBuf>> =
+    std::sync::Mutex::new(Vec::new());
 
 /// [`with_calibration_lock`] that waits at most `wait` for the lock, trying
 /// it every [`CALIBRATION_LOCK_POLL`]. `Ok(None)` when it stayed busy, so `f`
-/// did not run. Proposal writes use it; `devflow calibration approve`, the
-/// operator's verb, keeps the blocking wait.
-fn try_with_calibration_lock<T>(
+/// did not run. The recalibration records and [`commit_proposal`] use it.
+pub(crate) fn try_with_calibration_lock<T>(
     project_root: &Path,
     wait: Duration,
     f: impl FnOnce() -> T,
@@ -202,14 +206,14 @@ fn epoch_boundary(log: &[Value], model: &str) -> Option<(usize, String)> {
 /// The sorted event log for calibration, read strictly: any non-blank line
 /// that is not a JSON object is an `InvalidData` error naming how many,
 /// never read as if the line were absent (D-13, D-15, DR-5). A torn line
-/// may be the model change that starts an epoch (A→B→A would revive an
-/// earlier approval) or a label, so the calibration is unknown. A final
+/// may be an ask, an answer or a model change, so what the log says about Jev is
+/// unknown. A final
 /// line another process has not finished appending counts as unreadable
 /// at that moment, so a question asked then goes to the operator: the
 /// fail-safe direction, and the next read sees the whole line. A final
 /// line with no newline is not skipped, since a crash-torn last line has
 /// none either.
-fn read_log(project_root: &Path) -> std::io::Result<Vec<Value>> {
+pub(crate) fn read_log(project_root: &Path) -> std::io::Result<Vec<Value>> {
     let (log, unreadable) = corpus::read_events_strict(project_root)?;
     if !unreadable.is_empty() {
         return Err(std::io::Error::new(
@@ -907,9 +911,9 @@ fn build_proposal(
 /// that sits below the cap counted from `in_force` by [`cap_of`], the rule
 /// [`assess`] uses; an escalate-all proposal loosens nothing and never
 /// exceeds a cap. A proposal is prepared before the calibration lock is
-/// taken and an approval can land in between, so Plans 09 and 10 call this
-/// under the lock against the thresholds in force at that moment (R3-C2).
-/// It checks the move cap only; the floors stay with config (Plan 09).
+/// taken and the thresholds can change in between, so [`commit_proposal`]
+/// calls this under the lock against those in force at that moment (R3-C2).
+/// It checks the move cap only; [`outside_floors`] checks the floors.
 pub fn exceeds_cap(proposal: &Proposal, in_force: &InForce) -> Option<&'static str> {
     let ProposedThresholds::Thresholds { pre_check, option } = proposal.proposed() else {
         return None;
@@ -928,9 +932,8 @@ pub fn exceeds_cap(proposal: &Proposal, in_force: &InForce) -> Option<&'static s
 /// The first key (`pre-check`, then `option`) of a thresholds proposal that
 /// is not explicit in `in_force` and whose value is not finite or lies
 /// outside [floor, 1] ([`PRE_CHECK_THRESHOLD_FLOOR`],
-/// [`OPTION_THRESHOLD_FLOOR`]); `None` for an escalate-all proposal. The one
-/// home of the floor check: config ignores an approved proposal it names,
-/// and `devflow calibration approve` refuses one (DR-9).
+/// [`OPTION_THRESHOLD_FLOOR`]); `None` for an escalate-all proposal. DevFlow
+/// does not call it since 55.2, when approvals ended.
 pub fn outside_floors(proposal: &Proposal, in_force: &InForce) -> Option<&'static str> {
     let ProposedThresholds::Thresholds { pre_check, option } = proposal.proposed() else {
         return None;
@@ -959,8 +962,8 @@ pub fn propose(window: &Window, in_force: &InForce) -> Option<Proposal> {
     }
 }
 
-/// An operator's approval of one proposal: one `record: "approval"` line
-/// (written by Plan 10).
+/// An operator's approval of one proposal: one `record: "approval"` line, as
+/// releases before 55.2 wrote it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct Approval {
@@ -987,8 +990,8 @@ pub struct CalibrationHistory {
 impl CalibrationHistory {
     /// `<n> unreadable line(s) in .devflow/calibration.jsonl` when any line
     /// was not a readable record, else `None`. A dropped line may be the
-    /// approval in force, so which calibration was approved is unknown and
-    /// the history cannot be trusted as read (WR-01, R2-C5).
+    /// latest approval, so which calibration was approved is unknown and the
+    /// history cannot be trusted as read (R2-C5).
     pub fn damage(&self) -> Option<String> {
         (self.unreadable_lines > 0).then(|| {
             format!(
@@ -1283,7 +1286,8 @@ fn append_proposal_line(project_root: &Path, proposal: &Proposal) -> std::io::Re
 /// `{"v":1,"ts":..,"record":"approval","proposal_id":..,"approved_by":..}`
 /// line, with one `write_all` on an `O_APPEND` handle, as proposals are
 /// appended. The caller checks the approval under [`with_calibration_lock`]
-/// first (Plan 10).
+/// first. DevFlow does not call it since 55.2: an approval changes no
+/// threshold.
 pub fn append_approval(
     project_root: &Path,
     proposal_id: &str,
@@ -1381,7 +1385,8 @@ pub fn skip_reason(config: &AutoAnswerConfig) -> Option<&'static str> {
     }
 }
 
-/// Append the window's proposal when one is [`due`]. Returns the proposal
+/// Append the window's proposal when one is [`due`]. DevFlow does not call it
+/// since 55.2 (D-01). Returns the proposal
 /// only when this call appended it. Due-ness is checked before any write
 /// and the lock is taken only when there is a proposal to write, so a
 /// project below [`TRIGGER_LABELS`] labels gets no `.devflow/` entry. An
@@ -2706,28 +2711,18 @@ mod tests {
             .any(|line| line["proposal_id"] == proposal_id)
     }
 
+    /// An approval no longer moves the thresholds in force (55.2 D-01), so it
+    /// does not move the reference a prepared proposal's cap counts from.
     #[test]
-    fn a_proposal_prepared_before_an_approval_past_its_cap_is_not_written() {
-        let resolve =
-            |root: &Path| crate::config::auto_answer_config_to(root, &mut std::io::sink());
+    fn an_approval_does_not_move_the_cap_of_a_prepared_proposal() {
         let (_dir, root) = a_project_with_pending_p1();
-        let p2 = prepare_proposal(&root, &resolve(&root)).unwrap().unwrap();
+        let config = crate::config::auto_answer_config_to(&root, &mut std::io::sink());
+        let p2 = prepare_proposal(&root, &config).unwrap().unwrap();
         assert_eq!(p2.proposed(), thresholds(0.40, 0.99), "{p2:?}");
 
         approve(&root, FIRST_ID);
-        let refusal = commit_proposal(&root, &p2)
-            .expect_err("P2 was written past the cap")
-            .to_string();
-        assert!(refusal.contains("by more than 0.05"), "{refusal}");
-        assert!(refusal.contains("nothing was written"), "{refusal}");
-        assert!(!holds_proposal(&root, &p2.proposal_id));
-
-        let (_control_dir, control) = a_project_with_pending_p1();
-        let p2 = prepare_proposal(&control, &resolve(&control))
-            .unwrap()
-            .unwrap();
-        assert!(commit_proposal(&control, &p2).unwrap(), "P2 was refused");
-        assert!(holds_proposal(&control, &p2.proposal_id));
+        assert!(commit_proposal(&root, &p2).unwrap(), "P2 was refused");
+        assert!(holds_proposal(&root, &p2.proposal_id));
     }
 
     /// Run `record_if_due` with the configuration resolved before any
@@ -2747,19 +2742,15 @@ mod tests {
         writer.join().unwrap()
     }
 
-    /// An approval appended while `record_if_due` waits on the lock moves the
-    /// reference its cap counts from; the proposal measured before it now
-    /// loosens past the cap and is refused, so a threshold read taken before
-    /// the lock would miss it (D-05).
+    /// An approval appended while `record_if_due` waits on the lock changes no
+    /// threshold in force (55.2 D-01), so the proposal is still appended.
     #[test]
-    fn record_if_due_with_a_pre_approval_config_refuses_past_the_cap() {
+    fn record_if_due_appends_beside_an_approval_made_while_it_waits() {
         let (_dir, root) = a_project_with_pending_p1();
-        let refusal = record_if_due_while_the_lock_is_held(&root, |root| approve(root, FIRST_ID))
-            .expect_err("a proposal past the cap was written")
-            .to_string();
-        assert!(refusal.contains("by more than 0.05"), "{refusal}");
-        assert!(refusal.contains("nothing was written"), "{refusal}");
-        assert_eq!(history_lines(&root).len(), 2, "{:?}", history_lines(&root));
+        let appended =
+            record_if_due_while_the_lock_is_held(&root, |root| approve(root, FIRST_ID)).unwrap();
+        assert!(appended.is_some(), "the proposal was not appended");
+        assert_eq!(history_lines(&root).len(), 3, "{:?}", history_lines(&root));
     }
 
     /// With nothing changed during the wait, the same sequence appends the
@@ -3309,22 +3300,15 @@ mod tests {
 
     #[test]
     fn a_torn_line_cannot_revive_an_earlier_approval() {
-        let (_dir, root) = a_project_with_a_model_change(true);
-        let mut sink = Vec::new();
-        let config = crate::config::auto_answer_config_to(&root, &mut sink);
-        let unavailable = ThresholdSource::Unavailable {
-            reason: auto_answer::UNAVAILABLE_EVENT_LOG,
-        };
-        assert_eq!(config.threshold, None, "{config:?}");
-        assert_eq!(config.pre_check_threshold, None, "{config:?}");
-        assert_eq!(config.threshold_source, unavailable);
-        assert_eq!(config.pre_check_source, unavailable);
-        let warning = String::from_utf8(sink).unwrap();
-        assert!(warning.contains("1 unreadable line(s)"), "{warning}");
-
-        let (_intact_dir, intact) = a_project_with_a_model_change(false);
-        let config = crate::config::auto_answer_config_to(&intact, &mut std::io::sink());
-        assert_eq!(config.threshold, Some(0.92), "{config:?}");
-        assert_eq!(config.threshold_source, ThresholdSource::Default);
+        for torn in [true, false] {
+            let (_dir, root) = a_project_with_a_model_change(torn);
+            let mut sink = Vec::new();
+            let config = crate::config::auto_answer_config_to(&root, &mut sink);
+            assert_eq!(config.threshold, Some(0.92), "{config:?}");
+            assert_eq!(config.pre_check_threshold, Some(0.37), "{config:?}");
+            assert_eq!(config.threshold_source, ThresholdSource::Default);
+            assert_eq!(config.pre_check_source, ThresholdSource::Default);
+            assert_eq!(String::from_utf8(sink).unwrap(), "", "torn: {torn}");
+        }
     }
 }

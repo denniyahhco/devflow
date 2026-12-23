@@ -33,6 +33,8 @@ const RUNTIME_PATHS: &[&str] = &[
     ".devflow/phase-01-agent-pid",
     ".devflow/phase-01-monitor-stop",
     ".devflow/events.jsonl",
+    ".devflow/recalibration.jsonl",
+    ".devflow/.recalibration.jsonl.123.1.tmp",
     ".devflow/gates/probe.json",
     ".devflow/history/phase-01-state.json",
     ".devflow/reviews/phase-07.1/round-1/result.json",

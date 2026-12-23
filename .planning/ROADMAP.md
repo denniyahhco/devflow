@@ -1218,10 +1218,38 @@ escalated gate)
      **Control:** a gate that never reached Jev says so, and an evaluation that returned no score reads differently
      from both. (#545)
 
-**Plans:** 0 plans
+**Plans:** 12/12 plans complete
 
 Plans:
-- [ ] TBD (run /gsd-plan-phase 55.2 to break down)
+**Wave 1**
+- [x] 55.2-01-PLAN.md — Classify material impact and publish the outcome
+- [x] 55.2-02-PLAN.md — Hide Jev's pick before an answer and exclude own words from test results
+
+**Wave 2** *(blocked on Wave 1 completion)*
+- [x] 55.2-03-PLAN.md — Remove threshold proposals and read configuration directly
+- [x] 55.2-04-PLAN.md — Fold test and override results into the failure trigger
+- [x] 55.2-05-PLAN.md — Show test status in the ledger without revealing the pick
+
+**Wave 3** *(blocked on Wave 2 completion)*
+- [x] 55.2-06-PLAN.md — Persist recalibration runs and derive progress from evidence
+
+**Wave 4** *(blocked on Wave 3 completion)*
+- [x] 55.2-07-PLAN.md — Route asks during recalibration and retire proposal writes
+
+**Wave 5** *(blocked on Wave 4 completion)*
+- [x] 55.2-08-PLAN.md — Render Jev's reason and scores in gate displays
+
+**Wave 6** *(blocked on Wave 5 completion)*
+- [x] 55.2-09-PLAN.md — Show recalibration status, answer confirmation, and never-reached provenance
+
+**Wave 7** *(blocked on Wave 6 completion)*
+- [x] 55.2-11-PLAN.md — Verify privacy and legacy history across CLI entry points
+
+**Wave 8** *(blocked on Wave 7 completion)*
+- [x] 55.2-10-PLAN.md — Set workspace thresholds and audit rate and update documentation
+
+**Wave 9** *(blocked on Wave 8 completion)*
+- [x] 55.2-12-PLAN.md — Run phase checks and record the installed-binary procedure for Validate
 
 ### Phase 56: devflow init and run chaining
 
@@ -1425,7 +1453,7 @@ exists to fix, only the (unused-by-HYGIENE-03) plans-total figure.
 | 54.7. Unattended dead ends | 14/14 | Complete    | 2026-12-09 |
 | 54.8. Stop, state and recovery integrity | 51/51 | Complete    | 2026-12-13 |
 | 55.1. Review loop before a run finishes | 11/11 | Complete    | 2026-12-20 |
-| 55.2. Auto-answer reach and calibration on evidence | 0/0 | Not started | - |
+| 55.2. Auto-answer reach and calibration on evidence | 12/12 | Complete    | 2026-12-22 |
 | 56. devflow init and run chaining | 0/0 | Not started | - |
 | 57. Multi-phase chaining | 0/0 | Not started | - |
 

@@ -503,6 +503,7 @@ seven of the ten (#174, #204, #206, 999.115, 999.116, 999.118, #200), plus 999.1
 - [ ] The question channel: an MCP ask tool with an operator-gate answer path (ASK)
 - [x] Decision triage with a calibrated model and a decision ledger (TRIAGE) — Phase 54, complete 2026-11-27 (verification passed 133/133; unreleased)
 - [x] Failover generalized to any stage with rotation and utilization-aware routing (FAIL) — Phase 55, complete 2026-12-16 (verification passed 15/15 after UAT; unreleased)
+- [x] Auto-answer reach and calibration on evidence (inserted, no REQ IDs; #601, #570, #437, #545) — Phase 55.2, complete 2026-12-23 (first sign-off 2026-12-22; verification passed after UAT 8/8, repeated on the final build; unreleased)
 
 v3.0.0's ten items were all delivered; #185 (SUPV-01) moved to Validated at its close.
 
@@ -707,6 +708,9 @@ milestone audit (operator). 48 historical audit items acknowledged as deferred. 
 as 3.0.0; Phase 51 merged to `develop` (PR #234), 3.1.0 skipped. Core Value restated; SUPV-01, SURV-03/04
 and SUPV-03/04/05 moved to Validated (their footers had claimed it without writing the rows). Next:
 `/gsd-new-milestone` v4.0.*
+
+---
+*Last updated: 2026-12-23 after Phase 55.2 (Auto-answer reach and calibration on evidence, inserted) — 12/12 plans; verification passed after UAT (operator sign-off, 8 of 8 with the real Jev; tests 5 to 8 repeat the live proof on the final build a347c71). Jev decides on the thresholds set by hand in `devflow.toml` (0.96 / 0.37), a question with material impact goes to the operator, a random share tests Jev with its pick hidden, and 2 misses in the last 5 results start a 20-answer recalibration run. No threshold proposals. Unreleased. Next: Phase 56 (devflow init and run chaining).*
 
 ---
 *Last updated: 2026-12-16 after Phase 55 (Failover Generalized) — 14/14 plans; verification passed 15/15 after UAT (operator sign-off on 9 human-verification items: 8 passed, WR-05 deferred as #580). A quota denial at any stage hands the run to the next member of the configured `fallback_agents` rotation, utilization over the threshold routes the next stage early, the agent taking over is told whose uncommitted work it inherits, and the capture classifier no longer reads a torn line as a rate limit. FAIL-01..06 complete. Unreleased; follow-ups #580, #581 and review warnings #582 (WR-02), #583 (WR-04) stay open. Next: Phase 56 (devflow init and run chaining).*

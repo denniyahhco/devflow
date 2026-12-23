@@ -2,19 +2,19 @@
 gsd_state_version: "1.0"
 milestone: v4.0
 milestone_name: milestone (ACTIVE — Session Continuity)
-current_phase: "55.2"
-current_phase_name: Auto-answer reach and calibration on evidence
+current_phase: 56
+current_phase_name: devflow init and run chaining
 status: planning
-stopped_at: "Session resumed, proceeding to resume: rejected the 55.2 Validate gate with the review-fix note"
-last_updated: "2026-12-23T14:45:41.531Z"
-last_activity: 2026-12-20
-last_activity_desc: Phase 55.1 complete, transitioned to Phase 55.2
-state_head: d43f38f9089b679f4cfb1ec10304e5e0443624ac
+stopped_at: Phase 55.2 complete, ready to plan Phase 56
+last_updated: "2026-12-23T19:02:29.202Z"
+last_activity: 2026-12-23
+last_activity_desc: Phase 55.2 complete, transitioned to Phase 56
+state_head: afe69d2adf3d36f2180aa73d33b37696244fbd1e
 progress:
   total_phases: 20
   completed_phases: 1
-  total_plans: 298
-  completed_plans: 298
+  total_plans: 310
+  completed_plans: 310
   percent: 5
 last_gate_trip: 54.8-43/1
 ---
@@ -78,12 +78,12 @@ Phase 51 (Rate-Limit Agent Failover) closed v3.0.0 on 2026-11-08: see `.planning
 
 ## Project Reference
 
-See: `.planning/PROJECT.md` (updated 2026-12-16)
+See: `.planning/PROJECT.md` (updated 2026-12-22)
 
 **Core value:** a coding session that outlives any one agent — the session is the repository, so another agent
 continues the same work when one runs out of quota or budget, and the run asks a human only for the decisions nothing
 else can make (restated by the operator 2026-11-08).
-**Current focus:** Phase 55.1 — Review loop before a run finishes
+**Current focus:** Phase 56 — devflow init and run chaining
 
 ## Operator Next Steps
 
@@ -179,10 +179,10 @@ change earns 2.0.
 
 ## Current Position
 
-Phase: 55.2 — Auto-answer reach and calibration on evidence
+Phase: 56 — devflow init and run chaining
 Plan: Not started
 Status: Ready to plan
-Last activity: 2026-12-20 — Phase 55.1 complete, transitioned to Phase 55.2
+Last activity: 2026-12-23 - Completed quick task 261223-iog: Fix WR-03 (#630), a devflow.toml error no longer drops a due recalibration run; IN-06 and IN-07 text corrected
 ## Recently Shipped
 
 - **Phase 21 — Operator Legibility & Observability (Complete + Verified +
@@ -710,6 +710,8 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | 261209-d20 | Record operator decisions of 2026-12-09 in the 54.7 verification and validation reports; re-verify (human_needed) | 2026-12-09 | ea77736 | [261209-d20-record-operator-decisions-2026-12-09-in-](./quick/261209-d20-record-operator-decisions-2026-12-09-in-/) |
 | 261220-09k | Fix Phase 55.1 reviewer approval and report destination verification gaps | 2026-12-20 | 4b8d078 | [261220-09k-fix-phase-55-1-reviewer-approval-and-rep](./quick/261220-09k-fix-phase-55-1-reviewer-approval-and-rep/) |
 | 261220-c1a | Fix five D-26 review defects | 2026-12-20 | e8b969d | [261220-c1a-fix-five-d-26-review-defects](./quick/261220-c1a-fix-five-d-26-review-defects/) |
+| 261223-dk6 | Fix seven Phase 55.2 external-review findings (1, 2, 3, 6, 9, 11, 12), each with a failing-first regression test (#627) | 2026-12-23 | 2c8e71e | [261223-dk6-fix-seven-external-review-findings-each-](./quick/261223-dk6-fix-seven-external-review-findings-each-/) |
+| 261223-iog | Fix WR-03 (#630): a devflow.toml error no longer drops a due recalibration run; correct OPERATIONS.md (IN-06) and the corpus.rs comment (IN-07) | 2026-12-23 | afe69d2 | [261223-iog-fix-wr-03-630-a-devflow-toml-error-no-lo](./quick/261223-iog-fix-wr-03-630-a-devflow-toml-error-no-lo/) |
 
 ## Decisions
 
@@ -1425,6 +1427,24 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 55.1]: [auto] Use the configured 30-minute workspace gate timeout — A 240-second cap interrupted an otherwise progressing workspace run
 - [Phase 55.1]: [auto] Keep the stale approval fixture at the same HEAD — Switch between committed reviewer versions so Validate PASS stays current while the gate is pending.
 - [Phase 55.1]: [auto] Run D-26 repairs in the existing phase worktree — The operator requested a quick fix tied to the reviewed branch.
+- [Phase 55.2]: [auto] Use Tier B for the Phase 55.2 plan review — The plans require additive changes to the published Rust API and schedule a minor-release compatibility check during execution.
+- [Phase 55.2]: [auto] Require the reviewed build and verify live ask-server bindings before lowering thresholds — A fresh ask re-reads the project config, and reinstalling leaves an existing ask-server process running its old binary.
+- [Phase 55.2]: [auto] Plan 01: RED commits declare new names with inert bodies so tests fail on assertions, since the TDD gate refuses compile failures
+- [Phase 55.2]: [auto] Plan 01: gates.rs threads one private PublishedQuestion struct, not an eighth parameter (clippy limit)
+- [Phase 55.2]: [auto] Plan 01: impact and scoring calls share timeout_secs, so timeout_secs = 1 never decides (D-13); plan 10 documents it
+- [Phase 55.2]: [auto] 55.2-02: devflow ledger got a no-pick unsure reason (Jev was unsure: 91%, needs 85%) ahead of plan 05, so an open question keeps its scores; the own-words commit is feat because D-07 changes a deliberate 54.4-07 rule
+- [Phase 55.2]: [auto] Plan 03: three devflow-core calibration tests that needed an approval to move the thresholds now assert it does not (D-01), instead of being deleted
+- [Phase 55.2]: [auto] Plan 03: an invalid impact_threshold has source Unavailable (devflow.toml has an error), like the other two keys
+- [Phase 55.2]: [auto] Recalibration trigger: a question Jev decided is a miss or no result, never a pass (D-07), so untouched decisions cannot push misses out of the last five
+- [Phase 55.2]: [auto] An open test and the four impact and recalibration reasons in the text ledger show every recorded score with its limit, including a passing pre-check, because D-18 as amended asks for them
+- [Phase 55.2]: [auto] Recalibration run records refer to the last question_asked by timestamp and question id, because only asks are bounded by them; a log without that ask makes the state unavailable instead of restarting the count
+- [Phase 55.2]: [auto] The ask server reads recalibration again after the impact check as well as after scoring, because a run started during that call would otherwise not stop the decision
+- [Phase 55.2]: [auto] In an active run a question under a model without thresholds escalates as recalibrating, not unmeasured_model, so it counts for the run (D-09)
+- [Phase 55.2]: [auto] A gate Jev never reached carries {outcome: not_reached, why: code}; plan 09 publishes auto_answer_off_project, auto_answer_off_run, recommendation_differs, no_threshold or standing_answer_record_failed (55.2-08)
+- [Phase 55.2]: [auto] 55.2-09: the answer line says recalibration ended only once the run's own event is in the log; otherwise it says that is not known yet
+- [Phase 55.2]: [auto] 55.2-09: a never-reached reason is written on the gate only, never in question_asked, so nothing that counts events can count it
+- [Phase 55.2]: [auto] 55.2-10: devflow.toml sets option 0.96, pre-check 0.37 and audit_rate 0.25; impact_threshold is left at the measured default 0.5, since the plan names three keys only
+- [Phase 55.2]: [auto] quick 261223-dk6: filed #627 as the tracking issue for the seven external-review findings; the commit guard refuses a fix commit that names no issue and the global rule requires issue plus attribution before a fix
 
 ## Roadmap Evolution
 
@@ -1827,12 +1847,24 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 55.1 P04 | 17min | 2 tasks | 1 files |
 | Phase 55.1 P05 | 25 min | 2 tasks | 4 files |
 | Phase 55.1 P08 | 18 min | 2 tasks | 1 files |
+| Phase 55.2 P01 | 47min | 3 tasks | 8 files |
+| Phase 55.2 P02 | 25 min | 2 tasks | 3 files |
+| Phase 55.2 P03 | 30min | 3 tasks | 10 files |
+| Phase 55.2 P04 | 14min | 2 tasks | 2 files |
+| Phase 55.2 P05 | 15min | 2 tasks | 1 files |
+| Phase 55.2 P06 | 20min | 2 tasks | 5 files |
+| Phase 55.2 P07 | 25min | 2 tasks | 7 files |
+| Phase 55.2 P08 | 14min | 2 tasks | 2 files |
+| Phase 55.2 P09 | 23min | 3 tasks | 5 files |
+| Phase 55.2 P11 | 27min | 2 tasks | 2 files |
+| Phase 55.2 P10 | 18min | 2 tasks | 4 files |
+| Phase 55.2 P12 | 11 min | 2 tasks | 1 files |
 
 ## Session
 
-**Last session:** 2026-12-23T14:45:31.741Z
-**Stopped at:** Session resumed, proceeding to resume: rejected the 55.2 Validate gate with the review-fix note
-**Resume file:** /var/home/denniyahh/Github/devflow/.planning/phases/55.2-auto-answer-reach-and-calibration-on-evidence/55.2-CONTEXT.md
+**Last session:** 2026-12-22T21:05:13Z
+**Stopped at:** Phase 55.2 complete, ready to plan Phase 56
+**Resume file:** None
 
 ## Operator Next Steps
 

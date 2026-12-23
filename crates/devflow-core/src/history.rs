@@ -6,7 +6,7 @@ use crate::phase_id::PhaseId;
 use crate::question::{AnswererKind, QuestionChoice, answerer_kind};
 use crate::{agent_result, events, gates, question};
 use serde::Serialize;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
@@ -118,7 +118,7 @@ pub fn render_timeline(timeline: &AttemptTimeline) -> String {
         return format!("no attempts recorded for phase {}", timeline.phase);
     }
 
-    let resolved = resolved_question_ids(timeline);
+    let resolved = first_resolutions(timeline);
     let mut resolved_so_far = HashSet::new();
     let mut rendered = format!("attempt history for phase {}\n", timeline.phase);
     for entry in &timeline.entries {
@@ -144,21 +144,22 @@ pub fn render_timeline(timeline: &AttemptTimeline) -> String {
 /// What history prints for a field an event did not record.
 const MISSING_FIELD: &str = "<missing field>";
 
-/// The `question_id`s some `question_answered` or `question_closed` event
-/// resolves: an asked question outside this set is still open.
-fn resolved_question_ids(timeline: &AttemptTimeline) -> HashSet<&str> {
-    timeline
-        .entries
-        .iter()
-        .filter_map(|entry| entry.event.as_ref())
-        .filter(|event| {
-            matches!(
-                event.get("event").and_then(|kind| kind.as_str()),
-                Some(events::QUESTION_ANSWERED | events::QUESTION_CLOSED)
-            )
-        })
-        .filter_map(|event| event.get("question_id").and_then(|id| id.as_str()))
-        .collect()
+/// How each question ended, by `question_id`: whether the first
+/// `question_answered` or `question_closed` event naming it is an answer. An
+/// asked question it does not hold is still open.
+fn first_resolutions(timeline: &AttemptTimeline) -> HashMap<&str, bool> {
+    let mut answered = HashMap::new();
+    for event in timeline.entries.iter().filter_map(|e| e.event.as_ref()) {
+        let is_answer = match event_kind(event) {
+            Some(events::QUESTION_ANSWERED) => true,
+            Some(events::QUESTION_CLOSED) => false,
+            _ => continue,
+        };
+        if let Some(id) = event.get("question_id").and_then(|id| id.as_str()) {
+            answered.entry(id).or_insert(is_answer);
+        }
+    }
+    answered
 }
 
 /// The indented sub-lines for a question, override, triage fallback,
@@ -166,28 +167,28 @@ fn resolved_question_ids(timeline: &AttemptTimeline) -> HashSet<&str> {
 /// applied; a later one is shown as ignored.
 fn question_rows<'a>(
     event: &'a serde_json::Value,
-    resolved: &HashSet<&str>,
+    resolved: &HashMap<&str, bool>,
     resolved_so_far: &mut HashSet<&'a str>,
 ) -> String {
     let key = event.get("question_id").and_then(|id| id.as_str());
     let id = text_field(event, "question_id");
     match event.get("event").and_then(|kind| kind.as_str()) {
         Some(events::QUESTION_ASKED) => {
+            let ended = key.and_then(|key| resolved.get(key));
             let mut rows = format!("  question {id}: {}\n", text_field(event, "question"));
             rows.push_str(&format!("  options: {}\n", options_line(event)));
             if let Some(scored) = events::auto_answer_object(event) {
-                let open = !key.is_some_and(|key| resolved.contains(key));
-                let shown = if open && is_audit(Some(scored)) {
-                    without_jev_pick(scored)
-                } else {
+                let shown = if ended == Some(&true) {
                     scored.clone()
+                } else {
+                    without_jev_pick(scored)
                 };
                 rows.push_str(&format!("  {}\n", auto_answer_line(&shown, false)));
             }
             if event.get("recommended").is_none() {
                 rows.push_str(&format!("  recommended: {MISSING_FIELD}\n"));
             }
-            if !key.is_some_and(|key| resolved.contains(key)) {
+            if ended.is_none() {
                 rows.push_str("  answer: not yet answered\n");
             }
             rows
@@ -358,7 +359,8 @@ pub struct LedgerEntry {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub run_started_at: Option<String>,
     /// The object auto-answer scored for the question: scores and
-    /// thresholds in force. Serialized as `auto_answer`.
+    /// thresholds in force. Serialized as `auto_answer`. Without `top_option`,
+    /// Jev's pick, while the question has no answer, closed or not.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auto_answer: Option<serde_json::Value>,
     /// The standing answer that decided the question, `{name, option_id}`,
@@ -387,7 +389,7 @@ pub struct LedgerEntry {
     pub effective_answer: Option<serde_json::Value>,
     /// For an audited question the operator answered: whether the effective
     /// answer is Jev's pick. Absent otherwise, including an audit an agent
-    /// answered.
+    /// answered and one whose effective answer is in the operator's own words.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub jev_agreed: Option<bool>,
 }
@@ -427,7 +429,7 @@ const NOT_AUTO_ANSWERED: &str = "not_auto_answered";
 pub fn ledger(project_root: &Path, phase: PhaseId) -> Ledger {
     let events = phase_events(project_root, phase);
     let mut entries: Vec<LedgerEntry> = Vec::new();
-    let mut positions: std::collections::HashMap<String, usize> = Default::default();
+    let mut positions: HashMap<String, usize> = Default::default();
     for (timestamp, _, event) in &events {
         if event_kind(event) != Some(events::QUESTION_ASKED) {
             continue;
@@ -466,17 +468,18 @@ pub fn ledger(project_root: &Path, phase: PhaseId) -> Ledger {
             .last()
             .map(|last| last.answer.clone())
             .or_else(|| entry.answer.clone());
+        // Before the category dispatch, so a decided ask whose answer was
+        // never recorded is covered too. A close is no answer: the rerun asks
+        // the question again.
+        if entry.answer.is_none() {
+            entry.auto_answer = entry.auto_answer.as_ref().map(without_jev_pick);
+        }
         if entry.policy.as_deref() == Some(events::ANSWERING_POLICY_STANDING_ANSWER) {
             standing.push(entry);
             continue;
         }
         if is_audit(entry.auto_answer.as_ref()) {
             entry.jev_agreed = audit_agreement(&entry);
-            let open =
-                entry.answer.is_none() && entry.overrides.is_empty() && entry.closed.is_none();
-            if open {
-                entry.auto_answer = entry.auto_answer.as_ref().map(without_jev_pick);
-            }
             audited.push(entry);
             continue;
         }
@@ -561,9 +564,10 @@ fn apply_event(
 /// operator although Jev would have decided it (D-18).
 const AUDIT_OUTCOME: &str = "audit";
 
-/// The `auto_answer` keys that carry Jev's pick, hidden while an audit is
-/// open so the pick cannot anchor the operator's answer.
-const JEV_PICK_KEYS: [&str; 3] = ["top_option", "top_probability", "pre_check"];
+/// The `auto_answer` keys that name Jev's pick, hidden for any question
+/// without an answer, closed or not, so the pick cannot anchor the operator's
+/// answer. The scores and the thresholds stay visible (55.2 D-18).
+const JEV_PICK_KEYS: [&str; 1] = ["top_option"];
 
 /// Whether `auto_answer` records an audited question.
 fn is_audit(auto_answer: Option<&serde_json::Value>) -> bool {
@@ -577,16 +581,17 @@ fn is_audit(auto_answer: Option<&serde_json::Value>) -> bool {
 fn without_jev_pick(auto_answer: &serde_json::Value) -> serde_json::Value {
     let mut shown = auto_answer.clone();
     if let Some(fields) = shown.as_object_mut() {
-        for key in JEV_PICK_KEYS {
-            fields.remove(key);
-        }
+        // `retain` keeps the other keys in their recorded order; `remove` may
+        // move the last key into the gap.
+        fields.retain(|key, _| !JEV_PICK_KEYS.contains(&key.as_str()));
     }
     shown
 }
 
 /// Whether an audited question's effective answer is Jev's pick; `None`
 /// unless the operator gave its first answer, since only the operator's
-/// unanchored answer measures Jev (an own-words answer never agrees).
+/// unanchored answer measures Jev, and `None` when the effective answer is in
+/// the operator's own words, which Jev could not have picked (55.2 D-07).
 fn audit_agreement(entry: &LedgerEntry) -> Option<bool> {
     let answered_by = entry.answered_by.as_deref()?;
     if answerer_kind(answered_by) != AnswererKind::Operator {
@@ -594,8 +599,8 @@ fn audit_agreement(entry: &LedgerEntry) -> Option<bool> {
     }
     let effective = entry.effective_answer.as_ref()?;
     let pick = entry.auto_answer.as_ref()?.get("top_option")?.as_str()?;
-    let chosen = effective.get("option_id").and_then(|id| id.as_str());
-    Some(chosen == Some(pick))
+    let chosen = effective.get("option_id")?.as_str()?;
+    Some(chosen == pick)
 }
 
 /// `None` for a question triage decided; otherwise why it was escalated.
@@ -875,11 +880,18 @@ fn current_policy(policy: &str) -> String {
 
 /// `auto-answer: <outcome>, pre-check .., top probability ..[, model ..]`.
 /// `with_model` is the ledger's (D-03 keeps the pinned model there);
-/// history shows no model.
+/// history shows no model. An object without `top_option` (an unanswered
+/// question's is hidden) gets a line that names no option.
 fn auto_answer_line(auto_answer: &serde_json::Value, with_model: bool) -> String {
     let outcome = text_field(auto_answer, "outcome");
+    let pick = auto_answer
+        .get("top_option")
+        .map(|_| text_field(auto_answer, "top_option"));
     let head = if outcome == "decided" {
-        format!("decided {}", text_field(auto_answer, "top_option"))
+        match &pick {
+            Some(pick) => format!("decided {pick}"),
+            None => outcome,
+        }
     } else if auto_answer.get("reason").is_some() {
         format!("{outcome} {}", text_field(auto_answer, "reason"))
     } else {
@@ -898,9 +910,9 @@ fn auto_answer_line(auto_answer: &serde_json::Value, with_model: bool) -> String
     };
     let top = match auto_answer.get("top_probability") {
         Some(_) => format!(
-            "top probability {} for {} (threshold {})",
+            "top probability {}{} (threshold {})",
             text_field(auto_answer, "top_probability"),
-            text_field(auto_answer, "top_option"),
+            pick.map(|pick| format!(" for {pick}")).unwrap_or_default(),
             text_field(auto_answer, "threshold")
         ),
         None => format!(
@@ -1048,6 +1060,52 @@ fn attach_artifacts(
         entries[index].capture_files.extend(files);
     } else {
         entries[index].review_files.extend(files);
+    }
+}
+
+/// Event sequences that more than one fold's tests read, so the folds are
+/// checked against the same evidence.
+#[cfg(test)]
+pub(crate) mod test_fixtures {
+    use crate::events;
+    use serde_json::{Value, json};
+
+    /// One test question of phase 53, `q-test`: Jev picked `b`, the operator
+    /// answered with option `a`, then overrode that to their own words. The
+    /// effective answer names no option, so the test has no result (55.2 D-07).
+    pub(crate) fn option_then_own_words_override() -> Vec<Value> {
+        let own_words = json!({"text": "Ninety seconds, and log each retry"});
+        vec![
+            json!({
+                "v": 1, "ts": 10, "phase": 53, "event": events::QUESTION_ASKED,
+                "stage": "code", "question_id": "q-test", "gate_id": "g-1",
+                "kind": "decision", "question": "Which budget?",
+                "options": [
+                    {"id": "a", "label": "Thirty seconds"},
+                    {"id": "b", "label": "Sixty seconds"},
+                ],
+                "context": null, "recommended": "a", "run_started_at": "100",
+                "auto_answer": {
+                    "outcome": "audit", "pre_check": 0.9, "top_option": "b",
+                    "top_probability": 0.97, "threshold": 0.92,
+                    "pre_check_threshold": 0.37, "model": "jev-1.14.0",
+                    "impact": 0.1, "impact_threshold": 0.5,
+                    "audit_draw": 0.04, "audit_rate": 0.1,
+                },
+            }),
+            json!({
+                "v": 1, "ts": 11, "phase": 53, "event": events::QUESTION_ANSWERED,
+                "stage": "code", "question_id": "q-test", "gate_id": "g-1",
+                "answer": {"option_id": "a"}, "answered_by": "operator",
+                "policy": events::ANSWERING_POLICY_OPERATOR_VIA_GATE,
+            }),
+            json!({
+                "v": 1, "ts": 12, "phase": 53, "event": events::QUESTION_OVERRIDDEN,
+                "stage": "code", "question_id": "q-test", "override_id": "o-12",
+                "answer": own_words, "was": {"option_id": "a"},
+                "overridden_by": "operator", "run_started_at": "100",
+            }),
+        ]
     }
 }
 
@@ -1460,19 +1518,23 @@ mod tests {
         assert_eq!(ids(&ledger.audited), ["q-audit"]);
         assert!(ledger.escalated.is_empty(), "{:?}", ids(&ledger.escalated));
         let entry = only_audited(&ledger);
-        for key in ["top_option", "top_probability", "pre_check"] {
-            assert!(
-                entry["auto_answer"].get(key).is_none(),
-                "an open audit shows {key}: {entry:#}"
-            );
-        }
+        assert!(
+            entry["auto_answer"].get("top_option").is_none(),
+            "an open audit shows Jev's pick: {entry:#}"
+        );
+        assert_eq!(entry["auto_answer"]["top_probability"], 0.97, "{entry:#}");
+        assert_eq!(entry["auto_answer"]["pre_check"], 0.9, "{entry:#}");
         let text = render_ledger(&ledger);
         assert!(text.contains("Audited (1)"), "{text}");
         assert!(
             text.contains("audit: open, Jev's pick is hidden until you answer"),
             "{text}"
         );
-        assert!(!text.contains("0.97"), "{text}");
+        assert!(
+            text.contains("top probability 0.97 (threshold 0.92)"),
+            "{text}"
+        );
+        assert!(!text.contains(" for b"), "{text}");
     }
 
     #[test]
@@ -1503,9 +1565,54 @@ mod tests {
     }
 
     #[test]
+    fn an_own_words_test_answer_is_not_scored() {
+        let own_words = || serde_json::json!({"text": "Ninety seconds"});
+        let in_own_words = ledger_of(&[
+            audited_asked(10, "q-audit"),
+            answered(11, "q-audit", own_words()),
+        ]);
+        assert_eq!(in_own_words.audited[0].jev_agreed, None);
+        let entry = only_audited(&in_own_words);
+        assert!(entry.get("jev_agreed").is_none(), "{entry:#}");
+        let text = render_ledger(&in_own_words);
+        assert!(!text.contains("Jev disagreed"), "{text}");
+
+        // Control: the same question answered with an option is scored.
+        for (option, agreed) in [("b", true), ("a", false)] {
+            let scored = ledger_of(&[
+                audited_asked(10, "q-audit"),
+                answered_by(11, "q-audit", option, "op"),
+            ]);
+            assert_eq!(scored.audited[0].jev_agreed, Some(agreed), "{option}");
+        }
+
+        // The effective answer decides: a scored option overridden to own
+        // words loses its result, and own words overridden to an option gain
+        // one.
+        let sequence = test_fixtures::option_then_own_words_override();
+        let before_override = ledger_of(&sequence[..2]);
+        assert_eq!(before_override.audited[0].jev_agreed, Some(false));
+        let overridden_to_words = ledger_of(&sequence);
+        assert_eq!(overridden_to_words.audited[0].jev_agreed, None);
+        let entry = only_audited(&overridden_to_words);
+        assert!(entry.get("jev_agreed").is_none(), "{entry:#}");
+
+        let overridden_to_option = ledger_of(&[
+            audited_asked(10, "q-audit"),
+            answered(11, "q-audit", own_words()),
+            overridden(12, "q-audit", "b", "a"),
+        ]);
+        assert_eq!(overridden_to_option.audited[0].jev_agreed, Some(true));
+    }
+
+    #[test]
     fn an_open_audit_hides_jevs_pick_in_history() {
         let open = render_events(&[audited_asked(10, "q-audit")]);
-        assert!(!open.contains("0.97"), "{open}");
+        assert!(
+            open.contains("top probability 0.97 (threshold 0.92)"),
+            "{open}"
+        );
+        assert!(open.contains("pre-check 0.9 (threshold 0.37)"), "{open}");
         assert!(!open.contains(" for b"), "{open}");
 
         let answered = render_events(&[
@@ -1514,6 +1621,169 @@ mod tests {
         ]);
         assert!(answered.contains("0.97"), "{answered}");
         assert!(answered.contains(" for b"), "{answered}");
+    }
+
+    /// `audited_asked` with Jev's `pick` and another `outcome`; `reason` and
+    /// `impact` only when given.
+    fn scored_asked(
+        ts: u64,
+        question_id: &str,
+        pick: &str,
+        outcome: &str,
+        reason: Option<&str>,
+        impact: Option<f64>,
+    ) -> serde_json::Value {
+        let mut event = audited_asked(ts, question_id);
+        event["auto_answer"]["outcome"] = serde_json::json!(outcome);
+        event["auto_answer"]["top_option"] = serde_json::json!(pick);
+        if let Some(reason) = reason {
+            event["auto_answer"]["reason"] = serde_json::json!(reason);
+        }
+        if let Some(impact) = impact {
+            event["auto_answer"]["impact"] = serde_json::json!(impact);
+        }
+        event
+    }
+
+    /// One scored question per outcome that reaches the ledger, all with
+    /// Jev's pick `b`.
+    fn one_question_per_outcome() -> Vec<serde_json::Value> {
+        let below = Some("top_probability_below_threshold");
+        vec![
+            scored_asked(10, "q-decided", "b", "decided", None, None),
+            scored_asked(20, "q-test", "b", "audit", None, None),
+            scored_asked(30, "q-unsure", "b", "escalated", below, None),
+            scored_asked(
+                40,
+                "q-material",
+                "b",
+                "escalated",
+                Some("material_impact"),
+                Some(0.9),
+            ),
+        ]
+    }
+
+    /// Every entry of the ledger as JSON, by question id.
+    fn entries_by_id(
+        events: &[serde_json::Value],
+    ) -> std::collections::BTreeMap<String, serde_json::Value> {
+        let ledger = ledger_of(events);
+        ledger
+            .decided
+            .iter()
+            .chain(&ledger.standing)
+            .chain(&ledger.audited)
+            .chain(&ledger.escalated)
+            .map(|entry| {
+                let json = serde_json::to_value(entry).unwrap();
+                (entry.question_id.clone(), json)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn an_open_question_hides_jevs_pick() {
+        let mut events = one_question_per_outcome();
+        let open = entries_by_id(&events);
+        assert_eq!(open.len(), 4, "{open:#?}");
+        for (id, entry) in &open {
+            let shown = &entry["auto_answer"];
+            assert!(shown.get("top_option").is_none(), "{id}: {entry:#}");
+            assert_eq!(shown["pre_check"], 0.9, "{id}: {entry:#}");
+            assert_eq!(shown["top_probability"], 0.97, "{id}: {entry:#}");
+            assert_eq!(shown["threshold"], 0.92, "{id}: {entry:#}");
+            assert_eq!(shown["pre_check_threshold"], 0.37, "{id}: {entry:#}");
+        }
+        assert_eq!(open["q-material"]["auto_answer"]["impact"], 0.9);
+        assert_eq!(open["q-material"]["reason"], "material_impact");
+        // The text ledger reads the same entries.
+        let text = render_ledger(&ledger_of(&events));
+        assert!(!text.contains(" for b"), "{text}");
+        assert!(!text.contains(MISSING_FIELD), "{text}");
+
+        for (ts, id) in (50..).zip(open.keys()) {
+            events.push(answered_by(ts, id, "a", "op"));
+        }
+        for (id, entry) in entries_by_id(&events) {
+            assert_eq!(entry["auto_answer"]["top_option"], "b", "{id}: {entry:#}");
+        }
+
+        // Control: with only the recorded pick varied, a decided ask whose
+        // answer was never recorded reads the same, and differs once answered.
+        let decided = |pick: &str, answer: Option<serde_json::Value>| {
+            let mut events = vec![scored_asked(10, "q-1", pick, "decided", None, None)];
+            events.extend(answer);
+            entries_by_id(&events)["q-1"].to_string()
+        };
+        assert_eq!(decided("a", None), decided("b", None));
+        let answer = || Some(answered_by(11, "q-1", "a", "op"));
+        assert_ne!(decided("a", answer()), decided("b", answer()));
+    }
+
+    #[test]
+    fn an_open_question_hides_jevs_pick_in_history() {
+        let mut events = one_question_per_outcome();
+        let open = auto_answer_rows(&render_events(&events));
+        assert_eq!(open.len(), 4, "{open:#?}");
+        for row in &open {
+            assert!(row.contains("pre-check 0.9 (threshold 0.37)"), "{row}");
+            assert!(
+                row.contains("top probability 0.97 (threshold 0.92)"),
+                "{row}"
+            );
+            assert!(!row.contains(" for "), "{row}");
+            assert!(!row.contains(" b"), "{row}");
+            assert!(!row.contains(MISSING_FIELD), "{row}");
+        }
+
+        for (ts, id) in (50..).zip(["q-decided", "q-test", "q-unsure", "q-material"]) {
+            events.push(answered_by(ts, id, "a", "op"));
+        }
+        let settled = auto_answer_rows(&render_events(&events));
+        assert_eq!(settled.len(), 4, "{settled:#?}");
+        for row in &settled {
+            assert!(row.contains("top probability 0.97 for b"), "{row}");
+        }
+    }
+
+    /// 55.2 D-18: a close is no answer, so the pick stays hidden, also when a
+    /// late answer follows the close and is ignored. Control: an answer that
+    /// a late close follows shows it.
+    #[test]
+    fn a_closed_question_hides_jevs_pick() {
+        for (first, late, shown) in [
+            (closed(11, "q-1", "run_stopped"), None, false),
+            (
+                closed(11, "q-1", "timed_out"),
+                Some(answered_by(12, "q-1", "b", "op")),
+                false,
+            ),
+            (
+                answered_by(11, "q-1", "b", "op"),
+                Some(closed(12, "q-1", "timed_out")),
+                true,
+            ),
+        ] {
+            for asked in one_question_per_outcome() {
+                let mut asked = asked;
+                asked["question_id"] = serde_json::json!("q-1");
+                let events: Vec<_> = [Some(asked), Some(first.clone()), late.clone()]
+                    .into_iter()
+                    .flatten()
+                    .collect();
+                let entry = &entries_by_id(&events)["q-1"];
+                assert_eq!(
+                    entry["auto_answer"].get("top_option").is_some(),
+                    shown,
+                    "{entry:#}"
+                );
+                assert_eq!(entry["auto_answer"]["top_probability"], 0.97, "{entry:#}");
+                let rows = auto_answer_rows(&render_events(&events));
+                assert_eq!(rows.len(), 1, "{rows:#?}");
+                assert_eq!(rows[0].contains("0.97 for b"), shown, "{rows:#?}");
+            }
+        }
     }
 
     #[test]

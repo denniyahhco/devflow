@@ -89,7 +89,7 @@ fn sent_to_you(entry: &LedgerEntry) -> Settled {
 }
 
 /// `text` terminal-safe on one line, cut to `max` characters with `…`.
-fn safe(text: &str, max: usize) -> String {
+pub(crate) fn safe(text: &str, max: usize) -> String {
     let clean = render_gate_context(text.trim(), usize::MAX);
     if clean.chars().count() <= max {
         return clean;
@@ -126,13 +126,22 @@ fn answer_shown(entry: &LedgerEntry, answer: &Value) -> String {
 }
 
 /// A share as a whole percent: `0.96` → `96%`.
-fn percent(share: f64) -> String {
+pub(crate) fn percent(share: f64) -> String {
     format!("{:.0}%", share * 100.0)
 }
 
 /// A number field of the entry's `auto_answer` object.
 fn scored(entry: &LedgerEntry, key: &str) -> Option<f64> {
     entry.auto_answer.as_ref()?.get(key)?.as_f64()
+}
+
+/// The label of Jev's pick, or `None` while the question has no answer: no text may name
+/// the pick before the operator answers (55.2 D-18), whatever the fold passed on. That
+/// holds for a closed question too, since a rerun asks it again.
+fn shown_pick(entry: &LedgerEntry) -> Option<String> {
+    entry.answer.as_ref()?;
+    let top = entry.auto_answer.as_ref()?.get("top_option")?.as_str()?;
+    Some(label(entry, top))
 }
 
 /// Who settled the item, in plain words: `Jev 96%, needs 92%`, `standing rule
@@ -351,7 +360,7 @@ struct View<'a> {
 
 impl View<'_> {
     /// One question: its text, its outcome with any flag, why it came to the
-    /// operator, an audit, any override, an answer hint, and when it was asked and
+    /// operator, a test's result, any override, an answer hint, and when it was asked and
     /// answered.
     fn entry(&self, lines: &mut Vec<String>, item: &Item<'_>) {
         let entry = item.entry;
@@ -471,12 +480,6 @@ fn flag(item: &Item<'_>) -> Option<String> {
 fn plain_reason(entry: &LedgerEntry) -> Option<String> {
     let code = entry.reason.as_deref()?;
     let share = |key: &str| scored(entry, key).map(percent);
-    let top_label = entry
-        .auto_answer
-        .as_ref()
-        .and_then(|scored| scored.get("top_option"))
-        .and_then(Value::as_str)
-        .map(|top| label(entry, top));
     let fallback = |words: &str| {
         let detail = entry
             .fallback
@@ -488,9 +491,17 @@ fn plain_reason(entry: &LedgerEntry) -> Option<String> {
     };
     Some(match code {
         "top_probability_below_threshold" => {
-            match (share("top_probability"), top_label, share("threshold")) {
+            match (
+                share("top_probability"),
+                shown_pick(entry),
+                share("threshold"),
+            ) {
                 (Some(top), Some(top_label), Some(needs)) => {
                     format!("Jev was unsure: {top} for {top_label}, needs {needs}")
+                }
+                // An unanswered question's pick is hidden (D-18), its scores are not.
+                (Some(top), None, Some(needs)) => {
+                    format!("Jev was unsure: {top}, needs {needs}")
                 }
                 _ => "Jev was unsure of every option".to_string(),
             }
@@ -499,6 +510,16 @@ fn plain_reason(entry: &LedgerEntry) -> Option<String> {
             (Some(pre), Some(needs)) => format!("Jev's pre-check failed: {pre}, needs {needs}"),
             _ => "Jev's pre-check failed".to_string(),
         },
+        "material_impact" => format!("sent to you: material impact{}", scores(entry)),
+        "impact_check_failed" => {
+            let words = entry.auto_answer.as_ref().map(impact_failure_words);
+            let words = words.unwrap_or_else(|| "impact check failed".to_string());
+            format!("sent to you: {words}{}", scores(entry))
+        }
+        "recalibrating" => format!("sent to you: recalibration running{}", scores(entry)),
+        "recalibration_unavailable" => {
+            format!("sent to you: recalibration unavailable{}", scores(entry))
+        }
         "calibrated_escalate_all" => {
             "every question came to you (calibration: escalate all)".to_string()
         }
@@ -514,49 +535,125 @@ fn plain_reason(entry: &LedgerEntry) -> Option<String> {
                            once the recommendation is removed)"
             .to_string(),
         "not_auto_answered" => "auto-answer did not score it".to_string(),
-        "no_api_key" => fallback("no API key is set"),
-        "endpoint_refused" => fallback("the endpoint is not an allowed host"),
-        "unreachable" => fallback("the endpoint could not be reached"),
-        "timeout" => fallback("it timed out"),
-        "http_status" => fallback("the endpoint answered with an error status"),
-        "unparsable" => fallback("its reply could not be read"),
-        "model_mismatch" => fallback("the reply named another model"),
-        "ask_budget_spent" => fallback("the ask's time budget ran out"),
-        "ledger_unwritable" => fallback("the decision could not be recorded"),
         "escalated" | "fallback" => "auto-answer sent it to you".to_string(),
-        other => format!("sent to you: {}", safe(other, 60)),
+        "ledger_unwritable" => ANSWER_NOT_RECORDED.to_string(),
+        other => match failure_words(other) {
+            Some(words) => fallback(words),
+            None => format!("sent to you: {}", safe(other, 60)),
+        },
     })
 }
 
-/// The audit line of a question the audit draw sent to the operator although Jev
-/// would have decided it: whether Jev agreed with the operator (and what it would
-/// have chosen when it did not), that its pick stays hidden while the question is
-/// open, or that an answer not the operator's is not scored.
+/// Why a question Jev answered came to the operator all the same: the event log could
+/// not take the answer (`FallbackReason::LedgerUnwritable`). The gate shows the same words.
+pub(crate) const ANSWER_NOT_RECORDED: &str =
+    "Jev's answer could not be recorded, so it was not used";
+
+/// That the impact check of an `auto_answer` object failed, and why. The gate shows the
+/// same words.
+pub(crate) fn impact_failure_words(auto_answer: &Value) -> String {
+    let why = match auto_answer.get("impact_failure").and_then(Value::as_str) {
+        Some(code) => failure_words(code),
+        None => Some("no impact threshold is in force"),
+    };
+    why.map_or_else(
+        || "impact check failed".to_string(),
+        |why| format!("impact check failed: {why}"),
+    )
+}
+
+/// Why Jev gave no answer, in plain words, for a recorded `FallbackReason` name; `None`
+/// for a name this version does not know, and for `ledger_unwritable`, where it gave one
+/// ([`ANSWER_NOT_RECORDED`]). The gate shows the same words.
+pub(crate) fn failure_words(code: &str) -> Option<&'static str> {
+    Some(match code {
+        "no_api_key" => "no API key is set",
+        "endpoint_refused" => "the endpoint is not an allowed host",
+        "unreachable" => "the endpoint could not be reached",
+        "timeout" => "it timed out",
+        "http_status" => "the endpoint answered with an error status",
+        "unparsable" => "its reply could not be read",
+        "model_mismatch" => "the reply named another model",
+        "ask_budget_spent" => "the ask's time budget ran out",
+        _ => return None,
+    })
+}
+
+/// The entry's scores as [`scores_shown`] prints them, naming Jev's pick only once the
+/// question is answered.
+fn scores(entry: &LedgerEntry) -> String {
+    let pick = shown_pick(entry)
+        .map(|pick| format!(" for {pick}"))
+        .unwrap_or_default();
+    entry
+        .auto_answer
+        .as_ref()
+        .map(|auto_answer| scores_shown(auto_answer, &pick))
+        .unwrap_or_default()
+}
+
+/// The scores an `auto_answer` object records against their limits, in parentheses with
+/// a leading space: ` (impact 90%, limit 50%; Jev 97% for Use the table, needs 92%;
+/// pre-check 78%, needs 37%)`, where `of` is the ` for Use the table`. Empty when none
+/// was recorded. It never reads the pick, so the caller decides whether to name it.
+pub(crate) fn scores_shown(auto_answer: &Value, of: &str) -> String {
+    let number = |key: &str| auto_answer.get(key).and_then(Value::as_f64);
+    let score = |name: &str, key: &str, of: &str, limit_word: &str, limit_key: &str| {
+        let shown = format!("{name} {}{of}", percent(number(key)?));
+        Some(match number(limit_key) {
+            Some(limit) => format!("{shown}, {limit_word} {}", percent(limit)),
+            None => shown,
+        })
+    };
+    let shown: Vec<String> = [
+        score("impact", "impact", "", "limit", "impact_threshold"),
+        score("Jev", "top_probability", of, "needs", "threshold"),
+        score("pre-check", "pre_check", "", "needs", "pre_check_threshold"),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if shown.is_empty() {
+        return String::new();
+    }
+    format!(" ({})", shown.join("; "))
+}
+
+/// The line of a test question, one Jev would have decided that the random draw sent
+/// to the operator (wire outcome `audit`): whether Jev agreed with the operator (and
+/// what it would have chosen when it did not), its scores without its pick while the
+/// question is open, that an answer in the operator's own words has no result (55.2
+/// D-07), or that an answer not the operator's is not scored.
 fn audit(item: &Item<'_>) -> Option<String> {
     let entry = item.entry;
     let scored_object = entry.auto_answer.as_ref()?;
     if scored_object.get("outcome").and_then(Value::as_str) != Some("audit") {
         return None;
     }
-    let pick = scored_object
-        .get("top_option")
-        .and_then(Value::as_str)
-        .map(|top| label(entry, top));
+    let pick = shown_pick(entry);
     let share = scored(entry, "top_probability")
         .map(|top| format!(" ({})", percent(top)))
         .unwrap_or_default();
     let by = safe(entry.answered_by.as_deref().unwrap_or("unknown"), 40);
+    let own_words = entry
+        .effective_answer
+        .as_ref()
+        .is_some_and(|answer| answer.get("text").is_some());
     Some(match (entry.jev_agreed, pick, item.settled) {
-        (Some(true), _, _) => format!("audit: Jev agreed{share}"),
+        (Some(true), _, _) => format!("test: Jev agreed{share}"),
         (Some(false), Some(pick), _) => {
-            format!("audit: Jev disagreed: it would have chosen {pick}{share}")
+            format!("test: Jev disagreed: it would have chosen {pick}{share}")
         }
-        (Some(false), None, _) => "audit: Jev disagreed".to_string(),
-        (None, _, Settled::Waiting) => {
-            "audit: open, Jev's pick is hidden until you answer".to_string()
+        (Some(false), None, _) => "test: Jev disagreed".to_string(),
+        (None, _, Settled::Waiting) => format!(
+            "test: open, Jev's pick is hidden until you answer{}",
+            scores(entry)
+        ),
+        (None, _, Settled::Closed) => "test: closed".to_string(),
+        (None, _, Settled::You) if own_words => {
+            "test: answered in the operator's own words; no result".to_string()
         }
-        (None, _, Settled::Closed) => "audit: closed".to_string(),
-        (None, _, _) => format!("audit: answered by {by}, not scored"),
+        (None, _, _) => format!("test: answered by {by}, not scored"),
     })
 }
 
@@ -783,13 +880,19 @@ mod tests {
 
     /// The ledger view of phase 54 over `events`, at UTC, without colour.
     fn view(events: &[Value]) -> Vec<String> {
+        view_with(events, |_| {})
+    }
+
+    /// [`view`], with `change` made to the folded ledger before it is rendered.
+    fn view_with(events: &[Value], change: impl Fn(&mut Ledger)) -> Vec<String> {
         let dir = tempfile::tempdir().unwrap();
         let path = devflow_core::events::events_path(dir.path());
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         let text: String = events.iter().map(|event| format!("{event}\n")).collect();
         std::fs::write(&path, text).unwrap();
         let phase = PhaseId::new(54);
-        let ledger = history::ledger(dir.path(), phase);
+        let mut ledger = history::ledger(dir.path(), phase);
+        change(&mut ledger);
         let times = answer_times(&history::attempt_timeline(dir.path(), phase));
         render_ledger(&ledger, &times, 0, false)
     }
@@ -801,6 +904,22 @@ mod tests {
             .position(|line| line.contains(question))
             .unwrap_or_else(|| panic!("no line holds {question:?}:\n{}", lines.join("\n")));
         lines.get(at + 1).map_or("", |line| line.trim())
+    }
+
+    /// The lines of the entry that asks `question`, joined.
+    fn block(lines: &[String], question: &str) -> String {
+        let at = lines
+            .iter()
+            .position(|line| line.contains(question))
+            .unwrap_or_else(|| panic!("no line holds {question:?}:\n{}", lines.join("\n")));
+        let more = lines[at + 1..]
+            .iter()
+            .take_while(|line| line.starts_with("    "));
+        std::iter::once(&lines[at])
+            .chain(more)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     /// #501 item 1: the ledger opens with who decided what.
@@ -995,11 +1114,12 @@ mod tests {
         );
     }
 
-    /// An audited question reads whether Jev agreed and stays in the section of who
-    /// answered it; an open one hides Jev's pick; an override shows beside the
-    /// original answer, and its id joins the ids at the end.
+    /// A test question (wire outcome `audit`) reads whether Jev agreed and stays in the
+    /// section of who answered it; an open one shows Jev's scores and hides its pick;
+    /// an override shows beside the original answer, and its id joins the ids at the
+    /// end.
     #[test]
-    fn an_audit_and_an_override_read_in_plain_words() {
+    fn audit_and_override_lines() {
         let opts = options(("research", "Research first"), ("skip", "Skip research"));
         let audit = |top: &str| scored("audit", None, top, 0.97, Some(0.92));
         let mut events = vec![
@@ -1043,8 +1163,9 @@ mod tests {
         let lines = view(&events);
         let text = lines.join("\n");
         for expected in [
-            "audit: Jev disagreed: it would have chosen Skip research (97%)",
-            "audit: open, Jev's pick is hidden until you answer",
+            "test: Jev disagreed: it would have chosen Skip research (97%)",
+            "test: open, Jev's pick is hidden until you answer (Jev 97%, needs 92%; \
+             pre-check 78%, needs 37%)",
             "overridden Dec 8 14:06 by you → Drop the cache (was Keep the cache)",
             "past overrides: o-1 (q-cache)",
         ] {
@@ -1057,9 +1178,230 @@ mod tests {
             text.contains("→ Research first · you   ⚑ against the recommendation (Skip research)"),
             "{text}"
         );
+        assert_eq!(text.matches("97%").count(), 2, "{text}");
+        let open = block(&lines, "Research again?");
         assert!(
-            !text.contains("97%") || text.matches("97%").count() == 1,
-            "an open audit shows Jev's pick:\n{text}"
+            !open.contains("Skip research"),
+            "an open test shows Jev's pick:\n{open}"
         );
+    }
+
+    /// D-05, D-07: a question sent out as a test says so. An open one shows Jev's
+    /// scores and names no option, a matching option reads as agreement, and an answer
+    /// in the operator's own words has no result, given at once or by override.
+    #[test]
+    fn a_test_and_own_words_read_without_a_disagreement() {
+        let opts = || options(("research", "Research first"), ("skip", "Skip research"));
+        let test = |ts: u64, id: &str, question: &str| {
+            asked(
+                ts,
+                "plan",
+                id,
+                question,
+                opts(),
+                json!({"gate_id": id, "auto_answer": scored("audit", None, "skip", 0.97, Some(0.92))}),
+            )
+        };
+        let own_words = json!({"text": "Only the API part"});
+        let mut in_own_words = answered(T + 210, "q-words", "", "op", "operator_via_gate");
+        in_own_words["answer"] = own_words.clone();
+        let lines = view(&[
+            test(T, "q-open", "Still open?"),
+            test(T + 100, "q-agreed", "Same option?"),
+            answered(T + 110, "q-agreed", "skip", "op", "operator_via_gate"),
+            test(T + 200, "q-words", "In own words?"),
+            in_own_words,
+            test(T + 300, "q-changed", "Changed to own words?"),
+            answered(T + 310, "q-changed", "research", "op", "operator_via_gate"),
+            json!({
+                "v": 1, "ts": T + 320, "phase": 54, "event": "question_overridden",
+                "stage": "plan", "question_id": "q-changed", "override_id": "o-1",
+                "answer": own_words, "was": {"option_id": "research"},
+                "overridden_by": "op", "run_started_at": "100",
+            }),
+            test(T + 400, "q-agent", "Answered by an agent?"),
+            answered(
+                T + 410,
+                "q-agent",
+                "research",
+                "agent:helper",
+                "operator_via_gate",
+            ),
+        ]);
+        let text = lines.join("\n");
+
+        let open = block(&lines, "Still open?");
+        assert!(
+            open.contains(
+                "test: open, Jev's pick is hidden until you answer (Jev 97%, needs 92%; \
+                 pre-check 78%, needs 37%)"
+            ),
+            "{open}"
+        );
+        for option in ["Research first", "Skip research", "research", "skip"] {
+            assert!(!open.contains(option), "{option}:\n{open}");
+        }
+
+        let no_result = "test: answered in the operator's own words; no result";
+        for (question, expected) in [
+            ("Same option?", "test: Jev agreed (97%)"),
+            ("In own words?", no_result),
+            ("Changed to own words?", no_result),
+            // Control: an agent's answer still names who gave it.
+            (
+                "Answered by an agent?",
+                "test: answered by agent:helper, not scored",
+            ),
+        ] {
+            let entry = block(&lines, question);
+            assert!(
+                entry.lines().any(|line| line.trim() == expected),
+                "{expected}:\n{entry}"
+            );
+        }
+        assert!(!text.contains("Jev disagreed"), "{text}");
+        assert!(!text.contains("audit"), "{text}");
+    }
+
+    /// D-18: with everything but the recorded pick held fixed, an open question's text
+    /// is the same for either pick, and its scores and reason still show; so is the text
+    /// of one that closed without an answer. Once it is answered, the pick shows.
+    #[test]
+    fn the_recorded_pick_cannot_change_open_ledger_text() {
+        const QUESTION: &str = "Which store?";
+        let labels = ["Use the queue", "Use the table"];
+        let below = "top_probability_below_threshold";
+        let answer = || Some(answered(T + 60, "q-1", "queue", "op", "operator_via_gate"));
+        let close = || {
+            Some(json!({
+                "v": 1, "ts": T + 60, "phase": 54, "event": "question_closed",
+                "stage": "plan", "question_id": "q-1", "reason": "run_stopped",
+            }))
+        };
+        let text =
+            |outcome: &str, reason: Option<&str>, pick: &str, ended: Option<Value>, keep: bool| {
+                let mut object = scored(outcome, reason, pick, 0.91, Some(0.92));
+                if reason == Some("material_impact") {
+                    object["impact"] = json!(0.9);
+                }
+                object["impact_threshold"] = json!(0.5);
+                if reason == Some("impact_check_failed") {
+                    object["impact_failure"] = json!("timeout");
+                }
+                let mut events = vec![asked(
+                    T,
+                    "plan",
+                    "q-1",
+                    QUESTION,
+                    options(("queue", labels[0]), ("table", labels[1])),
+                    json!({"gate_id": "g-1", "auto_answer": object}),
+                )];
+                events.extend(ended);
+                // `keep` undoes the fold's own hiding, so the view's rule is tested too.
+                let lines = view_with(&events, |ledger| {
+                    for entry in ledger.escalated.iter_mut().chain(&mut ledger.audited) {
+                        if let (true, Some(object)) = (keep, entry.auto_answer.as_mut()) {
+                            object["top_option"] = json!(pick);
+                        }
+                    }
+                });
+                block(&lines, QUESTION)
+            };
+        let open_scores = "(Jev 91%, needs 92%; pre-check 78%, needs 37%)";
+        let cases = [
+            (
+                "escalated",
+                Some(below),
+                "Jev was unsure: 91%, needs 92%".to_string(),
+            ),
+            (
+                "escalated",
+                Some("material_impact"),
+                "sent to you: material impact (impact 90%, limit 50%; Jev 91%, needs 92%; \
+                 pre-check 78%, needs 37%)"
+                    .to_string(),
+            ),
+            (
+                "escalated",
+                Some("impact_check_failed"),
+                format!("sent to you: impact check failed: it timed out {open_scores}"),
+            ),
+            (
+                "escalated",
+                Some("recalibrating"),
+                format!("sent to you: recalibration running {open_scores}"),
+            ),
+            (
+                "escalated",
+                Some("recalibration_unavailable"),
+                format!("sent to you: recalibration unavailable {open_scores}"),
+            ),
+            (
+                "audit",
+                None,
+                format!("test: open, Jev's pick is hidden until you answer {open_scores}"),
+            ),
+        ];
+        for (outcome, reason, expected) in &cases {
+            for keep in [false, true] {
+                let open = text(outcome, *reason, "queue", None, keep);
+                assert_eq!(
+                    open,
+                    text(outcome, *reason, "table", None, keep),
+                    "{outcome} {reason:?}, pick kept: {keep}"
+                );
+                for label in labels {
+                    assert!(!open.contains(label), "{label}:\n{open}");
+                }
+                assert!(
+                    open.lines().any(|line| line.trim() == expected.as_str()),
+                    "{expected}:\n{open}"
+                );
+                let closed = text(outcome, *reason, "queue", close(), keep);
+                assert!(closed.contains("closed (run_stopped)"), "{closed}");
+                assert_eq!(
+                    closed,
+                    text(outcome, *reason, "table", close(), keep),
+                    "closed, {outcome} {reason:?}, pick kept: {keep}"
+                );
+            }
+            // Control: the same two questions differ once they are answered.
+            let settled = |pick: &str| text(outcome, *reason, pick, answer(), false);
+            assert_ne!(settled("queue"), settled("table"), "{outcome} {reason:?}");
+        }
+        assert!(
+            text("escalated", Some(below), "table", answer(), false)
+                .contains("Jev was unsure: 91% for Use the table, needs 92%")
+        );
+        assert!(
+            text(
+                "escalated",
+                Some("material_impact"),
+                "table",
+                answer(),
+                false
+            )
+            .contains(
+                "sent to you: material impact (impact 90%, limit 50%; Jev 91% for Use the table, \
+                 needs 92%; pre-check 78%, needs 37%)"
+            )
+        );
+
+        // Reasons without scores, and codes from older logs, still read as before.
+        for (reason, expected) in [
+            ("blocking_human", "only you may answer it (blocking-human)"),
+            (
+                "calibrated_escalate_all",
+                "every question came to you (calibration: escalate all)",
+            ),
+            ("a_later_reason", "sent to you: a_later_reason"),
+            (
+                "ledger_unwritable",
+                "Jev's answer could not be recorded, so it was not used",
+            ),
+        ] {
+            let open = text("escalated", Some(reason), "queue", None, false);
+            assert!(open.lines().any(|line| line.trim() == expected), "{open}");
+        }
     }
 }
