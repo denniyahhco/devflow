@@ -23,10 +23,17 @@
 //! a question's first call is first scored by Jev (Phase 54, TRIAGE-01). A
 //! score at or above both thresholds answers it at once, with no gate, once
 //! both of its event lines are on the log; anything else, including every
-//! failure, sends it down the gate path above unchanged (D-12, D-19).
+//! failure, sends it down the gate path above unchanged (D-12, D-19). A
+//! question the score would answer is first scored for its impact on the
+//! project, and a material one goes to the gate however sure Jev is (Phase
+//! 55.2, D-11). While a recalibration run is active, Jev only scores: every
+//! question it would score goes to the gate (D-08). The gate file carries what
+//! auto-answer made of its question.
 
-use crate::auto_answer_client::{self, TransportFailure};
-use devflow_core::auto_answer::{AutoAnswerConfig, AutoAnswerOutcome, FallbackReason};
+use crate::auto_answer_client;
+use devflow_core::auto_answer::{
+    AutoAnswerConfig, AutoAnswerOutcome, EscalateReason, FallbackReason, JevScores,
+};
 use devflow_core::gates::{
     AwaitOutcome, Claim, GateAnswer, GateId, GateKind, Gates, WaiterRegistration,
 };
@@ -35,11 +42,13 @@ use devflow_core::phase_id::PhaseId;
 use devflow_core::question::{
     AnswererKind, AskAnswer, QuestionChoice, QuestionSpec, answerer_kind, render_question_context,
 };
+use devflow_core::recalibration::{self, RecalibrationState};
 use devflow_core::stage::Stage;
 use devflow_core::standing_answer::{self, RuleMatch, SkipReason, StandingAnswer, match_rules};
 use devflow_core::state::State;
-use devflow_core::{auto_answer, calibration, config, corpus, events, workflow};
+use devflow_core::{auto_answer, config, corpus, events, workflow};
 use serde_json::{Value, json};
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, Write};
@@ -289,9 +298,6 @@ pub(crate) trait Worker {
     fn idle(&mut self) {}
     /// The loop is ending, at stdin's end or a caught signal.
     fn shut_down(&mut self, _ending: Ending) {}
-    /// Runs after the call's reply was written, or dropped for a cancelled
-    /// call or after stdin ended: work the reply must not wait for.
-    fn after_reply(&mut self) {}
 }
 
 /// A worker that only answers calls.
@@ -358,7 +364,6 @@ where
             write_message(&output, &response(&pending.id, result));
         }
         lock(&flags.cancelled).remove(&pending.id_text);
-        worker.after_reply();
     }
     let signal = caught_signal();
     worker.shut_down(if signal.is_some() {
@@ -627,6 +632,37 @@ struct OpenGate {
     ask_lock: liveness::Hold,
 }
 
+/// Why Jev never saw a question, for the reasons its gate file records and its
+/// `question_asked` does not (55.2 D-17). `gate show` words each code.
+#[derive(Debug, Clone, Copy)]
+enum NeverReached {
+    /// Auto-answer is off in devflow.toml.
+    OffForProject,
+    /// The run was started with auto-answer off.
+    OffForRun,
+    /// A `recommended` standing answer sent the question to the operator.
+    RecommendationDiffers,
+    /// A standing answer matched, and its answer could not be recorded.
+    StandingAnswerRecordFailed,
+    /// No threshold is in force, so there is nothing to score against.
+    NoThreshold,
+}
+
+impl NeverReached {
+    /// The gate file's `auto_answer` object. It has no scores, no model and no
+    /// thresholds, so nothing that counts Jev's results could read it as one.
+    fn published(self) -> Value {
+        let why = match self {
+            Self::OffForProject => "auto_answer_off_project",
+            Self::OffForRun => "auto_answer_off_run",
+            Self::RecommendationDiffers => "recommendation_differs",
+            Self::StandingAnswerRecordFailed => "standing_answer_record_failed",
+            Self::NoThreshold => "no_threshold",
+        };
+        json!({ "outcome": "not_reached", "why": why })
+    }
+}
+
 /// A question asked and not yet ended. A capped call that reaches its cap
 /// leaves it here, and a re-call carrying its `question_id` takes it back.
 struct OpenQuestion {
@@ -638,8 +674,12 @@ struct OpenQuestion {
     /// The `auto_answer` object of `question_asked`, set once on the first call
     /// and recorded when the gate opens; `None` when auto-answer did not run.
     auto_answer: Option<Value>,
-    /// Why auto-answer could not score the question, and its detail, recorded as
-    /// `auto_answer_fallback` when the gate opens; `None` for any other outcome.
+    /// Why Jev never saw the question, which its gate file then carries in place
+    /// of `auto_answer`.
+    never_reached: Option<NeverReached>,
+    /// Why auto-answer could not score the question or its impact, and the
+    /// detail, recorded as `auto_answer_fallback` when the gate opens; `None`
+    /// for any other outcome.
     fallback: Option<(FallbackReason, String)>,
     /// Why matching standing answers stepped aside, and their names, recorded
     /// as `standing_answer_skipped` once the question's `question_asked` is on
@@ -682,9 +722,6 @@ struct AskServer {
     finished: HashMap<String, Value>,
     /// When the idle worker last read the run state and the runner lock.
     last_run_check: Option<Instant>,
-    /// An operator's gate answer was recorded by the call just handled, so
-    /// [`record_calibration`] runs once its reply is out (D-15, D-16).
-    calibration_due: bool,
 }
 
 /// What became of a call's hold on its question.
@@ -713,6 +750,7 @@ impl Worker for AskServer {
                     deadline: control.arrived + Duration::from_secs(self.args.timeout_secs),
                     gate: None,
                     auto_answer: None,
+                    never_reached: None,
                     fallback: None,
                     standing_skip: None,
                 };
@@ -790,12 +828,6 @@ impl Worker for AskServer {
     fn shut_down(&mut self, ending: Ending) {
         self.close_all(ending);
     }
-
-    fn after_reply(&mut self) {
-        if std::mem::take(&mut self.calibration_due) {
-            record_calibration(&self.args);
-        }
-    }
 }
 
 impl AskServer {
@@ -805,7 +837,6 @@ impl AskServer {
             open: HashMap::new(),
             finished: HashMap::new(),
             last_run_check: None,
-            calibration_due: false,
         }
     }
 
@@ -817,7 +848,8 @@ impl AskServer {
     /// sends the question to the operator, never on to Jev.
     /// Rules that step aside are stashed on `question` for its record; a
     /// `recommended` rule whose condition does not hold sends the question to
-    /// the operator (#379).
+    /// the operator (#379). A question that goes to the operator from here
+    /// carries why on its gate (55.2 D-17).
     fn standing_answer(
         &self,
         question: &mut OpenQuestion,
@@ -828,6 +860,7 @@ impl AskServer {
             RuleMatch::Answer { rule, option_id } => (rule, option_id),
             RuleMatch::ToOperator { rules } => {
                 question.standing_skip = Some((SkipReason::RecommendationDiffers, rules));
+                question.never_reached = Some(NeverReached::RecommendationDiffers);
                 return RuleStep::ToGate;
             }
             RuleMatch::Skipped { reason, rules } => {
@@ -855,16 +888,20 @@ impl AskServer {
                      ({error}); asking the operator",
                     question.spec.question_id
                 );
+                question.never_reached = Some(NeverReached::StandingAnswerRecordFailed);
                 RuleStep::ToGate
             }
         }
     }
 
     /// Score a first-time question with Jev, when `config` (read with the
-    /// question's rules, DR-2) and this run have auto-answer on.
+    /// question's rules, DR-2) and this run have auto-answer on. A question
+    /// Jev is never sent leaves recalibration alone; any other is only scored
+    /// while a recalibration run is active (55.2 D-08).
     /// A decision is returned only after the call is re-checked (ended,
     /// deadline, run binding) and both of its event lines are appended; every
-    /// other outcome leaves the `auto_answer` object on `question` for its gate.
+    /// other outcome leaves the `auto_answer` object on `question` for its gate,
+    /// or, with auto-answer off, only why Jev never saw it.
     fn auto_answer(
         &self,
         question: &mut OpenQuestion,
@@ -873,9 +910,57 @@ impl AskServer {
         control: &CallControl<'_>,
     ) -> AutoAnswered {
         if !config.enabled || state.auto_answer_off {
+            question.never_reached = Some(if config.enabled {
+                NeverReached::OffForRun
+            } else {
+                NeverReached::OffForProject
+            });
             return AutoAnswered::ToGate;
         }
-        let mut outcome = score_question(&self.args, config, &question.spec, question.deadline);
+        let mut config = Cow::Borrowed(config);
+        let mut run_id = None;
+        let bypass = auto_answer::pre_decide(&question.spec, &config);
+        if let Some(AutoAnswerOutcome::Escalated {
+            reason: EscalateReason::NoThreshold,
+            ..
+        }) = bypass
+        {
+            question.never_reached = Some(NeverReached::NoThreshold);
+        }
+        if bypass.is_none() {
+            // Before the request, so a run this question starts or ends is on
+            // record whatever comes of it.
+            let lock_wait = model_budget(&config, question.deadline, Instant::now());
+            let standing = recalibration::state_for_ask(&self.args.project, &config, lock_wait);
+            run_id = only_score(&mut config, standing);
+        }
+        // Both model calls share one budget, counted from here (55.2 D-13).
+        let started = Instant::now();
+        let budget = model_budget(&config, question.deadline, started);
+        let outcome = match bypass {
+            Some(outcome) => outcome,
+            None => match score_question(&self.args, &config, &question.spec, question.deadline) {
+                Ok(scores) => self.decide_now(&scores, &mut config, &mut run_id, question.deadline),
+                Err((reason, detail)) => AutoAnswerOutcome::Fallback { reason, detail },
+            },
+        };
+        // The impact check comes before the draw, so a material question is
+        // never sent out as a test (55.2 D-12).
+        let auto_answer::ImpactChecked {
+            mut outcome,
+            impact,
+            fallback: impact_fallback,
+            ..
+        } = auto_answer::check_impact(outcome, &config, || {
+            score_impact(
+                &config,
+                &question.spec,
+                budget.saturating_sub(started.elapsed()),
+            )
+        });
+        if let AutoAnswerOutcome::Decided { scores, .. } = &outcome {
+            outcome = self.decide_now(scores, &mut config, &mut run_id, question.deadline);
+        }
         // A would-decide question draws once; the draw is recorded whether or
         // not it is audited (D-18).
         let draw = matches!(outcome, AutoAnswerOutcome::Decided { .. })
@@ -883,11 +968,20 @@ impl AskServer {
         if let Some(draw) = draw {
             outcome = auto_answer::apply_audit(outcome, draw, config.audit_rate);
         }
-        let fields_of = |outcome: &AutoAnswerOutcome| match (outcome, draw) {
-            (AutoAnswerOutcome::Decided { .. }, Some(draw)) => {
-                outcome.event_fields_with_draw(config, draw)
+        let fields_of = |outcome: &AutoAnswerOutcome| match outcome {
+            AutoAnswerOutcome::Decided { .. } | AutoAnswerOutcome::Audited { .. } => {
+                outcome.event_fields_checked(&config, draw, impact)
             }
-            _ => outcome.event_fields(config),
+            // With the impact of a question Jev would have decided, had a run not
+            // started meanwhile (55.2 D-17).
+            AutoAnswerOutcome::Escalated { reason, .. } => {
+                let mut fields = outcome.event_fields_checked(&config, draw, impact);
+                if let (EscalateReason::Recalibrating, Some(run_id)) = (reason, &run_id) {
+                    recalibration::bind_to_run(&mut fields, run_id);
+                }
+                fields
+            }
+            _ => outcome.event_fields(&config),
         };
         if let Some(ending) = control.ending().or_else(|| run_ending(&self.args)) {
             return AutoAnswered::Ended(ended_reply(Err(Unanswered::NotAsked(ending))));
@@ -936,10 +1030,32 @@ impl AskServer {
         // Past the deadline the question goes to `hold`, which ends it as
         // timed out before any gate opens.
         question.auto_answer = Some(fields_of(&outcome));
-        if let AutoAnswerOutcome::Fallback { reason, detail } = outcome {
-            question.fallback = Some((reason, detail));
-        }
+        question.fallback = match outcome {
+            AutoAnswerOutcome::Fallback { reason, detail } => Some((reason, detail)),
+            _ => impact_fallback,
+        };
         AutoAnswered::ToGate
+    }
+
+    /// Decide `scores` by where recalibration stands now: a run may have
+    /// started, or a miss made one due, while a request to Jev was out (55.2
+    /// D-08). A run that is due is recorded here, waiting for the calibration
+    /// lock no longer than the question's `deadline` allows, and the question
+    /// counts for it. Nothing is read again for a question that is only scored
+    /// already.
+    fn decide_now(
+        &self,
+        scores: &JevScores,
+        config: &mut Cow<'_, AutoAnswerConfig>,
+        run_id: &mut Option<String>,
+        deadline: Instant,
+    ) -> AutoAnswerOutcome {
+        if config.shadow_scoring.is_none() {
+            let lock_wait = model_budget(config, deadline, Instant::now());
+            let standing = recalibration::state_for_decision(&self.args.project, config, lock_wait);
+            *run_id = only_score(config, standing);
+        }
+        auto_answer::decide(scores, config)
     }
 
     /// Hold `question` for this call: open its gate if it has none, wait for
@@ -962,7 +1078,7 @@ impl AskServer {
             }
             CallOutcome::Ended(result) => {
                 if let Some(gate) = question.gate.take() {
-                    self.calibration_due |= close_gate(&self.args, &question.spec, gate, &result);
+                    close_gate(&self.args, &question.spec, gate, &result);
                 }
                 ended_reply(result)
             }
@@ -1155,8 +1271,15 @@ fn hold_question(args: &AskArgs, question: &mut OpenQuestion, watch: &RunWatch<'
             }
             Err(unanswered) => return CallOutcome::Ended(Err(unanswered)),
         };
-        let (opened, registration) = match Gates::open_question_registered(root, phase, stage, spec)
-        {
+        // Written with the gate, so a lost `question_asked` cannot take it away.
+        let never_reached = question.never_reached.map(NeverReached::published);
+        let (opened, registration) = match Gates::open_question_registered_with(
+            root,
+            phase,
+            stage,
+            spec,
+            never_reached.as_ref().or(question.auto_answer.as_ref()),
+        ) {
             Ok(opened) => opened,
             Err(error) => {
                 return CallOutcome::Ended(Err(Unanswered::Failed(format!(
@@ -1206,18 +1329,16 @@ fn hold_question(args: &AskArgs, question: &mut OpenQuestion, watch: &RunWatch<'
 
 /// End a question's gate: finish the registration, close the question's own
 /// gate (identity checked, so a gate that replaced it survives), record how
-/// it ended, and release the stage's ask lock last. True when it recorded the
-/// operator's answer: the caller records a due calibration proposal after the
-/// reply is written, so the answer never waits on calibration I/O (WR-02).
+/// it ended, and release the stage's ask lock last.
 fn close_gate(
     args: &AskArgs,
     spec: &QuestionSpec,
     gate: OpenGate,
     result: &Result<AskAnswer, Unanswered>,
-) -> bool {
+) {
     close_gate_recording(args, spec, gate, result, &mut |event, fields| {
         events::try_emit(&args.project, args.phase, event, fields)
-    })
+    });
 }
 
 /// [`close_gate`], recording how the question ended through `append`.
@@ -1234,7 +1355,7 @@ fn close_gate_recording(
     gate: OpenGate,
     result: &Result<AskAnswer, Unanswered>,
     append: &mut Append<'_>,
-) -> bool {
+) {
     let (root, phase, stage) = (args.project.as_path(), args.phase, args.stage);
     let OpenGate {
         gate_id,
@@ -1283,7 +1404,6 @@ fn close_gate_recording(
         None => {}
     }
     drop(ask_lock);
-    result.is_ok()
 }
 
 /// Path to the pickup receipt of one question gate (#557): the question's server
@@ -1725,54 +1845,94 @@ fn audit_draw(question_id: &str) -> f64 {
     )
 }
 
-/// Score `spec` with Jev under `config`. A `blocking-human` question, an
-/// unset threshold or too little time left sends no request; every failure
-/// is a fallback, which escalates (D-08, D-07, D-19). The call is given at
-/// most the question's time left less [`AUTO_ANSWER_GATE_RESERVE`].
+/// The time a question may give its model calls from `now`: the configured
+/// timeout, or the time left to `deadline` less [`AUTO_ANSWER_GATE_RESERVE`]
+/// when that is shorter.
+fn model_budget(config: &AutoAnswerConfig, deadline: Instant, now: Instant) -> Duration {
+    let left = deadline
+        .saturating_duration_since(now)
+        .saturating_sub(AUTO_ANSWER_GATE_RESERVE);
+    config.timeout.min(left)
+}
+
+/// Score the impact of `spec`, a question Jev would decide, within `left`
+/// (Phase 55.2 D-11). With less than [`MIN_AUTO_ANSWER_BUDGET`] left no
+/// request is sent; that and every other failure is returned with a detail
+/// that carries neither the key nor the endpoint's reply (D-13).
+fn score_impact(
+    config: &AutoAnswerConfig,
+    spec: &QuestionSpec,
+    left: Duration,
+) -> Result<f64, (FallbackReason, String)> {
+    if left < MIN_AUTO_ANSWER_BUDGET {
+        return Err((
+            FallbackReason::AskBudgetSpent,
+            format!(
+                "{} ms left, under the {} s minimum",
+                left.as_millis(),
+                MIN_AUTO_ANSWER_BUDGET.as_secs()
+            ),
+        ));
+    }
+    let request = auto_answer::impact_request(spec, &config.model);
+    let body = auto_answer_client::endpoint_from_env(left)
+        .and_then(|endpoint| auto_answer_client::post_systemone(&endpoint, &request))
+        .map_err(|failure| (failure.fallback_reason(), failure.to_string()))?;
+    auto_answer::parse_impact_response(&body, &config.model)
+}
+
+/// Make Jev only score under `config` when `standing` calls for it, and return
+/// the active run's id (Phase 55.2 D-08, D-09). A run in progress, or a state
+/// that cannot be read, replaces the reason of a model that only scores anyway:
+/// the run's questions count for it, and the damage is named.
+fn only_score(
+    config: &mut Cow<'_, AutoAnswerConfig>,
+    standing: RecalibrationState,
+) -> Option<String> {
+    match standing {
+        RecalibrationState::Inactive | RecalibrationState::Complete(_) => None,
+        RecalibrationState::Active(run) => {
+            config.to_mut().shadow_scoring = Some(EscalateReason::Recalibrating);
+            Some(run.run_id)
+        }
+        other => {
+            if let RecalibrationState::Unavailable(why) = other {
+                eprintln!("devflow __ask: Jev only scores this question: {why}");
+            }
+            config.to_mut().shadow_scoring = Some(EscalateReason::RecalibrationUnavailable);
+            None
+        }
+    }
+}
+
+/// Score `spec` with Jev under `config`. Too little time left sends no
+/// request; that and every other failure is returned, and escalates (D-19).
+/// The call is given at most the question's time left less
+/// [`AUTO_ANSWER_GATE_RESERVE`]. A failure's detail never carries the key or
+/// the endpoint's reply.
 fn score_question(
     args: &AskArgs,
     config: &AutoAnswerConfig,
     spec: &QuestionSpec,
     deadline: Instant,
-) -> AutoAnswerOutcome {
-    if let Some(outcome) = auto_answer::pre_decide(spec, config) {
-        return outcome;
-    }
+) -> Result<JevScores, (FallbackReason, String)> {
     let precedents = corpus::precedents_for(&args.project, config, spec);
     let request = auto_answer::jev_request(spec, &precedents, &config.model);
-    let left = deadline
-        .saturating_duration_since(Instant::now())
-        .saturating_sub(AUTO_ANSWER_GATE_RESERVE);
-    let budget = config.timeout.min(left);
+    let budget = model_budget(config, deadline, Instant::now());
     if budget < MIN_AUTO_ANSWER_BUDGET {
-        return AutoAnswerOutcome::Fallback {
-            reason: FallbackReason::AskBudgetSpent,
-            detail: format!(
+        return Err((
+            FallbackReason::AskBudgetSpent,
+            format!(
                 "{} ms left for the model call, under the {} s minimum",
                 budget.as_millis(),
                 MIN_AUTO_ANSWER_BUDGET.as_secs()
             ),
-        };
+        ));
     }
-    let body = match auto_answer_client::endpoint_from_env(budget)
+    let body = auto_answer_client::endpoint_from_env(budget)
         .and_then(|endpoint| auto_answer_client::post_systemone(&endpoint, &request))
-    {
-        Ok(body) => body,
-        Err(failure) => return transport_fallback(&failure),
-    };
-    match auto_answer::parse_jev_response(&body, spec, &config.model) {
-        Ok(scores) => auto_answer::decide(&scores, config),
-        Err((reason, detail)) => AutoAnswerOutcome::Fallback { reason, detail },
-    }
-}
-
-/// A transport failure as its fallback; the failure's text never carries the
-/// key or the endpoint's reply.
-fn transport_fallback(failure: &TransportFailure) -> AutoAnswerOutcome {
-    AutoAnswerOutcome::Fallback {
-        reason: failure.fallback_reason(),
-        detail: failure.to_string(),
-    }
+        .map_err(|failure| (failure.fallback_reason(), failure.to_string()))?;
+    auto_answer::parse_jev_response(&body, spec, &config.model)
 }
 
 /// Record `question_answered` for `answer` (D-15); a failed append is returned.
@@ -1793,28 +1953,6 @@ fn emit_question_answered(
             "answered_by": answer.answered_by,
         }),
     )
-}
-
-/// Append a calibration proposal when the operator's gate answer just
-/// recorded makes one due (D-15, D-16). It runs from [`Worker::after_reply`],
-/// after `question_answered` is written, so the new label is counted, and
-/// after the answer's reply is sent and the stage's ask lock is released, so
-/// calibration never delays the answer (WR-02); a failure is one stderr line and
-/// never changes the answer. Auto-answer's own answers and rule answers are
-/// not labels, so `record_decision` and `record_rule_answer` never call it.
-fn record_calibration(args: &AskArgs) {
-    let config = config::auto_answer_config(&args.project);
-    if let Some(reason) = calibration::skip_reason(&config) {
-        if config.enabled {
-            eprintln!("devflow __ask: calibration skipped: {reason}");
-        }
-        return;
-    }
-    if let Err(error) = calibration::record_if_due(&args.project, &config) {
-        eprintln!(
-            "devflow __ask: could not record a calibration proposal ({error}); the next label retries it"
-        );
-    }
 }
 
 /// Record `question_closed` for a question that ended without an answer (D-15); a
@@ -2657,7 +2795,7 @@ mod tests {
         let (stage, gate_id) = (args.stage, gate.gate_id.clone());
         let mut at_append = Vec::new();
 
-        let answered = close_gate_recording(&args, &spec, gate, &result, &mut |event, _fields| {
+        close_gate_recording(&args, &spec, gate, &result, &mut |event, _fields| {
             at_append.push((
                 event.to_string(),
                 Gates::gate_path(root, phase, stage).exists(),
@@ -2668,7 +2806,6 @@ mod tests {
             Err(std::io::Error::other("the event log is unwritable"))
         });
 
-        assert!(answered, "an operator's answer was taken");
         assert_eq!(
             at_append,
             [(

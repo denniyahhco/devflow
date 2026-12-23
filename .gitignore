@@ -73,6 +73,9 @@ skills-lock.json
 .devflow/events.jsonl
 .devflow/calibration.jsonl
 .devflow/.calibration.lock
+# Phase 55.2: the recalibration runs, and temp files of a write cut short
+.devflow/recalibration.jsonl
+.devflow/.recalibration.jsonl.*.tmp
 .devflow/gates/
 .devflow/history/
 # Phase 55.1: external review round results and reports (D-21)

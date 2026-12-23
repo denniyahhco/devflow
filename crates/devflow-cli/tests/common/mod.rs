@@ -24,6 +24,7 @@
 )]
 
 pub mod ask_client;
+pub mod jev_ask;
 
 use devflow_core::agents::driver_for;
 use devflow_core::phase_id::PhaseId;

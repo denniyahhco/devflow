@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::phase_id::PhaseId;
-use crate::{agent_result, calibration, events, gates::Gates, workflow};
+use crate::{agent_result, calibration, events, gates::Gates, recalibration, workflow};
 
 const SCOPED_DOCS: &[&str] = &[
     "README.md",
@@ -337,6 +337,15 @@ fn gitignore_covers_all_devflow_paths() {
         (
             "calibration::calibration_lock_path",
             calibration::calibration_lock_path(root),
+        ),
+        (
+            "recalibration::recalibration_path",
+            recalibration::recalibration_path(root),
+        ),
+        (
+            "a temp file of recalibration::recalibration_path",
+            recalibration::recalibration_path(root)
+                .with_file_name(format!(".{}.123.1.tmp", recalibration::RECALIBRATION_FILE)),
         ),
     ];
     let ignore = std::fs::read_to_string(workspace_root().join(".gitignore"))
@@ -1143,6 +1152,25 @@ fn operator_docs_document_the_review_loop() {
         findings.is_empty(),
         "the operator docs do not document the review loop outside HTML comments:\n{}",
         findings.join("\n")
+    );
+}
+
+/// When a model change ends a recalibration run (Phase 55.2 D-09), in the words
+/// OPERATIONS.md must use: a question that is not sent to Jev does not end it.
+const MODEL_CHANGE_ENDS_THE_RUN: &str =
+    "Changing `model` ends the run at the next question Jev scores";
+
+#[test]
+fn operations_md_says_which_question_ends_a_run_after_a_model_change() {
+    let one_line = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        !one_line("Changing `model` ends the run at the next question, without\na table.")
+            .contains(MODEL_CHANGE_ENDS_THE_RUN),
+        "planted control: any next question is not enough"
+    );
+    assert!(
+        one_line(&read_doc("OPERATIONS.md")).contains(MODEL_CHANGE_ENDS_THE_RUN),
+        "OPERATIONS.md does not say {MODEL_CHANGE_ENDS_THE_RUN:?}"
     );
 }
 

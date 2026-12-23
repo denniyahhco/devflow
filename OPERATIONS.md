@@ -39,19 +39,18 @@ Plan → Code → Validate
 |---|---|
 | `devflow start --phase N --agent claude\|codex\|opencode --mode auto\|supervise [--no-worktree] [--dry-run] [--until plan\|code\|validate] [--reviews] [--fallback-agent <agent>]... [--no-auto-answer] [--reviewers <list>] [--review-rounds <n>]` | Begin a phase: launches the run as the phase's systemd user unit, then waits up to 8 s for the run's next stop and exits 0, 1 or 75 like `devflow wait`, printing that one line ([Run shape](#run-shape)); the unit's runner owns the agent and auto-advances. It runs only a new phase and removes or replaces nothing (52.1 D-09.1, D-20), refusing in this order: a live run (its runner lock is held), naming `devflow stop --phase N`; a finished run, naming the close-out and `devflow discard --phase N`; an incomplete run, naming `devflow resume --phase N`; a state file that does not load, gate files left with no run, or a leftover phase worktree or branch, each naming `devflow discard --phase N`. A state that only a killed `start` left (it never prepared the run) counts as no run, and `start` proceeds over it. `--dry-run` makes the same checks in the same order, read-only: the user-manager probe, these refusals (with no phase holder, write lock or reservation), the agent-binary check and the base branch's resolution, so it prints the refusal a real `start` would print; it never fetches, fast-forwards, creates a worktree or writes under `.devflow/`. A dry run that passes prints one line naming the start checks it skipped (base currency, phase reachability, and the CONTEXT.md/PLAN.md checks on the base), then the pipeline (52.1 D-26, D-27). `--until <stage>` runs through `<stage>` then halts cleanly (no orphaned monitor, no `doctor` false positive) instead of continuing; `--until validate` halts nothing, prints a note saying so and records an `until_noop` event: the run ends as one without `--until` does ([How a run ends](#how-a-run-ends)). `--until define` and `--until ship` are rejected by clap as invalid values: there is no Define or Ship stage. Refuses before scaffolding anything if phase N is not reachable from `develop` (see Preflight refusals below). `--reviews` runs Plan as `/gsd-plan-phase N --reviews`, replanning from the phase's review: it is refused, before anything is scaffolded, unless exactly `.planning/phases/NN-<slug>/NN-REVIEWS.md` is on the base the run forks from (a copy only in the primary checkout, or a REVIEWS.md elsewhere under the phase directory, does not count; a base git cannot list, or two `NN-*` phase directories on it, refuse too, naming git's error or both directories; the dry run names this check as one it skips), kept across `resume`, and ended when Plan completes or the run leaves Plan. `--fallback-agent <agent>` is repeatable: the agents it names, in the order given, are the run's fallback rotation. A quota denial at Plan, Code or Validate hands the run to the first unused member, which relaunches that stage in the same worktree on the same branch; a later denial hands it to the next. The rotation is walked once, with no wrap-around ([Rate-limit failover](#rate-limit-failover)). It is saved in `state-NN.json`. A member is refused when it equals `--agent`, when it is listed twice, when its binary is missing, when it has no `devflow_ask` registration (only `claude`, `codex` and `pi` have one), or when its driver is unhealthy or its health check does not finish within 5 s. That launch check is best effort: the full preflight runs again at each handoff, a member refused there is passed over for the next one, and when none is left the run waits at the stage's rate-limit gate; a relaunch that fails after a handoff stops at that stage's never-silent gate. Without the flag, `start` uses `devflow.toml`'s `fallback_agents` list (for example `fallback_agents = ["codex", "pi"]`) and prints a note naming it; a key member equal to `--agent` is skipped for that run with a note, not refused (operator amendment to D-02, 2026-12-16); the flag wins the value, but a key that lists a member twice still refuses `start` under the flag, and no environment variable selects a rotation member. A `devflow.toml` that still has the old single-value `fallback_agent` key is refused, with a one-line message naming the rename to `fallback_agents`, or, when `fallback_agents` is also set, naming the removal of the old key. `devflow.toml`'s `rotate_at_utilization` (a number strictly between 0 and 1; off when unset) hands the next stage to the next member before any denial ([Rate-limit failover](#rate-limit-failover)); `start` refuses a value outside that range, or one that is not a number, naming the key. After every refusal, `start` (a dry run too) warns on stderr, and does not refuse, when git does not ignore GSD's derived files `.planning/state.json`, `.planning/milestone.lock` or `.gsd/`, naming the `.gitignore` lines to add, and names `git rm --cached` for every tracked file under them (every file under `.gsd/`, not only one); a check git could not answer is listed under its own header. A real start reads the ignore rules of the tree the run forks (its worktree, or the primary checkout on the new feature branch with `--no-worktree`), a dry run those of the primary checkout; outside a git work tree it says nothing. `--no-auto-answer` turns auto-answer (Jev) off for this run (`auto_answer_off` in `state-NN.json`): every question goes to the operator; it is refused, a dry run included, when `devflow.toml`'s `[auto_answer] enabled` is not true `--reviewers` overrides the configured reviewers with a comma-separated or repeated list. `--review-rounds` overrides the round cap. Both overrides are saved in `state-NN.json`. An invalid review table, an override without a configured review command, or an override naming too few reviewers is refused before any state write, including on a dry run. |
 | `devflow resume --phase N [--agent <agent>] [--fallback-agent <agent>]... [--reviews] [--no-auto-answer] [--reviewers <list>] [--review-rounds <n>]` | Resume a rate-limited or infra-paused phase from its saved stage (loads `state-NN.json`, does not recreate the branch/worktree or reset to Plan) and launches it as a new unit, then, as `start` does, waits up to 8 s for the run's next stop and exits 0, 1 or 75 like `devflow wait`, printing that one line ([Run shape](#run-shape)) — the command a rate-limit gate names for after the reset. A run halted by `--until` resumes at the stage the halted move was going to, with the counters a normal advance resets: a plain `--until plan` halt resumes at Code, and a halt reached through a Plan→Validate move (a Plan gate's answer that runs Validate again) resumes at Validate. A run halted by `devflow pause` resumes the same way, at the stage the halted move was going to (after an auto fix-pass loop-back it relaunches Code with its fix), and keeps an `--until` cap the pause did not fire. Every resume clears a pause request still pending, recording `pause_cleared` with reason `resume` and printing a line. A paused run whose runner and holder have exited (after a reboot) is not live and resumes the same way. A run the operator stopped resumes at its saved stage. A finished run is refused, naming `devflow start`, and nothing is launched. It normally reruns the stage, with [interrupted reviews](#external-review-before-a-run-finishes) able to resume directly, so a pending gate is asked again: it sets any unused answer aside and reports it, and reports an answer that was claimed with no record that it was applied (see [Answering gates](#answering-gates)). `--agent <agent>` hands the run to another agent (an `agent_handoff` event with reason `resume --agent`); naming an unused member of the run's rotation hands the run to it and drops it from the rotation. When the run's recorded delivery canary refuses its agent, a plain `resume` is refused before it changes anything, naming both ways out: `--agent <same>` (the run's own agent) clears the recorded refusal so the relaunch runs the canary once more, recording `canary_cleared_by_resume` and saying so on stderr, and `--agent <other>` hands off, which clears it too. A second refusal for the same agent ends at a gate again. `--fallback-agent <agent>`, repeatable, replaces the run's unused rotation with the agents given, in order, checked as on `start` (it may name an agent the run used earlier); like any resume it is accepted only on a run that is not live. Without it the saved rotation is kept as it is: `resume` does not re-read `devflow.toml`'s `fallback_agents`. A resume without `--agent` that advances to the next stage, or relaunches Code after a pause at a loop-back to Code, routes on utilization as a stage boundary does ([Rate-limit failover](#rate-limit-failover)), in one commit with any advance; when every unused member is refused there, the resume is refused before it writes anything, naming the exhausted rotation, the reading, the threshold and `devflow resume --phase N --agent <agent>` for the agent the run is on. `resume` refuses a `rotate_at_utilization` it cannot read, as `start` does. `--reviews` reruns Plan as a reviews pass (`/gsd-plan-phase N --reviews`) on a run its `--until plan` cap halted after Plan, instead of advancing; the cap still holds, so the run halts again after Plan and a plain `resume` then advances. It is refused, before anything is written, in any other state, naming why, and when the phase's `NN-REVIEWS.md` is missing from the run's checkout, naming the path, or the run's checkout has two `NN-*` phase directories, naming both. `--no-auto-answer` turns auto-answer (Jev) off for the resumed run; it is refused, before anything is written, when `devflow.toml`'s `[auto_answer] enabled` is not true or the run already has auto-answer off. A resume without it keeps the run's setting. `--reviewers` and `--review-rounds` each replace the corresponding saved override only when given. An invalid review table, an override without a command, or an override naming too few reviewers is refused before any state write. A resume without `--reviewers` also refuses a saved list that falls below the current `min_lanes`. |
-| `devflow status` | Every phase with a state: the header lists the active runs and names each other phase's kind (finished, stopped, worktree missing). Per phase: `run: active`, `run: stopped`, `run: finished`, or `run: not active` when its recorded worktree no longer exists (the worktree line is marked `(missing)`); a stopped or finished run's `stop reason:` verbatim; `rotation: unused <agents>; spent <agents>` (the rotation members not used yet, in order, and the agents a hop left, each `none` when empty), or `rotation: none` when the run has neither; stage, gate state, elapsed, last action; and, when `devflow.toml` has an `[auto_answer]` table, the `auto-answer:` lines (see [Auto-answer (Jev)](#auto-answer-jev)). Each phase's first line is its run's liveness answer from the runner lock (`live`, `live (stopping)`, `finished`, `stopped`, `crashed`, …) with the verb that applies; see [Run liveness](#run-liveness). Also shows a held state write lock with its holder, and lists set-aside gate answers |
+| `devflow status` | Every phase with a state: the header lists the active runs and names each other phase's kind (finished, stopped, worktree missing). Per phase: `run: active`, `run: stopped`, `run: finished`, or `run: not active` when its recorded worktree no longer exists (the worktree line is marked `(missing)`); a stopped or finished run's `stop reason:` verbatim; `rotation: unused <agents>; spent <agents>` (the rotation members not used yet, in order, and the agents a hop left, each `none` when empty), or `rotation: none` when the run has neither; stage, gate state, elapsed, last action; and, when `devflow.toml` has an `[auto_answer]` table, the `auto-answer:`, `auto-answer thresholds:` and `recalibration:` lines (see [Auto-answer (Jev)](#auto-answer-jev)). An open question gate shows the line about what Jev did with it ([On the gate](#on-the-gate)). Each phase's first line is its run's liveness answer from the runner lock (`live`, `live (stopping)`, `finished`, `stopped`, `crashed`, …) with the verb that applies; see [Run liveness](#run-liveness). Also shows a held state write lock with its holder, and lists set-aside gate answers |
 | `devflow logs [-f] [--phase N] [--stderr]` | Print/follow a phase's captured agent output |
 | `devflow wait --phase N [--for <seconds>] [PROJECT]` | Wait for a phase's run to reach its next stop point and report it in one line on stdout with one exit code, returning within 8 s by default, so an agent whose harness hands commands back after about 10 s learns of every stop by calling it in a loop. `--for <seconds>` sets this call's bound to a whole number of seconds from 1 to 600, for a harness that allows a longer command (Claude Code allows 600 s); `--for 0` is refused with "--for must be at least 1 second (1-600)", a value over 600 with "--for is capped at 600 seconds (1-600); call devflow wait again to wait longer", and a value that is not a whole number with "--for takes whole seconds (1-600)", each before anything is waited on. When `start`, `resume` or a gate answer follows the run the same way, the bound is always 8 s and takes neither `--for` nor an environment variable, it covers that follow only, and the launch has its own bound. A stop already reached is reported at once. It exits 0 at an expected stop, naming the commands that answer or continue it: an open approval gate (naming only the answers its kind accepts, each with `--stage` and `--gate-id`), an open question gate (naming `devflow gate answer N --stage S --gate-id ID`), a finished run, a run halted at its `--until` cap or by `devflow pause`, and a run the operator stopped (`devflow stop`). It exits 1 at a failure: a `stage_failure` gate, a rate-limit gate, a gate whose kind cannot be read, a run stopped for any other reason (such as a refused relaunch or a failed resume launch, with its reason), an aborted run (read from the event log once its state is gone), a runner that is gone while the run neither finished nor stopped, a state file that does not load on two polls in a row, a liveness read that failed, and a phase with no run and no record of one. It exits 75 while the run is still running, with a line naming its stage and `devflow wait --phase N` to call again; a gate that is still opening, or whose answer is already on disk, is still running. A finished or stopped run whose runner is still exiting is reported with its own code and the note `(its runner is still exiting)`. `wait` only reads: it answers, pauses or stops nothing and writes nothing, so killing it leaves the run untouched |
 | `devflow history [N] [--verbose]` | Show a phase's run grouped by stage at the local clock, with gate causes, one line per question and `devflow logs --phase N --attempt K` for each kept launch output; `--verbose` shows every event with retained capture and review evidence |
-| `devflow ledger <phase> [PROJECT] [--json]` | List a phase's questions from `.devflow/events.jsonl` (no other file is read or written) as an audit you can read at a glance (#501). The first line after the title counts who decided them (`9 questions: 2 by Jev, 1 by standing rule, 6 by you (2 against the recommendation)`). Then one section per way a question was settled, in log order, an empty one left out: **Decided by Jev** (auto-answer decided it), **Standing rule** (a `[[standing_answer]]` rule answered it; see [Standing answers](#standing-answers)), **Answered by you**, **Answered by an agent**, **Answered by another answerer**, **Waiting for you** and **Closed without an answer**. Each question leads with its outcome by option label and who chose it (`→ Stay additive (new types only) · Jev 96%, needs 92%`), with a flag on what deserves a look: a Jev decision within 2 points at or above its threshold (`⚑ at the threshold`, `⚑ near the threshold`) and your answer against the recommendation (`⚑ against the recommendation (<label>)`). Below it, once and in plain words, why auto-answer sent the question to you (`Jev was unsure: 91% for Add OpenCode and Hermes, needs 92%`, `Jev's pre-check failed: 30%, needs 37%`, `every question came to you (calibration: escalate all)`, `only you may answer it (blocking-human)`, `Jev could not answer: it timed out`, …); for a question the audit draw sent to you (see [Auto-answer (Jev)](#auto-answer-jev)), `audit: Jev agreed` or `audit: Jev disagreed: it would have chosen <label>`, `audit: open, Jev's pick is hidden until you answer`, or `audit: answered by agent:<name>, not scored`; each override (`overridden Dec 8 16:00 by you → <label> (was <label>)`); and when it was asked and answered (`asked Dec 8 15:38 · answered 16:09 (31 m)`, `answered at once`), at the local clock. A question's stage and kind show only when they differ between questions; the pre-check shows only when it failed. The view ends with every question id by group and the command that overrides an answer (`devflow ledger override <phase> --question-id <id> --option <option>`), and the id of every past override. A phase with no questions prints `no questions`. `--json` is the full fold, unchanged by the view: four arrays `decided`, `standing`, `audited` and `escalated`, each entry with its question id, stage, kind and gate, the question, the options, the auto-answer object (scores, the pinned model id and the thresholds in force), the escalation `reason` as its code (`pre_check_below_threshold`, `top_probability_below_threshold`, `blocking_human`, `no_threshold`, `single_option`, `not_sendable`, `calibrated_escalate_all`, `unmeasured_model`, an auto-answer fallback reason such as `timeout` or `ledger_unwritable`, or `not_auto_answered`), the answer with its policy and `answered_by`, `jev_agreed` for an audit, and any overrides in log order with the effective (last) answer. A question nobody has answered has no `answer` key at all, not an empty one; a phase with no questions has four empty arrays |
+| `devflow ledger <phase> [PROJECT] [--json]` | List a phase's questions from `.devflow/events.jsonl` (no other file is read or written) as an audit you can read at a glance (#501). The first line after the title counts who decided them (`9 questions: 2 by Jev, 1 by standing rule, 6 by you (2 against the recommendation)`). Then one section per way a question was settled, in log order, an empty one left out: **Decided by Jev** (auto-answer decided it), **Standing rule** (a `[[standing_answer]]` rule answered it; see [Standing answers](#standing-answers)), **Answered by you**, **Answered by an agent**, **Answered by another answerer**, **Waiting for you** and **Closed without an answer**. Each question leads with its outcome by option label and who chose it (`→ Stay additive (new types only) · Jev 96%, needs 92%`), with a flag on what deserves a look: a Jev decision within 2 points at or above its threshold (`⚑ at the threshold`, `⚑ near the threshold`) and your answer against the recommendation (`⚑ against the recommendation (<label>)`). Below it, once and in plain words, why auto-answer sent the question to you (`Jev was unsure: 91% for Add OpenCode and Hermes, needs 92%`, `Jev's pre-check failed: 30%, needs 37%`, `sent to you: material impact (impact 90%, limit 50%; Jev 97% for Add OpenCode and Hermes, needs 92%; pre-check 78%, needs 37%)`, `sent to you: impact check failed: it timed out (…)`, `sent to you: recalibration running (…)`, `only you may answer it (blocking-human)`, `Jev could not answer: it timed out`, `Jev's answer could not be recorded, so it was not used`, …); for a question sent to you as a test (see [Tests and recalibration](#tests-and-recalibration)), `test: open, Jev's pick is hidden until you answer (<scores>)`, `test: Jev agreed (97%)`, `test: Jev disagreed: it would have chosen <label> (97%)`, `test: answered in the operator's own words; no result`, or `test: answered by agent:<name>, not scored`; while a question has no answer, open or closed, no line names Jev's pick, only its scores; each override (`overridden Dec 8 16:00 by you → <label> (was <label>)`); and when it was asked and answered (`asked Dec 8 15:38 · answered 16:09 (31 m)`, `answered at once`), at the local clock. A question's stage and kind show only when they differ between questions; the pre-check shows when it failed, on an open test, and beside a material-impact, failed impact check or recalibration reason. The view ends with every question id by group and the command that overrides an answer (`devflow ledger override <phase> --question-id <id> --option <option>`), and the id of every past override. A phase with no questions prints `no questions`. `--json` is the full fold, unchanged by the view: four arrays `decided`, `standing`, `audited` and `escalated`, each entry with its question id, stage, kind and gate, the question, the options, the auto-answer object (scores, the pinned model id and the thresholds in force; `top_option`, Jev's pick, only once the question is answered), the escalation `reason` as its code (`pre_check_below_threshold`, `top_probability_below_threshold`, `blocking_human`, `no_threshold`, `single_option`, `not_sendable`, `material_impact`, `impact_check_failed`, `recalibrating`, `recalibration_unavailable`, `unmeasured_model`, `calibrated_escalate_all` (in older logs only), an auto-answer fallback reason such as `timeout` or `ledger_unwritable`, or `not_auto_answered`), the answer with its policy and `answered_by`, `jev_agreed` for a test you answered with an option (`audited` holds the tests), and any overrides in log order with the effective (last) answer. A question nobody has answered has no `answer` key at all, not an empty one; a phase with no questions has four empty arrays |
 | `devflow ledger override <phase> --question-id <id> (--option <id> \| --text <answer>) [--project PATH]` | Replace the answer of one answered question in the phase's ledger (D-15, D-18): it appends one `question_overridden` event (`question_id`, `override_id`, `answer`, `was`, `overridden_by`, `run_started_at`) to `.devflow/events.jsonl`, and `devflow ledger` then shows the original answer, the override and the effective answer. Any answered question can be overridden, whoever answered it (auto-answer, a standing answer, the operator or an agent), and again: the last override is the effective answer. The override re-opens the question to the agent: for a question of the phase's current run the next stage DevFlow launches for that run receives it in its prompt; otherwise the reply says it is recorded in the ledger and the corpus and no launch of that run remains to carry it. It is the operator's verb: `overridden_by` is the operator name an unmarked `gate answer` records. **Refuses, writing nothing:** `DEVFLOW_ANSWERED_BY` set (an `agent:` marker included); a question id not in the ledger; a question of a run `devflow discard` removed; a question still open, naming `devflow gate answer <phase> --gate-id <gate id>`; a question closed without an answer; an option the question did not offer; an empty `--text`; and an answer equal to the effective one. `--option` and `--text` are exclusive and one is required. An override the event log cannot take is refused too: it exits non-zero, says the override was not recorded, and acknowledges nothing |
-| `devflow calibration approve <proposal-id> [--project PATH]` | Put a pending auto-answer calibration proposal in force (D-16): it appends one approval line (`record` `approval`, `proposal_id`, `approved_by`, `ts`) to `.devflow/calibration.jsonl`, and from the next question the proposal's thresholds are in force (see [Calibration](#calibration)). It reports the pair now in force and both keys' counts at it, and says when a `devflow.toml` threshold key still wins. It is the operator's verb: `approved_by` is the operator name an unmarked `gate answer` records. It runs under the calibration lock `.devflow/.calibration.lock` that proposals take. **Refuses, writing nothing:** `DEVFLOW_ANSWERED_BY` set (an `agent:` marker included); an id that is not 16 lowercase hex digits; a `devflow.toml` without an enabled `[auto_answer]` table or with an `[auto_answer]` error; an unreadable history, or one with an unreadable line (`the calibration history is damaged (<n> unreadable line(s) in .devflow/calibration.jsonl)`); an unknown id; a proposal for another model than `devflow.toml` configures; an unreadable event log; a proposal made before the model last changed (`proposal <id> was made before the model last changed`); an already-approved proposal; a superseded proposal (naming the pending one); a proposal older than the approved one when none is pending (naming the approved one); a proposal measured with other `devflow.toml` thresholds than those set now (`measured with other devflow.toml thresholds than those set now`, judged by the `devflow.toml` read under the calibration lock, so a pin added while the approval waited is refused); a proposal that sets a threshold outside its floor or [0, 1] (`outside its floor`; only a hand-edited history holds one, because generated proposals stay inside the floors); thresholds in force that cannot be resolved again under the calibration lock (`could not be resolved again under the calibration lock`: `devflow.toml` became unreadable or gained an `[auto_answer]` error, now configures another model, or a calibration source became unreadable while the approval waited; the refusal names the warning of that read, such as `devflow.toml does not parse (...)`); and a proposal that would loosen a threshold by more than 0.05 from the value in force under the calibration lock when it is approved. On success it reports the thresholds of the `devflow.toml` read under the lock. An approval the history cannot take exits non-zero, says it was not recorded, and acknowledges nothing. When a question scored by another model reaches the event log while the approval is written, approve exits non-zero with `the approval of proposal <id> was recorded, but ...`: the line is written, but a new calibration began and it is not in force |
 | `devflow gate list` | Gates awaiting a response |
 | `devflow gate approve <phase> [--stage S] [--note ...] [--gate-id ID]` | Approve a gate — the workflow advances. After the answer it then waits up to 8 s for the run's next stop and exits 0, 1 or 75 like `devflow wait`, printing one line: it opens with the answer taken (`<answer> taken at the <stage> gate <id>`), then, after `; `, the run's next stop as `devflow wait` reports it; when the answer was written but no waiter will act, the line names the repair instead and the verb exits 1. The gate it answered is named only as the answer taken, never reported back as the stop |
 | `devflow gate reject <phase> --note ... [--stage S] [--gate-id ID]` | Reject — the stage is fixed and relaunched; the run stays alive, whatever the note says. After the answer it then waits up to 8 s for the run's next stop and exits 0, 1 or 75 like `devflow wait`, printing one line: it opens with the answer taken (`<answer> taken at the <stage> gate <id>`), then, after `; `, the run's next stop as `devflow wait` reports it; when the answer was written but no waiter will act, the line names the repair instead and the verb exits 1. The gate it answered is named only as the answer taken, never reported back as the stop, and after a refused answer only the gate that reopens is |
 | `devflow gate signoff <phase> --stage validate [--gate-id <id>] --note "<sign-offs>"` | Sign off a Validate gate where GSD reads `human_needed` (#484): accepted at either `human_needed` gate (`human_needed` or `disagreement_over_human_needed`) only while a fresh GSD read at the moment of the verb returns `human_needed`. The run then takes `/gsd-verify-work` with the note as the sign-off results, then Validate. `--stage` and `--note` are required. Without `--gate-id` it signs off the gate open now at that stage; with it, a gate opened since is refused (#512). **Refuses, writing nothing:** another GSD status or a failed GSD read (naming what was read), a stage other than `validate`, a blank note, a malformed or stale gate id, a gate that is not a verification gate (a question gate's refusal names its `devflow gate answer` line), and a gate with no registered waiter; each refusal names the answers that apply. After the answer it then waits up to 8 s for the run's next stop and exits 0, 1 or 75 like `devflow wait`, printing one line: it opens with `signoff taken at the validate gate <id>`, then, after `; `, the run's next stop as `devflow wait` reports it; when the answer was written but no waiter will act, the line names the repair instead and the verb exits 1 |
 | `devflow gate abort <phase> [--note ...] [--stage S] [--gate-id ID]` | Abort — the only answer that ends the run. It exits 0 once it has published the abort and follows nothing; `devflow wait` exits 1 once it observes the finished abort: each code describes its own operation |
-| `devflow gate answer <phase> [--gate-id <id>] (--option <id> \| --text <answer>) [--stage S]` | Answer a question gate with one of the options it offers, or with free text; the agent's `devflow_ask` call returns that answer. Without `--gate-id` it answers the one gate open now, as `gate approve` does; with it, a gate opened since is refused (#512). Exactly one of `--option` and `--text` is given, an option id must match an offered id exactly (no case folding), and `--text ""` is an empty answer, not an unanswered question. `gate approve` and `gate reject` are refused on a question gate; `gate abort` still ends the run. After the answer it then waits up to 8 s for the run's next stop and exits 0, 1 or 75 like `devflow wait`, printing one line: it opens with the answer taken (`<answer> taken at the <stage> gate <id>`), then, after `; `, the run's next stop as `devflow wait` reports it; when the answer was written but no waiter will act, the line names the repair instead and the verb exits 1. The question it answered is named only as the answer taken, never reported back as the stop |
+| `devflow gate answer <phase> [--gate-id <id>] (--option <id> \| --text <answer>) [--stage S]` | Answer a question gate with one of the options it offers, or with free text; the agent's `devflow_ask` call returns that answer. Without `--gate-id` it answers the one gate open now, as `gate approve` does; with it, a gate opened since is refused (#512). Exactly one of `--option` and `--text` is given, an option id must match an offered id exactly (no case folding), and `--text ""` is an empty answer, not an unanswered question. `gate approve` and `gate reject` are refused on a question gate; `gate abort` still ends the run. After the answer it then waits up to 8 s for the run's next stop and exits 0, 1 or 75 like `devflow wait`, printing one line: it opens with the answer taken (`<answer> taken at the <stage> gate <id>`), then, after `; `, the run's next stop as `devflow wait` reports it; when the answer was written but no waiter will act, the line names the repair instead and the verb exits 1. When Jev scored the question, the answer is followed by its pick, which no output named before: `(agrees with Jev, which picked "120 s" at 97%)`, `(disagrees with Jev, which picked …)` or `(in own words; Jev picked …)`. The answer that completes a recalibration run also says so ([Tests and recalibration](#tests-and-recalibration)). The question it answered is named only as the answer taken, never reported back as the stop |
 | `DEVFLOW_ANSWERED_BY=agent:<name>` (environment, on any `gate answer`, `approve`, `reject` or `abort`) | Records who answered (#343). Unset, the answer is the operator's: `$USER`, or `devflow-cli` when `USER` is unset or empty. A delegated agent session sets it once, to `agent:<name>` (`<name>` is 1-32 lowercase letters, digits, `-` or `_`, starting with a letter or digit), and every answer it gives is recorded as that agent's in the gate response, the `question_answered` event, the agent's `devflow_ask` reply, `devflow history` and `gate show`. Any other value is refused and nothing is written; `auto:*` (and the pre-rename `triage:*`) is refused because only DevFlow's own auto-answer records an auto-answer, and `rule:*` because only an operator-written standing answer in `devflow.toml` records a rule answer. The marker is cooperative: an agent that does not set it is recorded as the operator, and nothing detects that. Only operator answers count as auto-answer reference labels |
 | `devflow gate sweep [--max-age-secs N] [--dry-run] [--root PATH]` | Answer or report aged, unattended gates across every registered root (or one `--root`) — bounds an abandoned run's lifetime without `kill(1)`. On-demand only; nothing schedules it. Never writes an approval, and leaves a question gate alone at any age: it ends at its own timeout, by `gate answer` or by `gate abort` |
 | `devflow pause --phase N [PROJECT] [--root PATH]` | Ask a phase's live run to stop at the next stage boundary instead of mid-stage. It records a pause request on the run and returns at once, printing one line naming the stage that will finish; that stage finishes, then the run stops at its boundary (stopped, stop reason `paused after <stage> completed (devflow pause)`, see [How a run ends](#how-a-run-ends)), and `devflow resume --phase N` continues at the next stage. A run that is not live (stopped, finished, crashed, or no run) is refused in one line naming its liveness and the verb that applies, as `devflow status` words it, and a phase another DevFlow verb holds is refused naming that verb's pid. A run waiting at a gate is refused in one line naming that gate, only the answers that gate's kind accepts and `devflow gate abort` (each with `--stage` and `--gate-id`), and `devflow stop --phase N`: no gate sits between a finished stage and the next, so there is no boundary to wait for. A supervise-mode run in Validate is refused in one line saying Validate ends at a gate in supervise mode, naming the same approve, reject and stop commands. In auto mode a pause in Validate is accepted; its line says it is cleared if Validate passes (the run finishes) or ends at a gate, and names an open question gate as any stage does. If the request is renamed into place but its directory sync fails, the request is in effect (the runner reads it), so the pause is still accepted with its `pause_requested` event and exits 0, and its line says the request is on disk but its durability is not confirmed, naming the error. A stage waiting on a `devflow_ask` question accepts the pause; the line says the question stays open, and the pause takes effect when that stage finishes. A pause made just after a gate was answered stops the run before the stage the answer launches, keeping the answer for `devflow resume`. This also holds when the answer relaunches the same stage (a retry or relaunch, a reject with a note, Validate again, the gaps Plan pass again): the run stops before that relaunch, keeping a reject's note, and `devflow resume --phase N` relaunches that stage. A second pause while one is pending changes nothing and says so, and a gate the run opens after the pause was accepted clears it (see [How a run ends](#how-a-run-ends)). `pause` signals nothing, answers no gate and writes only the request; `devflow stop --phase N` still ends a run mid-stage. `--root` overrides the positional project root |
@@ -155,7 +154,7 @@ usual `v`, `ts`, `phase` and `event` fields, and these:
 | `question_asked` | the question's gate opened | `stage`, `question_id`, `gate_id`, `kind` (`decision`, `blocking-human` or `discuss`), `question`, `options` (each `{id, label, description?}`), `context`, `recommended` |
 | `question_answered` | `gate answer` reached the agent | `stage`, `question_id`, `gate_id`, `answer` (`{option_id}` or `{text}`), `policy` (`operator_via_gate`; `auto_answer` for an auto-answer, `standing_answer` for a standing answer, both with no `gate_id`), `answered_by` |
 | `standing_answer_skipped` | standing answers matched the question but did not answer it, after its `question_asked` | `stage`, `question_id`, `reason` (`conflict`, `option_not_offered` or `recommendation_differs`), `rules` (rule names in file order: for `recommendation_differs`, the rules whose recommended option differs; otherwise every matching rule) |
-| `auto_answer_fallback` | auto-answer could not score the question, beside its `question_asked` once the gate opened | `stage`, `question_id`, `run_started_at`, `reason`, `detail` |
+| `auto_answer_fallback` | auto-answer could not score the question or its impact, beside its `question_asked` once the gate opened | `stage`, `question_id`, `run_started_at`, `reason`, `detail` |
 | `question_closed` | the question ended without an answer | `stage`, `question_id`, `gate_id`, `reason`, `closed_by` (the responder for `aborted_by_operator`, otherwise null) |
 
 The `question_closed` reasons:
@@ -207,10 +206,21 @@ always goes to you. A question with only one option is not sent either, since
 Jev could only pick that option: it goes to you as `single_option`. Jev returns two scores: the probability that you would
 take an offered option at all (checked against `pre_check_threshold`) and the
 probability of the option it picks (checked against `threshold`). When both
-scores are at or above their thresholds, auto-answer answers the question with
-that option and no gate opens; a score equal to its threshold decides. Any other
-result opens the question gate as before. An unset threshold sends every
-question to you without a request.
+scores are at or above their thresholds, Jev would decide the question, and it
+goes through two more steps:
+
+1. **Material impact.** A second Jev call scores how much the answer affects the
+   project's architecture or primary functionality. At or above
+   `impact_threshold` the question goes to you as `material_impact`, however
+   sure Jev is of the option. When the impact cannot be scored it goes to you as
+   `impact_check_failed`.
+2. **The random test.** A share of what is left goes to you as a test
+   ([Tests and recalibration](#tests-and-recalibration)). A material question is
+   never a test.
+
+Auto-answer answers the rest with Jev's option and no gate opens. Any other
+result opens the question gate as before. While an error in `[auto_answer]`
+leaves no threshold in force, every question goes to you without a request.
 
 **Key and endpoint.** The key is read from `TYPESAFE_API_KEY` in the
 environment of the agent's `devflow __ask` server; it is sent only as the
@@ -223,34 +233,40 @@ used, so where TypeSafe is reachable only through a proxy, every question falls
 back as `unreachable`. A redirect is not followed: it falls back as
 `http_status` (for example `HTTP 302 unexpected status`).
 
-**Your time first.** A Jev call never uses the time you need to answer: it
-gets at most the question's time left less a reserve kept for the gate, and a
-question with too little time left is not sent (`ask_budget_spent`).
+**Your time first.** Jev never uses the time you need to answer: its two calls
+together get `timeout_secs`, or the question's time left less a reserve kept for
+the gate when that is shorter. A call with less than 1 s left is not made
+(`ask_budget_spent`), so with `timeout_secs = 1` the impact call never runs and
+Jev decides nothing.
 
 **When auto-answer cannot answer.** Every failure sends the question to you,
 and appends an `auto_answer_fallback` event naming the reason, beside the
 question's `question_asked` once its gate opens (a call that times out waiting
-for the stage's ask lock opens no gate and writes neither). The reasons:
+for the stage's ask lock opens no gate and writes neither). A failed impact call
+writes the same event, with a `detail` that starts `impact check:`; its question
+keeps the scores of the first call. The reasons:
 
 | Reason | Meaning |
 |---|---|
 | `no_api_key` | `TYPESAFE_API_KEY` is not set; no request is sent |
 | `endpoint_refused` | `TYPESAFE_BASE_URL` is neither TypeSafe over https nor loopback; no request is sent |
 | `unreachable` | the endpoint could not be reached |
-| `timeout` | no reply within `timeout_secs` |
+| `timeout` | no reply within the time the call had |
 | `http_status` | an error status, recorded as `HTTP <code> <reason>` (for example `HTTP 429 rate limited`), never the reply's text |
 | `unparsable` | the reply is not JSON, or lacks a field or a probability it must carry |
 | `model_mismatch` | the reply names a model other than the configured `model` |
-| `ask_budget_spent` | too little of the question's time was left for the call |
+| `ask_budget_spent` | less than 1 s was left for the call, of the question's time or of `timeout_secs` |
 | `ledger_unwritable` | auto-answer's answer could not be appended to the event log, so it was not given |
 
 **In `status`.** When `devflow.toml` has an `[auto_answer]` table (or a
 leftover `[triage]` table, or does not parse), `status` prints one
 `auto-answer:` line for the project: `on (Jev, threshold T, pre-check P)`;
-`on (Jev), escalating every question (no threshold)`; `off (enabled = false in
+`on (Jev), escalating every question (no threshold)`; `on (Jev), every question
+comes to you: this model has no default thresholds; …`; `off (enabled = false in
 devflow.toml)`; `off (devflow.toml does not parse)`; or `off (devflow.toml
 [triage] was renamed to [auto_answer])`. Without any of these there is no line.
-Each phase whose run fell back or has auto-answer off gets its own
+With auto-answer on, the [thresholds](#thresholds) and
+[recalibration](#tests-and-recalibration) lines follow it. Each phase whose run fell back or has auto-answer off gets its own
 `auto-answer:` line, by precedence: `fell back to the operator N time(s) this
 run; last: <reason> (<detail>)` when this run (the `auto_answer_fallback` events
 whose `run_started_at` is the run's `started_at`) fell back; or `off for this
@@ -260,154 +276,147 @@ TypeSafe's, an `on` or `fell back` line ends `via <host>`.
 **The record.** A question auto-answer answered has a `question_asked` with no
 `gate_id` and a `question_answered` with policy `auto_answer` and `answered_by`
 `auto:jev`; every `question_asked` auto-answer scored carries an `auto_answer`
-object with its outcome, scores and the pinned model id. `devflow ledger
+object with its outcome, scores, thresholds and the pinned model id, and, when
+they apply, `impact`, `impact_failure`, `audit_draw` and `audit_rate`, and the
+`recalibration_run_id` of the run it counts for. `devflow ledger
 <phase>` lists the decided and escalated questions with Jev's scores (`--json`
 adds the model id), and `devflow ledger override` replaces an answer (see
 [Commands](#commands)).
-
-**Audits.** A share of the questions auto-answer would decide (`audit_rate`,
-10% by default) goes to you at a normal gate anyway, so Jev keeps being
-measured on exactly the questions it answers. Every question auto-answer would
-decide records its `audit_draw` and the `audit_rate` in force on its
-`auto_answer` object, audited or not; an audited one has outcome `audit`. The
-gate never shows Jev's pick, and while the audit is open `devflow ledger` (text
-and `--json`) and `devflow history` hide it too (`top_option`,
-`top_probability`, `pre_check`), so the pick cannot anchor your answer; the
-event log itself still holds it. Once you answer, `devflow ledger` lists the
-question under who answered it with `audit: Jev agreed` or `audit: Jev
-disagreed: it would have chosen <label>` (`--json`: under `audited`, with
-`jev_agreed`), judged on the effective answer, overrides included.
-An audit gate a delegated agent answered (`agent:<name>`) is not scored: it
-reads `audit: answered by agent:<name>, not scored` and has no `jev_agreed`,
-even after an override, because only your unanchored answer measures Jev. A
-`blocking-human` question and a question a standing answer decides are never
-audited.
 
 **Renamed in 4.0.** A `devflow.toml` still holding `[triage]` gets a warning
 and the status line above, and the old table is never read. Event logs written
 before the rename (`triage` object, `triage:jev`, policy `triage`,
 `triage_fallback`) are still read, so their answers stay out of the labels.
 
-### Calibration
+### On the gate
 
-Auto-answer measures its two thresholds against your own answers and proposes
-new ones, but nothing changes until you approve a proposal.
+`devflow gate show`, `devflow status` and the pending-gate block of `devflow
+status --verbose` print one line under an open question that says what Jev did
+with it:
 
-**Labels.** A label is your answer to a question Jev scored with the
-configured `model`: your answer at its gate, your answer to an audit, or your
-`devflow ledger override` of its answer. A rule answer, an auto-answer, an
-agent's answer (`agent:<name>`) and an answer by an unknown answerer are never
-labels. The window is the last 200 labels; every 20 new labels, DevFlow
-measures the window against the rule (at least 20 answered with 95% agreeing,
-for each key) and writes a proposal.
+| Line | Meaning |
+|---|---|
+| `Jev never saw this question: <why>` | it was not sent: auto-answer is off for the project or the run, only you may answer it, a standing answer sent it to you, it has a single option, it could not be sent, or no threshold is in force |
+| `Jev scored this question, sent to you: <why> (<scores>)` | for example `material impact (impact 90%, limit 50%; Jev 97% for its top option, needs 92%; pre-check 78%, needs 37%)` |
+| `this is a test: Jev's pick is hidden until you answer (<scores>)` | Jev would have decided it, and the random draw sent it to you |
+| `Jev could not answer, so there is no score: <why>` | the call failed or was not made |
+| `Jev's answer could not be recorded, so it was not used` | Jev decided it, but the event log could not take the answer |
+| `this gate has no record of Jev, …` or `this gate's record of Jev cannot be read, …` | whether Jev saw the question is not known |
 
-**Outcomes.** With fewer than 20 labels there is no proposal, and `status`
-shows `calibration: N of 20 labels`. When a pair of thresholds meets the rule,
-the proposal names the lowest pair that does, with each key's counts at it.
-With 20 or more labels and no pair meeting the rule, the proposal is to send
-every question to you while Jev keeps scoring it.
+Until you answer, no DevFlow command names the option Jev picked, so the pick
+cannot anchor your answer. That holds for every question without an answer, not
+only a test, and also for one that closed unanswered, since a rerun asks it
+again under a new id.
+The scores and thresholds do show, in `devflow ledger` (text and `--json`) and
+`devflow history --verbose` too. The event log and the gate file themselves hold
+the pick. After you answer, `devflow gate answer` names it and says whether you
+agreed.
 
-**Guardrails.** A proposal loosens a threshold by at most 0.05 from the value
-in force, and never below the floors 0.90 (option) and 0.30 (pre-check);
-tightening is not bounded. When the rule's pair lies past the cap or a floor
-and no pair within them meets the rule, the window is held: no proposal is
-written, and `status` names the failing key and the counts at the lowest
-allowed pair. The cap is checked again under the calibration lock when a
-proposal is written and when one is approved, against the thresholds in force
-at that moment, so a proposal measured before another approval is not
-written, or not approved, when it would loosen more than 0.05 from the new
-values. The `devflow.toml` pins are checked again there too: a proposal
-measured with other `threshold` or `pre_check_threshold` keys than those read
-under the lock is not written. When the thresholds in force cannot be
-resolved again under the lock (`devflow.toml` unreadable or with an
-`[auto_answer]` error, another model, or an unreadable calibration source),
-no proposal is written and no approval is recorded, and the refusal names
-the warning of that read (for example `devflow.toml does not parse (...)`).
-A proposal refused under the lock (changed pins, the cap after an approval,
-thresholds that cannot be resolved) prints its reason as `could not record a
-calibration proposal (...)` and writes nothing; the next label tries again.
-A proposal that cannot take
-the calibration lock (`.devflow/.calibration.lock`) within 5 s is not
-written either: the ask server prints `could not record a calibration
-proposal (...)` naming the busy lock, and the next label retries it.
+### Thresholds
 
-**Explicit keys.** A `threshold` or `pre_check_threshold` set in
-`devflow.toml` pins that half of every proposal, which is measured with it. An
-approved calibration applies only while the keys it was measured with are
-unchanged, and `devflow calibration approve` refuses a proposal measured with
-others. The floors bind only the keys a calibration sets, so an explicit key
-below its floor does not stop the other key's approval from taking effect.
+You set the thresholds by hand; DevFlow never changes or proposes one. For each
+of `threshold` (option), `pre_check_threshold` and `impact_threshold`, the value
+in force is the `[auto_answer]` key in `devflow.toml`, or the code default when
+the key is absent: 0.92, 0.37 and 0.5.
 
-**Unweighted audits.** An audited label counts once, though it stands for
-about 1/`audit_rate` auto-answered questions, because the rule stays
-unweighted (D-13): when Jev's accuracy stops rising with its score, the
-window's agreement at a lower threshold can differ from that over every
-question, so read a loosening proposal's counts before you approve it.
+The defaults were measured for `jev-1.14.0` and are in force only for it. Any
+other `model` has none: Jev scores each question but every one comes to you,
+until `devflow.toml` sets all three keys.
 
-**A config error stops calibration.** With an error in `devflow.toml`'s
-`[auto_answer]` table, no proposal is written or approved, and `status` says
-why.
+With auto-answer on, `devflow status` names each value and where it came from:
+`auto-answer thresholds: option 0.96 from devflow.toml, pre-check 0.37 from
+default, impact 0.5 from default`. A key with no value reads `unset`; an
+`impact_threshold` that is not a number in [0, 1] reads `invalid in
+devflow.toml`, and every question Jev would decide comes to you.
 
-**Files.** `.devflow/calibration.jsonl` holds the proposals and approvals: it
-is append-only, survives `devflow discard` like the event log, and holds no
-question text. `.devflow/.calibration.lock` is the lock every writer of it
-takes, so two writers never both pass a check the other's line would fail.
+`.devflow/calibration.jsonl`, written by earlier releases, is left in place and
+no longer read, so an old proposal or approval changes nothing.
 
-**Approval.** `devflow calibration approve <proposal-id>` puts the pending
-proposal in force from the next question (see [Commands](#commands) for its
-refusals). It runs under the same lock as proposals, and it is your verb: an
-agent-marked caller is refused. If a question scored by another model reaches
-the event log while the approval is written, approve exits non-zero and says
-the approval was recorded but is not in force, because a new calibration began.
+**Changing a value together with a new build.** A `devflow __ask` server keeps
+the binary it was started with but reads `devflow.toml` again at every question,
+so a new value also reaches servers that run the old build. In this order:
 
-**Precedence.** For each key: an explicit `devflow.toml` value, then the
-approved calibration for the configured model in its current calibration,
-then, only for the model the defaults were measured for (the default
-`model`), the defaults 0.92 (option) and 0.37 (pre-check); any other model has
-no value for the key (see Model change).
+1. Install the new build, and check that the version the installed binary
+   prints names its commit.
+2. Check that no unfinished run reads the `devflow.toml` you are about to
+   change. A run reads the one in the `project_root` of its
+   `.devflow/state-NN.json`, which is the project's main checkout, not the
+   phase's worktree. Wait for such a run to end or to start its next stage; do
+   not kill it.
+3. Edit the file, and check the values and their sources in `devflow status`.
 
-**Model change.** The defaults 0.92 and 0.37 were measured for one model and
-are in force only for it. Another model with no explicit or approved threshold
-sends every question to you while Jev scores it (`status` shows the key as
-`not measured for this model`), until a calibration for that model is approved
-or `devflow.toml` sets thresholds. Its first proposal is
-bounded only by the floors 0.90 and 0.30, because no value measured for it is
-in force to cap a step from. Each model change starts a new calibration: the window, proposals
-and approvals of the earlier model stay in the history but never count again,
-even after switching back, and `devflow calibration approve` refuses a
-proposal that was made before the model last changed. A change is seen from
-the first question the new model scores (switching away and back before then
-changes nothing), so switch the model while no question waits at a gate: a
-question queued under the old model is logged when its gate opens and moves
-the start of the new calibration past labels given after the switch. Those
-labels stop counting, which is fail-safe and visible in `status`. An
-unreadable `.devflow/events.jsonl`, or any line in it that is not a JSON
-object, leaves the calibration unknown, so no approved calibration is applied,
-every question goes to you unscored, and `status` names the event log as the
-reason (`event log unreadable (<n> unreadable line(s) in
-.devflow/events.jsonl (lines <a>, <b>, …))`), naming the first five unreadable
-lines by their 1-based numbers. To repair the log, remove or fix those lines
-of `.devflow/events.jsonl`; a torn last line left by a killed writer is safe
-to delete, and an event written after it already starts on its own line. A
-damaged line in `.devflow/calibration.jsonl` is
-treated the same way, since it may be the approval in force: no approved
-calibration is applied, the keys `devflow.toml` does not set send every
-question to you, and `status` shows `history unreadable (<n> unreadable
-line(s) in .devflow/calibration.jsonl)` until the line is repaired or removed.
-It stops proposals as well as approvals: no proposal is written over it, and
-the ask server prints `could not record a calibration proposal (the
-calibration history is damaged (<n> unreadable line(s) in
-.devflow/calibration.jsonl); nothing was written. ...)`; fix or remove the
-named line and the next label writes the proposal.
+### Tests and recalibration
 
-**In `status`.** With auto-answer on, `status` prints `auto-answer
-thresholds: option from <source>, pre-check from <source>`, where the source is
-`default`, `devflow.toml` or `calibration <id>` (a key with no value measured
-for the model reads `not measured for this model`), and one `calibration:`
-line, counting only the current calibration's labels:
-the pending proposal ending `; approve with devflow calibration approve <id>`,
-the count of new labels since the latest proposal, `N of 20 labels`, the held
-window, or the error that stopped calibration.
+**The random test.** `audit_rate` (10% by default) is the share of the questions
+Jev would decide that go to you at a normal gate instead, so Jev keeps being
+measured on exactly the questions it answers. Every question that gets that far
+records its `audit_draw` and the `audit_rate` in force on its `auto_answer`
+object, drawn or not; a test has outcome `audit` there, and is listed under
+`audited` in `devflow ledger --json`. `audit_rate = 0` turns the tests off, and
+then only your overrides of Jev's answers count as results.
+
+**What counts as a result.** At most one per question, by its answer after any
+overrides:
+
+- A test you answered with Jev's option is a pass, with another option a miss.
+- A question Jev decided is a miss once you override it to another option;
+  overriding back to Jev's option takes the miss away.
+- An answer in your own words is no result, since Jev could not have picked it.
+  Neither is a test a delegated agent answered (`agent:<name>`), even after an
+  override, nor any question of a phase in `exclude_label_phases` or of a
+  discarded run.
+
+**Two misses in five.** When two of the last five results are misses, the next
+question Jev would score starts a recalibration run; two misses are enough even
+before there are five results. A question Jev is still scoring or checking for
+impact when the second miss comes is not decided either: it comes to you. Unless
+a call to Jev failed or the impact check sent it to you, it also starts the run
+if no other question has, and counts for it. Until a question has started
+the run, `devflow status` shows `recalibration: due; the next question Jev scores
+starts a run`. The count is per model and starts again when a recalibration run
+ends and when `threshold` or `pre_check_threshold` changes. Questions asked
+before the first build with this rule never count. A model with no default
+thresholds starts no run until `devflow.toml` sets all three
+([Thresholds](#thresholds)). An invalid `impact_threshold` does not stop a due
+run.
+
+**The recalibration run.** Jev stops deciding and only scores: every question it
+scores comes to you as `recalibrating`, with no impact call and no test draw,
+until you have answered 20 of them with an option or in your own words. Standing
+answers still answer and `blocking-human` questions still come to you unscored.
+`devflow status` shows `recalibration: 19 of 20 answers; Jev only scores and
+decides nothing until all 20 are in`.
+
+The run ends by itself at the 20th answer, and the next question is decided
+again on the thresholds in `devflow.toml`. The line of that `devflow gate
+answer` says `your answer ended recalibration and Jev resumed`; when the answer
+is not on record yet as the command returns, it says that is not known yet and
+names `devflow status`. Changing `model` ends the run at the next question Jev
+scores, without a table.
+
+**The agreement table.** Once the run has ended, `devflow status` shows it until
+the next one starts: for each option score and each pre-check score that
+occurred, how often you took Jev's option at that score or above, for example
+`option score 0.97 or more: 10 of 10 (100%)`. An answer in your own words counts
+as not taking it. The table uses your first answer to each question; a later
+override does not change it. The table is only for you to read: nothing in it
+changes a threshold, and DevFlow suggests none. If it says Jev is wrong too
+often at your threshold, raise `threshold` in `devflow.toml`.
+
+**When recalibration is unavailable.** The run's records are in
+`.devflow/recalibration.jsonl`, and the answers are counted from
+`.devflow/events.jsonl`. While either cannot be read, a single damaged line
+included, Jev only scores (`recalibration_unavailable`) and `devflow status`
+says `recalibration: unavailable, so Jev only scores and decides nothing:
+<why>`. Repair or remove what it names. A cause that passes, such as a busy lock,
+affects that one question and shows only on the ask server's stderr, not in
+`devflow status`.
+
+Do not delete `.devflow/events.jsonl` alone: once a recalibration run is on
+record, its records refer to questions in that log, and Jev only scores until
+`.devflow/recalibration.jsonl` is removed too. Removing only
+`recalibration.jsonl` forgets the run but not the misses that started it, so the
+next question can start a new one.
 
 ## Standing answers
 
