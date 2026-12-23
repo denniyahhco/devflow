@@ -118,8 +118,11 @@ fn window_start(
     let threshold = |scored: &Value, key| scored.get(key).and_then(Value::as_f64);
     let last_changed = asks().rfind(|(_, scored)| {
         text(scored, "model") == Some(config.model.as_str())
-            && (threshold(scored, "threshold") != config.threshold
-                || threshold(scored, "pre_check_threshold") != config.pre_check_threshold)
+            && !(same_threshold(threshold(scored, "threshold"), config.threshold)
+                && same_threshold(
+                    threshold(scored, "pre_check_threshold"),
+                    config.pre_check_threshold,
+                ))
     });
     let after = |position: usize| position + 1;
     [
@@ -130,6 +133,18 @@ fn window_start(
     .into_iter()
     .flatten()
     .max()
+}
+
+/// How far apart a threshold in the log and the configured one may be and still be the
+/// same: a number read back from JSON may differ in its last bits from the one written.
+const THRESHOLD_TOLERANCE: f64 = 1e-9;
+
+/// Whether two thresholds are the same: both unset, or within [`THRESHOLD_TOLERANCE`].
+fn same_threshold(a: Option<f64>, b: Option<f64>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => (a - b).abs() <= THRESHOLD_TOLERANCE,
+        (a, b) => a == b,
+    }
 }
 
 /// A question's events, each with its place in the log.
@@ -644,7 +659,9 @@ fn derive(
             }
         }
     }
-    let tripped = trigger_window(log, config, ended_at).tripped();
+    // A model without its thresholds decides nothing, so no run starts for it (D-04).
+    let tripped = config.shadow_scoring != Some(EscalateReason::UnmeasuredModel)
+        && trigger_window(log, config, ended_at).tripped();
     Ok((state, tripped.then_some(Due::Start)))
 }
 
@@ -1277,6 +1294,35 @@ mod tests {
                 window(&unset, &at_defaults, None),
                 shows(&["q2"], false),
                 "{key}: unset"
+            );
+        }
+    }
+
+    /// D-07: a threshold is read back from the log as good as equal to the one that was
+    /// recorded, not always equal to it, and that is no change. Control: a threshold
+    /// moved by a thousandth is one.
+    #[test]
+    fn a_threshold_that_rounds_in_the_log_still_trips() {
+        const LONG: f64 = 0.950_000_000_000_000_1;
+        for key in ["threshold", "pre_check_threshold"] {
+            let configured = |value| {
+                let mut config = config();
+                match key {
+                    "threshold" => config.threshold = Some(value),
+                    _ => config.pre_check_threshold = Some(value),
+                }
+                config
+            };
+            let misses = [recorded(tripped(), key, json!(LONG))];
+            assert_eq!(
+                window(&misses, &configured(LONG), None),
+                shows(&["q1", "q2"], true),
+                "{key}"
+            );
+            assert_eq!(
+                window(&misses, &configured(0.951), None),
+                shows(&[], false),
+                "{key}: moved"
             );
         }
     }
@@ -1968,5 +2014,44 @@ mod tests {
         );
         assert_eq!(journal(dir.path()), Vec::<Value>::new());
         new_run(&state_for_ask(dir.path(), &with_thresholds, LOCK_WAIT));
+    }
+
+    /// D-04: a model with no impact threshold decides nothing, so misses from when it
+    /// had one start no run. Controls: with the key set again they do, and without it a
+    /// run of the earlier model still ends.
+    #[test]
+    fn a_model_without_an_impact_threshold_starts_no_run() {
+        let dir = project(&recorded(tripped(), "model", json!(OTHER_MODEL)));
+        let root = dir.path();
+        let configured = |impact: &str| {
+            let toml = format!(
+                "[auto_answer]\nenabled = true\nmodel = \"{OTHER_MODEL}\"\nthreshold = 0.92\n\
+                 pre_check_threshold = 0.37\n{impact}"
+            );
+            std::fs::write(root.join("devflow.toml"), toml).unwrap();
+            crate::config::auto_answer_config_to(root, &mut std::io::sink())
+        };
+        let without = configured("");
+        assert_eq!(without.impact_threshold, None);
+        assert_eq!(
+            state_for_ask(root, &without, LOCK_WAIT),
+            RecalibrationState::Inactive,
+            "a run started without an impact threshold"
+        );
+        assert!(!run_due(root, &without));
+        assert_eq!(journal(root), Vec::<Value>::new());
+
+        let with = configured("impact_threshold = 0.5\n");
+        assert!(run_due(root, &with));
+        new_run(&state_for_ask(root, &with, LOCK_WAIT));
+
+        let earlier = project(&run_log(0));
+        let started = run_started(RUN, MODEL);
+        std::fs::write(recalibration_path(earlier.path()), format!("{started}\n")).unwrap();
+        state_for_ask(earlier.path(), &without, LOCK_WAIT);
+        assert_eq!(
+            journal(earlier.path()),
+            [started, model_changed(RUN, OTHER_MODEL, 1, "seed")]
+        );
     }
 }
