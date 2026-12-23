@@ -401,6 +401,39 @@ fn a_damaged_run_file_lets_jev_only_score() {
 /// A model the code defaults were not measured for.
 const UNMEASURED_MODEL: &str = "jev-1.15.0";
 
+/// D-09: a model without thresholds only scores anyway, but with run records DevFlow
+/// cannot read, that is the reason its question records. Control: without the file the
+/// reason is the model's.
+#[test]
+fn a_damaged_run_file_is_the_reason_for_an_unmeasured_model_too() {
+    let fixture = fixture_with(&format!(
+        "timeout_secs = 5\naudit_rate = 0\nmodel = \"{UNMEASURED_MODEL}\""
+    ));
+    let scoring = || {
+        let options = [("a", 0.99), ("b", 0.01)];
+        FakeReply::json(jev_answer(UNMEASURED_MODEL, 0.99, "a", &options))
+    };
+    let fake = FakeJev::serve(vec![scoring(), scoring()]);
+    let mut client = client_for(&fixture, &fake);
+
+    ask_routine(&mut client, CALL_ID, "Without a run file?");
+    let (gate_id, auto_answer) = gated(&fixture, "Without a run file?");
+    assert_eq!(auto_answer["reason"], "unmeasured_model", "{auto_answer}");
+    answer(&fixture, &gate_id, "a");
+    answered(&client, CALL_ID);
+
+    std::fs::write(recalibration_path(fixture.root()), "not a record\n")
+        .expect("write the run file");
+    ask_routine(&mut client, CALL_ID + 1, "With a damaged one?");
+    let (_, auto_answer) = gated(&fixture, "With a damaged one?");
+    assert_eq!(
+        auto_answer["reason"], "recalibration_unavailable",
+        "{auto_answer}"
+    );
+    assert_only_scored(&auto_answer);
+    assert_eq!(bound_run_id(&auto_answer), None, "{auto_answer}");
+}
+
 /// D-09: a run counts for the model it started under, also once that model has
 /// lost its thresholds; and a question under another model ends it, though the
 /// request to Jev fails.
@@ -554,12 +587,28 @@ fn ask_across_the_second_miss(marker: &'static str, requests: usize, starts: Sta
 
     drop(held);
     let event = asked(&fixture, "Held at Jev?");
-    let run_id = assert_scored_for_a_run(&event["auto_answer"]);
+    let mut scored = event["auto_answer"].clone();
+    let fields = scored.as_object_mut().expect("an auto_answer object");
+    let impact = fields.remove("impact");
+    let expected = (requests == 2).then(|| json!(0.1));
+    assert_eq!(impact, expected, "the impact score: {event}");
+    let run_id = assert_scored_for_a_run(&scored);
     assert_eq!(fake.request_count(), requests, "{event}");
     let records = run_records(root);
     assert_eq!(records.len(), 1, "{records:#?}");
     assert_eq!(records[0]["run_id"], run_id.as_str(), "{records:#?}");
     let (gate_id, _) = gated(&fixture, "Held at Jev?");
+    let impact = match requests {
+        2 => "impact 10%, limit 50%; ",
+        _ => "",
+    };
+    assert_eq!(
+        shown_about_jev(&fixture),
+        format!(
+            "Jev scored this question, sent to you: recalibration running ({impact}Jev 99% for \
+             its top option, needs 92%; pre-check 99%, needs 37%)"
+        )
+    );
     answer(&fixture, &gate_id, "a");
     answered(&client, CALL_ID);
     assert_eq!(answers_of_the_run(root), answers_before + 1);
