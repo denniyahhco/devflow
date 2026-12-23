@@ -972,12 +972,11 @@ impl AskServer {
             AutoAnswerOutcome::Decided { .. } | AutoAnswerOutcome::Audited { .. } => {
                 outcome.event_fields_checked(&config, draw, impact)
             }
-            AutoAnswerOutcome::Escalated {
-                reason: EscalateReason::Recalibrating,
-                ..
-            } => {
-                let mut fields = outcome.event_fields(&config);
-                if let Some(run_id) = &run_id {
+            // With the impact of a question Jev would have decided, had a run not
+            // started meanwhile (55.2 D-17).
+            AutoAnswerOutcome::Escalated { reason, .. } => {
+                let mut fields = outcome.event_fields_checked(&config, draw, impact);
+                if let (EscalateReason::Recalibrating, Some(run_id)) = (reason, &run_id) {
                     recalibration::bind_to_run(&mut fields, run_id);
                 }
                 fields
@@ -1883,8 +1882,9 @@ fn score_impact(
 }
 
 /// Make Jev only score under `config` when `standing` calls for it, and return
-/// the active run's id (Phase 55.2 D-08, D-09). A run in progress replaces the
-/// reason of a model that only scores anyway, so its questions count for it.
+/// the active run's id (Phase 55.2 D-08, D-09). A run in progress, or a state
+/// that cannot be read, replaces the reason of a model that only scores anyway:
+/// the run's questions count for it, and the damage is named.
 fn only_score(
     config: &mut Cow<'_, AutoAnswerConfig>,
     standing: RecalibrationState,
@@ -1899,10 +1899,7 @@ fn only_score(
             if let RecalibrationState::Unavailable(why) = other {
                 eprintln!("devflow __ask: Jev only scores this question: {why}");
             }
-            config
-                .to_mut()
-                .shadow_scoring
-                .get_or_insert(EscalateReason::RecalibrationUnavailable);
+            config.to_mut().shadow_scoring = Some(EscalateReason::RecalibrationUnavailable);
             None
         }
     }
