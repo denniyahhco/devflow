@@ -2524,10 +2524,21 @@ fn cleanup_finished_state(
     if let workflow::Existing::Loaded(state) = existing
         && let Some(recorded) = state.worktree_path.as_deref()
     {
-        if let Some(wt) = worktrees
-            .iter()
-            .find(|wt| crate::run_ownership::same_path(recorded, &wt.path))
-        {
+        // The recorded path need not resolve any more (`.worktrees` was a symlink since
+        // removed, or the worktree was moved), so a listed worktree of the same directory
+        // name is taken for it too: keeping one too many costs a line, never a run.
+        if let Some(wt) = worktrees.iter().find(|wt| {
+            crate::run_ownership::same_path(recorded, &wt.path)
+                || (recorded.file_name().is_some() && recorded.file_name() == wt.path.file_name())
+        }) {
+            let path = wt.path.display();
+            if matches!(wt.path.symlink_metadata(), Err(err) if err.kind() == std::io::ErrorKind::NotFound)
+            {
+                return keep(format!(
+                    "git still lists the worktree it recorded, at {path}, whose directory is \
+                     gone, as it does a locked worktree; run `git worktree unlock {path}`"
+                ));
+            }
             let detached = match wt.branch {
                 Some(_) => "",
                 None => {
@@ -2536,10 +2547,8 @@ fn cleanup_finished_state(
                 }
             };
             return keep(format!(
-                "the worktree it recorded is still there, at {}, a path cleanup removes no \
-                 worktree from; remove it with `git worktree remove {}`{detached}",
-                wt.path.display(),
-                wt.path.display()
+                "the worktree it recorded is still there, at {path}, a path cleanup removes no \
+                 worktree from; remove it with `git worktree remove {path}`{detached}"
             ));
         }
         match recorded.symlink_metadata() {

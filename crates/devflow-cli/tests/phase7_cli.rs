@@ -2103,6 +2103,46 @@ fn cleanup_keeps_a_finished_run_whose_recorded_worktree_is_still_there() {
     assert!(!text.contains("discard"), "{text}");
 }
 
+/// #643: the same once the recorded path no longer resolves, because the `.worktrees`
+/// symlink was removed: git still lists the worktree under its real path, so everything is
+/// kept. With that worktree locked and its directory gone, the line names the unlock.
+#[test]
+fn cleanup_keeps_a_finished_run_whose_recorded_path_no_longer_resolves() {
+    let home = common::HermeticHome::new();
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let phase = PhaseId::new(29);
+    init_repo(root);
+    std::os::unix::fs::symlink(elsewhere.path(), root.join(".worktrees")).unwrap();
+    let wt = add_phase(root, phase, true, finished);
+    let real = wt.canonicalize().unwrap();
+    git(&real, &["checkout", "-q", "--detach"]);
+    fs::remove_file(root.join(".worktrees")).unwrap();
+    let kept = |text: &str| {
+        assert!(
+            devflow_core::workflow::state_path(root, phase).exists()
+                && phase_branch_exists(root, phase),
+            "the state and the branch stay: {text}"
+        );
+        assert!(!text.contains("discard"), "{text}");
+    };
+
+    let out = run_cleanup(&home, root, &[]);
+    let text = cleanup_text(&out);
+    assert!(out.status.success(), "{text}");
+    kept(&text);
+    assert!(text.contains("git worktree remove"), "{text}");
+
+    git(root, &["worktree", "lock", real.to_str().unwrap()]);
+    fs::remove_dir_all(&real).unwrap();
+    let out = run_cleanup(&home, root, &[]);
+    let text = cleanup_text(&out);
+    assert!(out.status.success(), "{text}");
+    kept(&text);
+    assert!(text.contains("git worktree unlock"), "{text}");
+}
+
 /// #643: a finished, merged run whose worktree directory was deleted by hand, still
 /// registered with git, is closed out by one `cleanup`.
 #[test]
