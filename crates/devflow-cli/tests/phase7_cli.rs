@@ -2050,6 +2050,122 @@ fn cleanup_handles_a_finished_run_that_has_no_worktree() {
     }
 }
 
+/// Whether `root` has `phase`'s derived local branch.
+fn phase_branch_exists(root: &Path, phase: PhaseId) -> bool {
+    devflow_core::test_support::git_command(root)
+        .args(["rev-parse", "--verify", "--quiet"])
+        .arg(format!("refs/heads/feature/phase-{}", phase.padded()))
+        .output()
+        .unwrap()
+        .status
+        .success()
+}
+
+/// A cleanup's stdout followed by its stderr.
+fn cleanup_text(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr)
+}
+
+/// #643: a finished, merged run whose recorded worktree is still there, at a path the
+/// worktree pass does not reach (`.worktrees` is a symlink, so git lists the worktree
+/// under the link's target), loses nothing: the worktree, detached and holding an
+/// untracked file, its branch and its state are all kept, and the line names
+/// `git worktree remove` and `devflow cleanup` again, never `discard`.
+#[test]
+fn cleanup_keeps_a_finished_run_whose_recorded_worktree_is_still_there() {
+    let home = common::HermeticHome::new();
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let phase = PhaseId::new(25);
+    init_repo(root);
+    std::os::unix::fs::symlink(elsewhere.path(), root.join(".worktrees")).unwrap();
+    let wt = add_phase(root, phase, true, finished);
+    git(&wt, &["checkout", "-q", "--detach"]);
+    fs::write(wt.join("stray.txt"), "untracked\n").unwrap();
+
+    let out = run_cleanup(&home, root, &[]);
+    let text = cleanup_text(&out);
+    assert!(out.status.success(), "{text}");
+    assert!(
+        wt.join("stray.txt").is_file(),
+        "the worktree is kept: {text}"
+    );
+    assert!(
+        devflow_core::workflow::state_path(root, phase).exists()
+            && phase_branch_exists(root, phase),
+        "the state and the branch stay: {text}"
+    );
+    assert!(
+        text.contains("git worktree remove") && text.contains("run `devflow cleanup` again"),
+        "names the way on: {text}"
+    );
+    assert!(!text.contains("discard"), "{text}");
+}
+
+/// #643: a finished, merged run whose worktree directory was deleted by hand, still
+/// registered with git, is closed out by one `cleanup`.
+#[test]
+fn cleanup_takes_a_finished_run_whose_worktree_directory_was_deleted() {
+    let home = common::HermeticHome::new();
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    let phase = PhaseId::new(26);
+    let wt = cleanup_fixture(root, phase, true, finished);
+    fs::remove_dir_all(&wt).unwrap();
+
+    let out = run_cleanup(&home, root, &[]);
+    let text = cleanup_text(&out);
+    assert!(out.status.success(), "{text}");
+    assert!(
+        !devflow_core::workflow::state_path(root, phase).exists()
+            && !phase_branch_exists(root, phase),
+        "the state and the branch go in one pass: {text}"
+    );
+    assert!(!text.contains("discard"), "{text}");
+}
+
+/// #643: a finished run with no worktree left keeps its merged branch, and its state,
+/// while another checkout has that branch checked out.
+#[test]
+fn cleanup_keeps_a_finished_runs_branch_that_another_checkout_holds() {
+    let home = common::HermeticHome::new();
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    let phase = PhaseId::new(27);
+    let wt = cleanup_fixture(root, phase, true, finished);
+    git(
+        root,
+        &["worktree", "remove", "--force", wt.to_str().unwrap()],
+    );
+    let elsewhere = tempfile::tempdir().unwrap();
+    let checkout = elsewhere.path().join("checkout");
+    git(
+        root,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            checkout.to_str().unwrap(),
+            "feature/phase-27",
+        ],
+    );
+
+    let out = run_cleanup(&home, root, &[]);
+    let text = cleanup_text(&out);
+    assert!(out.status.success(), "{text}");
+    assert!(
+        devflow_core::workflow::state_path(root, phase).exists()
+            && phase_branch_exists(root, phase),
+        "the state and the branch stay: {text}"
+    );
+    assert!(
+        text.contains("is checked out at") && text.contains("run `devflow cleanup` again"),
+        "names the checkout and cleanup: {text}"
+    );
+    assert!(!text.contains("discard --phase"), "{text}");
+}
+
 /// OPS-02 / D-35: `cleanup` says why it keeps a worktree, and each case names only
 /// its own reason: a finished run gives its stop reason and `devflow cleanup` again once
 /// it is merged (#643; never `discard`, which drops its results, nor `resume`, which
@@ -2562,6 +2678,45 @@ fn discard_listing(stdout: &str) -> Vec<&str> {
         .lines()
         .filter(|line| line.starts_with("  "))
         .collect()
+}
+
+/// #643: the finished-run warning is printed only by a discard that goes ahead on a
+/// finished run. A discard refused because its record could not be written drops no
+/// results and prints none; nor does the discard of a run that did not finish.
+#[test]
+fn discard_warns_only_when_it_discards_a_finished_run() {
+    const WARNING: &str = "drops its Jev results from the recalibration trigger";
+    let home = common::HermeticHome::new();
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path().canonicalize().unwrap();
+    let phase = PhaseId::new(34);
+    cleanup_fixture(&root, phase, true, finished);
+    // The event log is a directory, so the `run_discarded` record cannot be written.
+    fs::create_dir_all(root.join(".devflow").join("events.jsonl")).unwrap();
+    let out = run_discard(&home, &root, phase, &[]);
+    let (_, text) = discard_text(&out);
+    assert!(
+        !out.status.success() && text.contains("could not be written"),
+        "the discard is refused at its record: {text}"
+    );
+    assert!(!text.contains(WARNING), "a refused discard warns: {text}");
+    assert!(
+        devflow_core::workflow::state_path(&root, phase).exists(),
+        "nothing was removed: {text}"
+    );
+
+    let home = common::HermeticHome::new();
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path().canonicalize().unwrap();
+    let phase = PhaseId::new(35);
+    cleanup_fixture(&root, phase, true, |state| state.stopped = true);
+    let out = run_discard(&home, &root, phase, &[]);
+    let (_, text) = discard_text(&out);
+    assert!(out.status.success(), "{text}");
+    assert!(
+        !text.contains(WARNING),
+        "a stopped run's discard warns: {text}"
+    );
 }
 
 /// D-09.2: `devflow discard --phase N` lists the worktree, its uncommitted changes, the

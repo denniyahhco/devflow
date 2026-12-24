@@ -2315,7 +2315,8 @@ fn validate_gate_context(
     });
     // #644: after the cause and before the route text. The way-on sentence leads every
     // context, so the display cut of `status` and `gate list` drops this sentence:
-    // `devflow gate show` prints it.
+    // `devflow gate show` prints it, and `status` prints the same reading on lines of
+    // its own, taken when it runs.
     if matches!(
         kind,
         GateKind::HumanNeeded | GateKind::DisagreementOverHumanNeeded

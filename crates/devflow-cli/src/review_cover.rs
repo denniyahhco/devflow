@@ -28,12 +28,18 @@ enum ReviewCover {
 
 /// Run git in `root` and return its exit code and stdout. An exit code outside
 /// `allowed` is an error, so a failed read never passes for an answer.
-fn git(root: &Path, args: &[&str], allowed: &[i32]) -> Result<(i32, String), String> {
+fn git(
+    root: &Path,
+    env: &[(&str, &str)],
+    args: &[&str],
+    allowed: &[i32],
+) -> Result<(i32, String), String> {
     // An inherited `GIT_LITERAL_PATHSPECS` would turn the pathspec magic below into
     // file names, and every comparison into "no difference".
     let output = git_command(root)
         .arg("--no-literal-pathspecs")
         .args(args)
+        .envs(env.iter().copied())
         .output()
         .map_err(|error| format!("git {} could not run: {error}", args[0]))?;
     match output.status.code() {
@@ -53,34 +59,43 @@ fn git(root: &Path, args: &[&str], allowed: &[i32]) -> Result<(i32, String), Str
 /// compared with HEAD over every path but the top-level `.planning/`. Commits only:
 /// uncommitted changes in the worktree are not compared, and the sentence says so.
 fn read_cover(root: &Path) -> Result<ReviewCover, String> {
+    read_cover_in(root, &[])
+}
+
+/// [`read_cover`] with `env` added to each git it runs, so a test can stand in for a
+/// setting inherited from the caller's environment.
+fn read_cover_in(root: &Path, env: &[(&str, &str)]) -> Result<ReviewCover, String> {
     // `for-each-ref` also lists refs under the name, so the ref itself is looked for.
     let (_, refs) = git(
         root,
+        env,
         &["for-each-ref", "--format=%(refname)", NOTES_REF],
         &[0],
     )?;
     if !refs.lines().any(|name| name == NOTES_REF) {
         return Ok(ReviewCover::NotUsed);
     }
+    // A shallow clone's history stops short: the newest reviewed commit it shows may not
+    // be the newest there is, and "none" is not known. Unknown, whatever it shows.
+    let (_, shallow) = git(root, env, &["rev-parse", "--is-shallow-repository"], &[0])?;
+    if shallow.trim() != "false" {
+        return Err("the clone is shallow, so its history is not all here".to_string());
+    }
     let notes_arg = format!("--ref={NOTES_REF}");
-    let (_, notes) = git(root, &["notes", &notes_arg, "list"], &[0])?;
+    let (_, notes) = git(root, env, &["notes", &notes_arg, "list"], &[0])?;
     let reviewed: HashSet<&str> = notes
         .lines()
         .filter_map(|line| line.split_whitespace().nth(1))
         .collect();
     // Topological, so a reviewed commit is never listed after one of its ancestors
     // whatever the commit dates say.
-    let (_, commits) = git(root, &["rev-list", "--topo-order", "HEAD"], &[0])?;
+    let (_, commits) = git(root, env, &["rev-list", "--topo-order", "HEAD"], &[0])?;
     let Some(newest) = commits.lines().find(|commit| reviewed.contains(commit)) else {
-        // A shallow clone's history stops short, so "none" is not known there.
-        let (_, shallow) = git(root, &["rev-parse", "--is-shallow-repository"], &[0])?;
-        if shallow.trim() != "false" {
-            return Err("the clone is shallow, so its history is not all here".to_string());
-        }
         return Ok(ReviewCover::NoneOnBranch);
     };
     let (code, _) = git(
         root,
+        env,
         &[
             "diff",
             "--quiet",
@@ -136,7 +151,12 @@ mod tests {
     use devflow_core::test_support::git_command as test_git;
 
     fn run(root: &Path, args: &[&str]) -> String {
+        run_env(root, &[], args)
+    }
+
+    fn run_env(root: &Path, env: &[(&str, &str)], args: &[&str]) -> String {
         let output = test_git(root)
+            .envs(env.iter().copied())
             .args([
                 "-c",
                 "user.name=t",
@@ -274,27 +294,112 @@ mod tests {
         assert_eq!(read_cover(root), Ok(ReviewCover::Changed(first)));
     }
 
-    /// A shallow clone that lacks the reviewed commit is unknown, not "no review".
-    #[test]
-    fn a_shallow_clone_without_the_reviewed_commit_is_unknown() {
-        let dir = repo();
-        let root = dir.path();
-        let first = commit(root, "a", "one");
-        review(root, &first);
-        commit(root, "b", "two");
-        let clones = tempfile::tempdir().unwrap();
+    /// A depth-1 clone of `root` under `clones`, with the review notes fetched.
+    fn shallow_clone(root: &Path, clones: &Path, name: &str) -> std::path::PathBuf {
         let source = format!("file://{}", root.display());
-        run(
-            clones.path(),
-            &["clone", "-q", "--depth", "1", &source, "c"],
-        );
-        let clone = clones.path().join("c");
+        run(clones, &["clone", "-q", "--depth", "1", &source, name]);
+        let clone = clones.join(name);
         run(
             &clone,
             &["fetch", "-q", "origin", &format!("{NOTES_REF}:{NOTES_REF}")],
         );
-        assert!(read_cover(&clone).is_err(), "{:?}", read_cover(&clone));
-        assert!(sentence(&clone).contains("could not be read"));
+        clone
+    }
+
+    /// A shallow clone is unknown, never "no review" and never "covered": with the
+    /// reviewed commit missing, and with HEAD itself reviewed. Control: the full
+    /// repository reads the same notes as covering HEAD.
+    #[test]
+    fn a_shallow_clone_is_unknown() {
+        let dir = repo();
+        let root = dir.path();
+        let first = commit(root, "a", "one");
+        review(root, &first);
+        let head = commit(root, "b", "two");
+        let clones = tempfile::tempdir().unwrap();
+        let lacking = shallow_clone(root, clones.path(), "lacking");
+        assert!(read_cover(&lacking).is_err(), "{:?}", read_cover(&lacking));
+        assert!(sentence(&lacking).contains("could not be read"));
+
+        review(root, &head);
+        let holding = shallow_clone(root, clones.path(), "holding");
+        assert!(read_cover(&holding).is_err(), "{:?}", read_cover(&holding));
+        assert_eq!(read_cover(root), Ok(ReviewCover::Covered(head)));
+    }
+
+    /// `GIT_LITERAL_PATHSPECS` inherited from the caller would read the pathspec magic
+    /// as file names and every comparison as "no difference".
+    #[test]
+    fn an_inherited_literal_pathspecs_setting_does_not_hide_a_change() {
+        let dir = repo();
+        let root = dir.path();
+        let first = commit(root, "src/a.rs", "one");
+        review(root, &first);
+        commit(root, "src/a.rs", "two");
+        assert_eq!(
+            read_cover_in(root, &[("GIT_LITERAL_PATHSPECS", "1")]),
+            Ok(ReviewCover::Changed(first))
+        );
+    }
+
+    /// A submodule the project tells `git diff` to ignore still ends the cover when the
+    /// commit it points at moves.
+    #[test]
+    fn an_ignored_submodule_moving_ends_the_cover() {
+        let sub = repo();
+        let one = commit(sub.path(), "s", "one");
+        let two = commit(sub.path(), "s", "two");
+        let dir = repo();
+        let root = dir.path();
+        std::fs::write(
+            root.join(".gitmodules"),
+            "[submodule \"sub\"]\n\tpath = sub\n\turl = ./sub\n\tignore = all\n",
+        )
+        .unwrap();
+        run(root, &["add", ".gitmodules"]);
+        let link = |commit: &str| format!("160000,{commit},sub");
+        run(root, &["update-index", "--add", "--cacheinfo", &link(&one)]);
+        run(root, &["commit", "-q", "-m", "sub"]);
+        let first = run(root, &["rev-parse", "HEAD"]);
+        review(root, &first);
+        run(root, &["update-index", "--cacheinfo", &link(&two)]);
+        run(root, &["commit", "-q", "-m", "sub moves"]);
+        assert_eq!(read_cover(root), Ok(ReviewCover::Changed(first)));
+    }
+
+    /// Commit dates do not decide which reviewed commit is the newest: a reviewed commit
+    /// dated after its reviewed descendant is still the older one.
+    #[test]
+    fn commit_dates_do_not_reorder_reviewed_commits() {
+        fn commit_at(root: &Path, path: &str, text: &str, date: &str) -> String {
+            let file = root.join(path);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, text).unwrap();
+            run(root, &["add", "-A"]);
+            let dates = [("GIT_AUTHOR_DATE", date), ("GIT_COMMITTER_DATE", date)];
+            run_env(root, &dates, &["commit", "-q", "-m", path]);
+            run(root, &["rev-parse", "HEAD"])
+        }
+        let dir = repo();
+        let root = dir.path();
+        let base = commit_at(root, "src/a.rs", "one", "2030-01-01T00:00:00Z");
+        let trunk = run(root, &["symbolic-ref", "--short", "HEAD"]);
+        run(root, &["checkout", "-q", "-b", "code"]);
+        let code = commit_at(root, "src/a.rs", "two", "2020-01-01T00:00:00Z");
+        run(root, &["checkout", "-q", &trunk]);
+        commit_at(root, ".planning/p.md", "p", "2031-01-01T00:00:00Z");
+        let dates = [
+            ("GIT_AUTHOR_DATE", "2032-01-01T00:00:00Z"),
+            ("GIT_COMMITTER_DATE", "2032-01-01T00:00:00Z"),
+        ];
+        run_env(
+            root,
+            &dates,
+            &["merge", "-q", "--no-ff", "-m", "merge", "code"],
+        );
+        review(root, &base);
+        review(root, &code);
+        assert_eq!(read_cover(root), Ok(ReviewCover::Covered(code)));
     }
 
     /// A read git refuses is unknown, never covered and never silent.
