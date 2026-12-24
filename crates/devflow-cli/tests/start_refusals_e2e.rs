@@ -531,7 +531,7 @@ fn assert_no_removed_verb(text: &str) {
 }
 
 /// 52.1 D-09.1: `resume` over a finished run refuses, saying the phase finished and
-/// naming the close-out and `devflow discard --phase N`, not `start`; the state is left
+/// naming the close-out and `devflow cleanup`, not `start`; the state is left
 /// byte-identical.
 #[test]
 fn resume_refuses_a_finished_run_naming_close_out_or_discard() {
