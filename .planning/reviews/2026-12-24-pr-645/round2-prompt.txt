@@ -1,0 +1,19 @@
+You are a skeptical code reviewer. The current directory is a disposable snapshot of the DevFlow repository (Rust CLI) at commit 7f17809. REVIEW.diff in its root is the change under review: one commit that answers the findings of an earlier review round of pull request #645. FULL-PR.diff is the whole pull request, for context only. Read REVIEW.diff in full, then read the surrounding source to check it. Do not edit any files and do not use the network. The snapshot has no .git directory.
+
+What this commit is meant to do:
+A. (#643) The operator's rule: `devflow cleanup` removes a run only when that is safe, and never tells the user to run `devflow discard` for a FINISHED run, because a discard drops the run's results from the recalibration trigger. For every other kind of run (stopped, never prepared, unloadable state, leftover worktree) cleanup still names discard: that is intended. `discard` still removes a finished run, after printing a warning; it must not block or ask.
+   - cleanup now handles a finished run that has no worktree left (cleanup_finished_state in crates/devflow-cli/src/commands.rs): if the phase branch is merged into the run's recorded base and no checkout holds it, the branch is deleted and then the state removed; otherwise the state is kept with a line naming what holds it and `devflow cleanup` again.
+   - cleanup's keep lines for a finished run with a worktree name `devflow cleanup` again.
+   - `start` and `resume` under a finished run's live runner name `devflow cleanup`.
+B. (#644) Hardening of crates/devflow-cli/src/review_cover.rs: --no-literal-pathspecs, --ignore-submodules=none, rev-list --topo-order, exact match of the notes ref name, a shallow clone without a reviewed commit is an error (unknown), and the sentence says it compares committed code.
+
+Known and deliberately NOT fixed here, do not report: the review sentence falls past the 450-character display cut of status / gate list / the notify hook (decision pending); the git reads have no timeout; validate_gate_context passes state.project_root.
+
+Challenge this commit; do not summarize or praise it. Look for:
+1. Regressions the commit introduces. In particular cleanup_finished_state: can it delete a branch or a state it should keep (a run that is live, a branch with unmerged work, a branch merged into the wrong base, a state with no recorded base, a branch that does not belong to the run, the order of branch delete and state removal, the outcome each path returns and whether cleanup's exit code and the later merged-branch sweep stay right)? Does any path lose the recorded base or leave the phase with no verb that removes it?
+2. Any remaining place where a FINISHED run is told to run discard (messages, OPERATIONS.md), or where a non-finished run lost its discard advice by mistake.
+3. The discard warning: printed in the right place, only for a finished run, and never changing what discard does or its exit code.
+4. review_cover.rs: does each hardening do what it claims, and can the new shallow check or the exact ref match produce a wrong answer?
+5. Tests that would still pass if the new code were wrong, and statements in OPERATIONS.md the code does not support.
+
+For each finding give: severity (blocking / should-fix / minor), exact file:line with quoted text, the concrete input or state that triggers it, and the wrong result. Separate CONFIRMED (you traced it in the source) from SUSPECTED. Prefer five sharp, reproducible findings to twenty vague ones. If you find nothing in a category, say which code you read to conclude that. Output only the markdown review.

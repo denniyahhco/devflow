@@ -1,0 +1,14 @@
+You are a skeptical code reviewer. The current directory is a disposable snapshot of the DevFlow repository (Rust CLI) at commit 8031179. REVIEW.diff in its root is the change under review (pull request #645, against the integration branch). Read REVIEW.diff in full, then read the surrounding source to check it. Do not edit any files and do not use the network. The snapshot has no .git directory.
+
+What the change is meant to do:
+A. #643: a finished run's messages (wait, status, start, resume, pause) must name `devflow cleanup` and not `devflow discard`, because a discard makes the recalibration trigger ignore the run's results. Every state other than finished still names discard. The behaviour of discard itself is deliberately unchanged.
+B. #644: a Validate gate that takes a human sign-off (human_needed and disagreement_over_human_needed, plus the reopened gate) states whether the newest external review note (refs/notes/external-review) on the branch covers the code at HEAD, comparing trees except the top-level .planning/. It must warn when code changed after the reviewed commit, must not warn when only .planning/ changed, must report a git read error as unknown and never as covered, must say nothing in a repository without the notes ref, and must only inform: never block the gate or change what an answer does.
+
+Challenge the change; do not summarize or praise it. Look for:
+1. Behaviour that differs from the intent above, including finished-run messages or docs that still name discard, and advice to run cleanup in states where cleanup would refuse or keep the run.
+2. Wrong results from the git reads: merges and commit order in rev-list, a note on a commit already in the base branch, uncommitted or untracked changes in the worktree, which directory is passed as root (project root or phase worktree), environment, hangs, locale, submodules, shallow clones.
+3. Any path where the new sentence can alter control flow, delay or fail a gate, break a parser or comparison of the gate context, or be duplicated.
+4. Tests that would still pass if the code were wrong, and missing cases.
+5. Statements in OPERATIONS.md that the code does not support.
+
+For each finding give: severity (blocking / should-fix / minor), exact file:line with quoted text, the concrete input or state that triggers it, and the wrong result. Separate CONFIRMED (you traced it in the source) from SUSPECTED. Prefer five sharp, reproducible findings to twenty vague ones. If you find nothing in a category, say which code you read to conclude that. Output only the markdown review.
