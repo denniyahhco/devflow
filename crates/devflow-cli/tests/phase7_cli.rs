@@ -2011,9 +2011,49 @@ const FINISHED_REASON: &str = "finished: Validate passed; the worktree and branc
 /// The stop reason a `--until plan` halt records.
 const UNTIL_PLAN_REASON: &str = "stopped after plan completed (--until plan)";
 
+/// #643: `cleanup` is enough for a finished run whose worktree is gone (removed by
+/// hand here): merged, its state and branch are removed; unmerged, its state is kept
+/// naming the merge and `devflow cleanup` again. Neither names `devflow discard`.
+#[test]
+fn cleanup_handles_a_finished_run_that_has_no_worktree() {
+    for (phase, merged) in [(PhaseId::new(23), true), (PhaseId::new(24), false)] {
+        let home = common::HermeticHome::new();
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        let wt = cleanup_fixture(root, phase, merged, finished);
+        git(
+            root,
+            &["worktree", "remove", "--force", wt.to_str().unwrap()],
+        );
+        let out = run_cleanup(&home, root, &[]);
+        let text = String::from_utf8_lossy(&out.stdout).to_string()
+            + &String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{text}");
+        assert!(!text.contains("discard"), "merged={merged}: {text}");
+        let state = devflow_core::workflow::state_path(root, phase).exists();
+        let branch = devflow_core::test_support::git_command(root)
+            .args(["rev-parse", "--verify", "--quiet"])
+            .arg(format!("refs/heads/feature/phase-{}", phase.padded()))
+            .output()
+            .unwrap()
+            .status
+            .success();
+        if merged {
+            assert!(!state && !branch, "the state and the branch go: {text}");
+        } else {
+            assert!(state && branch, "the state and the branch stay: {text}");
+            assert!(
+                text.contains("not merged into") && text.contains("run `devflow cleanup` again"),
+                "names the merge and cleanup: {text}"
+            );
+        }
+    }
+}
+
 /// OPS-02 / D-35: `cleanup` says why it keeps a worktree, and each case names only
-/// its own reason: a finished run gives its stop reason and `devflow discard` (never
-/// `resume`, which refuses a finished run); an `--until plan` halt gives that halt's
+/// its own reason: a finished run gives its stop reason and `devflow cleanup` again once
+/// it is merged (#643; never `discard`, which drops its results, nor `resume`, which
+/// refuses a finished run); an `--until plan` halt gives that halt's
 /// reason and `resume`; a live run, whose runner lock another process holds, is
 /// refused with a non-zero exit naming the runner and `devflow stop`.
 #[test]
@@ -2033,10 +2073,15 @@ fn cleanup_names_why_it_keeps_a_worktree() {
     assert!(out.status.success(), "{text}");
     assert!(wt.is_dir(), "a finished run's worktree is kept: {text}");
     assert!(
-        text.contains(FINISHED_REASON) && text.contains("devflow discard --phase 21"),
-        "names the finished run's reason and discard: {text}"
+        text.contains(FINISHED_REASON) && text.contains("run `devflow cleanup` again"),
+        "names the finished run's reason and cleanup: {text}"
     );
-    for other in ["devflow resume", "--until", "runner holds"] {
+    for other in [
+        "devflow discard",
+        "devflow resume",
+        "--until",
+        "runner holds",
+    ] {
         assert!(!text.contains(other), "finished names {other:?}: {text}");
     }
 
@@ -2540,6 +2585,11 @@ fn discard_removes_a_finished_runs_worktree_state_and_merged_branch() {
     let out = run_discard(&home, &root, phase, &[]);
     let (stdout, text) = discard_text(&out);
     assert!(out.status.success(), "{text}");
+    // #643: the discard goes ahead, with a warning that the run's results go too.
+    assert!(
+        text.contains("drops its Jev results from the recalibration trigger"),
+        "a finished run's discard warns: {text}"
+    );
 
     let listing = discard_listing(&stdout);
     let listed = |fragment: &str| listing.iter().any(|line| line.contains(fragment));

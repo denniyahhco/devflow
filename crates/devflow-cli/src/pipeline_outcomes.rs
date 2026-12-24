@@ -2313,7 +2313,9 @@ fn validate_gate_context(
         | GateKind::Preflight
         | GateKind::Question => "",
     });
-    // #644: ahead of the long route text, so a shortened context keeps more of it.
+    // #644: after the cause and before the route text. The way-on sentence leads every
+    // context, so the display cut of `status` and `gate list` drops this sentence:
+    // `devflow gate show` prints it.
     if matches!(
         kind,
         GateKind::HumanNeeded | GateKind::DisagreementOverHumanNeeded
@@ -10947,8 +10949,8 @@ mod tests {
         );
     }
 
-    /// #644: a gate that takes a sign-off, and its reopen, warn when code changed after
-    /// the newest external review note. Controls: a note on HEAD gives no warning, and a
+    /// #644: both gate kinds that take a sign-off, and the reopen, warn when code changed
+    /// after the newest external review note. Controls: a note on HEAD gives no warning, and a
     /// `gaps_found` gate over the same changed code says nothing about the review.
     #[test]
     fn a_sign_off_gate_warns_when_code_changed_after_the_review() {
@@ -10976,47 +10978,65 @@ mod tests {
                 String::from_utf8_lossy(&output.stderr)
             );
         };
-        let contexts = |phase: u32, status: GsdStatus, code_after_review: bool| {
-            let dir = tempfile::tempdir().unwrap();
-            let root = dir.path();
-            let phase = PhaseId::new(phase);
-            let _gsd = validate_evidence(root, phase, &[gsd_says(status); 2]);
-            let reviewed = [
-                "notes",
-                "--ref=refs/notes/external-review",
-                "add",
-                "-m",
-                "r",
-            ];
-            git(root, &reviewed);
-            if code_after_review {
-                std::fs::write(root.join("later.rs"), "// later").unwrap();
-                git(root, &["add", "later.rs"]);
-                git(root, &["commit", "-q", "-m", "later"]);
-            }
-            let human = status == GsdStatus::HumanNeeded;
-            let mode = if human { Mode::Auto } else { Mode::Supervise };
-            let mut state = validate_state(root, phase, mode);
-            let answers = [approve_answer(), abort_answer()];
-            let answers = if human { &answers[..] } else { &answers[1..] };
-            at_the_gates(root, phase, Stage::Validate, answers, || {
-                let _ = handle_validate_outcome(root, &mut state, ValidateOutcome::Passed);
-            })
-            .iter()
-            .map(|gate| gate["context"].as_str().unwrap().to_string())
-            .collect::<Vec<_>>()
-        };
+        let contexts =
+            |phase: u32, status: GsdStatus, agent_fails: bool, code_after_review: bool| {
+                let dir = tempfile::tempdir().unwrap();
+                let root = dir.path();
+                let phase = PhaseId::new(phase);
+                let _gsd = validate_evidence(root, phase, &[gsd_says(status); 2]);
+                let reviewed = [
+                    "notes",
+                    "--ref=refs/notes/external-review",
+                    "add",
+                    "-m",
+                    "r",
+                ];
+                git(root, &reviewed);
+                if code_after_review {
+                    std::fs::write(root.join("later.rs"), "// later").unwrap();
+                    git(root, &["add", "later.rs"]);
+                    git(root, &["commit", "-q", "-m", "later"]);
+                }
+                let human = status == GsdStatus::HumanNeeded && !agent_fails;
+                let mode = if human { Mode::Auto } else { Mode::Supervise };
+                let outcome = if agent_fails {
+                    ValidateOutcome::Failed
+                } else {
+                    ValidateOutcome::Passed
+                };
+                let mut state = validate_state(root, phase, mode);
+                let answers = [approve_answer(), abort_answer()];
+                let answers = if human { &answers[..] } else { &answers[1..] };
+                at_the_gates(root, phase, Stage::Validate, answers, || {
+                    let _ = handle_validate_outcome(root, &mut state, outcome);
+                })
+                .iter()
+                .map(|gate| gate["context"].as_str().unwrap().to_string())
+                .collect::<Vec<_>>()
+            };
         let warning = "Warning: code changed after the newest external review note";
-        let changed = contexts(5238, GsdStatus::HumanNeeded, true);
+        // The gate over an agent fail and GSD's `human_needed` takes a sign-off too.
+        let disagreement = contexts(5241, GsdStatus::HumanNeeded, true, true);
+        assert_eq!(disagreement.len(), 1, "{disagreement:?}");
+        assert!(
+            disagreement[0].contains("The validate agent and GSD disagree.")
+                && disagreement[0].matches(warning).count() == 1,
+            "{}",
+            disagreement[0]
+        );
+        let changed = contexts(5238, GsdStatus::HumanNeeded, false, true);
         assert_eq!(changed.len(), 2, "the gate and its reopen");
         for context in &changed {
             assert_eq!(context.matches(warning).count(), 1, "{context}");
         }
-        for context in contexts(5239, GsdStatus::HumanNeeded, false) {
+        for context in contexts(5239, GsdStatus::HumanNeeded, false, false) {
             assert!(!context.contains("Warning"), "control: {context}");
-            assert!(context.contains("covers the current code"), "{context}");
+            assert!(
+                context.contains("covers the code committed at HEAD"),
+                "{context}"
+            );
         }
-        for context in contexts(5240, GsdStatus::GapsFound, true) {
+        for context in contexts(5240, GsdStatus::GapsFound, false, true) {
             assert!(
                 !context.contains("external review note"),
                 "control: {context}"

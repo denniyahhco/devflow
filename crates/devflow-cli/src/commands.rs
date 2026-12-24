@@ -1752,9 +1752,9 @@ fn refuse_a_live_runner(
     // 52.1 D-26 clarification: after the stop, the verb that acts on what it leaves.
     let then = match facts.state {
         StateFact::Incomplete { .. } => format!("devflow resume --phase {phase}"),
-        StateFact::Finished | StateFact::Unloadable { .. } => {
-            format!("devflow discard --phase {phase}")
-        }
+        // #643: a finished run is removed with `cleanup`, which keeps its results.
+        StateFact::Finished => "devflow cleanup".to_string(),
+        StateFact::Unloadable { .. } => format!("devflow discard --phase {phase}"),
         StateFact::Missing | StateFact::ReservationOnly => verb.rerun(phase),
     };
     Err(CliError::Message(format!(
@@ -2258,10 +2258,23 @@ fn cleanup_phase_worktree(
     }
     let held = cleanup_worktree_holds(project_root, wt, existing);
     if !held.is_empty() {
+        // #643: a finished run is cleanup's to remove once that is safe. `discard` would
+        // drop its results from the recalibration trigger, so its keep line never names it.
+        let way_on = if finished_run(existing) {
+            let (base, _) = discard_base(project_root, existing);
+            format!(
+                "cleanup removes it once its branch is merged into `{base}` and the worktree \
+                 is clean: run `devflow cleanup` again then"
+            )
+        } else {
+            format!(
+                "run `devflow discard --phase {phase}` to remove the worktree, the run's state \
+                 and the branch (discard refuses a branch with commits not merged into the base \
+                 unless you name it)"
+            )
+        };
         println!(
-            "keeping worktree {} for phase {phase} ({}): {}; run `devflow discard --phase \
-             {phase}` to remove the worktree, the run's state and the branch (discard refuses \
-             a branch with commits not merged into the base unless you name it)",
+            "keeping worktree {} for phase {phase} ({}): {}; {way_on}",
             wt.path.display(),
             run_description(existing),
             held.join(", and ")
@@ -2318,9 +2331,15 @@ fn cleanup_phase_worktree(
         workflow::Existing::Missing => true,
         workflow::Existing::Loaded(_) if !state_owns_worktree => true,
         workflow::Existing::Loaded(_) | workflow::Existing::Unloadable(_) if !branch_removed => {
+            // #643: a finished run's keep line names `cleanup`, never `discard`.
+            let way_on = if finished_run(existing) {
+                "`devflow cleanup` again".to_string()
+            } else {
+                format!("`devflow discard --phase {phase}`")
+            };
             eprintln!(
                 "keeping run state {} for phase {phase}: its branch was not deleted; run \
-                 `devflow discard --phase {phase}` once the branch can be deleted",
+                 {way_on} once the branch can be deleted",
                 workflow::state_path(project_root, phase).display()
             );
             false
@@ -2413,6 +2432,9 @@ fn cleanup_state_only(
             };
         }
         workflow::Existing::Loaded(state) if incomplete_run(state) => incomplete_run_keep(state),
+        workflow::Existing::Loaded(state) if state.finished => {
+            return cleanup_finished_state(project_root, phase, existing, worktrees);
+        }
         workflow::Existing::Loaded(_) | workflow::Existing::Unloadable(_) => {
             crate::run_ownership::kept_state_keep_reason(
                 project_root,
@@ -2427,6 +2449,94 @@ fn cleanup_state_only(
         path.display()
     );
     CleanupOutcome::Kept
+}
+
+/// Whether `existing` is a run that finished (#643): the run whose keep lines name
+/// `devflow cleanup`, never `devflow discard`, which drops its results from the
+/// recalibration trigger.
+fn finished_run(existing: &workflow::Existing) -> bool {
+    matches!(existing, workflow::Existing::Loaded(state) if state.finished)
+}
+
+/// #643: a finished run with no worktree left (a `--no-worktree` run, or one whose
+/// worktree was removed by hand, or by a cleanup whose branch delete then failed), whose
+/// run is not live. Once the phase's derived branch has no commit outside the run's
+/// recorded base and no checkout holds it, the branch is deleted and then the state is
+/// removed, so `cleanup` is enough to close out every finished, merged run. The branch
+/// goes first, counted against the base the state records (#552): a state removed ahead
+/// of it would lose that base. Otherwise the state is kept, naming what holds it and
+/// `devflow cleanup` again, never `discard`.
+fn cleanup_finished_state(
+    project_root: &Path,
+    phase: PhaseId,
+    existing: &workflow::Existing,
+    worktrees: &[worktree::WorktreeInfo],
+) -> CleanupOutcome {
+    let (base, git) = discard_base(project_root, existing);
+    let branch = crate::run_ownership::recorded_branch(phase);
+    let state_file = workflow::state_path(project_root, phase);
+    let keep = |why: String| {
+        println!(
+            "keeping run state {} for phase {phase} ({}, with no worktree): {why}, then run \
+             `devflow cleanup` again",
+            state_file.display(),
+            run_description(existing)
+        );
+        CleanupOutcome::Kept
+    };
+    if git.branch_exists(&branch) {
+        match git.commits_not_in_develop(&branch) {
+            Ok(0) => {}
+            Ok(count) => {
+                return keep(format!(
+                    "its branch {branch} has {}; merge it into `{base}`",
+                    unmerged_commits(count, &base)
+                ));
+            }
+            Err(err) => {
+                return keep(format!(
+                    "its branch {branch} could not be checked for commits not merged into \
+                     `{base}` ({err}); settle that"
+                ));
+            }
+        }
+        if let Some(checkout) = worktrees
+            .iter()
+            .find(|wt| wt.branch.as_deref() == Some(branch.as_str()))
+        {
+            return keep(format!(
+                "its merged branch {branch} is checked out at {}; switch that checkout to \
+                 another branch",
+                checkout.path.display()
+            ));
+        }
+        if let Err(err) = git.delete_branch(&branch, true) {
+            eprintln!(
+                "keeping run state {} for phase {phase}: its branch {branch} could not be \
+                 deleted ({err}); run `devflow cleanup` again once it can be",
+                state_file.display()
+            );
+            return CleanupOutcome::Unsettled;
+        }
+        println!("deleted merged branch {branch}");
+    }
+    if clear_run_state(project_root, phase) {
+        CleanupOutcome::Removed
+    } else {
+        CleanupOutcome::Unsettled
+    }
+}
+
+/// The warning `discard` prints before it removes a finished run (#643): the discard
+/// goes ahead, and the run's results leave the recalibration trigger with it.
+fn finished_discard_warning(phase: PhaseId, existing: &workflow::Existing) -> Option<String> {
+    finished_run(existing).then(|| {
+        format!(
+            "warning: phase {phase}'s run finished, and discarding it drops its Jev results \
+             from the recalibration trigger; `devflow cleanup` removes a finished run once \
+             its branch is merged, and keeps them"
+        )
+    })
 }
 
 /// Whether `state` is a run that has not finished: one that stopped, or one a start
@@ -2546,6 +2656,9 @@ pub(crate) fn discard(
     print_discard_listing(phase, &items, &debris);
     refuse_discard_of_a_checked_out_branch(phase, &items)?;
     refuse_discard_of_branch(phase, &items, delete_unmerged_branch)?;
+    if let Some(warning) = finished_discard_warning(phase, &existing) {
+        eprintln!("{warning}");
+    }
     let recorded = record_run_discarded(project_root, phase, &existing)?;
     let removed = remove_discarded(project_root, phase, &git, &items);
     let debris_removed = remove_discarded_debris(project_root, phase, &debris);
@@ -20619,6 +20732,10 @@ mod tests {
             needles: needles.iter().map(|n| (*n).to_string()).collect(),
             absent: Vec::new(),
         };
+        let refuse_without = |needles: &[&str], absent: &[&str]| Expect::Refuse {
+            needles: needles.iter().map(|n| (*n).to_string()).collect(),
+            absent: absent.iter().map(|n| (*n).to_string()).collect(),
+        };
         let stopped =
             |ok: bool, needles: &[&str], absent: &[&str], stop_calls: usize| Expect::Stop {
                 ok,
@@ -20657,7 +20774,7 @@ mod tests {
             (TableVerb::Start, TableLock::Free) => match state {
                 S::None | S::ReservationOnly => Expect::Launch,
                 S::Running | S::Stopped => refuse(&["incomplete run", &resume, &discard]),
-                S::Finished => refuse(&["finished", "`devflow cleanup`"]),
+                S::Finished => refuse_without(&["finished", "`devflow cleanup`"], &[&discard]),
                 S::Unloadable => refuse(&["does not load", &discard]),
                 _ => unreachable!("a D-32 state is expected by d32_expectation"),
             },
@@ -20665,7 +20782,9 @@ mod tests {
                 S::None => refuse(&["nothing to resume", &start]),
                 S::ReservationOnly => refuse(&["never finished preparing", &start]),
                 S::Running | S::Stopped => Expect::Launch,
-                S::Finished => refuse(&["nothing to resume", "`devflow cleanup`"]),
+                S::Finished => {
+                    refuse_without(&["nothing to resume", "`devflow cleanup`"], &[&discard])
+                }
                 S::Unloadable => refuse(&["does not load", &discard]),
                 _ => unreachable!("a D-32 state is expected by d32_expectation"),
             },
@@ -20674,7 +20793,9 @@ mod tests {
                 _ => Expect::Removes,
             },
             (TableVerb::Cleanup, TableLock::Free) => match state {
-                S::ReservationOnly => Expect::Removes,
+                // #643: a finished run with no worktree and no unmerged branch is
+                // cleanup's to remove.
+                S::ReservationOnly | S::Finished => Expect::Removes,
                 _ => Expect::Keeps,
             },
             (TableVerb::Status, TableLock::Free) => Expect::Word(match state {
@@ -24370,6 +24491,66 @@ mod tests {
         assert!(
             events.len() == 1 && events[0]["stage"] == "code",
             "the pause did not record one pause_requested at code: {events:?}"
+        );
+    }
+
+    /// #643: `discard` warns before it removes a finished run, and only then; `start`
+    /// and `resume` under a finished run's live runner name `devflow cleanup`. Control:
+    /// a state that does not load still names `devflow discard`.
+    #[test]
+    fn a_finished_run_is_warned_about_at_discard_and_sent_to_cleanup() {
+        let phase = PhaseId::new(6431);
+        let mut state = State::new(phase, AgentKind::Claude, Mode::Auto, PathBuf::from("/repo"));
+        state.stopped = true;
+        assert_eq!(
+            finished_discard_warning(phase, &workflow::Existing::Loaded(state.clone())),
+            None,
+            "control: a stopped run gets no warning"
+        );
+        assert_eq!(
+            finished_discard_warning(phase, &workflow::Existing::Missing),
+            None
+        );
+        state.finished = true;
+        let warning = finished_discard_warning(phase, &workflow::Existing::Loaded(state))
+            .expect("a finished run is warned about");
+        assert!(
+            warning.starts_with("warning:")
+                && warning.contains("drops its Jev results from the recalibration trigger")
+                && warning.contains("`devflow cleanup`"),
+            "{warning}"
+        );
+
+        let live = Some(LiveRunner { pid: Some(4242) });
+        let finished = GuardFacts {
+            live_runner: live,
+            state: StateFact::Finished,
+            ..GuardFacts::default()
+        };
+        for refusal in [
+            launch_guards(phase, &finished),
+            resume_guards(phase, &finished),
+        ] {
+            let text = refusal.expect_err("a held runner lock refuses").to_string();
+            assert!(
+                text.contains("holds the runner lock")
+                    && text.contains("then run `devflow cleanup`")
+                    && !text.contains("discard"),
+                "{text}"
+            );
+        }
+        let unloadable = GuardFacts {
+            live_runner: live,
+            state: StateFact::Unloadable {
+                path: PathBuf::from("/repo/.devflow/state-6431.json"),
+                error: "not json".to_string(),
+            },
+            ..GuardFacts::default()
+        };
+        let text = launch_guards(phase, &unloadable).unwrap_err().to_string();
+        assert!(
+            text.contains(&format!("devflow discard --phase {phase}")),
+            "control: {text}"
         );
     }
 

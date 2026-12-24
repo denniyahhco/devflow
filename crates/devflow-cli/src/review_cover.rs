@@ -29,7 +29,10 @@ enum ReviewCover {
 /// Run git in `root` and return its exit code and stdout. An exit code outside
 /// `allowed` is an error, so a failed read never passes for an answer.
 fn git(root: &Path, args: &[&str], allowed: &[i32]) -> Result<(i32, String), String> {
+    // An inherited `GIT_LITERAL_PATHSPECS` would turn the pathspec magic below into
+    // file names, and every comparison into "no difference".
     let output = git_command(root)
+        .arg("--no-literal-pathspecs")
         .args(args)
         .output()
         .map_err(|error| format!("git {} could not run: {error}", args[0]))?;
@@ -47,14 +50,16 @@ fn git(root: &Path, args: &[&str], allowed: &[i32]) -> Result<(i32, String), Str
 }
 
 /// Read the cover of `root`'s HEAD: the newest commit HEAD contains that has a note,
-/// compared with HEAD over every path but the top-level `.planning/`.
+/// compared with HEAD over every path but the top-level `.planning/`. Commits only:
+/// uncommitted changes in the worktree are not compared, and the sentence says so.
 fn read_cover(root: &Path) -> Result<ReviewCover, String> {
-    let (_, notes_ref) = git(
+    // `for-each-ref` also lists refs under the name, so the ref itself is looked for.
+    let (_, refs) = git(
         root,
-        &["for-each-ref", "--format=%(objectname)", NOTES_REF],
+        &["for-each-ref", "--format=%(refname)", NOTES_REF],
         &[0],
     )?;
-    if notes_ref.trim().is_empty() {
+    if !refs.lines().any(|name| name == NOTES_REF) {
         return Ok(ReviewCover::NotUsed);
     }
     let notes_arg = format!("--ref={NOTES_REF}");
@@ -63,8 +68,15 @@ fn read_cover(root: &Path) -> Result<ReviewCover, String> {
         .lines()
         .filter_map(|line| line.split_whitespace().nth(1))
         .collect();
-    let (_, commits) = git(root, &["rev-list", "HEAD"], &[0])?;
+    // Topological, so a reviewed commit is never listed after one of its ancestors
+    // whatever the commit dates say.
+    let (_, commits) = git(root, &["rev-list", "--topo-order", "HEAD"], &[0])?;
     let Some(newest) = commits.lines().find(|commit| reviewed.contains(commit)) else {
+        // A shallow clone's history stops short, so "none" is not known there.
+        let (_, shallow) = git(root, &["rev-parse", "--is-shallow-repository"], &[0])?;
+        if shallow.trim() != "false" {
+            return Err("the clone is shallow, so its history is not all here".to_string());
+        }
         return Ok(ReviewCover::NoneOnBranch);
     };
     let (code, _) = git(
@@ -73,6 +85,7 @@ fn read_cover(root: &Path) -> Result<ReviewCover, String> {
             "diff",
             "--quiet",
             "--no-ext-diff",
+            "--ignore-submodules=none",
             newest,
             "HEAD",
             "--",
@@ -96,7 +109,8 @@ pub(crate) fn sentence(root: &Path) -> String {
     match read_cover(root) {
         Ok(ReviewCover::NotUsed) => String::new(),
         Ok(ReviewCover::Covered(commit)) => format!(
-            " The newest external review note, on {}, covers the current code.",
+            " The newest external review note, on {}, covers the code committed at HEAD \
+             (uncommitted changes are not compared).",
             short(&commit)
         ),
         Ok(ReviewCover::Changed(commit)) => format!(
@@ -224,6 +238,65 @@ mod tests {
         assert!(sentence(root).contains("no commit on this branch"));
     }
 
+    /// A ref under the notes ref's name is not the notes ref: nothing is said.
+    #[test]
+    fn a_ref_under_the_name_is_not_the_notes_ref() {
+        let dir = repo();
+        let root = dir.path();
+        let first = commit(root, "a", "one");
+        run(
+            root,
+            &[
+                "notes",
+                "--ref=refs/notes/external-review/codex",
+                "add",
+                "-m",
+                "r",
+                &first,
+            ],
+        );
+        assert_eq!(read_cover(root), Ok(ReviewCover::NotUsed));
+        assert_eq!(sentence(root), "");
+    }
+
+    /// A textconv filter that renders two blobs alike does not hide the change: with
+    /// `--no-ext-diff` the comparison is by object id, never by filtered content.
+    #[test]
+    fn a_textconv_filter_does_not_hide_a_change() {
+        let dir = repo();
+        let root = dir.path();
+        let first = commit(root, "src/a.rs", "one");
+        review(root, &first);
+        std::fs::create_dir_all(root.join(".git/info")).unwrap();
+        std::fs::write(root.join(".git/info/attributes"), "src/a.rs diff=same\n").unwrap();
+        run(root, &["config", "diff.same.textconv", "echo same #"]);
+        commit(root, "src/a.rs", "two");
+        assert_eq!(read_cover(root), Ok(ReviewCover::Changed(first)));
+    }
+
+    /// A shallow clone that lacks the reviewed commit is unknown, not "no review".
+    #[test]
+    fn a_shallow_clone_without_the_reviewed_commit_is_unknown() {
+        let dir = repo();
+        let root = dir.path();
+        let first = commit(root, "a", "one");
+        review(root, &first);
+        commit(root, "b", "two");
+        let clones = tempfile::tempdir().unwrap();
+        let source = format!("file://{}", root.display());
+        run(
+            clones.path(),
+            &["clone", "-q", "--depth", "1", &source, "c"],
+        );
+        let clone = clones.path().join("c");
+        run(
+            &clone,
+            &["fetch", "-q", "origin", &format!("{NOTES_REF}:{NOTES_REF}")],
+        );
+        assert!(read_cover(&clone).is_err(), "{:?}", read_cover(&clone));
+        assert!(sentence(&clone).contains("could not be read"));
+    }
+
     /// A read git refuses is unknown, never covered and never silent.
     #[test]
     fn a_failed_read_is_never_covered() {
@@ -231,7 +304,7 @@ mod tests {
         assert!(read_cover(dir.path()).is_err(), "no repository here");
         let text = sentence(dir.path());
         assert!(text.contains("could not be read"), "{text}");
-        assert!(!text.contains("covers the current code."), "{text}");
+        assert!(!text.contains("covers the code"), "{text}");
 
         // The ref names an object that is not there.
         let dir = repo();
