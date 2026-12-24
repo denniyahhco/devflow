@@ -1967,7 +1967,15 @@ pub(crate) fn cleanup(project_root: &Path) -> Result<(), CliError> {
                     "{}",
                     crate::run_ownership::unrecorded_worktree_keep_line(
                         &wt.path,
-                        crate::run_ownership::derived_worktree_phase(project_root, wt),
+                        // #643: `discard` would take a finished run of that phase with it,
+                        // so the line names `git worktree remove` there.
+                        crate::run_ownership::derived_worktree_phase(project_root, wt).filter(
+                            |phase| {
+                                !states
+                                    .iter()
+                                    .any(|state| state.phase == *phase && state.finished)
+                            },
+                        ),
                     )
                 );
                 outcomes.push(CleanupOutcome::Kept);

@@ -2170,6 +2170,33 @@ fn cleanup_keeps_a_finished_run_whose_unlisted_worktree_is_still_on_disk() {
     );
 }
 
+/// #643: a finished `--no-worktree` run whose phase later got a worktree by hand: neither
+/// that worktree's line nor the run's names `discard`. Control: with the run stopped, not
+/// finished, the worktree's line names it.
+#[test]
+fn cleanup_names_no_discard_for_a_finished_run_beside_an_unrecorded_worktree() {
+    for (phase, done) in [(PhaseId::new(33), true), (PhaseId::new(36), false)] {
+        let home = common::HermeticHome::new();
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        let wt = cleanup_fixture(root, phase, true, |state| {
+            finished(state);
+            state.finished = done;
+            state.worktree_path = None;
+        });
+
+        let out = run_cleanup(&home, root, &[]);
+        let text = cleanup_text(&out);
+        assert!(out.status.success(), "{text}");
+        assert!(
+            wt.is_dir() && devflow_core::workflow::state_path(root, phase).exists(),
+            "the worktree and the state stay: {text}"
+        );
+        assert_eq!(text.contains("discard"), !done, "finished={done}: {text}");
+        assert_eq!(text.contains("git worktree remove"), done, "{text}");
+    }
+}
+
 /// #643: a project checkout that is itself named like the phase's worktree is not taken
 /// for that worktree, so the finished run is still closed out.
 #[test]
