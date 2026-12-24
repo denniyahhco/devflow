@@ -2313,6 +2313,16 @@ fn validate_gate_context(
         | GateKind::Preflight
         | GateKind::Question => "",
     });
+    // #644: ahead of the long route text, so a shortened context keeps more of it.
+    if matches!(
+        kind,
+        GateKind::HumanNeeded | GateKind::DisagreementOverHumanNeeded
+    ) {
+        message.push_str(&crate::review_cover::sentence(&evidence_root(
+            &state.project_root,
+            state,
+        )));
+    }
     if kind == GateKind::HumanNeeded {
         message.push_str(&post_run_sign_off_route(state.phase));
     }
@@ -3156,8 +3166,9 @@ pub(crate) fn reopen_verification_gate(
     let (kind, context, event_context) = match &evidence.read {
         Ok(report) => {
             let context = format!(
-                "GSD verification, read again: {}. GSD still needs a human sign-off.{}",
+                "GSD verification, read again: {}. GSD still needs a human sign-off.{}{}",
                 gsd_status_name(report.status),
+                crate::review_cover::sentence(&evidence_root(project_root, state)),
                 post_run_sign_off_route(state.phase)
             );
             (GateKind::HumanNeeded, context.clone(), context)
@@ -10934,6 +10945,83 @@ mod tests {
             !context.contains("can only run after this run ends"),
             "control: no post-run route on gaps_found: {context}"
         );
+    }
+
+    /// #644: a gate that takes a sign-off, and its reopen, warn when code changed after
+    /// the newest external review note. Controls: a note on HEAD gives no warning, and a
+    /// `gaps_found` gate over the same changed code says nothing about the review.
+    #[test]
+    fn a_sign_off_gate_warns_when_code_changed_after_the_review() {
+        if !in_bounded_child(
+            "pipeline_outcomes::tests::a_sign_off_gate_warns_when_code_changed_after_the_review",
+        ) {
+            return;
+        }
+        let git = |root: &Path, args: &[&str]| {
+            let output = devflow_core::test_support::git_command(root)
+                .args([
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@example.invalid",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        let contexts = |phase: u32, status: GsdStatus, code_after_review: bool| {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let phase = PhaseId::new(phase);
+            let _gsd = validate_evidence(root, phase, &[gsd_says(status); 2]);
+            let reviewed = [
+                "notes",
+                "--ref=refs/notes/external-review",
+                "add",
+                "-m",
+                "r",
+            ];
+            git(root, &reviewed);
+            if code_after_review {
+                std::fs::write(root.join("later.rs"), "// later").unwrap();
+                git(root, &["add", "later.rs"]);
+                git(root, &["commit", "-q", "-m", "later"]);
+            }
+            let human = status == GsdStatus::HumanNeeded;
+            let mode = if human { Mode::Auto } else { Mode::Supervise };
+            let mut state = validate_state(root, phase, mode);
+            let answers = [approve_answer(), abort_answer()];
+            let answers = if human { &answers[..] } else { &answers[1..] };
+            at_the_gates(root, phase, Stage::Validate, answers, || {
+                let _ = handle_validate_outcome(root, &mut state, ValidateOutcome::Passed);
+            })
+            .iter()
+            .map(|gate| gate["context"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>()
+        };
+        let warning = "Warning: code changed after the newest external review note";
+        let changed = contexts(5238, GsdStatus::HumanNeeded, true);
+        assert_eq!(changed.len(), 2, "the gate and its reopen");
+        for context in &changed {
+            assert_eq!(context.matches(warning).count(), 1, "{context}");
+        }
+        for context in contexts(5239, GsdStatus::HumanNeeded, false) {
+            assert!(!context.contains("Warning"), "control: {context}");
+            assert!(context.contains("covers the current code"), "{context}");
+        }
+        for context in contexts(5240, GsdStatus::GapsFound, true) {
+            assert!(
+                !context.contains("external review note"),
+                "control: {context}"
+            );
+        }
     }
 
     #[test]

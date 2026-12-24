@@ -76,6 +76,8 @@ mod discard_registry;
 
 mod review;
 
+mod review_cover;
+
 #[derive(Debug, Parser)]
 #[command(
     name = "devflow",

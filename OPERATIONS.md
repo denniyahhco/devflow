@@ -1114,7 +1114,12 @@ separate root while the gate waits, `cargo install --path crates/devflow-cli
 while the parked run keeps the installed binary. Then answer with
 `devflow gate signoff N --stage validate --gate-id <id> --note "<sign-offs done
 and results>"` (`devflow status` prints it with the gate's id filled in), which
-runs `/gsd-verify-work` with the note and Validate again. `gate signoff` is
+runs `/gsd-verify-work` with the note and Validate again. In a repository that
+records external reviews as git notes under `refs/notes/external-review` (one per
+reviewed commit), a gate that takes a sign-off also says whether the newest such
+note on the branch covers the code at HEAD, `.planning/` aside, and warns when code
+changed after it: a proof collected then may have to be repeated (#644). It changes
+no answer or route. Without that ref the gate says nothing about it. `gate signoff` is
 refused with nothing written unless a fresh GSD read returns `human_needed`.
 A `gate reject` here runs the quick pass, `/gsd-quick` with the note, like a
 reject at any other verification gate, and records no sign-off. The pass records each
