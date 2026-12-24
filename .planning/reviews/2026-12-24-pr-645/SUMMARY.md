@@ -1,8 +1,8 @@
 # External review of PR #645 (fix/643-close-out-review-signals)
 
-Lanes: Antigravity (`gemini-4-carbon-medium`) and DeepSeek (`deepseek-flash` through pi), challenge lens, on `git archive` snapshots. Both lanes returned a review in both rounds; neither changed a snapshot file. The Claude and Codex lanes were not run (operator named these two).
+Lanes: Antigravity (`gemini-4-carbon-medium`) and DeepSeek (`deepseek-flash` through pi), challenge lens, on `git archive` snapshots. Both lanes returned a review in rounds 1 and 2 (round 3 is DeepSeek only, see below); neither changed a snapshot file. The Claude and Codex lanes were not run (operator named these two).
 
-No review note is recorded yet: round 2 found defects in the reviewed commit.
+No review note is recorded yet: see State.
 
 ## Round 1 — `origin/develop..8031179` (2026-12-24)
 
@@ -41,6 +41,33 @@ Rejected:
 - Antigravity, a corrupt notes ref reads as "not used": true, and no git probe tells a corrupt ref from an absent one (`for-each-ref`, `rev-parse --verify` and `show-ref --verify` all answer as for absent; reproduced). Same before `7f17809`.
 - Antigravity, the timed-out-launch message names `discard` for a finished run: needs a run to pass Validate inside the launch timeout; the message is for a state start could not confirm.
 
+The confirmed round-2 findings are fixed in `c142b64`, with `devflow status` printing the review line on its own (operator, 2026-12-24). The round-2 reproduction, rerun on `c142b64`, keeps everything in case A1 and closes case D1 out in one pass.
+
+## Round 3 — `7f17809..ec6431e` (2026-12-24)
+
+DeepSeek only. Antigravity was started twice and dropped both times on its account quota (0 bytes of review); at 23:20Z it said the quota resets in 54 h. A dropped lane is no agreement.
+
+| Pass | Reviewed | Fixed as a result |
+|---|---|---|
+| 3a | `7f17809..c142b64` | `e9b4f5e`: detached-HEAD advice says to keep its commits first; a locked worktree whose directory is gone names `git worktree unlock`; no review line in `status` without a run state |
+| 3b | `7f17809..e9b4f5e` | `078a9f8`: a recorded path that no longer resolves read as a removed worktree, so branch and state went (regression of the same kind as round 2's) |
+| 3c | `7f17809..078a9f8` | `654d6d9`: the directory-name match of `078a9f8` also matched the project's own checkout |
+| 3d | `7f17809..654d6d9` | `ec6431e`: a finished `--no-worktree` run beside a hand-made worktree was still sent to `discard` |
+| 3e | `654d6d9..ec6431e` | nothing: three minor findings |
+
+Left as they are:
+
+- A worktree directory moved with plain `mv` is pruned and reads as deleted; git cannot tell the two apart, and no file is lost.
+- An unrecorded worktree directory whose `.git` pointer is gone is pruned without a line naming it.
+- An unrelated worktree with the same directory name as a finished run's removed one keeps that run.
+- A locked worktree still on disk fails to be removed with git's own "unlock first" message, not a keep line.
+- `status` re-reads the gate file by its derived path.
+- Tests: the read-error branches; a shallow clone without the notes ref; the stopped-run control of the last test reads the whole output, not the worktree's line.
+- The `cleanup` doc comment (`commands.rs`, near line 1910) does not mention the finished-run exception of `ec6431e`.
+- A run that finishes between cleanup's state scan and its worktree line can still be named `discard`.
+
+Rejected: naming `--force` for a dirty worktree outside `.worktrees/` (git's refusal is the wanted answer); a shallow clone without the notes ref reading as unknown (a repository that uses no notes would get a line at every gate).
+
 ## State
 
-`7f17809` is local only (its push was interrupted during the pre-push run). Fixes for round 2, then a round on that delta, then the note on the last reviewed commit.
+`ec6431e` is the last reviewed commit. The note is not recorded: the operator named two lanes and only DeepSeek reviewed round 3.

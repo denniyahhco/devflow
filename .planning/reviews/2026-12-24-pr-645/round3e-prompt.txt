@@ -1,0 +1,7 @@
+You are a skeptical code reviewer. The current directory is a disposable snapshot of the DevFlow repository (Rust CLI). REVIEW.diff in its root is the change under review: one small commit on pull request #645. FULL-PR.diff is the whole pull request, for context. Do not edit files, do not use the network. There is no .git directory.
+
+Rule (#643): `devflow cleanup` never tells the user to run `devflow discard` for a phase whose run FINISHED, because a discard drops that run's results. For every other run it still names discard. This commit applies the rule to the keep line of a worktree no run recorded that sits at the derived path of a phase with a finished run: the line names `git worktree remove` instead.
+
+Read REVIEW.diff in full and the code around it (cleanup() in crates/devflow-cli/src/commands.rs, unrecorded_worktree_keep_line and derived_worktree_phase in crates/devflow-cli/src/run_ownership.rs). Challenge it; do not praise. Look for: a non-finished run that loses its discard advice; a finished run that still gets it from cleanup; advice that cannot work or that would lose work without git refusing; a wrong statement in OPERATIONS.md; a test that would pass with the code wrong. Only report problems this commit introduces or leaves in the line it changes.
+
+For each finding: severity (blocking / should-fix / minor), file:line with quoted text, the triggering state, the wrong result, CONFIRMED or SUSPECTED. If there is none, say which code you read. Output only the markdown review.
