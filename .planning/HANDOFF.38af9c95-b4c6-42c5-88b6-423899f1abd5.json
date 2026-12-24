@@ -1,0 +1,91 @@
+{
+  "version": "1.0",
+  "timestamp": "2026-12-24T13:22:41.895Z",
+  "session_id": "38af9c95-b4c6-42c5-88b6-423899f1abd5",
+  "role": null,
+  "role_id": null,
+  "phase": "55.2",
+  "phase_name": "Auto-answer reach and calibration on evidence",
+  "phase_dir": ".planning/phases/55.2-auto-answer-reach-and-calibration-on-evidence",
+  "plan": 12,
+  "task": null,
+  "total_tasks": 12,
+  "status": "paused",
+  "completed_tasks": [
+    {
+      "id": 1,
+      "name": "Re-verify pass of phase 55.2: verdict gaps_found (#630)",
+      "status": "done",
+      "commit": "1eea77d (pre-merge branch)"
+    },
+    {
+      "id": 2,
+      "name": "#630 fixed, phase 55.2 verified and merged as PR #641, worktree removed, learnings and retro on file",
+      "status": "done",
+      "commit": "50b66a7"
+    },
+    {
+      "id": 3,
+      "name": "#643 and #644 implemented as draft PR #645",
+      "status": "in_progress",
+      "progress": "3 commits pushed at 8031179; not reviewed externally, still a draft"
+    }
+  ],
+  "remaining_tasks": [
+    {
+      "id": 4,
+      "name": "Independent external review of PR #645, recorded on the reviewed commit",
+      "status": "not_started"
+    },
+    {
+      "id": 5,
+      "name": "Find out why the merge-guard check fails on PR #645",
+      "status": "not_started"
+    },
+    {
+      "id": 6,
+      "name": "Mark PR #645 ready and merge it into develop",
+      "status": "not_started"
+    },
+    {
+      "id": 7,
+      "name": "Push workspace/denniyahh",
+      "status": "not_started"
+    },
+    {
+      "id": 8,
+      "name": "Phase 56: discuss, then plan",
+      "status": "not_started"
+    }
+  ],
+  "blockers": [
+    {
+      "description": "merge-guard fails on PR #645; cause unknown. Its run log returns 404 and no workflow in this checkout has that name",
+      "type": "technical",
+      "workaround": "none known"
+    }
+  ],
+  "async_jobs": [],
+  "human_actions_pending": [
+    {
+      "action": "Say whether PR #645 may be marked ready and merged once it is reviewed",
+      "context": "It is a draft; the global rules want an external review and authorization first",
+      "blocking": true
+    }
+  ],
+  "decisions": [
+    {
+      "decision": "Operator approved the retro mechanism (#644) and the prune",
+      "rationale": "55.2 retro, section 5",
+      "phase": "55.2"
+    },
+    {
+      "decision": "PR #645 leaves discard unchanged: it still drops a finished run from the trigger, and close-out names cleanup instead",
+      "rationale": "PR body, #643",
+      "phase": "55.2"
+    }
+  ],
+  "uncommitted_files": [],
+  "next_action": "Run the external-review skill on PR #645 (origin/develop..8031179, worktree .worktrees/issue-643-close-out-review-signals)",
+  "context_notes": "This session ran only the 55.2 re-verify pass. The state after it (merge, close-out, PR #645) was done elsewhere and is read from git, GitHub and the planning files on 2026-12-24, not remembered."
+}
