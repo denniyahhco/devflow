@@ -1242,3 +1242,144 @@ fn campaign_status_counts_the_last_queue_row_without_a_final_newline() {
         describe(&status)
     );
 }
+
+/// Runs `scripts/check-in-container.sh` with `args` against a stub `docker`
+/// that logs each call's argv, and returns the `docker run` line.
+fn container_run_line(args: &[&str], memory: Option<&str>) -> String {
+    let stub = Stub::new("exit 0");
+    stub.write_binary("docker", "exit 0");
+    // A CI checkout owned by another user needs marking safe in the stub HOME.
+    fs::write(
+        stub.path().join("home/.gitconfig"),
+        format!("[safe]\n\tdirectory = {}\n", repo_root().display()),
+    )
+    .expect("write stub gitconfig");
+    let mut command = stub.command("scripts/check-in-container.sh");
+    command
+        .args(args)
+        .current_dir(repo_root())
+        .env("XDG_RUNTIME_DIR", stub.path().join("tmp"))
+        .env("FLAKE_CONTAINER_NAME", "devflow-flake-test");
+    if let Some(memory) = memory {
+        command.env("DEVFLOW_CI_MEMORY", memory);
+    }
+    let out = command.output().expect("spawn check-in-container.sh");
+    assert_eq!(out.status.code(), Some(0), "{}", describe(&out));
+    let log = stub.argv_log();
+    log.lines()
+        .find(|line| line.starts_with("run "))
+        .unwrap_or_else(|| panic!("no docker run in:\n{log}"))
+        .to_owned()
+}
+
+#[test]
+fn container_gate_caps_memory_and_swap_in_both_modes() {
+    for args in [&["fmt"][..], &["exec", "true"][..]] {
+        let line = container_run_line(args, None);
+        assert!(
+            line.contains(" --memory 8g --memory-swap 8g "),
+            "{args:?}: {line}"
+        );
+        assert!(
+            line.contains(" scripts/run-noting-oom.sh taskset "),
+            "{args:?}: {line}"
+        );
+    }
+}
+
+#[test]
+fn container_gate_memory_cap_can_be_raised_or_turned_off() {
+    let raised = container_run_line(&["fmt"], Some("12g"));
+    assert!(
+        raised.contains(" --memory 12g --memory-swap 12g "),
+        "{raised}"
+    );
+    let off = container_run_line(&["fmt"], Some("none"));
+    assert!(!off.contains("--memory"), "{off}");
+}
+
+/// Runs `scripts/run-noting-oom.sh` on a shell `body`, with `files` planted as
+/// the container's cgroup directory.
+fn run_noting_oom(body: &str, files: &[(&str, &str)]) -> Output {
+    let stub = Stub::new("exit 0");
+    let cgroup = stub.path().join("cgroup");
+    fs::create_dir_all(cgroup.join("memory")).expect("create planted cgroup");
+    for (name, text) in files {
+        fs::write(cgroup.join(name), text).expect("write planted cgroup file");
+    }
+    stub.command("scripts/run-noting-oom.sh")
+        .args(["sh", "-c", body])
+        .env("NOTE_OOM_CGROUP", &cgroup)
+        .env("DEVFLOW_CI_MEMORY", "8g")
+        .output()
+        .expect("spawn run-noting-oom.sh")
+}
+
+#[test]
+fn a_failure_after_a_memory_kill_names_the_memory_cap() {
+    for (file, text) in [
+        ("memory.events", "low 0\nmax 9\noom 1\noom_kill 2\n"),
+        ("memory/memory.oom_control", "under_oom 0\noom_kill 2\n"),
+    ] {
+        let out = run_noting_oom("exit 101", &[(file, text)]);
+        assert_eq!(out.status.code(), Some(101), "{}", describe(&out));
+        assert!(
+            stderr(&out).contains("OUT OF MEMORY") && stderr(&out).contains("cap is 8g"),
+            "{file}: {}",
+            describe(&out)
+        );
+    }
+}
+
+#[test]
+fn no_memory_note_without_both_a_failure_and_a_kill() {
+    let killed = [("memory.events", "oom_kill 2\n")];
+    let clean = [("memory.events", "oom 3\noom_kill 0\n")];
+    for (body, files, code) in [
+        ("exit 0", &killed[..], 0),
+        ("exit 7", &clean[..], 7),
+        ("exit 7", &[][..], 7),
+    ] {
+        let out = run_noting_oom(body, files);
+        assert_eq!(out.status.code(), Some(code), "{}", describe(&out));
+        assert!(!stderr(&out).contains("MEMORY"), "{}", describe(&out));
+    }
+}
+
+#[test]
+fn a_signal_reaches_the_command_and_its_exit_code_is_kept() {
+    for signal in ["TERM", "INT", "HUP"] {
+        let body = format!(
+            "trap 'exit 5' {signal}; kill -{signal} $PPID; \
+             n=0; while [ $n -lt 100 ]; do sleep 0.1; n=$((n + 1)); done"
+        );
+        let out = run_noting_oom(&body, &[]);
+        assert_eq!(out.status.code(), Some(5), "{signal}: {}", describe(&out));
+    }
+}
+
+/// A row whose load or test run was killed for memory measured nothing, so it
+/// must read neither as a reproduced flake nor as a clean pass.
+#[test]
+fn a_flake_row_with_a_memory_kill_is_a_harness_failure() {
+    for (kills, code, result) in [
+        ("oom_kill 1\n", 3, "harness failure 3"),
+        ("oom_kill 0\n", 0, CLEAN_TWO),
+    ] {
+        let stub = Stub::new("exit 0");
+        let row = stub.path().join("row");
+        fs::create_dir(&row).expect("create row directory");
+        fs::write(row.join("result"), CLEAN_TWO).expect("write row result");
+        fs::write(stub.path().join("memory.events"), kills).expect("plant memory.events");
+        let out = stub
+            .command("scripts/run-noting-oom.sh")
+            .arg("true")
+            .env("NOTE_OOM_CGROUP", stub.path())
+            .env("FLAKE_CONTAINER_NAME", "devflow-flake-test")
+            .env("FLAKE_RUN_DIR", &row)
+            .output()
+            .expect("spawn run-noting-oom.sh");
+        assert_eq!(out.status.code(), Some(code), "{}", describe(&out));
+        assert_eq!(result_file(&row).trim(), result, "{}", describe(&out));
+    }
+}

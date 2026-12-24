@@ -22,6 +22,9 @@ the pinned image goes through `scripts/check-in-container.sh exec <command> [arg
 pin, lock and nextest install, run in a container named by `FLAKE_CONTAINER_NAME` (`devflow-flake-…`), with every
 `FLAKE_*` variable forwarded and the `FLAKE_SCRATCH` directory mounted at its own path.
 
+A `scripts/check-in-container.sh` container may use 8 GB of memory and no swap. A run that needs more is killed, and the
+output says `OUT OF MEMORY`. Set `DEVFLOW_CI_MEMORY=12g` for a higher cap, or `DEVFLOW_CI_MEMORY=none` for no cap.
+
 ### Pre-push hook (optional, recommended)
 
 A tracked hook at [`scripts/hooks/pre-push`](scripts/hooks/pre-push) runs the
