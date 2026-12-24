@@ -2271,9 +2271,10 @@ fn cleanup_phase_worktree(
                      worktree is clean: run `devflow cleanup` again then"
                 ),
                 None => format!(
-                    "cleanup removes it once the worktree has its branch {} checked out, that \
-                     branch is merged into `{base}` and the worktree is clean: run `devflow \
-                     cleanup` again then",
+                    "put any commit made on the detached HEAD on a branch of its own first, \
+                     since nothing else keeps it; cleanup removes the worktree once it has its \
+                     branch {} checked out, that branch is merged into `{base}` and the \
+                     worktree is clean: run `devflow cleanup` again then",
                     crate::run_ownership::recorded_branch(phase)
                 ),
             }
@@ -2393,6 +2394,16 @@ fn cleanup_worktree_holds(
                  ({err})"
             )),
         },
+    }
+    // Cleanup pruned the worktrees whose directory is gone, and git prunes no locked one.
+    if matches!(wt.path.symlink_metadata(), Err(err) if err.kind() == std::io::ErrorKind::NotFound)
+    {
+        held.push(format!(
+            "its directory is gone and git still lists it, as it does a locked worktree; run \
+             `git worktree unlock {}` first",
+            wt.path.display()
+        ));
+        return held;
     }
     match uncommitted_changes(&wt.path) {
         Ok(0) => {}
@@ -2517,9 +2528,16 @@ fn cleanup_finished_state(
             .iter()
             .find(|wt| crate::run_ownership::same_path(recorded, &wt.path))
         {
+            let detached = match wt.branch {
+                Some(_) => "",
+                None => {
+                    " (its HEAD is detached: put any commit made there on a branch of its own \
+                     first)"
+                }
+            };
             return keep(format!(
                 "the worktree it recorded is still there, at {}, a path cleanup removes no \
-                 worktree from; remove it with `git worktree remove {}`",
+                 worktree from; remove it with `git worktree remove {}`{detached}",
                 wt.path.display(),
                 wt.path.display()
             ));
@@ -5424,8 +5442,8 @@ fn render_pending_gate_banner(project_root: &Path, open: &[OpenGate], now: u64) 
 /// covers the code, as [`crate::review_cover::sentence`] reads it when `status` runs. The
 /// gate's stored context carries the same sentence from when the gate opened, past the
 /// point where `status` cuts the context, and the code can change while the gate waits.
-/// Empty for any other gate, for a gate file that does not read, and for a repository
-/// that records no external reviews.
+/// Empty for any other gate, for a gate file or a run state that does not read, and for
+/// a repository that records no external reviews.
 fn sign_off_review_lines(project_root: &Path, gate: &OpenGate) -> Vec<String> {
     let path = Gates::gate_path(project_root, gate.phase, gate.stage);
     let kind = std::fs::read_to_string(path)
@@ -5438,11 +5456,15 @@ fn sign_off_review_lines(project_root: &Path, gate: &OpenGate) -> Vec<String> {
     ) {
         return Vec::new();
     }
-    let root = match workflow::load_state(project_root, gate.phase) {
-        Ok(state) => crate::pipeline_outcomes::evidence_root(project_root, &state),
-        Err(_) => project_root.to_path_buf(),
+    // The state names the checkout the gate is about; without it any reading would be of
+    // some other checkout's HEAD.
+    let Ok(state) = workflow::load_state(project_root, gate.phase) else {
+        return Vec::new();
     };
-    let sentence = crate::review_cover::sentence(&root);
+    let sentence = crate::review_cover::sentence(&crate::pipeline_outcomes::evidence_root(
+        project_root,
+        &state,
+    ));
     wrap_words(sentence.trim(), STATUS_WRAP_COLUMNS - 2)
         .into_iter()
         .filter(|line| !line.is_empty())
@@ -10031,7 +10053,9 @@ mod tests {
 
     /// #644: under a gate that takes a sign-off, `status` says whether an external review
     /// covers the code as it is when `status` runs, on lines of its own that the display
-    /// cut of the stored context cannot drop. Control: a gate of another kind gets none.
+    /// cut of the stored context cannot drop. It reads the run's worktree, not the main
+    /// checkout (whose HEAD is reviewed here), and says nothing once the run's state is
+    /// gone. Control: a gate of another kind gets none.
     #[test]
     fn status_says_under_a_sign_off_gate_whether_a_review_covers_the_code() {
         let dir = tempfile::tempdir().unwrap();
@@ -10069,9 +10093,19 @@ mod tests {
         git(&["init", "-q"]);
         let first = commit("one");
         review(&first);
-        let head = commit("two");
+        let elsewhere = tempfile::tempdir().unwrap();
+        let worktree = elsewhere.path().join("wt");
+        let wt = worktree.to_str().unwrap();
+        git(&["worktree", "add", "-q", "-b", "feature/phase-6441", wt]);
+        std::fs::write(worktree.join("a"), "two").unwrap();
+        git(&["-C", wt, "commit", "-q", "-a", "-m", "two"]);
+        let head = git(&["-C", wt, "rev-parse", "HEAD"]);
 
         let (phase, stage) = (PhaseId::new(6441), Stage::Validate);
+        let mut state = State::new(phase, AgentKind::Claude, Mode::Auto, root.to_path_buf());
+        state.stage = stage;
+        state.worktree_path = Some(worktree.clone());
+        workflow::save_state(&state).unwrap();
         let views = |kind: GateKind| {
             let file = GateFile {
                 phase,
@@ -10108,6 +10142,10 @@ mod tests {
         review(&head);
         for view in views(GateKind::HumanNeeded) {
             assert!(view.contains(COVERED) && !view.contains(CHANGED), "{view}");
+        }
+        workflow::clear_state(root, phase).unwrap();
+        for view in views(GateKind::HumanNeeded) {
+            assert!(!view.contains("external review"), "no state: {view}");
         }
     }
 

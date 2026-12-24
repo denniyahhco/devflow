@@ -2125,6 +2125,42 @@ fn cleanup_takes_a_finished_run_whose_worktree_directory_was_deleted() {
     assert!(!text.contains("discard"), "{text}");
 }
 
+/// #643: a locked worktree whose directory was deleted is one git does not prune: the run
+/// is kept naming `git worktree unlock`, and once unlocked the next `cleanup` takes it.
+#[test]
+fn cleanup_names_the_unlock_for_a_locked_worktree_whose_directory_is_gone() {
+    let home = common::HermeticHome::new();
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    let phase = PhaseId::new(28);
+    let wt = cleanup_fixture(root, phase, true, finished);
+    git(root, &["worktree", "lock", wt.to_str().unwrap()]);
+    fs::remove_dir_all(&wt).unwrap();
+
+    let out = run_cleanup(&home, root, &[]);
+    let text = cleanup_text(&out);
+    assert!(out.status.success(), "{text}");
+    assert!(
+        devflow_core::workflow::state_path(root, phase).exists()
+            && phase_branch_exists(root, phase),
+        "the state and the branch stay: {text}"
+    );
+    assert!(
+        text.contains("git worktree unlock") && !text.contains("could not be counted"),
+        "names the unlock: {text}"
+    );
+
+    git(root, &["worktree", "unlock", wt.to_str().unwrap()]);
+    let out = run_cleanup(&home, root, &[]);
+    let text = cleanup_text(&out);
+    assert!(out.status.success(), "{text}");
+    assert!(
+        !devflow_core::workflow::state_path(root, phase).exists()
+            && !phase_branch_exists(root, phase),
+        "the unlocked run goes: {text}"
+    );
+}
+
 /// #643: a finished run with no worktree left keeps its merged branch, and its state,
 /// while another checkout has that branch checked out.
 #[test]
