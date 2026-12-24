@@ -660,7 +660,7 @@ fn terminal_stop(state: &State) -> Option<WaitOutcome> {
     let discard = format!("`devflow discard --phase {phase}`");
     if state.finished {
         return Some(StopKind::Finished.outcome(format!(
-            "phase {phase}: finished — close the phase out, then remove its run with {discard}"
+            "phase {phase}: finished — close the phase out, then remove its run with `devflow cleanup`"
         )));
     }
     if !state.stopped {
@@ -1896,7 +1896,7 @@ mod tests {
         assert!(
             outcome
                 .line
-                .contains(&format!("devflow discard --phase {phase}")),
+                .contains("remove its run with `devflow cleanup`"),
             "{}",
             outcome.line
         );

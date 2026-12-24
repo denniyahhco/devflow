@@ -1706,7 +1706,7 @@ fn refuse_an_existing_run(phase: PhaseId, state: &StateFact) -> Result<(), CliEr
         StateFact::Finished => Err(CliError::Message(format!(
             "phase {phase} finished (its Validate passed), and `start` runs only a new phase \
              — refusing to start; nothing was written. To end it, close the phase out, then remove \
-             its run with `devflow discard --phase {phase}`"
+             its run with `devflow cleanup`"
         ))),
         _ => Ok(()),
     }
@@ -1714,7 +1714,7 @@ fn refuse_an_existing_run(phase: PhaseId, state: &StateFact) -> Result<(), CliEr
 
 /// `resume`'s guards (52.1 D-09.1), pure over `facts`: [`launch_guards`]' live row,
 /// then the states `resume` does not continue, each naming the one verb that applies:
-/// a finished run (the close-out or `discard`), no state (`start`), and a state that
+/// a finished run (the close-out, then `cleanup`), no state (`start`), and a state that
 /// does not load (`discard`). A reservation-only state is refused after the guard
 /// write, by [`refuse_unprepared_run`].
 pub(crate) fn resume_guards(phase: PhaseId, facts: &GuardFacts) -> Result<(), CliError> {
@@ -1723,7 +1723,7 @@ pub(crate) fn resume_guards(phase: PhaseId, facts: &GuardFacts) -> Result<(), Cl
         StateFact::Finished => format!(
             "phase {phase} finished (its Validate passed), so there is nothing to resume; \
              nothing was written. To end it, close the phase out, then remove its run with \
-             `devflow discard --phase {phase}`"
+             `devflow cleanup`"
         ),
         StateFact::Missing => format!(
             "phase {phase} has no active DevFlow state, so there is nothing to resume; nothing \
@@ -3398,7 +3398,7 @@ impl RunStatus {
                  it to stop, or run {stop}"
             ),
             RunStatus::Finished => {
-                format!("{word} — close the phase out, then remove its run with {discard}")
+                format!("{word} — close the phase out, then remove its run with `devflow cleanup`")
             }
             RunStatus::Stopped { resume } => {
                 format!("{word} — continue it with {resume}, or remove it with {discard}")
@@ -11437,6 +11437,7 @@ mod tests {
         };
         const LIVE: &str = "holds the runner lock";
         const FINISHED: &str = "finished (its Validate passed)";
+        let cleanup = "`devflow cleanup`".to_string();
         const INCOMPLETE: &str = "has an incomplete run at its code stage";
         const UNLOADABLE: &str = "does not load (not json)";
         const GATES: &str = "gate files are left with no run to answer them";
@@ -11460,7 +11461,7 @@ mod tests {
                     ..GuardFacts::default()
                 },
                 FINISHED,
-                &discard,
+                &cleanup,
             ),
             (
                 "incomplete",
@@ -11694,7 +11695,10 @@ mod tests {
             state.stopped = true;
             state.finished = true;
         });
-        row("finished", &finished, "finished", &[&discard]);
+        row("finished", &finished, "finished", &["`devflow cleanup`"]);
+        // #643: a discard drops the run's results from the recalibration trigger.
+        let line = run_status(root, phase, &finished).unwrap().line(phase);
+        assert!(!line.contains("discard"), "a finished run: {line}");
         let stopped = loaded(&|state| state.stopped = true);
         row("stopped", &stopped, "stopped", &[&resume, &discard]);
         row("crashed", &loaded(&|_| {}), "crashed", &[&resume, &discard]);
@@ -20653,7 +20657,7 @@ mod tests {
             (TableVerb::Start, TableLock::Free) => match state {
                 S::None | S::ReservationOnly => Expect::Launch,
                 S::Running | S::Stopped => refuse(&["incomplete run", &resume, &discard]),
-                S::Finished => refuse(&["finished", &discard]),
+                S::Finished => refuse(&["finished", "`devflow cleanup`"]),
                 S::Unloadable => refuse(&["does not load", &discard]),
                 _ => unreachable!("a D-32 state is expected by d32_expectation"),
             },
@@ -20661,7 +20665,7 @@ mod tests {
                 S::None => refuse(&["nothing to resume", &start]),
                 S::ReservationOnly => refuse(&["never finished preparing", &start]),
                 S::Running | S::Stopped => Expect::Launch,
-                S::Finished => refuse(&["nothing to resume", &discard]),
+                S::Finished => refuse(&["nothing to resume", "`devflow cleanup`"]),
                 S::Unloadable => refuse(&["does not load", &discard]),
                 _ => unreachable!("a D-32 state is expected by d32_expectation"),
             },
@@ -20791,7 +20795,8 @@ mod tests {
                 S::Running | S::Stopped | S::RunningAtGate(_) | S::StoppedAtGate(_) => {
                     refuse(&[&resume])
                 }
-                S::Finished | S::Unloadable => refuse(&[&discard]),
+                S::Finished => refuse(&["`devflow cleanup`"]),
+                S::Unloadable => refuse(&[&discard]),
                 S::None | S::AbortedLeftovers => refuse(&[]),
             },
             TableVerb::Pause => match state {
@@ -24368,7 +24373,7 @@ mod tests {
         );
     }
 
-    /// D-08: a pause on a finished run is refused naming `devflow discard`.
+    /// D-08, #643: a pause on a finished run is refused naming `devflow cleanup`.
     #[test]
     fn pause_on_a_finished_run_is_refused() {
         let phase = PhaseId::new(5412);
@@ -24378,7 +24383,7 @@ mod tests {
                 state.stopped = true;
                 state.finished = true;
             },
-            &["finished", &format!("devflow discard --phase {phase}")],
+            &["finished", "`devflow cleanup`"],
         );
     }
 

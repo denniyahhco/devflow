@@ -340,9 +340,9 @@ fn assert_refused_leaving_the_state(root: &Path, out: &Output, before: &[u8]) ->
 }
 
 /// 52.1 D-09.1: `start` over a finished run refuses, says the phase finished and names
-/// the close-out and `devflow discard --phase N`; the state is left byte-identical.
+/// the close-out and `devflow cleanup` (#643); the state is left byte-identical.
 #[test]
-fn start_refuses_a_finished_phase_naming_close_out_or_discard() {
+fn start_refuses_a_finished_phase_naming_close_out_and_cleanup() {
     let home = common::HermeticHome::new();
     let repo = tempfile::tempdir().unwrap();
     let root = repo.path();
@@ -365,8 +365,8 @@ fn start_refuses_a_finished_phase_naming_close_out_or_discard() {
         "the refusal does not say the phase finished and name the close-out: {text}"
     );
     assert!(
-        text.contains(&format!("devflow discard --phase {PHASE}")),
-        "refusal does not name discard: {text}"
+        text.contains("remove its run with `devflow cleanup`"),
+        "refusal does not name cleanup: {text}"
     );
 }
 
@@ -562,8 +562,8 @@ fn resume_refuses_a_finished_run_naming_close_out_or_discard() {
         "the refusal does not name the close-out: {text}"
     );
     assert!(
-        text.contains(&format!("devflow discard --phase {PHASE}")),
-        "the refusal does not name discard: {text}"
+        text.contains("remove its run with `devflow cleanup`"),
+        "the refusal does not name cleanup: {text}"
     );
     assert!(
         !text.contains("devflow start"),
