@@ -2525,11 +2525,13 @@ fn cleanup_finished_state(
         && let Some(recorded) = state.worktree_path.as_deref()
     {
         // The recorded path need not resolve any more (`.worktrees` was a symlink since
-        // removed, or the worktree was moved), so a listed worktree of the same directory
-        // name is taken for it too: keeping one too many costs a line, never a run.
+        // removed, or `git worktree move` moved it), so a listed worktree of the same
+        // directory name, other than the project's own checkout, is taken for it too.
         if let Some(wt) = worktrees.iter().find(|wt| {
             crate::run_ownership::same_path(recorded, &wt.path)
-                || (recorded.file_name().is_some() && recorded.file_name() == wt.path.file_name())
+                || (recorded.file_name().is_some()
+                    && recorded.file_name() == wt.path.file_name()
+                    && !crate::run_ownership::same_path(project_root, &wt.path))
         }) {
             let path = wt.path.display();
             if matches!(wt.path.symlink_metadata(), Err(err) if err.kind() == std::io::ErrorKind::NotFound)

@@ -2143,6 +2143,55 @@ fn cleanup_keeps_a_finished_run_whose_recorded_path_no_longer_resolves() {
     assert!(text.contains("git worktree unlock"), "{text}");
 }
 
+/// #643: a recorded worktree directory still on disk that git no longer lists (its `.git`
+/// pointer is gone, so git prunes it) keeps the run, naming the directory.
+#[test]
+fn cleanup_keeps_a_finished_run_whose_unlisted_worktree_is_still_on_disk() {
+    let home = common::HermeticHome::new();
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    let phase = PhaseId::new(30);
+    let wt = cleanup_fixture(root, phase, true, finished);
+    fs::write(wt.join("stray.txt"), "untracked\n").unwrap();
+    fs::remove_file(wt.join(".git")).unwrap();
+
+    let out = run_cleanup(&home, root, &[]);
+    let text = cleanup_text(&out);
+    assert!(out.status.success(), "{text}");
+    assert!(
+        wt.join("stray.txt").is_file()
+            && devflow_core::workflow::state_path(root, phase).exists()
+            && phase_branch_exists(root, phase),
+        "the directory, the state and the branch stay: {text}"
+    );
+    assert!(
+        text.contains("remove that directory") && !text.contains("discard"),
+        "{text}"
+    );
+}
+
+/// #643: a project checkout that is itself named like the phase's worktree is not taken
+/// for that worktree, so the finished run is still closed out.
+#[test]
+fn cleanup_does_not_take_the_project_checkout_for_the_recorded_worktree() {
+    let home = common::HermeticHome::new();
+    let parent = tempfile::tempdir().unwrap();
+    let root = parent.path().join("phase-32");
+    fs::create_dir(&root).unwrap();
+    let phase = PhaseId::new(32);
+    let wt = cleanup_fixture(&root, phase, true, finished);
+    fs::remove_dir_all(&wt).unwrap();
+
+    let out = run_cleanup(&home, &root, &[]);
+    let text = cleanup_text(&out);
+    assert!(out.status.success(), "{text}");
+    assert!(
+        !devflow_core::workflow::state_path(&root, phase).exists()
+            && !phase_branch_exists(&root, phase),
+        "the state and the branch go: {text}"
+    );
+}
+
 /// #643: a finished, merged run whose worktree directory was deleted by hand, still
 /// registered with git, is closed out by one `cleanup`.
 #[test]
