@@ -1,0 +1,15 @@
+You are reviewing one follow-up commit on a pull request to DevFlow, a Rust CLI (crates/devflow-cli) with a library crate (crates/devflow-core). Work only inside the current directory, a snapshot of the branch. Do not run builds or tests, do not use the network, and do not write any file.
+
+DELTA.diff is the commit to review. FULL-PR.diff is the whole pull request, for context only: it removes the OpenCode and Hermes agents and moves a shared probe helper to crates/devflow-core/src/agents/probe.rs. An earlier review of the pull request found no behaviour defect; this commit answers its remarks.
+
+The commit:
+1. In crates/devflow-core/src/agents/probe.rs, two tests (probe_rejects_a_setsid_pipe_holder_before_parent_exit and probe_rejects_a_setpgid_pipe_holder_before_parent_exit) now assert what spawn_with_timeout returns: the setsid one requires Ok on both calls; the setpgid one accepts Ok or an error wrapping ProbeLeftLiveGroupMember.
+2. Comment and doc corrections, a Pi row in DEPENDENCIES.md, a Pi line in scripts/install.sh, and Antigravity and probe.rs listed in docs/architecture/agent-model.md.
+
+Check, by reading the stub scripts, the fixtures and spawn_with_timeout:
+- Can the new setsid assertion (Ok on both calls) fail on a correct build, for example under load, on the second call, or because of how the stub's child exits? Trace the stub script and what spawn_with_timeout checks after the leader exits.
+- Is the setpgid assertion too loose or too strict?
+- Is any corrected comment or doc line now untrue? Check each against the source.
+- Is the scripts/install.sh line correct shell, consistent with its neighbours?
+
+For each finding give severity (must-fix / should-fix / minor), file and line, what is wrong, a concrete scenario, and how you checked. Say plainly what you could not verify. If you find nothing, say so.

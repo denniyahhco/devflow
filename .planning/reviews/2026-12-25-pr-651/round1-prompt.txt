@@ -1,0 +1,20 @@
+You are reviewing a pull request to DevFlow, a Rust CLI (crates/devflow-cli, package "devflow") with a published library crate (crates/devflow-core). Work only inside the current directory, which is a snapshot of the branch. Do not run builds or tests, do not use the network, and do not write any file. Read the code.
+
+FULL-PR.diff in this directory is the whole change (4 commits). Read it first, then read the surrounding source to check it.
+
+What the PR does: it removes two agents, OpenCode and Hermes, that DevFlow could no longer launch. Claude, Codex and pi remain; Antigravity keeps its driver and is still refused at launch because it has no devflow_ask registration.
+1. A shared probe helper (spawn_with_timeout, PROBE_TIMEOUT, ProbeLeftLiveGroupMember, and a Linux seccomp guard that denies setsid/setpgid to probe children) moved from agents/opencode.rs to agents/probe.rs with its tests. Two guard tests that ran the probe through the OpenCode driver now call spawn_with_timeout directly.
+2. AgentKind::OpenCode, its driver, and the OpenCode event-stream parser and detector in agent_result.rs are deleted.
+3. AgentKind::Hermes and its driver are deleted.
+4. Docs, the installer script and the changelog are updated.
+
+Review with a challenge lens. Look for real defects, not style:
+- Behaviour that changed for the agents that remain (Claude, Codex, pi, Antigravity) and is not just the removal. In particular agent_result.rs: codex_owns_capture and evaluate_layer1 lost the OpenCode detector and parser. Can a capture now be judged differently in a way that hurts a remaining agent?
+- The moved probe helper: is anything about its behaviour or its callers (pi's health check, agents/mod.rs health_probe_error) different from before?
+- The two rewired seccomp guard tests in agents/probe.rs: do they still prove the guard denies the escape? Would they still fail if the guard were removed? Did the rewiring weaken them?
+- Tests that were changed to use Antigravity or pi in place of the removed agents: is any of them now vacuous or testing something different from what its name and comment say?
+- A test or check that was deleted but covered shared behaviour, not just a removed agent.
+- Anything left behind that still depends on the removed agents: code paths, config keys, serialized state or event-log values naming "opencode" or "hermes" (what happens when DevFlow reads an old state file or event log that names one), CLI help, docs that are now wrong, doc-check allowlists.
+- Docs that now say something untrue about what is supported.
+
+For each finding give: severity (must-fix / should-fix / minor), file and line, what is wrong, a concrete scenario, and how you checked it. Say plainly when you could not verify something. If you find nothing serious, say so. End with a short list of what you checked and found correct.
