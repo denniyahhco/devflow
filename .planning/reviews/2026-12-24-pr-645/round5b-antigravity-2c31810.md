@@ -1,0 +1,7 @@
+No findings.
+
+Traced [REVIEW.diff](file:///tmp/claude-1000/s/119188945011/scratchpad/review-645/r6/agy/REVIEW.diff) against [commands.rs](file:///tmp/claude-1000/s/119188945011/scratchpad/review-645/r6/agy/crates/devflow-cli/src/commands.rs#L2541-L2719), [run_ownership.rs](file:///tmp/claude-1000/s/119188945011/scratchpad/review-645/r6/agy/crates/devflow-cli/src/run_ownership.rs#L198-L202), [phase7_cli.rs](file:///tmp/claude-1000/s/119188945011/scratchpad/review-645/r6/agy/crates/devflow-cli/tests/phase7_cli.rs#L2181-L2218), and [OPERATIONS.md](file:///tmp/claude-1000/s/119188945011/scratchpad/review-645/r6/agy/OPERATIONS.md):
+
+- Filtering `registered` with `!same_path(project_root, path)` in `cleanup_finished_state` prevents a project that is itself a linked worktree named `phase-NN` (including one moved via `git worktree move` or using relative `gitdir` paths, since `same_path` canonicalizes both existing paths) from blocking close-out once the run's worktree is gone, without weakening the direct `same_path(recorded, &wt.path)`, on-disk, or checked-out-branch guards.
+- The added `("main", "phase-41")` case in `cleanup_does_not_take_the_main_checkout_for_the_recorded_worktree` genuinely exercises the fix (it would fail without the filter because `main/.git/worktrees/phase-41` points to `root`) and the existing moved/unresolvable-path tests prevent an inverted filter from passing.
+- [OPERATIONS.md](file:///tmp/claude-1000/s/119188945011/scratchpad/review-645/r6/agy/OPERATIONS.md#L55) remains consistent with the implementation.

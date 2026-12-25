@@ -1,0 +1,13 @@
+You are an independent reviewer. The current directory is a snapshot of a Rust CLI (devflow). REVIEW.diff is one commit that answers your or another reviewer's findings. Review only that diff, reading surrounding source as needed (crates/devflow-cli/src/commands.rs: cleanup, cleanup_phase_worktree, cleanup_worktree_holds, cleanup_finished_state, detached_commit_first, sign_off_review_lines; tests in crates/devflow-cli/tests/phase7_cli.rs; OPERATIONS.md). Do not edit files, build, or run tests.
+
+Rules the code must hold:
+- cleanup never deletes a finished run's branch or state while a worktree of that run is still on disk or still listed by git; an unreadable path keeps everything and exits non-zero.
+- cleanup must still close out a finished, merged run whose worktree really is gone.
+- no line about a finished run names `devflow discard`.
+- status prints a review line only when it can read the run's own checkout.
+
+Challenge it: look for a state where the new code deletes something it should keep, keeps something for ever with no way on, gives advice that cannot be followed or loses a commit, or where a test would pass with the code wrong. Check that the OPERATIONS.md text matches the code.
+
+Known and accepted, do not report: the review line also prints under a gate nothing waits on; a worktree moved below .worktrees/ gets two keep lines; git worktree prune runs before the scan (cleanup pruned at its end before this change too).
+
+For each finding give: severity (blocking / should-fix / minor), file:line, the exact trigger, the wrong result. Say CONFIRMED only if you traced it in the source, else SUSPECTED. If you find nothing, say so plainly.

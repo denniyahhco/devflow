@@ -2,7 +2,7 @@
 
 Lanes: Antigravity (`gemini-4-carbon-medium`) and DeepSeek (`deepseek-flash` through pi), challenge lens, on `git archive` snapshots. Both lanes returned a review in rounds 1 and 2 (round 3 is DeepSeek only, see below); neither changed a snapshot file. The Claude and Codex lanes were not run (operator named these two).
 
-No review note is recorded yet: see State.
+The note is recorded on the last reviewed commit: see State.
 
 ## Round 1 — `origin/develop..8031179` (2026-12-24)
 
@@ -57,7 +57,7 @@ DeepSeek only. Antigravity was started twice and dropped both times on its accou
 
 Left as they are:
 
-- A worktree directory moved with plain `mv` is pruned and reads as deleted; git cannot tell the two apart, and no file is lost.
+- A worktree directory moved with plain `mv` out of `.worktrees/` is pruned and reads as deleted; git cannot tell the two apart, and no file is lost.
 - An unrecorded worktree directory whose `.git` pointer is gone is pruned without a line naming it.
 - An unrelated worktree with the same directory name as a finished run's removed one keeps that run.
 - A locked worktree still on disk fails to be removed with git's own "unlock first" message, not a keep line.
@@ -68,6 +68,30 @@ Left as they are:
 
 Rejected: naming `--force` for a dirty worktree outside `.worktrees/` (git's refusal is the wanted answer); a shallow clone without the notes ref reading as unknown (a repository that uses no notes would get a line at every gate).
 
+Antigravity reviewed the same range at `ec6431e` later (pass 3f, 2026-12-25, after two more quota drops). Confirmed and fixed in `41673a7`:
+
+- **Regression, reproduced (`round3f-repro.sh`).** A project directory moved after the run finished: `cleanup` deleted the branch and state with the worktree still on disk. The installed `5a9b5f2` keeps both.
+- An unreadable listed worktree exited 0; the detached-commit advice was missing for a locked worktree whose directory is gone; `status` printed a read error for a run whose worktree is gone; tests for the detached lines.
+
+Left: the review line under a gate nothing waits on; two keep lines for a worktree moved below `.worktrees/`.
+
+## Round 4 — `ec6431e..41673a7` (2026-12-25)
+
+Both lanes. Confirmed and fixed in `cd6b854`:
+
+- **Regression, reproduced (`round4-repro.sh`, 3.1), Antigravity.** A worktree renamed with `git worktree move` and detached was not matched by directory name, so branch and state went. Fixed by reading git's own entry for the worktree in place of the name match. This also closes 3.2, a main checkout named like the phase that kept a run for ever.
+- `status` read the main checkout's HEAD for a worktree without its `.git` file. Both lanes. First judged not worth fixing on DeepSeek's report; that was wrong.
+
+Not this PR: an unreadable worktree on the ordinary path exits 0, the same on `develop` (#649). Both lanes.
+
+Rejected: DeepSeek, a directory that exists and cannot be opened should be a failed read: it is there, so the keep is right.
+
+## Round 5 — `41673a7..2c31810` (2026-12-25)
+
+- 5a, Antigravity (`gemini-4-neon-high`, the operator's default from this date) on `41673a7..cd6b854`: no wrong deletion. A project that is itself a worktree named like the phase was named for removal; fixed in `2c31810`. Left: relative `gitdir` paths with a moved, locked, deleted worktree; a dangling or non-git `.git`.
+- 5b, Antigravity on `cd6b854..2c31810`: no findings.
+- 5b, DeepSeek on `41673a7..2c31810`: one should-fix, a worktree git filed under a suffixed name, whose recorded path also stopped resolving. Traced, not reproduced; loses a merged branch's name and the run state, no work. Filed as #650, with its minor test finding.
+
 ## State
 
-`ec6431e` is the last reviewed commit. The note is not recorded: the operator named two lanes and only DeepSeek reviewed round 3.
+`2c31810` is the last reviewed commit. Both lanes completed; the note on it names both.
