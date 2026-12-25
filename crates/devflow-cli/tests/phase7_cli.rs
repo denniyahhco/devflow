@@ -2178,14 +2178,20 @@ fn cleanup_keeps_a_finished_run_whose_worktree_git_moved() {
     );
 }
 
-/// #643: the project is a linked worktree of a main checkout that is itself named like the
-/// phase's worktree: that checkout is not taken for it, so the finished run is closed out.
+/// #643: the project is a linked worktree, and it or its main checkout is itself named like
+/// the phase's worktree: neither is taken for it, so the finished run is closed out.
 #[test]
 fn cleanup_does_not_take_the_main_checkout_for_the_recorded_worktree() {
+    for (main, project) in [("phase-41", "dev"), ("main", "phase-41")] {
+        closes_out_beside_a_checkout_named_like_the_worktree(main, project);
+    }
+}
+
+fn closes_out_beside_a_checkout_named_like_the_worktree(main: &str, project: &str) {
     let home = common::HermeticHome::new();
     let parent = tempfile::tempdir().unwrap();
-    let main = parent.path().join("phase-41");
-    let root = parent.path().join("dev");
+    let main = parent.path().join(main);
+    let root = parent.path().join(project);
     fs::create_dir(&main).unwrap();
     init_repo(&main);
     git(&main, &["checkout", "-q", "--detach"]);

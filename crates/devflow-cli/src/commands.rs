@@ -2541,7 +2541,10 @@ fn cleanup_finished_state(
         // removed, or `git worktree move` moved it), so git's own registration of the
         // worktree says where it is now.
         let registered = match registered_worktree(project_root, recorded) {
-            Ok(registered) => registered,
+            // The project can itself be a worktree of that name, which is not the run's.
+            Ok(registered) => {
+                registered.filter(|path| !crate::run_ownership::same_path(project_root, path))
+            }
             Err(why) => {
                 return unsettled(format!(
                     "git's registration of the worktree it recorded could not be read ({why})"
@@ -2671,7 +2674,8 @@ fn cleanup_finished_state(
 /// Where git has the worktree a run recorded at `recorded` now, or `None` once git holds
 /// no registration for it. Git files a worktree under the directory name it was created
 /// with (`worktrees/<name>` in the common git directory) and keeps that name when
-/// `git worktree move` moves or renames it; the main checkout has no such entry.
+/// `git worktree move` moves or renames it; the main checkout has no such entry. The entry can
+/// be another worktree's, one created under that name once the run's was gone.
 fn registered_worktree(project_root: &Path, recorded: &Path) -> Result<Option<PathBuf>, String> {
     let Some(name) = recorded.file_name() else {
         return Ok(None);
