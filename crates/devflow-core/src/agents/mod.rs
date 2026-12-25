@@ -328,11 +328,11 @@ fn health_probe_error(command: &str, error: &std::io::Error) -> String {
     if error.kind() == std::io::ErrorKind::TimedOut {
         format!(
             "{HEALTH_CHECK_TIMED_OUT}: `{command}` did not finish within {}s",
-            opencode::PROBE_TIMEOUT.as_secs()
+            probe::PROBE_TIMEOUT.as_secs()
         )
     } else if error
         .get_ref()
-        .is_some_and(|inner| inner.is::<opencode::ProbeLeftLiveGroupMember>())
+        .is_some_and(|inner| inner.is::<probe::ProbeLeftLiveGroupMember>())
     {
         // #584 item 13: the probe ran; it is not ready, not slow.
         format!("`{command}` exited and left a process of its group running")
@@ -359,6 +359,7 @@ pub mod codex;
 pub mod hermes;
 pub mod opencode;
 pub mod pi;
+mod probe;
 
 pub use antigravity::AntigravityDriver;
 pub use claude::ClaudeDriver;
@@ -438,7 +439,7 @@ mod tests {
         // is neither a timeout nor a failure to run it.
         let left = health_probe_error(
             "opencode providers list",
-            &std::io::Error::other(opencode::ProbeLeftLiveGroupMember),
+            &std::io::Error::other(probe::ProbeLeftLiveGroupMember),
         );
         assert_eq!(
             left,
@@ -485,7 +486,7 @@ mod tests {
         let program = |kind: AgentKind| driver_for(kind).build_command(PhaseId::new(0), "", &[]).0;
 
         if crate::test_support::in_child_test(NAME) {
-            let bound = opencode::PROBE_TIMEOUT + std::time::Duration::from_secs(5);
+            let bound = probe::PROBE_TIMEOUT + std::time::Duration::from_secs(5);
             for kind in KINDS {
                 let state = crate::state::State::new(
                     PhaseId::new(0),

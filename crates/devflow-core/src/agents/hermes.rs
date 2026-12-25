@@ -58,7 +58,7 @@ impl AgentDriver for HermesDriver {
         // probe fails closed with a `HEALTH_CHECK_TIMED_OUT` error.
         let mut cmd = std::process::Command::new("hermes");
         cmd.arg("--version").stdin(std::process::Stdio::null());
-        let output = super::opencode::spawn_with_timeout(&mut cmd, super::opencode::PROBE_TIMEOUT)
+        let output = super::probe::spawn_with_timeout(&mut cmd, super::probe::PROBE_TIMEOUT)
             .map_err(|e| super::health_probe_error("hermes --version", &e))?;
         if output.status.success() {
             Ok(())
@@ -261,7 +261,7 @@ Available Toolsets:
                 err.starts_with(crate::agents::HEALTH_CHECK_TIMED_OUT),
                 "a timed-out probe must carry the named timeout prefix (#287): {err}"
             );
-            let bound = crate::agents::opencode::PROBE_TIMEOUT + std::time::Duration::from_secs(5);
+            let bound = crate::agents::probe::PROBE_TIMEOUT + std::time::Duration::from_secs(5);
             assert!(
                 started.elapsed() < bound,
                 "health must return within {bound:?}, took {:?}",
