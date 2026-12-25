@@ -1706,7 +1706,7 @@ fn refuse_an_existing_run(phase: PhaseId, state: &StateFact) -> Result<(), CliEr
         StateFact::Finished => Err(CliError::Message(format!(
             "phase {phase} finished (its Validate passed), and `start` runs only a new phase \
              — refusing to start; nothing was written. To end it, close the phase out, then remove \
-             its run with `devflow discard --phase {phase}`"
+             its run with `devflow cleanup`"
         ))),
         _ => Ok(()),
     }
@@ -1714,7 +1714,7 @@ fn refuse_an_existing_run(phase: PhaseId, state: &StateFact) -> Result<(), CliEr
 
 /// `resume`'s guards (52.1 D-09.1), pure over `facts`: [`launch_guards`]' live row,
 /// then the states `resume` does not continue, each naming the one verb that applies:
-/// a finished run (the close-out or `discard`), no state (`start`), and a state that
+/// a finished run (the close-out, then `cleanup`), no state (`start`), and a state that
 /// does not load (`discard`). A reservation-only state is refused after the guard
 /// write, by [`refuse_unprepared_run`].
 pub(crate) fn resume_guards(phase: PhaseId, facts: &GuardFacts) -> Result<(), CliError> {
@@ -1723,7 +1723,7 @@ pub(crate) fn resume_guards(phase: PhaseId, facts: &GuardFacts) -> Result<(), Cl
         StateFact::Finished => format!(
             "phase {phase} finished (its Validate passed), so there is nothing to resume; \
              nothing was written. To end it, close the phase out, then remove its run with \
-             `devflow discard --phase {phase}`"
+             `devflow cleanup`"
         ),
         StateFact::Missing => format!(
             "phase {phase} has no active DevFlow state, so there is nothing to resume; nothing \
@@ -1752,9 +1752,9 @@ fn refuse_a_live_runner(
     // 52.1 D-26 clarification: after the stop, the verb that acts on what it leaves.
     let then = match facts.state {
         StateFact::Incomplete { .. } => format!("devflow resume --phase {phase}"),
-        StateFact::Finished | StateFact::Unloadable { .. } => {
-            format!("devflow discard --phase {phase}")
-        }
+        // #643: a finished run is removed with `cleanup`, which keeps its results.
+        StateFact::Finished => "devflow cleanup".to_string(),
+        StateFact::Unloadable { .. } => format!("devflow discard --phase {phase}"),
         StateFact::Missing | StateFact::ReservationOnly => verb.rerun(phase),
     };
     Err(CliError::Message(format!(
@@ -1943,6 +1943,9 @@ pub(crate) fn cleanup(project_root: &Path) -> Result<(), CliError> {
         }
         outcome
     };
+    // A worktree whose directory was deleted by hand is still registered until git
+    // prunes it. Pruned first, its run is read as one with no worktree left, in this pass.
+    worktree::prune(project_root)?;
     let worktrees = worktree::list(project_root)?;
     for wt in worktrees
         .iter()
@@ -1964,7 +1967,15 @@ pub(crate) fn cleanup(project_root: &Path) -> Result<(), CliError> {
                     "{}",
                     crate::run_ownership::unrecorded_worktree_keep_line(
                         &wt.path,
-                        crate::run_ownership::derived_worktree_phase(project_root, wt),
+                        // #643: `discard` would take a finished run of that phase with it,
+                        // so the line names `git worktree remove` there.
+                        crate::run_ownership::derived_worktree_phase(project_root, wt).filter(
+                            |phase| {
+                                !states
+                                    .iter()
+                                    .any(|state| state.phase == *phase && state.finished)
+                            },
+                        ),
                     )
                 );
                 outcomes.push(CleanupOutcome::Kept);
@@ -2258,10 +2269,36 @@ fn cleanup_phase_worktree(
     }
     let held = cleanup_worktree_holds(project_root, wt, existing);
     if !held.is_empty() {
+        // #643: a finished run is cleanup's to remove once that is safe. `discard` would
+        // drop its results from the recalibration trigger, so its keep line never names it.
+        let way_on = if finished_run(existing) {
+            let (base, _) = discard_base(project_root, existing);
+            match wt.branch {
+                // Nothing to check out in a directory that is gone.
+                None if matches!(wt.path.symlink_metadata(), Err(err) if err.kind() == std::io::ErrorKind::NotFound) => {
+                    "run `devflow cleanup` again then".to_string()
+                }
+                Some(_) => format!(
+                    "cleanup removes it once its branch is merged into `{base}` and the \
+                     worktree is clean: run `devflow cleanup` again then"
+                ),
+                None => format!(
+                    "put any commit made on the detached HEAD on a branch of its own first, \
+                     since nothing else keeps it; cleanup removes the worktree once it has its \
+                     branch {} checked out, that branch is merged into `{base}` and the \
+                     worktree is clean: run `devflow cleanup` again then",
+                    crate::run_ownership::recorded_branch(phase)
+                ),
+            }
+        } else {
+            format!(
+                "run `devflow discard --phase {phase}` to remove the worktree, the run's state \
+                 and the branch (discard refuses a branch with commits not merged into the base \
+                 unless you name it)"
+            )
+        };
         println!(
-            "keeping worktree {} for phase {phase} ({}): {}; run `devflow discard --phase \
-             {phase}` to remove the worktree, the run's state and the branch (discard refuses \
-             a branch with commits not merged into the base unless you name it)",
+            "keeping worktree {} for phase {phase} ({}): {}; {way_on}",
             wt.path.display(),
             run_description(existing),
             held.join(", and ")
@@ -2311,16 +2348,23 @@ fn cleanup_phase_worktree(
             true
         }
     };
-    // #552: a kept branch keeps the run state too, so `devflow discard --phase N` still
-    // reads the run's recorded base for it. A state that records another worktree still
+    // #552: a kept branch keeps the run state too, so the verb that removes the branch
+    // later (`cleanup` again for a finished run, else `discard`) still reads the run's
+    // recorded base for it. A state that records another worktree still
     // owns that one and is kept (OPS-02, 999.213).
     let state_removed = match existing {
         workflow::Existing::Missing => true,
         workflow::Existing::Loaded(_) if !state_owns_worktree => true,
         workflow::Existing::Loaded(_) | workflow::Existing::Unloadable(_) if !branch_removed => {
+            // #643: a finished run's keep line names `cleanup`, never `discard`.
+            let way_on = if finished_run(existing) {
+                "`devflow cleanup` again".to_string()
+            } else {
+                format!("`devflow discard --phase {phase}`")
+            };
             eprintln!(
                 "keeping run state {} for phase {phase}: its branch was not deleted; run \
-                 `devflow discard --phase {phase}` once the branch can be deleted",
+                 {way_on} once the branch can be deleted",
                 workflow::state_path(project_root, phase).display()
             );
             false
@@ -2363,6 +2407,17 @@ fn cleanup_worktree_holds(
             )),
         },
     }
+    // Cleanup pruned the worktrees whose directory is gone, and git prunes no locked one.
+    if matches!(wt.path.symlink_metadata(), Err(err) if err.kind() == std::io::ErrorKind::NotFound)
+    {
+        held.push(format!(
+            "its directory is gone and git still lists it, as it does a locked worktree; run \
+             `git worktree unlock {}` first{}",
+            wt.path.display(),
+            detached_commit_first(wt)
+        ));
+        return held;
+    }
     match uncommitted_changes(&wt.path) {
         Ok(0) => {}
         Ok(1) => held.push("it holds 1 uncommitted change".to_string()),
@@ -2376,8 +2431,8 @@ fn cleanup_worktree_holds(
 
 /// D-09.5 for a phase with a state file and no recorded worktree, whose run is not
 /// live. Its derived worktree may still be on disk (#177). A dead start's reservation
-/// has only its state removed. Every other state is kept, naming the verb that
-/// removes it. The [removal line](crate::run_ownership::dead_reservation_removed_line)
+/// has only its state removed. A finished run goes to [`cleanup_finished_state`]. Every
+/// other state is kept, naming the verb that removes it. The [removal line](crate::run_ownership::dead_reservation_removed_line)
 /// and the [keep reason](crate::run_ownership::kept_state_keep_reason) for a finished
 /// or unloadable state describe a derived worktree when it is on disk (WR-01).
 fn cleanup_state_only(
@@ -2413,6 +2468,9 @@ fn cleanup_state_only(
             };
         }
         workflow::Existing::Loaded(state) if incomplete_run(state) => incomplete_run_keep(state),
+        workflow::Existing::Loaded(state) if state.finished => {
+            return cleanup_finished_state(project_root, phase, existing);
+        }
         workflow::Existing::Loaded(_) | workflow::Existing::Unloadable(_) => {
             crate::run_ownership::kept_state_keep_reason(
                 project_root,
@@ -2427,6 +2485,269 @@ fn cleanup_state_only(
         path.display()
     );
     CleanupOutcome::Kept
+}
+
+/// Whether `existing` is a run that finished (#643): the run whose keep lines name
+/// `devflow cleanup`, never `devflow discard`, which drops its results from the
+/// recalibration trigger.
+fn finished_run(existing: &workflow::Existing) -> bool {
+    matches!(existing, workflow::Existing::Loaded(state) if state.finished)
+}
+
+/// #643: a finished run that the worktree pass did not take (a `--no-worktree` run, or
+/// one whose worktree was removed by hand, or by a cleanup whose branch delete then
+/// failed), whose run is not live. Nothing is removed while the worktree the run recorded
+/// is still there: one git still lists, or a directory still on disk. The worktrees are
+/// listed again here, under the phase's holder. Then, once the phase's derived branch has
+/// no commit outside the run's recorded base and no checkout holds it, the branch is
+/// deleted and then the state is removed, so `cleanup` is enough to close out every
+/// finished, merged run. The branch goes first, counted against the base the state
+/// records (#552): a state removed ahead of it would lose that base. Otherwise the state
+/// is kept, naming what holds it and `devflow cleanup` again, never `discard`. A read
+/// that fails keeps everything and is unsettled.
+fn cleanup_finished_state(
+    project_root: &Path,
+    phase: PhaseId,
+    existing: &workflow::Existing,
+) -> CleanupOutcome {
+    let (base, git) = discard_base(project_root, existing);
+    let branch = crate::run_ownership::recorded_branch(phase);
+    let state_file = workflow::state_path(project_root, phase);
+    let keep = |why: String| {
+        println!(
+            "keeping run state {} for phase {phase} ({}): {why}, then run `devflow cleanup` \
+             again",
+            state_file.display(),
+            run_description(existing)
+        );
+        CleanupOutcome::Kept
+    };
+    let unsettled = |why: String| {
+        eprintln!(
+            "keeping run state {} for phase {phase}: {why}; run `devflow cleanup` again once \
+             that is settled",
+            state_file.display()
+        );
+        CleanupOutcome::Unsettled
+    };
+    let worktrees = match worktree::list(project_root) {
+        Ok(worktrees) => worktrees,
+        Err(err) => return unsettled(format!("the worktrees could not be listed ({err})")),
+    };
+    if let workflow::Existing::Loaded(state) = existing
+        && let Some(recorded) = state.worktree_path.as_deref()
+    {
+        // The recorded path need not resolve any more (`.worktrees` was a symlink since
+        // removed, or `git worktree move` moved it), so git's own registration of the
+        // worktree says where it is now.
+        let registered = match registered_worktree(project_root, recorded) {
+            // The project can itself be a worktree of that name, which is not the run's.
+            Ok(registered) => {
+                registered.filter(|path| !crate::run_ownership::same_path(project_root, path))
+            }
+            Err(why) => {
+                return unsettled(format!(
+                    "git's registration of the worktree it recorded could not be read ({why})"
+                ));
+            }
+        };
+        if let Some(wt) = worktrees.iter().find(|wt| {
+            crate::run_ownership::same_path(recorded, &wt.path)
+                || registered
+                    .as_deref()
+                    .is_some_and(|path| crate::run_ownership::same_path(path, &wt.path))
+        }) {
+            let path = wt.path.display();
+            let detached = match wt.branch {
+                Some(_) => "",
+                None => {
+                    " (its HEAD is detached: put any commit made there on a branch of its own \
+                     first)"
+                }
+            };
+            match wt.path.symlink_metadata() {
+                Ok(_) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    return keep(format!(
+                        "git still lists the worktree it recorded, at {path}, whose directory \
+                         is gone, as it does a locked worktree; run `git worktree unlock \
+                         {path}`{}",
+                        detached_commit_first(wt)
+                    ));
+                }
+                Err(err) => {
+                    return unsettled(format!(
+                        "whether the worktree it recorded, {path}, is still on disk could not \
+                         be read ({err})"
+                    ));
+                }
+            }
+            return keep(format!(
+                "the worktree it recorded is still there, at {path}, a path cleanup removes no \
+                 worktree from; remove it with `git worktree remove {path}`{detached}"
+            ));
+        }
+        if let Some(path) = registered {
+            return unsettled(format!(
+                "git holds a registration for the worktree it recorded, at {}, and does not \
+                 list it",
+                path.display()
+            ));
+        }
+        // A project moved or renamed since takes its worktrees along, and the recorded
+        // path is absolute, so the same directory name under this project's own
+        // `.worktrees` is looked at too.
+        let moved = recorded
+            .file_name()
+            .map(|name| worktree::worktrees_dir(project_root).join(name));
+        for path in std::iter::once(recorded).chain(moved.as_deref()) {
+            match path.symlink_metadata() {
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Ok(_) => {
+                    return keep(format!(
+                        "the worktree it recorded is no longer one git lists, and {} is still \
+                         on disk; save what you need from that directory and remove it",
+                        path.display()
+                    ));
+                }
+                Err(err) => {
+                    return unsettled(format!(
+                        "whether the worktree it recorded, {}, is still on disk could not be \
+                         read ({err})",
+                        path.display()
+                    ));
+                }
+            }
+        }
+    }
+    let branch_deleted = match local_branch_exists(project_root, &branch) {
+        Err(why) => {
+            return unsettled(format!(
+                "whether its branch {branch} exists could not be read ({why})"
+            ));
+        }
+        Ok(false) => false,
+        Ok(true) => {
+            match git.commits_not_in_develop(&branch) {
+                Ok(0) => {}
+                Ok(count) => {
+                    return keep(format!(
+                        "its branch {branch} has {}; merge it into `{base}`",
+                        unmerged_commits(count, &base)
+                    ));
+                }
+                Err(err) => {
+                    return unsettled(format!(
+                        "its branch {branch} could not be checked for commits not merged into \
+                         `{base}` ({err})"
+                    ));
+                }
+            }
+            if let Some(checkout) = worktrees
+                .iter()
+                .find(|wt| wt.branch.as_deref() == Some(branch.as_str()))
+            {
+                return keep(format!(
+                    "its merged branch {branch} is checked out at {}; switch that checkout to \
+                     another branch",
+                    checkout.path.display()
+                ));
+            }
+            if let Err(err) = git.delete_branch(&branch, true) {
+                return unsettled(format!("its branch {branch} could not be deleted ({err})"));
+            }
+            println!("deleted merged branch {branch}");
+            true
+        }
+    };
+    if clear_run_state(project_root, phase) {
+        CleanupOutcome::Removed
+    } else if branch_deleted {
+        // The branch went and the state did not: part-removed, so the summary does not
+        // say nothing was removed.
+        CleanupOutcome::PartlyRemoved
+    } else {
+        CleanupOutcome::Unsettled
+    }
+}
+
+/// Where git has the worktree a run recorded at `recorded` now, or `None` once git holds
+/// no registration for it. Git files a worktree under the directory name it was created
+/// with (`worktrees/<name>` in the common git directory) and keeps that name when
+/// `git worktree move` moves or renames it; the main checkout has no such entry. The entry can
+/// be another worktree's, one created under that name once the run's was gone.
+fn registered_worktree(project_root: &Path, recorded: &Path) -> Result<Option<PathBuf>, String> {
+    let Some(name) = recorded.file_name() else {
+        return Ok(None);
+    };
+    let output = devflow_core::git::git_command(project_root)
+        .args(["rev-parse", "--git-common-dir"])
+        .output()
+        .map_err(|err| err.to_string())?;
+    if !output.status.success() {
+        return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
+    }
+    let common = String::from_utf8_lossy(&output.stdout);
+    let entry = project_root
+        .join(common.trim_end_matches('\n'))
+        .join("worktrees")
+        .join(name);
+    match std::fs::read_to_string(entry.join("gitdir")) {
+        // The path of the worktree's `.git` file, relative to the entry if not absolute.
+        Ok(gitdir) => Ok(entry
+            .join(gitdir.trim_end_matches('\n'))
+            .parent()
+            .map(Path::to_path_buf)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err.to_string()),
+    }
+}
+
+/// What a keep line adds to `git worktree unlock` for a worktree whose directory is gone:
+/// with its HEAD detached, that registration alone may hold the commit, and `cleanup`
+/// prunes it once unlocked. Empty with a branch checked out.
+fn detached_commit_first(wt: &worktree::WorktreeInfo) -> String {
+    match wt.branch {
+        Some(_) => String::new(),
+        None => format!(
+            " (its HEAD is detached: before that, put its commit on a branch with `git branch \
+             <name> {}` if nothing else keeps it)",
+            wt.head
+        ),
+    }
+}
+
+/// Whether the local branch `branch` exists. A git that cannot run, or that answers
+/// anything but "yes" or "no", is an error: [`GitFlow::branch_exists`] reads both as
+/// "no", which would pass an unread branch off as absent.
+fn local_branch_exists(project_root: &Path, branch: &str) -> Result<bool, String> {
+    let output = devflow_core::git::git_command(project_root)
+        .args(["show-ref", "--verify", "--quiet"])
+        .arg(format!("refs/heads/{branch}"))
+        .output()
+        .map_err(|error| format!("git could not run: {error}"))?;
+    match output.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => Err(format!(
+            "git show-ref exited {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        )),
+    }
+}
+
+/// The warning `discard` prints once it has recorded the discard of a finished run and
+/// before it removes anything (#643): the discard goes ahead, and the run's results leave
+/// the recalibration trigger with it. A discard that is refused prints no warning.
+fn finished_discard_warning(phase: PhaseId, existing: &workflow::Existing) -> Option<String> {
+    finished_run(existing).then(|| {
+        format!(
+            "warning: phase {phase}'s run finished, and discarding it drops its Jev results \
+             from the recalibration trigger; `devflow cleanup` removes a finished run once \
+             its branch is merged, and keeps them"
+        )
+    })
 }
 
 /// Whether `state` is a run that has not finished: one that stopped, or one a start
@@ -2547,6 +2868,9 @@ pub(crate) fn discard(
     refuse_discard_of_a_checked_out_branch(phase, &items)?;
     refuse_discard_of_branch(phase, &items, delete_unmerged_branch)?;
     let recorded = record_run_discarded(project_root, phase, &existing)?;
+    if let Some(warning) = finished_discard_warning(phase, &existing) {
+        eprintln!("{warning}");
+    }
     let removed = remove_discarded(project_root, phase, &git, &items);
     let debris_removed = remove_discarded_debris(project_root, phase, &debris);
     let result = removed.and(debris_removed);
@@ -3398,7 +3722,7 @@ impl RunStatus {
                  it to stop, or run {stop}"
             ),
             RunStatus::Finished => {
-                format!("{word} — close the phase out, then remove its run with {discard}")
+                format!("{word} — close the phase out, then remove its run with `devflow cleanup`")
             }
             RunStatus::Stopped { resume } => {
                 format!("{word} — continue it with {resume}, or remove it with {discard}")
@@ -5032,6 +5356,7 @@ fn brief_gate_lines(project_root: &Path, gate: &OpenGate, several: bool, now: u6
         .into_iter()
         .map(|line| format!("  {line}"))
         .collect();
+    lines.extend(sign_off_review_lines(project_root, gate));
     if let Some(rate_limit) =
         rate_limit_view::gate_rate_limit_lines(project_root, phase, stage, read_at)
     {
@@ -5219,6 +5544,43 @@ fn render_pending_gate_banner(project_root: &Path, open: &[OpenGate], now: u64) 
     ))
 }
 
+/// #644: under a gate that takes a sign-off, whether the newest external review note
+/// covers the code, as [`crate::review_cover::sentence`] reads it when `status` runs. The
+/// gate's stored context carries the same sentence from when the gate opened, past the
+/// point where `status` cuts the context, and the code can change while the gate waits.
+/// Empty for any other gate, for a gate file or a run state that does not read, for a run
+/// whose worktree is gone or is no longer a checkout, and for a repository that records no external reviews.
+fn sign_off_review_lines(project_root: &Path, gate: &OpenGate) -> Vec<String> {
+    let path = Gates::gate_path(project_root, gate.phase, gate.stage);
+    let kind = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| crate::pipeline_gate::parse_gate_file(&text))
+        .and_then(|file| file.gate_kind);
+    if !matches!(
+        kind,
+        Some(GateKind::HumanNeeded | GateKind::DisagreementOverHumanNeeded)
+    ) {
+        return Vec::new();
+    }
+    // The state names the checkout the gate is about; without it any reading would be of
+    // some other checkout's HEAD.
+    let Ok(state) = workflow::load_state(project_root, gate.phase) else {
+        return Vec::new();
+    };
+    let root = crate::pipeline_outcomes::evidence_root(project_root, &state);
+    // With the worktree gone, or its `.git` file, git has nowhere to read from, or walks up
+    // to the main checkout and answers for that one's HEAD.
+    if state.worktree_path.is_some() && !root.join(".git").exists() {
+        return Vec::new();
+    }
+    let sentence = crate::review_cover::sentence(&root);
+    wrap_words(sentence.trim(), STATUS_WRAP_COLUMNS - 2)
+        .into_iter()
+        .filter(|line| !line.is_empty())
+        .map(|line| format!("  {line}"))
+        .collect()
+}
+
 /// [`render_pending_gate_banner`]'s gates without its rules and label: what `status`
 /// prints by default (#513, D-16). `None` when no gate is open.
 fn render_pending_gates(project_root: &Path, open: &[OpenGate], now: u64) -> Option<String> {
@@ -5249,8 +5611,12 @@ fn render_pending_gates(project_root: &Path, open: &[OpenGate], now: u64) -> Opt
             ),
             None => ("", String::new()),
         };
+        let review: String = sign_off_review_lines(project_root, gate)
+            .iter()
+            .map(|line| format!("{line}\n"))
+            .collect();
         banner.push_str(&format!(
-            "{marker}: {cause}phase {} {stage} ({})\n  {context}\n{relaunch}{}",
+            "{marker}: {cause}phase {} {stage} ({})\n  {context}\n{review}{relaunch}{}",
             gate.phase,
             format_age(&gate.timestamp),
             banner_answer_lines(project_root, gate),
@@ -9794,6 +10160,113 @@ mod tests {
         serde_json::to_string_pretty(&file).unwrap()
     }
 
+    /// #644: under a gate that takes a sign-off, `status` says whether an external review
+    /// covers the code as it is when `status` runs, on lines of its own that the display
+    /// cut of the stored context cannot drop. It reads the run's worktree, not the main
+    /// checkout (whose HEAD is reviewed here), and says nothing once the run's state is
+    /// gone. Control: a gate of another kind gets none.
+    #[test]
+    fn status_says_under_a_sign_off_gate_whether_a_review_covers_the_code() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let git = |args: &[&str]| {
+            let output = devflow_core::test_support::git_command(root)
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+                .args(["-c", "commit.gpgsign=false"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8_lossy(&output.stdout).trim().to_string()
+        };
+        let commit = |text: &str| {
+            std::fs::write(root.join("a"), text).unwrap();
+            git(&["add", "a"]);
+            git(&["commit", "-q", "-m", text]);
+            git(&["rev-parse", "HEAD"])
+        };
+        let review = |commit: &str| {
+            git(&[
+                "notes",
+                "--ref=refs/notes/external-review",
+                "add",
+                "-m",
+                "reviewed",
+                commit,
+            ]);
+        };
+        git(&["init", "-q"]);
+        let first = commit("one");
+        review(&first);
+        // Inside the main checkout, as a run's is: git run in it without its `.git` file
+        // answers for the main checkout.
+        let worktree = root.join(".worktrees").join("phase-6441");
+        let wt = worktree.to_str().unwrap();
+        git(&["worktree", "add", "-q", "-b", "feature/phase-6441", wt]);
+        std::fs::write(worktree.join("a"), "two").unwrap();
+        git(&["-C", wt, "commit", "-q", "-a", "-m", "two"]);
+        let head = git(&["-C", wt, "rev-parse", "HEAD"]);
+
+        let (phase, stage) = (PhaseId::new(6441), Stage::Validate);
+        let mut state = State::new(phase, AgentKind::Claude, Mode::Auto, root.to_path_buf());
+        state.stage = stage;
+        state.worktree_path = Some(worktree.clone());
+        workflow::save_state(&state).unwrap();
+        let views = |kind: GateKind| {
+            let file = GateFile {
+                phase,
+                stage,
+                context: format!("{} cut", "c".repeat(GATE_CONTEXT_DISPLAY_CHARS)),
+                timestamp: "0".to_owned(),
+                gate_id: "644a644a644a644a".to_owned(),
+                gate_kind: Some(kind),
+                gsd_status: None,
+                not_before: None,
+            };
+            let path = Gates::gate_path(root, phase, stage);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, serde_json::to_string_pretty(&file).unwrap()).unwrap();
+            let open = Gates::list_open(root);
+            assert_eq!(open.len(), 1, "premise: the gate is open");
+            [
+                brief_gate_lines(root, &open[0], false, 10_000).join("\n"),
+                render_pending_gate_banner(root, &open, 10_000).unwrap(),
+            ]
+            .map(|view| view.split_whitespace().collect::<Vec<_>>().join(" "))
+        };
+        const CHANGED: &str = "Warning: code changed after the newest external review note";
+        const COVERED: &str = "covers the code committed at HEAD";
+        for kind in [GateKind::HumanNeeded, GateKind::DisagreementOverHumanNeeded] {
+            for view in views(kind) {
+                assert!(view.contains(CHANGED), "{kind:?}: {view}");
+            }
+        }
+        for view in views(GateKind::GapsFound) {
+            assert!(!view.contains("external review"), "control: {view}");
+        }
+        // Read when `status` runs: the same gate, once the new code is reviewed.
+        review(&head);
+        for view in views(GateKind::HumanNeeded) {
+            assert!(view.contains(COVERED) && !view.contains(CHANGED), "{view}");
+        }
+        std::fs::remove_file(worktree.join(".git")).unwrap();
+        for view in views(GateKind::HumanNeeded) {
+            assert!(!view.contains("external review"), "no checkout: {view}");
+        }
+        std::fs::remove_dir_all(&worktree).unwrap();
+        for view in views(GateKind::HumanNeeded) {
+            assert!(!view.contains("external review"), "no worktree: {view}");
+        }
+        workflow::clear_state(root, phase).unwrap();
+        for view in views(GateKind::HumanNeeded) {
+            assert!(!view.contains("external review"), "no state: {view}");
+        }
+    }
+
     /// #414, D-20: a gate published between a read that found no file and anything
     /// after it is reported from that read, as not written, never as unreadable.
     #[test]
@@ -11437,6 +11910,7 @@ mod tests {
         };
         const LIVE: &str = "holds the runner lock";
         const FINISHED: &str = "finished (its Validate passed)";
+        let cleanup = "`devflow cleanup`".to_string();
         const INCOMPLETE: &str = "has an incomplete run at its code stage";
         const UNLOADABLE: &str = "does not load (not json)";
         const GATES: &str = "gate files are left with no run to answer them";
@@ -11460,7 +11934,7 @@ mod tests {
                     ..GuardFacts::default()
                 },
                 FINISHED,
-                &discard,
+                &cleanup,
             ),
             (
                 "incomplete",
@@ -11694,7 +12168,10 @@ mod tests {
             state.stopped = true;
             state.finished = true;
         });
-        row("finished", &finished, "finished", &[&discard]);
+        row("finished", &finished, "finished", &["`devflow cleanup`"]);
+        // #643: a discard drops the run's results from the recalibration trigger.
+        let line = run_status(root, phase, &finished).unwrap().line(phase);
+        assert!(!line.contains("discard"), "a finished run: {line}");
         let stopped = loaded(&|state| state.stopped = true);
         row("stopped", &stopped, "stopped", &[&resume, &discard]);
         row("crashed", &loaded(&|_| {}), "crashed", &[&resume, &discard]);
@@ -20615,6 +21092,10 @@ mod tests {
             needles: needles.iter().map(|n| (*n).to_string()).collect(),
             absent: Vec::new(),
         };
+        let refuse_without = |needles: &[&str], absent: &[&str]| Expect::Refuse {
+            needles: needles.iter().map(|n| (*n).to_string()).collect(),
+            absent: absent.iter().map(|n| (*n).to_string()).collect(),
+        };
         let stopped =
             |ok: bool, needles: &[&str], absent: &[&str], stop_calls: usize| Expect::Stop {
                 ok,
@@ -20653,7 +21134,7 @@ mod tests {
             (TableVerb::Start, TableLock::Free) => match state {
                 S::None | S::ReservationOnly => Expect::Launch,
                 S::Running | S::Stopped => refuse(&["incomplete run", &resume, &discard]),
-                S::Finished => refuse(&["finished", &discard]),
+                S::Finished => refuse_without(&["finished", "`devflow cleanup`"], &[&discard]),
                 S::Unloadable => refuse(&["does not load", &discard]),
                 _ => unreachable!("a D-32 state is expected by d32_expectation"),
             },
@@ -20661,7 +21142,9 @@ mod tests {
                 S::None => refuse(&["nothing to resume", &start]),
                 S::ReservationOnly => refuse(&["never finished preparing", &start]),
                 S::Running | S::Stopped => Expect::Launch,
-                S::Finished => refuse(&["nothing to resume", &discard]),
+                S::Finished => {
+                    refuse_without(&["nothing to resume", "`devflow cleanup`"], &[&discard])
+                }
                 S::Unloadable => refuse(&["does not load", &discard]),
                 _ => unreachable!("a D-32 state is expected by d32_expectation"),
             },
@@ -20670,7 +21153,9 @@ mod tests {
                 _ => Expect::Removes,
             },
             (TableVerb::Cleanup, TableLock::Free) => match state {
-                S::ReservationOnly => Expect::Removes,
+                // #643: a finished run with no worktree and no unmerged branch is
+                // cleanup's to remove.
+                S::ReservationOnly | S::Finished => Expect::Removes,
                 _ => Expect::Keeps,
             },
             (TableVerb::Status, TableLock::Free) => Expect::Word(match state {
@@ -20791,7 +21276,8 @@ mod tests {
                 S::Running | S::Stopped | S::RunningAtGate(_) | S::StoppedAtGate(_) => {
                     refuse(&[&resume])
                 }
-                S::Finished | S::Unloadable => refuse(&[&discard]),
+                S::Finished => refuse(&["`devflow cleanup`"]),
+                S::Unloadable => refuse(&[&discard]),
                 S::None | S::AbortedLeftovers => refuse(&[]),
             },
             TableVerb::Pause => match state {
@@ -24368,7 +24854,67 @@ mod tests {
         );
     }
 
-    /// D-08: a pause on a finished run is refused naming `devflow discard`.
+    /// #643: `discard` warns before it removes a finished run, and only then; `start`
+    /// and `resume` under a finished run's live runner name `devflow cleanup`. Control:
+    /// a state that does not load still names `devflow discard`.
+    #[test]
+    fn a_finished_run_is_warned_about_at_discard_and_sent_to_cleanup() {
+        let phase = PhaseId::new(6431);
+        let mut state = State::new(phase, AgentKind::Claude, Mode::Auto, PathBuf::from("/repo"));
+        state.stopped = true;
+        assert_eq!(
+            finished_discard_warning(phase, &workflow::Existing::Loaded(state.clone())),
+            None,
+            "control: a stopped run gets no warning"
+        );
+        assert_eq!(
+            finished_discard_warning(phase, &workflow::Existing::Missing),
+            None
+        );
+        state.finished = true;
+        let warning = finished_discard_warning(phase, &workflow::Existing::Loaded(state))
+            .expect("a finished run is warned about");
+        assert!(
+            warning.starts_with("warning:")
+                && warning.contains("drops its Jev results from the recalibration trigger")
+                && warning.contains("`devflow cleanup`"),
+            "{warning}"
+        );
+
+        let live = Some(LiveRunner { pid: Some(4242) });
+        let finished = GuardFacts {
+            live_runner: live,
+            state: StateFact::Finished,
+            ..GuardFacts::default()
+        };
+        for refusal in [
+            launch_guards(phase, &finished),
+            resume_guards(phase, &finished),
+        ] {
+            let text = refusal.expect_err("a held runner lock refuses").to_string();
+            assert!(
+                text.contains("holds the runner lock")
+                    && text.contains("then run `devflow cleanup`")
+                    && !text.contains("discard"),
+                "{text}"
+            );
+        }
+        let unloadable = GuardFacts {
+            live_runner: live,
+            state: StateFact::Unloadable {
+                path: PathBuf::from("/repo/.devflow/state-6431.json"),
+                error: "not json".to_string(),
+            },
+            ..GuardFacts::default()
+        };
+        let text = launch_guards(phase, &unloadable).unwrap_err().to_string();
+        assert!(
+            text.contains(&format!("devflow discard --phase {phase}")),
+            "control: {text}"
+        );
+    }
+
+    /// D-08, #643: a pause on a finished run is refused naming `devflow cleanup`.
     #[test]
     fn pause_on_a_finished_run_is_refused() {
         let phase = PhaseId::new(5412);
@@ -24378,7 +24924,7 @@ mod tests {
                 state.stopped = true;
                 state.finished = true;
             },
-            &["finished", &format!("devflow discard --phase {phase}")],
+            &["finished", "`devflow cleanup`"],
         );
     }
 
