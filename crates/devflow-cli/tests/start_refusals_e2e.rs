@@ -949,23 +949,17 @@ fn assert_refused_without_registration(home: &common::HermeticHome, out: &Output
     );
 }
 
-/// Operator answers (2) and OD-2: `start` refuses antigravity, hermes and opencode,
-/// each with its program stubbed so only the ask check can refuse, before any unit
+/// Operator answers (2) and OD-2: `start` refuses antigravity,
+/// with its program stubbed so only the ask check can refuse, before any unit
 /// starts.
 #[test]
 fn start_refuses_an_agent_without_an_ask_registration() {
-    for (agent, program) in [
-        ("antigravity", "agy"),
-        ("hermes", "hermes"),
-        ("opencode", "opencode"),
-    ] {
-        let home = common::HermeticHome::new();
-        let repo = tempfile::tempdir().unwrap();
-        let root = repo.path();
-        init_repo(root);
-        let (out, _reaper) = start_with_agents(&home, root, &[program], &["--agent", agent]);
-        assert_refused_without_registration(&home, &out, agent);
-    }
+    let home = common::HermeticHome::new();
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    init_repo(root);
+    let (out, _reaper) = start_with_agents(&home, root, &["agy"], &["--agent", "antigravity"]);
+    assert_refused_without_registration(&home, &out, "antigravity");
 }
 
 /// Operator answer (2): a fallback agent without a registration is refused at `start`

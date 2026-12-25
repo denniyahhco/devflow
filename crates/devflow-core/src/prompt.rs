@@ -155,7 +155,7 @@ report it instead. ",
 /// `prompt.rs` interpolated identically for every agent. `StageIntent` instead
 /// carries the stage's *data* (phase, fix kind, review angles), and each
 /// adapter's `render_prompt` turns that data into its own instruction — Claude
-/// and OpenCode render the legacy slash-command text byte-for-byte, Codex
+/// renders the legacy slash-command text byte-for-byte, Codex
 /// renders a Codex-native instruction with no `/gsd-*` string.
 ///
 /// Two operator notes can ride on an intent (GATE-01, D-14), and both are
@@ -747,9 +747,9 @@ fn code_stage_prompt(phase: PhaseId, notes: &str) -> String {
     )
 }
 
-/// Render a [`StageIntent`] as the legacy Claude/OpenCode slash-command text.
+/// Render a [`StageIntent`] as the legacy Claude slash-command text.
 ///
-/// This is the byte-identical renderer: Claude and OpenCode produce exactly
+/// This is the byte-identical renderer: the agents routed through it produce exactly
 /// what `stage_prompt` produced before the migration (CONTEXT D-01 zero
 /// regression). It lives here — not in the adapters — so the two agents cannot
 /// drift apart, and the per-stage snapshot tests pin it.
@@ -1082,7 +1082,7 @@ fn workflow_validate_prompt(phase: PhaseId, workflow_root: &str, notes: &str) ->
 /// The `FullExecute` arm carries `CODE_STAGE_POLICY`, laid out as
 /// `code_stage_prompt` lays it out: command, policy, then the completion
 /// protocol last. Before Phase 47 it did not. Because `render_claude_style` is
-/// shared, every adapter routed through it (Claude, OpenCode, Hermes and
+/// shared, every adapter routed through it (Claude and
 /// Antigravity) lost the policy on every Validate loop-back, while Codex and Pi
 /// kept it through `workflow_code_prompt`. Whether an arm carries the policy is
 /// now decided by `code_policy_applies_to_fix_arm`, the same helper
@@ -1266,7 +1266,7 @@ mod tests {
 
         assert!(
             claude_prompt.contains(CODE_STAGE_POLICY),
-            "the Claude/OpenCode Code prompt must deliver the shared policy"
+            "the Claude-style Code prompt must deliver the shared policy"
         );
         assert!(
             workflow_prompt.contains(CODE_STAGE_POLICY),
@@ -1354,11 +1354,9 @@ mod tests {
         fn render_and_next(kind: AgentKind) -> (Render, Option<AgentKind>) {
             match kind {
                 AgentKind::Claude => (Render::ClaudeStyle, Some(AgentKind::Codex)),
-                AgentKind::Codex => (Render::WorkflowStyleControl, Some(AgentKind::OpenCode)),
-                AgentKind::OpenCode => (Render::ClaudeStyle, Some(AgentKind::Pi)),
+                AgentKind::Codex => (Render::WorkflowStyleControl, Some(AgentKind::Pi)),
                 AgentKind::Pi => (Render::WorkflowStyleControl, Some(AgentKind::Antigravity)),
-                AgentKind::Antigravity => (Render::ClaudeStyle, Some(AgentKind::Hermes)),
-                AgentKind::Hermes => (Render::ClaudeStyle, None),
+                AgentKind::Antigravity => (Render::ClaudeStyle, None),
             }
         }
 
@@ -1444,7 +1442,7 @@ mod tests {
 
         assert!(
             claude_prompt.ends_with(COMPLETION_PROTOCOL),
-            "the Claude/OpenCode Code prompt must keep the completion protocol last"
+            "the Claude-style Code prompt must keep the completion protocol last"
         );
         assert!(
             workflow_prompt.ends_with(COMPLETION_PROTOCOL),
@@ -1896,11 +1894,9 @@ mod tests {
         fn next_kind(kind: AgentKind) -> Option<AgentKind> {
             match kind {
                 AgentKind::Claude => Some(AgentKind::Codex),
-                AgentKind::Codex => Some(AgentKind::OpenCode),
-                AgentKind::OpenCode => Some(AgentKind::Pi),
+                AgentKind::Codex => Some(AgentKind::Pi),
                 AgentKind::Pi => Some(AgentKind::Antigravity),
-                AgentKind::Antigravity => Some(AgentKind::Hermes),
-                AgentKind::Hermes => None,
+                AgentKind::Antigravity => None,
             }
         }
         let mut kinds = Vec::new();
@@ -1982,7 +1978,7 @@ mod tests {
     #[test]
     fn every_stage_prompt_routes_questions_through_devflow_ask() {
         let prompts = every_rendered_prompt();
-        assert_eq!(prompts.len(), 6 * 10, "six drivers times ten intents");
+        assert_eq!(prompts.len(), 4 * 10, "four drivers times ten intents");
         let mut wrong = Vec::new();
         for (label, prompt) in &prompts {
             let completion = prompt
@@ -2115,7 +2111,7 @@ mod tests {
         assert!(names_triage(&renamed_back), "{renamed_back}");
     }
 
-    /// D-14/D-15 (47-CONTEXT.md): the Claude/OpenCode loop-back Code prompt is
+    /// D-14/D-15 (47-CONTEXT.md): the Claude-style loop-back Code prompt is
     /// pinned as a reviewed `insta` snapshot, so a wording change to it surfaces
     /// as a `.snap` diff in review instead of drifting unnoticed — the failure
     /// that produced Phase 47.
@@ -2157,7 +2153,7 @@ mod tests {
     /// for the policy-carrying `FullExecute` fix prompt, captured exactly as
     /// each adapter delivers it through `driver_for(kind).render_prompt`.
     ///
-    /// The four claude-style baselines (claude, opencode, hermes, antigravity)
+    /// The two claude-style baselines (claude, antigravity)
     /// are byte-identical to each other and to the
     /// `claude_style_full_execute_fix_prompt_snapshot` baseline. That redundancy
     /// is DELIBERATE, not an oversight: it is what turns an adapter silently
@@ -2180,12 +2176,8 @@ mod tests {
 
         fn snapshot_name_and_next(kind: AgentKind) -> (&'static str, Option<AgentKind>) {
             match kind {
-                AgentKind::Claude => ("full_execute_fix_prompt_claude", Some(AgentKind::OpenCode)),
-                AgentKind::OpenCode => {
-                    ("full_execute_fix_prompt_opencode", Some(AgentKind::Hermes))
-                }
-                AgentKind::Hermes => (
-                    "full_execute_fix_prompt_hermes",
+                AgentKind::Claude => (
+                    "full_execute_fix_prompt_claude",
                     Some(AgentKind::Antigravity),
                 ),
                 AgentKind::Antigravity => (
@@ -2219,7 +2211,7 @@ mod tests {
         }
         assert_eq!(
             visited.len(),
-            6,
+            4,
             "every adapter must be snapshotted exactly once"
         );
     }

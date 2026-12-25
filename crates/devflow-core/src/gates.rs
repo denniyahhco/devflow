@@ -1,7 +1,7 @@
-//! Gate file protocol — the handoff between DevFlow and a human (via Hermes).
+//! Gate file protocol — the handoff between DevFlow and a human.
 //!
 //! A *gate* is a pause point where DevFlow writes a request to
-//! `.devflow/gates/` and waits for a human (or the Hermes cron poller) to drop
+//! `.devflow/gates/` and waits for a human to drop
 //! a response file. Phase and stage are a gate's location; its gate id, fresh for
 //! every gate opened, is its identity. The protocol is:
 //!
@@ -181,7 +181,7 @@ pub struct GateResponse {
     /// Optional free-text note (e.g. what to fix on a rejection).
     #[serde(default)]
     pub note: Option<String>,
-    /// Who responded (human name, or "hermes").
+    /// Who responded: a name the answering side gives.
     #[serde(default)]
     pub responded_by: Option<String>,
 }

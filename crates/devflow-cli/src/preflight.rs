@@ -1605,28 +1605,22 @@ mod tests {
     use devflow_core::test_support::preanswer_gate;
     use devflow_core::workflow;
 
-    /// Operator answer (2): opencode, hermes and antigravity are refused by
-    /// name, each message naming the agent and `devflow_ask`; claude, codex and
+    /// Operator answer (2): antigravity is refused by
+    /// name, the message naming the agent and `devflow_ask`; claude, codex and
     /// pi pass.
     #[test]
     fn an_agent_without_an_ask_registration_is_refused_by_name() {
-        for agent in [
-            AgentKind::OpenCode,
-            AgentKind::Hermes,
-            AgentKind::Antigravity,
-        ] {
-            let refused = ensure_ask_registration(agent)
-                .expect_err(&format!("{agent} has no registration and is refused"))
-                .to_string();
-            assert!(
-                refused.contains(&agent.to_string()),
-                "the refusal does not name {agent}: {refused}"
-            );
-            assert!(
-                refused.contains("devflow_ask"),
-                "the refusal does not name devflow_ask: {refused}"
-            );
-        }
+        let refused = ensure_ask_registration(AgentKind::Antigravity)
+            .expect_err("antigravity has no registration and is refused")
+            .to_string();
+        assert!(
+            refused.contains("antigravity"),
+            "the refusal does not name antigravity: {refused}"
+        );
+        assert!(
+            refused.contains("devflow_ask"),
+            "the refusal does not name devflow_ask: {refused}"
+        );
         for agent in [AgentKind::Claude, AgentKind::Codex, AgentKind::Pi] {
             let admitted = ensure_ask_registration(agent);
             assert!(admitted.is_ok(), "{agent} is admitted: {admitted:?}");
@@ -4158,22 +4152,22 @@ mod tests {
         );
     }
 
-    /// Control for the two above: an installed opencode is still refused for
+    /// Control for the two above: an installed antigravity is still refused for
     /// an auto run, for its missing `devflow_ask` registration and not for a
     /// missing binary (the stub is on the PATH, and the installed check runs
     /// first).
     #[test]
-    fn an_opencode_fallback_is_refused_for_its_missing_ask_registration() {
+    fn an_antigravity_fallback_is_refused_for_its_missing_ask_registration() {
         const NAME: &str =
-            "preflight::tests::an_opencode_fallback_is_refused_for_its_missing_ask_registration";
+            "preflight::tests::an_antigravity_fallback_is_refused_for_its_missing_ask_registration";
         enter_path_isolated_child!(
             NAME,
-            agent_free_dir_with_agent_stub(agent_program(AgentKind::OpenCode))
+            agent_free_dir_with_agent_stub(agent_program(AgentKind::Antigravity))
         );
-        let refused = auto_fallback_check(AgentKind::OpenCode)
-            .expect_err("opencode has no devflow_ask registration")
+        let refused = auto_fallback_check(AgentKind::Antigravity)
+            .expect_err("antigravity has no devflow_ask registration")
             .to_string();
-        assert!(refused.contains("opencode"), "{refused}");
+        assert!(refused.contains("antigravity"), "{refused}");
         assert!(refused.contains("devflow_ask"), "{refused}");
         assert!(
             !refused.contains("not found"),

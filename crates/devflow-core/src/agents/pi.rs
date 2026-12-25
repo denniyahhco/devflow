@@ -142,7 +142,7 @@ impl AgentDriver for PiDriver {
             "--no-refresh",
         ])
         .stdin(std::process::Stdio::null());
-        let output = super::opencode::spawn_with_timeout(&mut cmd, super::opencode::PROBE_TIMEOUT)
+        let output = super::probe::spawn_with_timeout(&mut cmd, super::probe::PROBE_TIMEOUT)
             .map_err(|e| super::health_probe_error("pi auth check", &e))?;
         classify_auth_check(&String::from_utf8_lossy(&output.stdout), output.status.success())
             .map_err(|reason| {
@@ -411,7 +411,7 @@ mod tests {
                 err.starts_with(crate::agents::HEALTH_CHECK_TIMED_OUT),
                 "a timed-out probe must carry the named timeout prefix (#287): {err}"
             );
-            let bound = crate::agents::opencode::PROBE_TIMEOUT + std::time::Duration::from_secs(5);
+            let bound = crate::agents::probe::PROBE_TIMEOUT + std::time::Duration::from_secs(5);
             assert!(
                 started.elapsed() < bound,
                 "health must return within {bound:?}, took {:?}",

@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+### Breaking
+
+- The OpenCode and Hermes agents are removed (#648). `devflow start` already refused both, as the main agent and as a
+  fallback, because neither has a `devflow_ask` registration. `--agent opencode` and `--agent hermes` are now unknown
+  agents, a state file that names either no longer loads, and `devflow doctor` no longer checks for them. The code as it
+  was is kept at the tag `archive/opencode-hermes`
+  - `devflow-core`: `AgentKind::OpenCode`, `AgentKind::Hermes`, `agents::opencode`, `agents::hermes`, `OpenCodeDriver`
+    and `HermesDriver` are gone
+  - A Codex quota `turn.failed` is no longer set aside by an OpenCode step or error event in the same capture
+
 ## 4.0.0-alpha.4 — 2026-12-14
 
 The fourth pre-release of the v4.0 line, carrying Phases 54.1 to 54.8 and the backlog fixes merged since 4.0.0-alpha.3.

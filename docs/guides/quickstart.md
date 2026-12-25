@@ -63,7 +63,7 @@ for the full gate-answering reference.
 
 - **Rust** stable (build from source)
 - **git** 2.30+
-- An installed AI agent (Claude Code, Codex, or OpenCode)
+- An installed AI agent (Claude Code, Codex, or Pi)
 - A systemd user manager (`systemctl --user`), which runs each run's unit
 
 Verify your setup:

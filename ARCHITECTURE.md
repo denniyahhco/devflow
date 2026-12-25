@@ -60,10 +60,11 @@ Agent backends are isolated behind a trait
   extra_writable_roots) -> (program, args)`, `parse_completion(output)`, `health(state)`,
   `environment()`, `capabilities()`, `interactivity_mode(stage)`, `test_contract()`. Each
   driver owns its prompt rendering, command building, completion parsing, and health.
-- Supported `AgentKind`s (`state.rs`): `Claude`, `Codex`, `OpenCode`, `Pi`.
-  Accepted names: `claude`, `codex`, `opencode` / `open-code`, `pi`.
+- Supported `AgentKind`s (`state.rs`): `Claude`, `Codex`, `Pi`, `Antigravity`.
+  Accepted names: `claude`, `codex`, `pi`, `antigravity` (refused at launch until it has a
+  `devflow_ask` registration).
 - `driver_for(kind)` returns the boxed driver for a kind
-  (`ClaudeDriver`/`CodexDriver`/`OpenCodeDriver`/`PiDriver`).
+  (`ClaudeDriver`/`CodexDriver`/`PiDriver`/`AntigravityDriver`).
 - **Pi subagent dispatch is user-installed and capability-detected.** A user
   installs `@bacnh85/pi-subagent` at **user scope** (`pi install
   npm:@bacnh85/pi-subagent`); DevFlow never ships or manages it. `PiDriver::
@@ -190,7 +191,7 @@ warns and returns — never aborts the workflow it records), and appends are a
 single `write_all` on an `O_APPEND` handle so concurrent phase monitors'
 lines interleave without tearing. The CLI emits events at every meaningful
 step — `workflow_started`, `advance_evaluated`, `transition`, `gate_fired`,
-`notify_fired`, `loop_back`, `workflow_finished`, `advance_failed` — so any frontend (Hermes plugin, a
+`notify_fired`, `loop_back`, `workflow_finished`, `advance_failed` — so any frontend (a plugin, a
 future TUI/web UI) can observe a running loop by tailing one file instead of
 integrating with DevFlow internals. `devflow logs`/`status` read it via
 `last_events_by_phase()` (one read+parse pass over the whole log).
@@ -198,7 +199,7 @@ integrating with DevFlow internals. `devflow logs`/`status` read it via
 ## Gate protocol
 
 A gate is a pause point where DevFlow writes a request to
-`.devflow/gates/` and waits for a human (or the Hermes cron poller) to drop an
+`.devflow/gates/` and waits for a human to drop an
 answer (`crates/devflow-core/src/gates.rs`, struct `Gates`). Phase and stage are
 a gate's location; its `gate_id`, fresh for every gate opened, is its identity.
 Files per gate (the waiter's registration and the question server's pickup receipt
@@ -210,7 +211,7 @@ written durably):
   `Gates::write_gate()`.
 - `.devflow/gates/{phase:02}-{stage}.{gate_id}.response.json` — the answer
   (`GateAnswer { gate_id, approved, note, responded_by }`), written by
-  `Gates::answer()` (the `devflow gate approve|reject` CLI path) or by hand/Hermes.
+  `Gates::answer()` (the `devflow gate approve|reject` CLI path) or by hand.
 - `.devflow/gates/{phase:02}-{stage}.{gate_id}.ack.json` — the consumption claim
   (`GateAck`, `Gates::claim()`): the first process to publish it consumes the
   answer.
@@ -394,7 +395,7 @@ optional `devflow.toml` holds reliability settings and external review configura
 | Flag | Purpose |
 |---|---|
 | `--phase N` | Phase number to work on |
-| `--agent claude\|codex\|opencode` | Agent to launch |
+| `--agent claude\|codex\|pi` | Agent to launch |
 | `--mode auto\|supervise` | `auto` can finish after a passing Validate and any configured external review. `supervise` also requires approval to finish |
 | `--reviewers <list>` | Override reviewer names for the run |
 | `--review-rounds <n>` | Override the review round cap for the run |
@@ -461,7 +462,7 @@ Key modules log via `tracing`'s `info!`/`warn!`/`debug!` macros:
 
 When `DEVFLOW_LOG_FORMAT=json`, each log event is a single JSON line
 containing `timestamp`, `level`, `target`, `fields`, and optional `span`
-information — for machine consumption (e.g. Hermes watching agent output).
+information — for machine consumption (e.g. a tool watching agent output).
 This is a separate stream from `events.jsonl` (append-only workflow events);
 JSON tracing output is DevFlow's own diagnostic logging.
 
@@ -477,7 +478,7 @@ it on), and a value that does not parse is a warning.
 
 ## Extension points — adding an agent
 
-DevFlow supports four agents today (Claude Code, Codex, OpenCode, Pi) through
+DevFlow supports three agents today (Claude Code, Codex, Pi) through
 the modular `AgentDriver` contract; agent-specific code lives only in
 `agents/*.rs` and the targeted result parsing. Adding a backend today is a
 checklist — keep these in sync or tests/builds fail:

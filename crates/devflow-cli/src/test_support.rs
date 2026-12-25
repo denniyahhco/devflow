@@ -243,7 +243,7 @@ impl agents::AgentDriver for FailOnceAdapter {
 /// fresh tempdir — used to satisfy `ensure_agent_binary` and let a
 /// stage's agent spawn safely resolve to a no-op instead of a real agent
 /// CLI. This host has real
-/// `claude`/`codex`/`opencode` binaries on PATH (the identical concern
+/// `claude`/`codex`/`pi` binaries on PATH (the identical concern
 /// documented on `transition_resets_infra_failures`), so any real
 /// `launch_stage` completion here — both the recursive retry inside
 /// `run_preflight` and this test's own simulated caller continuation —
@@ -252,7 +252,7 @@ impl agents::AgentDriver for FailOnceAdapter {
 /// A PATH directory containing ONLY a `git` symlink — no agent CLIs.
 ///
 /// For tests that must guarantee `launch_stage` can never find and spawn
-/// a real `claude`/`codex`/`opencode` binary, without also making `git`
+/// a real `claude`/`codex`/`pi` binary, without also making `git`
 /// unresolvable process-wide (19i). Unlike `prepend_path`, which layers a
 /// stub on top of the real PATH, this REPLACES PATH entirely — the real
 /// PATH's entries (which contain the agent CLIs on a dev host) must not
@@ -444,7 +444,7 @@ pub(crate) fn assert_child_ran_exactly_one_passing_test(
 /// wedge-reproduction tests need the relaunch to actually happen (to
 /// prove the fix), not merely to error out before reaching it —
 /// `program` is always the STUBBED binary, never the real
-/// `claude`/`codex`/`opencode` CLI, since PATH still never includes the
+/// `claude`/`codex`/`pi` CLI, since PATH still never includes the
 /// real system directories that hold it (19i's replace-not-prepend
 /// requirement is preserved).
 pub(crate) fn agent_free_dir_with_agent_stub(program: &str) -> tempfile::TempDir {
