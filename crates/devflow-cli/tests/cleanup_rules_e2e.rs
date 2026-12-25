@@ -348,7 +348,7 @@ impl Drop for ChildGuard {
 }
 
 /// D-16: a finished run on an unmerged branch keeps its worktree, an untracked file in
-/// it, its state and its branch's exact tip, and cleanup names `devflow discard`.
+/// it, its state and its branch's exact tip, and cleanup names `devflow cleanup` again (#643).
 #[test]
 fn cleanup_keeps_a_finished_unmerged_run_with_its_exact_branch_tip() {
     let case = Case::finished_unmerged(PhaseId::new(81));
@@ -375,8 +375,9 @@ fn cleanup_keeps_a_finished_unmerged_run_with_its_exact_branch_tip() {
     );
     assert_eq!(case.tip(), tip, "branch tip moved:\n{}", text(&out));
     assert!(
-        String::from_utf8_lossy(&out.stdout).contains("devflow discard --phase 81"),
-        "the keep line names `devflow discard`:\n{}",
+        String::from_utf8_lossy(&out.stdout).contains("run `devflow cleanup` again")
+            && !String::from_utf8_lossy(&out.stdout).contains("discard"),
+        "the keep line names `devflow cleanup` again and never `discard` (#643):\n{}",
         text(&out)
     );
     assert!(
@@ -455,7 +456,7 @@ fn cleanup_with_a_closed_stdout_removes_the_merged_run_whole() {
 }
 
 /// D-09.5's clean rule: a merged, finished run whose worktree holds an untracked file
-/// is kept, naming the uncommitted change and `devflow discard`.
+/// is kept, naming the uncommitted change and `devflow cleanup` again (#643).
 #[test]
 fn cleanup_keeps_a_merged_run_whose_worktree_is_dirty() {
     let case = Case::finished_unmerged(PhaseId::new(83));
@@ -479,8 +480,10 @@ fn cleanup_keeps_a_merged_run_whose_worktree_is_dirty() {
     assert_eq!(case.tip(), tip, "branch tip moved:\n{}", text(&out));
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
-        stdout.contains("1 uncommitted change") && stdout.contains("devflow discard --phase 83"),
-        "the keep line names the uncommitted change and `devflow discard`:\n{}",
+        stdout.contains("1 uncommitted change")
+            && stdout.contains("run `devflow cleanup` again")
+            && !stdout.contains("discard"),
+        "the keep line names the uncommitted change and `devflow cleanup` again (#643):\n{}",
         text(&out)
     );
 }
@@ -778,8 +781,8 @@ fn hold_ref_lock(case: &Case, branch: &str) -> PathBuf {
 /// #552, #560: a merged run whose worktree is removed but whose branch cannot be deleted
 /// is not removed whole, so cleanup names it and exits non-zero (OPERATIONS.md cleanup
 /// row). The run is merged only into the base it recorded ([`OTHER_BASE`], which has a
-/// commit `develop` lacks), so the kept run state is what lets `devflow discard` count
-/// the branch as merged afterwards: against `develop` it would be refused.
+/// commit `develop` lacks), so the kept run state is what lets the `devflow cleanup`
+/// retry count the branch as merged afterwards: against `develop` it would be kept.
 #[test]
 fn cleanup_exits_non_zero_when_a_merged_runs_branch_cannot_be_deleted() {
     let case = Case::new(PhaseId::new(103));
@@ -830,9 +833,8 @@ fn cleanup_exits_non_zero_when_a_merged_runs_branch_cannot_be_deleted() {
         "the run state went although its branch was kept, so a retry loses the run's base:\n{}",
         text(&out)
     );
-    // The kept-state line names discard, the one verb that recovers the phase. A
-    // `devflow cleanup` retry cannot: it removes a branch only with its worktree, which
-    // is gone, and its sweep only once the state is gone.
+    // #643: the run finished, so the kept-state line names a `devflow cleanup` retry,
+    // never `discard`, which would drop the run's results.
     let kept_state: Vec<&str> = stderr
         .lines()
         .filter(|line| line.starts_with("keeping run state "))
@@ -844,15 +846,11 @@ fn cleanup_exits_non_zero_when_a_merged_runs_branch_cannot_be_deleted() {
         );
     };
     assert!(
-        kept_state.contains("`devflow discard --phase 103`"),
-        "the kept run state does not name its recovery verb: {kept_state}"
-    );
-    assert!(
-        !kept_state.contains("devflow cleanup"),
-        "the kept run state names a cleanup retry, which cannot recover it: {kept_state}"
+        kept_state.contains("`devflow cleanup` again") && !kept_state.contains("discard"),
+        "the kept run state does not name the cleanup retry alone: {kept_state}"
     );
 
-    // The recovery the line names: once the branch can be deleted, discard removes the
+    // The recovery the line names: once the branch can be deleted, cleanup removes the
     // kept branch and run state, counting the branch against the recorded base.
     fs::remove_file(
         case.root
@@ -860,23 +858,15 @@ fn cleanup_exits_non_zero_when_a_merged_runs_branch_cannot_be_deleted() {
             .join(format!("{}.lock", case.branch())),
     )
     .expect("release the ref lock");
-    let recovered = case.discard(&[]);
+    let recovered = case.cleanup();
     assert!(
-        recovered.status.success(),
-        "discard did not recover the part-removed phase:\n{}",
-        text(&recovered)
-    );
-    assert!(
-        String::from_utf8_lossy(&recovered.stdout).contains(&format!(
-            "branch {} (merged into `{OTHER_BASE}`)",
-            case.branch()
-        )),
-        "discard did not count the branch against the run's recorded base:\n{}",
+        recovered.status.success() && !text(&recovered).contains("discard"),
+        "cleanup did not recover the part-removed phase:\n{}",
         text(&recovered)
     );
     assert!(
         case.tip_of(&case.branch()).is_none() && !case.state_file().exists(),
-        "discard left the kept branch or run state:\n{}",
+        "cleanup left the kept branch or run state:\n{}",
         text(&recovered)
     );
 }
