@@ -2274,6 +2274,10 @@ fn cleanup_phase_worktree(
         let way_on = if finished_run(existing) {
             let (base, _) = discard_base(project_root, existing);
             match wt.branch {
+                // Nothing to check out in a directory that is gone.
+                None if matches!(wt.path.symlink_metadata(), Err(err) if err.kind() == std::io::ErrorKind::NotFound) => {
+                    "run `devflow cleanup` again then".to_string()
+                }
                 Some(_) => format!(
                     "cleanup removes it once its branch is merged into `{base}` and the \
                      worktree is clean: run `devflow cleanup` again then"
@@ -2408,8 +2412,9 @@ fn cleanup_worktree_holds(
     {
         held.push(format!(
             "its directory is gone and git still lists it, as it does a locked worktree; run \
-             `git worktree unlock {}` first",
-            wt.path.display()
+             `git worktree unlock {}` first{}",
+            wt.path.display(),
+            detached_commit_first(wt)
         ));
         return held;
     }
@@ -2542,13 +2547,6 @@ fn cleanup_finished_state(
                     && !crate::run_ownership::same_path(project_root, &wt.path))
         }) {
             let path = wt.path.display();
-            if matches!(wt.path.symlink_metadata(), Err(err) if err.kind() == std::io::ErrorKind::NotFound)
-            {
-                return keep(format!(
-                    "git still lists the worktree it recorded, at {path}, whose directory is \
-                     gone, as it does a locked worktree; run `git worktree unlock {path}`"
-                ));
-            }
             let detached = match wt.branch {
                 Some(_) => "",
                 None => {
@@ -2556,26 +2554,51 @@ fn cleanup_finished_state(
                      first)"
                 }
             };
+            match wt.path.symlink_metadata() {
+                Ok(_) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    return keep(format!(
+                        "git still lists the worktree it recorded, at {path}, whose directory \
+                         is gone, as it does a locked worktree; run `git worktree unlock \
+                         {path}`{}",
+                        detached_commit_first(wt)
+                    ));
+                }
+                Err(err) => {
+                    return unsettled(format!(
+                        "whether the worktree it recorded, {path}, is still on disk could not \
+                         be read ({err})"
+                    ));
+                }
+            }
             return keep(format!(
                 "the worktree it recorded is still there, at {path}, a path cleanup removes no \
                  worktree from; remove it with `git worktree remove {path}`{detached}"
             ));
         }
-        match recorded.symlink_metadata() {
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Ok(_) => {
-                return keep(format!(
-                    "the worktree it recorded is no longer one git lists, and {} is still on \
-                     disk; remove that directory",
-                    recorded.display()
-                ));
-            }
-            Err(err) => {
-                return unsettled(format!(
-                    "whether the worktree it recorded, {}, is still on disk could not be read \
-                     ({err})",
-                    recorded.display()
-                ));
+        // A project moved or renamed since takes its worktrees along, and the recorded
+        // path is absolute, so the same directory name under this project's own
+        // `.worktrees` is looked at too.
+        let moved = recorded
+            .file_name()
+            .map(|name| worktree::worktrees_dir(project_root).join(name));
+        for path in std::iter::once(recorded).chain(moved.as_deref()) {
+            match path.symlink_metadata() {
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Ok(_) => {
+                    return keep(format!(
+                        "the worktree it recorded is no longer one git lists, and {} is still \
+                         on disk; save what you need from that directory and remove it",
+                        path.display()
+                    ));
+                }
+                Err(err) => {
+                    return unsettled(format!(
+                        "whether the worktree it recorded, {}, is still on disk could not be \
+                         read ({err})",
+                        path.display()
+                    ));
+                }
             }
         }
     }
@@ -2627,6 +2650,20 @@ fn cleanup_finished_state(
         CleanupOutcome::PartlyRemoved
     } else {
         CleanupOutcome::Unsettled
+    }
+}
+
+/// What a keep line adds to `git worktree unlock` for a worktree whose directory is gone:
+/// with its HEAD detached, that registration alone may hold the commit, and `cleanup`
+/// prunes it once unlocked. Empty with a branch checked out.
+fn detached_commit_first(wt: &worktree::WorktreeInfo) -> String {
+    match wt.branch {
+        Some(_) => String::new(),
+        None => format!(
+            " (its HEAD is detached: before that, put its commit on a branch with `git branch \
+             <name> {}` if nothing else keeps it)",
+            wt.head
+        ),
     }
 }
 
@@ -5461,8 +5498,8 @@ fn render_pending_gate_banner(project_root: &Path, open: &[OpenGate], now: u64) 
 /// covers the code, as [`crate::review_cover::sentence`] reads it when `status` runs. The
 /// gate's stored context carries the same sentence from when the gate opened, past the
 /// point where `status` cuts the context, and the code can change while the gate waits.
-/// Empty for any other gate, for a gate file or a run state that does not read, and for
-/// a repository that records no external reviews.
+/// Empty for any other gate, for a gate file or a run state that does not read, for a run
+/// whose worktree is gone, and for a repository that records no external reviews.
 fn sign_off_review_lines(project_root: &Path, gate: &OpenGate) -> Vec<String> {
     let path = Gates::gate_path(project_root, gate.phase, gate.stage);
     let kind = std::fs::read_to_string(path)
@@ -5480,10 +5517,12 @@ fn sign_off_review_lines(project_root: &Path, gate: &OpenGate) -> Vec<String> {
     let Ok(state) = workflow::load_state(project_root, gate.phase) else {
         return Vec::new();
     };
-    let sentence = crate::review_cover::sentence(&crate::pipeline_outcomes::evidence_root(
-        project_root,
-        &state,
-    ));
+    let root = crate::pipeline_outcomes::evidence_root(project_root, &state);
+    if !root.is_dir() {
+        // `status` reports the missing worktree itself; git has nowhere to read from.
+        return Vec::new();
+    }
+    let sentence = crate::review_cover::sentence(&root);
     wrap_words(sentence.trim(), STATUS_WRAP_COLUMNS - 2)
         .into_iter()
         .filter(|line| !line.is_empty())
@@ -10161,6 +10200,10 @@ mod tests {
         review(&head);
         for view in views(GateKind::HumanNeeded) {
             assert!(view.contains(COVERED) && !view.contains(CHANGED), "{view}");
+        }
+        std::fs::remove_dir_all(&worktree).unwrap();
+        for view in views(GateKind::HumanNeeded) {
+            assert!(!view.contains("external review"), "no worktree: {view}");
         }
         workflow::clear_state(root, phase).unwrap();
         for view in views(GateKind::HumanNeeded) {

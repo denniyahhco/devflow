@@ -2097,10 +2097,115 @@ fn cleanup_keeps_a_finished_run_whose_recorded_worktree_is_still_there() {
         "the state and the branch stay: {text}"
     );
     assert!(
-        text.contains("git worktree remove") && text.contains("run `devflow cleanup` again"),
+        text.contains("git worktree remove")
+            && text.contains("put any commit made there on a branch")
+            && text.contains("run `devflow cleanup` again"),
         "names the way on: {text}"
     );
     assert!(!text.contains("discard"), "{text}");
+}
+
+/// #643: a project directory moved after the run finished takes its worktree along, while
+/// the recorded path and git's registration still name the old place. The worktree, its
+/// untracked file, the branch and the state are all kept.
+#[test]
+fn cleanup_keeps_a_finished_run_whose_project_was_moved() {
+    let home = common::HermeticHome::new();
+    let parent = tempfile::tempdir().unwrap();
+    let old = parent.path().join("old");
+    let root = parent.path().join("new");
+    fs::create_dir(&old).unwrap();
+    let phase = PhaseId::new(37);
+    let wt = cleanup_fixture(&old, phase, true, finished);
+    fs::write(wt.join("stray.txt"), "untracked\n").unwrap();
+    fs::rename(&old, &root).unwrap();
+
+    let out = run_cleanup(&home, &root, &[]);
+    let text = cleanup_text(&out);
+    assert!(out.status.success(), "{text}");
+    assert!(
+        root.join(".worktrees/phase-37/stray.txt").is_file()
+            && devflow_core::workflow::state_path(&root, phase).exists()
+            && phase_branch_exists(&root, phase),
+        "the directory, the state and the branch stay: {text}"
+    );
+    assert!(
+        text.contains("is still on disk") && !text.contains("discard"),
+        "{text}"
+    );
+}
+
+/// #643: a finished run's worktree with its HEAD detached is kept, saying to put any
+/// commit made there on a branch; locked and with its directory gone, the line names that
+/// commit and the unlock, and no checkout in the missing directory.
+#[test]
+fn cleanup_names_the_detached_commit_of_a_finished_runs_worktree() {
+    let home = common::HermeticHome::new();
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    let phase = PhaseId::new(38);
+    let wt = cleanup_fixture(root, phase, true, finished);
+    git(&wt, &["checkout", "-q", "--detach"]);
+    git(&wt, &["commit", "-q", "--allow-empty", "-m", "detached"]);
+    let head = devflow_core::test_support::git_command(&wt)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .unwrap();
+    let head = String::from_utf8_lossy(&head.stdout).trim().to_string();
+
+    let text = cleanup_text(&run_cleanup(&home, root, &[]));
+    assert!(wt.is_dir(), "{text}");
+    assert!(
+        text.contains("put any commit made on the detached HEAD on a branch"),
+        "{text}"
+    );
+
+    git(root, &["worktree", "lock", wt.to_str().unwrap()]);
+    fs::remove_dir_all(&wt).unwrap();
+    let text = cleanup_text(&run_cleanup(&home, root, &[]));
+    assert!(
+        devflow_core::workflow::state_path(root, phase).exists()
+            && phase_branch_exists(root, phase),
+        "the state and the branch stay: {text}"
+    );
+    assert!(
+        text.contains("git worktree unlock")
+            && text.contains(&format!("git branch <name> {head}"))
+            && !text.contains("checked out"),
+        "{text}"
+    );
+}
+
+/// #643: a listed worktree whose directory cannot be read (its path runs into a symlink
+/// loop, which refuses root as well) keeps everything and makes the exit non-zero.
+#[test]
+fn cleanup_is_unsettled_when_the_recorded_worktree_cannot_be_read() {
+    let home = common::HermeticHome::new();
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let real = elsewhere.path().join("real");
+    fs::create_dir(&real).unwrap();
+    let phase = PhaseId::new(39);
+    init_repo(root);
+    std::os::unix::fs::symlink(&real, root.join(".worktrees")).unwrap();
+    let wt = add_phase(root, phase, true, finished);
+    // Locked, so git does not prune the registration it cannot read either.
+    git(root, &["worktree", "lock", wt.to_str().unwrap()]);
+    fs::rename(&real, elsewhere.path().join("aside")).unwrap();
+    std::os::unix::fs::symlink(&real, &real).unwrap();
+
+    let out = run_cleanup(&home, root, &[]);
+    let text = cleanup_text(&out);
+    assert!(
+        devflow_core::workflow::state_path(root, phase).exists()
+            && phase_branch_exists(root, phase),
+        "the state and the branch stay: {text}"
+    );
+    assert!(
+        !out.status.success() && text.contains("is still on disk could not be read"),
+        "{text}"
+    );
 }
 
 /// #643: the same once the recorded path no longer resolves, because the `.worktrees`
@@ -2140,7 +2245,10 @@ fn cleanup_keeps_a_finished_run_whose_recorded_path_no_longer_resolves() {
     let text = cleanup_text(&out);
     assert!(out.status.success(), "{text}");
     kept(&text);
-    assert!(text.contains("git worktree unlock"), "{text}");
+    assert!(
+        text.contains("git worktree unlock") && text.contains("git branch <name> "),
+        "{text}"
+    );
 }
 
 /// #643: a recorded worktree directory still on disk that git no longer lists (its `.git`
@@ -2165,7 +2273,7 @@ fn cleanup_keeps_a_finished_run_whose_unlisted_worktree_is_still_on_disk() {
         "the directory, the state and the branch stay: {text}"
     );
     assert!(
-        text.contains("remove that directory") && !text.contains("discard"),
+        text.contains("save what you need from that directory") && !text.contains("discard"),
         "{text}"
     );
 }
