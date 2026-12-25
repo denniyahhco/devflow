@@ -1,6 +1,7 @@
-//! The bounded probe subprocess every driver's `health` and capability check
-//! runs through: [`spawn_with_timeout`] kills a probe that does not exit in
-//! time, with its process group, and fails closed when one outlives its leader.
+//! The bounded probe subprocess a driver's `health` check runs its CLI through:
+//! [`spawn_with_timeout`] kills a probe that does not exit in time, with its
+//! process group, and fails closed when one outlives its leader. pi's
+//! capability probe does not run through it yet (#572).
 
 /// Bound on how long a `health`/`capabilities` probe subprocess may run
 /// before being killed (43-REVIEW.md WR-02). The probes are local,
@@ -479,9 +480,8 @@ mod tests {
     /// The Python child records whether `setpgid(0, 0)` succeeded, then would
     /// retain the inherited pipes after the shell parent exits. Unlike
     /// `setsid`, this proves the second syscall denied by the guard.
-    /// health() and capabilities() each run the stub, so each call removes
-    /// the previous call's status first and its wait loop waits for its own
-    /// child.
+    /// The guard test runs the stub twice, so each call removes the previous
+    /// call's status first and its wait loop waits for its own child.
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     fn stub_parent_exits_after_attempting_setpgid(sleep_secs: u64) -> tempfile::TempDir {
         let dir = tempfile::tempdir().expect("create stub dir");
@@ -535,8 +535,8 @@ mod tests {
         );
     }
 
-    /// health() and capabilities() each run the stub, so the second call
-    /// starts with the first call's status file already in place. The stub
+    /// The guard test runs the stub twice, so the second call starts with the
+    /// first call's status file already in place. The stub
     /// must still wait for its own child's status, not exit on the old one.
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     #[test]
@@ -883,9 +883,8 @@ mod tests {
     /// 43-REVIEW.md WR-02: a hung probe subprocess must be killed within its
     /// bound, not stall the caller forever. Uses a short custom timeout
     /// (well under the stub's `sleep 10`) so the test itself stays fast —
-    /// the production `PROBE_TIMEOUT` constant is exercised by the plain
-    /// `health()`/`capabilities()` call sites, not re-tested at its full
-    /// duration here.
+    /// the production `PROBE_TIMEOUT` constant is exercised by the drivers'
+    /// `health()` call sites, not re-tested at its full duration here.
     #[test]
     fn spawn_with_timeout_kills_a_hung_child() {
         let stub_dir = stub_hanging_on_path(10);
@@ -981,12 +980,13 @@ mod tests {
             "agents::probe::tests::probe_rejects_a_setsid_pipe_holder_before_parent_exit";
         if crate::test_support::in_child_test(NAME) {
             let start = std::time::Instant::now();
-            // Twice, as a driver's health probe and its capability probe each run it.
-            // What each returns is not asserted: the stub can exit while its denied
-            // child is still on its way out, which fails the probe closed.
-            for _ in 0..2 {
+            // Twice, as a driver's health probe and its capability probe each ran it.
+            // The stub waits for its denied child, so nothing outlives it and the
+            // probe completes.
+            for call in 1..=2 {
                 let mut cmd = std::process::Command::new(STUB);
-                let _ = spawn_with_timeout(&mut cmd, PROBE_TIMEOUT);
+                let output = spawn_with_timeout(&mut cmd, PROBE_TIMEOUT);
+                assert!(output.is_ok(), "call {call}: {output:?}");
             }
             assert!(
                 start.elapsed() < std::time::Duration::from_secs(2),
@@ -1035,12 +1035,18 @@ mod tests {
             "agents::probe::tests::probe_rejects_a_setpgid_pipe_holder_before_parent_exit";
         if crate::test_support::in_child_test(NAME) {
             let start = std::time::Instant::now();
-            // Twice, as a driver's health probe and its capability probe each run it.
-            // What each returns is not asserted: the stub can exit while its denied
-            // child is still on its way out, which fails the probe closed.
-            for _ in 0..2 {
+            // Twice, as a driver's health probe and its capability probe each ran it.
+            // The stub exits once its child has published, so the denied child can
+            // still be on its way out: the probe completes, or fails closed on it.
+            for call in 1..=2 {
                 let mut cmd = std::process::Command::new(STUB);
-                let _ = spawn_with_timeout(&mut cmd, PROBE_TIMEOUT);
+                let output = spawn_with_timeout(&mut cmd, PROBE_TIMEOUT);
+                let left_a_member = output.as_ref().is_err_and(|error| {
+                    error
+                        .get_ref()
+                        .is_some_and(|inner| inner.is::<ProbeLeftLiveGroupMember>())
+                });
+                assert!(output.is_ok() || left_a_member, "call {call}: {output:?}");
             }
             assert!(
                 start.elapsed() < std::time::Duration::from_secs(2),

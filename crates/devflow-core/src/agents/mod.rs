@@ -689,7 +689,7 @@ mod tests {
     }
 
     /// D-02: every driver's ask declaration is part of the conformance suite.
-    /// claude and codex register the server; the other four refuse, with the
+    /// claude, codex and pi register the server; antigravity refuses, with the
     /// same text from the support query and the wiring, naming the driver and
     /// `devflow_ask`.
     #[test]

@@ -140,7 +140,7 @@ in its result.
 antigravity has no registration yet, so `devflow
 start`, `resume`, a fallback handoff and every stage launch refuse it before
 any agent process starts, with a message naming the agent and `devflow_ask`.
-Their registrations are backlog 999.248. Every registration file DevFlow writes
+Its registration is backlog 999.248. Every registration file DevFlow writes
 is under `.devflow/`, never in the project tree. `devflow discard --phase N`
 removes the phase's `.devflow/ask-NN.mcp.json` and `.devflow/ask-NN.mcp.ts`.
 

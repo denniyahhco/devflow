@@ -100,6 +100,7 @@ check_opt() {
 check_opt "gh CLI"    gh      "brew install gh / apt install gh"
 check_opt "Claude"    claude  "npm i -g @anthropic-ai/claude-code"
 check_opt "Codex"     codex   "npm i -g @openai/codex"
+check_opt "Pi"        pi      "see https://github.com/earendil-works/pi-mono"
 
 # ---- Verify ----
 echo ""

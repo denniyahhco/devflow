@@ -26,6 +26,7 @@ pub trait AgentDriver {
 | Claude Code | `claude` | `AgentKind::Claude` | `claude` |
 | OpenAI Codex | `codex` | `AgentKind::Codex` | `codex` |
 | Pi | `pi` | `AgentKind::Pi` | `pi` |
+| Antigravity | `agy` | `AgentKind::Antigravity` | `antigravity` (refused at launch until it has a `devflow_ask` registration) |
 
 ## Drivers
 
@@ -34,6 +35,8 @@ Each agent has a dedicated driver file under `crates/devflow-core/src/agents/`:
 - `claude.rs` — Claude Code driver
 - `codex.rs` — Codex driver
 - `pi.rs` — Pi driver
+- `antigravity.rs` — Antigravity driver
+- `probe.rs` — the bounded subprocess a driver's health probe runs through
 - `mod.rs` — `AgentDriver` trait definition + `driver_for()` factory + conformance suite
 
 ## Driver-owned prompts
