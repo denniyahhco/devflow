@@ -620,14 +620,10 @@ pub enum AgentKind {
     Claude,
     /// OpenAI Codex CLI.
     Codex,
-    /// OpenCode CLI.
-    OpenCode,
     /// Pi coding-agent harness.
     Pi,
     /// Antigravity CLI (`agy`), stream-json transport (phase 41).
     Antigravity,
-    /// Hermes Agent CLI (`hermes`), headless oneshot (phase 42).
-    Hermes,
 }
 
 /// The handoff a stage's agent inherits (FAIL-03, D-11): the agent it took
@@ -655,10 +651,8 @@ impl fmt::Display for AgentKind {
         let name = match self {
             AgentKind::Claude => "claude",
             AgentKind::Codex => "codex",
-            AgentKind::OpenCode => "opencode",
             AgentKind::Pi => "pi",
             AgentKind::Antigravity => "antigravity",
-            AgentKind::Hermes => "hermes",
         };
         f.write_str(name)
     }
@@ -671,10 +665,8 @@ impl FromStr for AgentKind {
         match value.to_ascii_lowercase().as_str() {
             "claude" => Ok(AgentKind::Claude),
             "codex" => Ok(AgentKind::Codex),
-            "opencode" | "open-code" => Ok(AgentKind::OpenCode),
             "pi" => Ok(AgentKind::Pi),
             "antigravity" => Ok(AgentKind::Antigravity),
-            "hermes" => Ok(AgentKind::Hermes),
             other => Err(AgentParseError(other.to_string())),
         }
     }
@@ -682,7 +674,7 @@ impl FromStr for AgentKind {
 
 /// Error returned when parsing an unsupported agent name.
 #[derive(Debug, Clone, thiserror::Error)]
-#[error("unsupported agent `{0}`; expected claude, codex, opencode, pi, antigravity, or hermes")]
+#[error("unsupported agent `{0}`; expected claude, codex, pi, or antigravity")]
 pub struct AgentParseError(String);
 
 impl State {
@@ -766,11 +758,11 @@ mod tests {
         use crate::agents::driver_for;
         assert_eq!(driver_for(AgentKind::Claude).name(), "Claude Code");
         assert_eq!(driver_for(AgentKind::Codex).name(), "OpenAI Codex");
-        assert_eq!(driver_for(AgentKind::OpenCode).name(), "OpenCode");
+        assert_eq!(driver_for(AgentKind::Pi).name(), "Pi");
 
         assert_eq!(AgentKind::Claude.to_string(), "claude");
         assert_eq!(AgentKind::Codex.to_string(), "codex");
-        assert_eq!(AgentKind::OpenCode.to_string(), "opencode");
+        assert_eq!(AgentKind::Pi.to_string(), "pi");
     }
 
     #[test]
@@ -778,20 +770,17 @@ mod tests {
         assert_eq!("claude".parse::<AgentKind>().unwrap(), AgentKind::Claude);
         assert_eq!("CLAUDE".parse::<AgentKind>().unwrap(), AgentKind::Claude);
         assert_eq!("codex".parse::<AgentKind>().unwrap(), AgentKind::Codex);
-        assert_eq!(
-            "opencode".parse::<AgentKind>().unwrap(),
-            AgentKind::OpenCode
-        );
-        assert_eq!(
-            "open-code".parse::<AgentKind>().unwrap(),
-            AgentKind::OpenCode
-        );
+        assert_eq!("pi".parse::<AgentKind>().unwrap(), AgentKind::Pi);
     }
 
     #[test]
     fn agent_from_str_rejects_unknown() {
         let err = "aider".parse::<AgentKind>().unwrap_err();
         assert!(err.to_string().contains("aider"));
+        // #648: OpenCode and Hermes are no longer agents.
+        for removed in ["opencode", "open-code", "hermes"] {
+            assert!(removed.parse::<AgentKind>().is_err(), "{removed}");
+        }
     }
 
     /// CUT-01: a fresh run starts at Plan, not Define.
@@ -1903,47 +1892,6 @@ mod tests {
         assert_eq!(
             crate::agents::driver_for(AgentKind::Antigravity).name(),
             "Antigravity"
-        );
-    }
-
-    // ------------------------------------------------------------------
-    // Phase 42 Task 2: AgentKind::Hermes (HRMS-01, D-05, D-06).
-    // ------------------------------------------------------------------
-
-    #[test]
-    fn agent_kind_hermes_from_str_is_case_insensitive() {
-        assert_eq!("hermes".parse::<AgentKind>().unwrap(), AgentKind::Hermes);
-        assert_eq!("HERMES".parse::<AgentKind>().unwrap(), AgentKind::Hermes);
-        assert_eq!("Hermes".parse::<AgentKind>().unwrap(), AgentKind::Hermes);
-    }
-
-    #[test]
-    fn agent_kind_hermes_display_is_lowercase() {
-        assert_eq!(AgentKind::Hermes.to_string(), "hermes");
-    }
-
-    #[test]
-    fn agent_kind_hermes_serde_round_trips_lowercase() {
-        let wire = serde_json::to_string(&AgentKind::Hermes).unwrap();
-        assert_eq!(wire, "\"hermes\"");
-        let back: AgentKind = serde_json::from_str(&wire).unwrap();
-        assert_eq!(back, AgentKind::Hermes);
-    }
-
-    #[test]
-    fn agent_kind_hermes_error_message_lists_it() {
-        let err = "aider".parse::<AgentKind>().unwrap_err();
-        assert!(
-            err.to_string().contains("hermes"),
-            "the parse error must advertise the new agent: {err}"
-        );
-    }
-
-    #[test]
-    fn agent_kind_hermes_driver_for_resolves() {
-        assert_eq!(
-            crate::agents::driver_for(AgentKind::Hermes).name(),
-            "Hermes"
         );
     }
 

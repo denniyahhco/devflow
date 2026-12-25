@@ -7414,7 +7414,7 @@ mod tests {
             // PATH a second time.
             //
             // Neither weakens the 999.80 guarantee. What must stay
-            // unreachable is `claude`/`codex`/`opencode`; a shell and
+            // unreachable is `claude`/`codex`/`pi`; a shell and
             // coreutils cannot be mistaken for an agent by `launch_stage`.
             let resolve = |program: &str| {
                 std::env::var_os("PATH")

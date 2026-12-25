@@ -231,7 +231,7 @@ auto-answer learns how you answer.
 | Flag | Description |
 |---|---|
 | `--phase N` | Phase number to execute |
-| `--agent claude\|codex\|opencode\|pi` | Agent to launch |
+| `--agent claude\|codex\|pi` | Agent to launch |
 | `--mode auto\|supervise` | `auto` can finish on a passing Validate after any configured external review. Review failures, reviewer changes and blocking findings at the cap open gates. `supervise` also requires human approval before finishing |
 | `--reviewers <list>` | Override the reviewer names for this run |
 | `--review-rounds <n>` | Override the review round cap for this run |

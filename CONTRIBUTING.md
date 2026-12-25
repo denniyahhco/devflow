@@ -213,7 +213,7 @@ The default shared branches contain **only** source code, tests, documentation, 
 - **Pre-commit & Pre-push guards (enforced)**: `scripts/hooks/pre-commit` and `scripts/hooks/pre-push` actively refuse commits and pushes that contain personal artifacts (`.agents/`, `.codex/`, `.claude/`, `.planning/`, `.gsd/`, `.mcp.json`, `CLAUDE.md`, `skills/`) on any non-workspace branch.
 
 ### 2. Personal Workspace Branches (`workspace/<handle>`)
-If you use AI agent harnesses (Claude Code, Codex, Antigravity, Hermes), custom MCP servers, or local workflow planners (GSD), keep them versioned on a personal workspace branch:
+If you use AI agent harnesses (Claude Code, Codex, Antigravity), custom MCP servers, or local workflow planners (GSD), keep them versioned on a personal workspace branch:
 
 - Name your branch after your GitHub handle (e.g. `workspace/<handle>` or `personal/<handle>`).
 - You can commit your agent definitions, custom prompts, skills, and planning dossiers to your workspace branch and push it to GitHub so your environment is accessible anywhere.
@@ -324,7 +324,7 @@ it never skips. The pre-push hook runs it on the host after the container
 gate, and CI's advisory `service` job runs it on a hosted VM.
 
 Ordinary code contributions need no agent credentials or API keys — the build
-and the full test suite run offline. Agent CLIs (Claude, Codex, OpenCode) are
+and the full test suite run offline. Agent CLIs (Claude, Codex, Pi) are
 only needed to exercise `devflow start` against a live agent, not to build,
 test, or pass CI.
 
@@ -542,7 +542,7 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for design documentation.
 
 ### Adding a New Agent
 
-DevFlow supports four agents today (Claude Code, Codex, OpenCode, Pi) through the
+DevFlow supports three agents today (Claude Code, Codex, Pi) through the
 modular `AgentDriver` contract; agent-specific code lives only under
 `crates/devflow-core/src/agents/`. Adding a backend today is
 a short checklist — keep these in sync or tests/builds fail:

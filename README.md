@@ -10,7 +10,7 @@ DevFlow bakes in the specific methods and guardrails one developer converged on 
 
 ## The Problem
 
-You use AI coding agents (Claude Code, Codex, OpenCode) to build features. But every phase requires the same tedious mechanical work:
+You use AI coding agents (Claude Code, Codex, Pi) to build features. But every phase requires the same tedious mechanical work:
 
 1. Create a feature branch
 2. Launch the agent with the right command
@@ -89,11 +89,11 @@ crates/
 
 **Key design decisions:**
 
-- **Opinionated, not universal** — Claude Code, Codex, OpenCode, and Pi are supported today through the modular `AgentDriver` contract, but DevFlow is built around specific workflow decisions, not a lowest-common-denominator abstraction over every agent. Adding a supported agent follows a small checklist — see [ARCHITECTURE.md](ARCHITECTURE.md#extension-points--adding-an-agent).
+- **Opinionated, not universal** — Claude Code, Codex, and Pi are supported today through the modular `AgentDriver` contract, but DevFlow is built around specific workflow decisions, not a lowest-common-denominator abstraction over every agent. Adding a supported agent follows a small checklist — see [ARCHITECTURE.md](ARCHITECTURE.md#extension-points--adding-an-agent).
 - **Worktree isolation by default** — agents run in isolated git worktrees (`.worktrees/phase-NN/`) unless `--no-worktree` is passed, preventing cross-phase contamination.
 - **One user unit per run** — a runner under the systemd user manager runs the stages, waits at gates and auto-advances the state machine; `devflow stop` stops the unit. No cron, no polling, no tmux.
 - **Four-layer evaluation** — operator-declared external post-conditions can fail a stage before agent-controlled signals; ordinary work then uses `DEVFLOW_RESULT`, exit code + commit count, and the final commit heuristic.
-- **Per-stage prompts** — a `StageIntent` carries each stage's data (phase, fix kind) with no agent-specific syntax; each driver's `render_prompt` turns it into its own instruction (Claude/OpenCode render the legacy slash-command text; Codex/Pi render a workflow-file reference).
+- **Per-stage prompts** — a `StageIntent` carries each stage's data (phase, fix kind) with no agent-specific syntax; each driver's `render_prompt` turns it into its own instruction (Claude renders the legacy slash-command text; Codex/Pi render a workflow-file reference).
 
 ## Agent Protocol
 
@@ -114,7 +114,7 @@ DevFlow evaluates agent output in four layers:
 | 2. Exit code + commits | Exit 0 **and** commits on the feature branch = success; otherwise failed | Fallback |
 | 3. Commit heuristic | Exit code unknown: commits exist = probable success (with warning) | Last resort |
 
-In Claude's stream, DevFlow checks the final turn's latest top-level `rate_limit_event` for `rate_limit_info.status` set to `rejected` and its final top-level result for subtype `error_rate_limit`. For a single Claude JSON document, it checks for subtype `error_rate_limit` or a numeric 429 in `api_error_status`, `status`, or `status_code`. A Codex `turn.failed` that carries one of Codex's quota messages counts as a rate limit too, unless the capture also holds a Claude `system`, `user` or `assistant` event, an Antigravity `init` event or an OpenCode step or named error event. When Plan, Code or Validate is rate-limited and the run's fallback rotation has an unused member (`--fallback-agent`, repeatable, in order, or `fallback_agents = ["codex", "pi"]` in `devflow.toml`), the next member takes over the run and relaunches that stage in the same worktree on the same branch; a later denial hands it to the member after that, and the rotation is walked once. A member refused at the handoff is passed over for the next, and a relaunch that fails after a handoff stops at the stage's gate, or aborts the run when it is at the infra-failure ceiling. With `rotate_at_utilization` set in `devflow.toml`, a Claude stage whose quota utilization reached it hands the next stage to the next member before any denial. Otherwise (no rotation, or every member used or refused) the run waits at the stage's gate, which names `devflow resume --phase N` and the reset time when the denial carried one, and says the rotation is exhausted once the run has used or refused a member. See [OPERATIONS.md](OPERATIONS.md#rate-limit-failover).
+In Claude's stream, DevFlow checks the final turn's latest top-level `rate_limit_event` for `rate_limit_info.status` set to `rejected` and its final top-level result for subtype `error_rate_limit`. For a single Claude JSON document, it checks for subtype `error_rate_limit` or a numeric 429 in `api_error_status`, `status`, or `status_code`. A Codex `turn.failed` that carries one of Codex's quota messages counts as a rate limit too, unless the capture also holds a Claude `system`, `user` or `assistant` event or an Antigravity `init` event. When Plan, Code or Validate is rate-limited and the run's fallback rotation has an unused member (`--fallback-agent`, repeatable, in order, or `fallback_agents = ["codex", "pi"]` in `devflow.toml`), the next member takes over the run and relaunches that stage in the same worktree on the same branch; a later denial hands it to the member after that, and the rotation is walked once. A member refused at the handoff is passed over for the next, and a relaunch that fails after a handoff stops at the stage's gate, or aborts the run when it is at the infra-failure ceiling. With `rotate_at_utilization` set in `devflow.toml`, a Claude stage whose quota utilization reached it hands the next stage to the next member before any denial. Otherwise (no rotation, or every member used or refused) the run waits at the stage's gate, which names `devflow resume --phase N` and the reset time when the denial carried one, and says the rotation is exhausted once the run has used or refused a member. See [OPERATIONS.md](OPERATIONS.md#rate-limit-failover).
 
 ## Commands
 
@@ -159,7 +159,7 @@ Key flags:
 | Flag | Description |
 |---|---|
 | `--phase N` | Phase number to execute |
-| `--agent claude\|codex\|opencode\|pi` | Agent to launch |
+| `--agent claude\|codex\|pi` | Agent to launch |
 | `--mode auto\|supervise` | `auto` can finish after a passing Validate and any configured [external review](OPERATIONS.md#external-review-before-a-run-finishes). `supervise` also requires human approval before finishing |
 | `--no-worktree` | Run directly in the primary checkout instead of an isolated worktree (worktree is the default) |
 
@@ -176,7 +176,7 @@ corresponding TOML values.
 |---|---|---|
 | Claude Code | `claude` | `--agent claude` |
 | OpenAI Codex | `codex` | `--agent codex` |
-| OpenCode | `opencode` | `--agent opencode` |
+| Pi | `pi` | `--agent pi` |
 
 Agents must be installed separately. Run `devflow doctor` to verify availability.
 
@@ -187,7 +187,7 @@ Agents must be installed separately. Run `devflow doctor` to verify availability
 - **A POSIX shell** (sh/bash)
 - **A systemd user manager** (`systemctl --user`), systemd 254 or later, to launch runs; lingering keeps a run alive past logout
 
-Agents (Claude Code, Codex, OpenCode) must be installed separately. See [DEPENDENCIES.md](DEPENDENCIES.md) for the full matrix.
+Agents (Claude Code, Codex, Pi) must be installed separately. See [DEPENDENCIES.md](DEPENDENCIES.md) for the full matrix.
 
 ## Installation
 

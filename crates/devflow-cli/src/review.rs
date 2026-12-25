@@ -1007,7 +1007,7 @@ pub(crate) enum RunEnd {
 /// killed before the leader is reaped, so no review process outlives its
 /// round; a cancel that reads true after that reap still ends `Cancelled`.
 /// The shape copies the gate notify hook's runner (`gates.rs` `await_hook`,
-/// `kill_hook_group`) and the leader probe of `opencode.rs`.
+/// `kill_hook_group`) and the leader probe of `agents/probe.rs`.
 pub(crate) fn run_command(spec: &CommandSpec, cancel: &dyn Fn() -> bool) -> RunEnd {
     use std::os::unix::process::CommandExt;
     let log = match std::fs::File::create(&spec.log) {
@@ -1047,7 +1047,7 @@ pub(crate) fn run_command(spec: &CommandSpec, cancel: &dyn Fn() -> bool) -> RunE
                 // The leader exited and is a zombie. A zombie still holds its pid
                 // and its process-group id, so the group cannot have been reused
                 // and this kill reaches only what the command left running (the
-                // same rule as `gates.rs` and `opencode.rs`). Then reap it.
+                // same rule as `gates.rs` and `agents/probe.rs`). Then reap it.
                 signal_group(&child);
                 let status = match child.wait() {
                     Ok(status) => status,
@@ -1084,7 +1084,7 @@ pub(crate) fn run_command(spec: &CommandSpec, cancel: &dyn Fn() -> bool) -> RunE
 
 /// Whether the leader `pid` has exited and is not reaped yet. `waitid` with
 /// `WNOWAIT` reads the exit without reaping, so the zombie keeps its pid and
-/// its process-group id (the probe `opencode.rs` uses).
+/// its process-group id (the probe `agents/probe.rs` uses).
 fn leader_exited_unreaped(pid: u32) -> std::io::Result<bool> {
     // SAFETY: `siginfo_t` is plain data, so all-zero is a valid value, and
     // `waitid` only writes into it. With `WNOHANG` and no exited child it

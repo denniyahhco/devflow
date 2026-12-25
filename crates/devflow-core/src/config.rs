@@ -485,7 +485,7 @@ pub fn git_flow_for_run(project_root: &Path, persisted_base: Option<&str>) -> Gi
 ///
 /// The value is read as a string and parsed with `AgentKind`'s `FromStr`, the
 /// parser `--fallback-agent` uses, so the key accepts the same spellings as the
-/// flag (any case, and `open-code`).
+/// flag (any case).
 #[derive(serde::Deserialize)]
 struct FallbackAgentKey {
     #[serde(default)]
@@ -1897,11 +1897,6 @@ mod tests {
             resolve(Some("fallback_agent = \"Codex\"\n")),
             Ok(Some(AgentKind::Codex)),
             "the key is case-insensitive, like the flag"
-        );
-        assert_eq!(
-            resolve(Some("fallback_agent = \"open-code\"\n")),
-            Ok(Some(AgentKind::OpenCode)),
-            "the key accepts `open-code`, like the flag"
         );
 
         let unknown = resolve(Some("fallback_agent = \"nosuch\"\n"))
