@@ -8655,13 +8655,6 @@ fn doctor_checks() -> Vec<Check> {
             "--version",
             "Install the Antigravity CLI so `agy` is on PATH (wrapper injects --dangerously-skip-permissions)",
         ),
-        // Phase 42 Task 3 (HRMS-01, D-06): presence-only probe of the `hermes` binary.
-        cmd_check(
-            "hermes",
-            "hermes",
-            "--version",
-            "Install the Hermes Agent CLI so `hermes` is on PATH",
-        ),
         pi_subagent_dispatch_check(),
         devflow_check(),
         rust_log_check(std::env::var("RUST_LOG").ok().as_deref()),
@@ -19988,13 +19981,13 @@ mod tests {
             ),
             (
                 check_row(
-                    "hermes",
+                    "antigravity",
                     "ok",
-                    Some("Hermes Agent v1.0.2 (2026.9.24) · stable · local 750c82d8c6ea"),
+                    Some("Antigravity CLI v1.6.4 (2026.12.2) · stable · local 750c82d8c6ea"),
                     None,
                 ),
                 "✓",
-                "Hermes Agent v1.0.2 (2026.9.24) · stable · local 750c82d8c6ea",
+                "Antigravity CLI v1.6.4 (2026.12.2) · stable · local 750c82d8c6ea",
             ),
             (
                 check_row("codex", "missing", None, Some("npm i -g @openai/codex")),
@@ -20273,26 +20266,6 @@ mod tests {
             checks.iter().all(|check| check.name != "gh CLI"),
             "doctor must omit the obsolete gh CLI check"
         );
-    }
-
-    #[test]
-    fn doctor_includes_hermes_check_in_the_seam() {
-        let checks = doctor_checks();
-        let hermes = checks
-            .iter()
-            .find(|c| c.name == "hermes")
-            .expect("doctor_checks() must contain the hermes entry");
-        if hermes.status == "missing" {
-            assert!(
-                hermes
-                    .install_hint
-                    .as_deref()
-                    .unwrap_or("")
-                    .contains("hermes"),
-                "the hint must name the hermes binary: {:?}",
-                hermes.install_hint
-            );
-        }
     }
 
     /// How long a test leaves a writer blocked on the write lock before it lets the

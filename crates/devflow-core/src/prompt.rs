@@ -1082,7 +1082,7 @@ fn workflow_validate_prompt(phase: PhaseId, workflow_root: &str, notes: &str) ->
 /// The `FullExecute` arm carries `CODE_STAGE_POLICY`, laid out as
 /// `code_stage_prompt` lays it out: command, policy, then the completion
 /// protocol last. Before Phase 47 it did not. Because `render_claude_style` is
-/// shared, every adapter routed through it (Claude, Hermes and
+/// shared, every adapter routed through it (Claude and
 /// Antigravity) lost the policy on every Validate loop-back, while Codex and Pi
 /// kept it through `workflow_code_prompt`. Whether an arm carries the policy is
 /// now decided by `code_policy_applies_to_fix_arm`, the same helper
@@ -1356,8 +1356,7 @@ mod tests {
                 AgentKind::Claude => (Render::ClaudeStyle, Some(AgentKind::Codex)),
                 AgentKind::Codex => (Render::WorkflowStyleControl, Some(AgentKind::Pi)),
                 AgentKind::Pi => (Render::WorkflowStyleControl, Some(AgentKind::Antigravity)),
-                AgentKind::Antigravity => (Render::ClaudeStyle, Some(AgentKind::Hermes)),
-                AgentKind::Hermes => (Render::ClaudeStyle, None),
+                AgentKind::Antigravity => (Render::ClaudeStyle, None),
             }
         }
 
@@ -1897,8 +1896,7 @@ mod tests {
                 AgentKind::Claude => Some(AgentKind::Codex),
                 AgentKind::Codex => Some(AgentKind::Pi),
                 AgentKind::Pi => Some(AgentKind::Antigravity),
-                AgentKind::Antigravity => Some(AgentKind::Hermes),
-                AgentKind::Hermes => None,
+                AgentKind::Antigravity => None,
             }
         }
         let mut kinds = Vec::new();
@@ -1980,7 +1978,7 @@ mod tests {
     #[test]
     fn every_stage_prompt_routes_questions_through_devflow_ask() {
         let prompts = every_rendered_prompt();
-        assert_eq!(prompts.len(), 5 * 10, "five drivers times ten intents");
+        assert_eq!(prompts.len(), 4 * 10, "four drivers times ten intents");
         let mut wrong = Vec::new();
         for (label, prompt) in &prompts {
             let completion = prompt
@@ -2155,7 +2153,7 @@ mod tests {
     /// for the policy-carrying `FullExecute` fix prompt, captured exactly as
     /// each adapter delivers it through `driver_for(kind).render_prompt`.
     ///
-    /// The three claude-style baselines (claude, hermes, antigravity)
+    /// The two claude-style baselines (claude, antigravity)
     /// are byte-identical to each other and to the
     /// `claude_style_full_execute_fix_prompt_snapshot` baseline. That redundancy
     /// is DELIBERATE, not an oversight: it is what turns an adapter silently
@@ -2178,9 +2176,8 @@ mod tests {
 
         fn snapshot_name_and_next(kind: AgentKind) -> (&'static str, Option<AgentKind>) {
             match kind {
-                AgentKind::Claude => ("full_execute_fix_prompt_claude", Some(AgentKind::Hermes)),
-                AgentKind::Hermes => (
-                    "full_execute_fix_prompt_hermes",
+                AgentKind::Claude => (
+                    "full_execute_fix_prompt_claude",
                     Some(AgentKind::Antigravity),
                 ),
                 AgentKind::Antigravity => (
@@ -2214,7 +2211,7 @@ mod tests {
         }
         assert_eq!(
             visited.len(),
-            5,
+            4,
             "every adapter must be snapshotted exactly once"
         );
     }

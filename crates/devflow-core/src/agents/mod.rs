@@ -255,7 +255,7 @@ pub trait AgentDriver {
 }
 
 /// Shared conformance checks every driver's `test_contract` runs (37-04).
-/// A future driver (Antigravity, Hermes) plugs in by passing these — the
+/// A future driver plugs in by passing these — the
 /// extensibility proof CONTEXT D-02 asks for.
 fn contract_checks<D: AgentDriver + ?Sized>(driver: &D) -> Vec<ContractResult> {
     let mut checks = vec![ContractResult {
@@ -348,21 +348,18 @@ pub fn driver_for(kind: AgentKind) -> Box<dyn AgentDriver> {
         AgentKind::Codex => Box::new(CodexDriver),
         AgentKind::Pi => Box::new(PiDriver),
         AgentKind::Antigravity => Box::new(AntigravityDriver),
-        AgentKind::Hermes => Box::new(HermesDriver),
     }
 }
 
 pub mod antigravity;
 pub mod claude;
 pub mod codex;
-pub mod hermes;
 pub mod pi;
 mod probe;
 
 pub use antigravity::AntigravityDriver;
 pub use claude::ClaudeDriver;
 pub use codex::CodexDriver;
-pub use hermes::HermesDriver;
 pub use pi::PiDriver;
 
 /// Writes an executable `program` stub into `dir` that starts `sleep
@@ -455,27 +452,22 @@ mod tests {
     #[test]
     fn every_driver_health_returns_within_the_probe_bound() {
         const NAME: &str = "agents::tests::every_driver_health_returns_within_the_probe_bound";
-        const KINDS: [AgentKind; 5] = [
+        const KINDS: [AgentKind; 4] = [
             AgentKind::Claude,
             AgentKind::Codex,
             AgentKind::Pi,
             AgentKind::Antigravity,
-            AgentKind::Hermes,
         ];
         // No wildcard arm: a new `AgentKind` variant fails to compile here
         // until it is listed, and then belongs in `KINDS` too.
         for kind in KINDS {
             match kind {
-                AgentKind::Claude
-                | AgentKind::Codex
-                | AgentKind::Pi
-                | AgentKind::Antigravity
-                | AgentKind::Hermes => {}
+                AgentKind::Claude | AgentKind::Codex | AgentKind::Pi | AgentKind::Antigravity => {}
             }
         }
         // The drivers whose health runs their program as a bounded probe; the
         // others check only that it is on `PATH`, so their stub never runs.
-        const PROBED: [AgentKind; 2] = [AgentKind::Pi, AgentKind::Hermes];
+        const PROBED: [AgentKind; 1] = [AgentKind::Pi];
         // The program each driver launches: the expression the CLI's
         // `preflight::agent_program` wraps.
         let program = |kind: AgentKind| driver_for(kind).build_command(PhaseId::new(0), "", &[]).0;
@@ -547,7 +539,6 @@ mod tests {
         assert_eq!(driver_for(AgentKind::Codex).name(), "OpenAI Codex");
         assert_eq!(driver_for(AgentKind::Pi).name(), "Pi");
         assert_eq!(driver_for(AgentKind::Antigravity).name(), "Antigravity");
-        assert_eq!(driver_for(AgentKind::Hermes).name(), "Hermes");
     }
 
     /// 37-02: the drivers reproduce the legacy adapter byte-for-byte (the shim
@@ -611,12 +602,11 @@ mod tests {
     /// declares the Plan interactivity requirement.
     #[test]
     fn every_driver_passes_the_conformance_suite() {
-        let drivers: [Box<dyn AgentDriver>; 5] = [
+        let drivers: [Box<dyn AgentDriver>; 4] = [
             Box::new(ClaudeDriver),
             Box::new(CodexDriver),
             Box::new(PiDriver),
             Box::new(AntigravityDriver),
-            Box::new(HermesDriver),
         ];
         for driver in &drivers {
             let results = driver.test_contract();
@@ -676,45 +666,6 @@ mod tests {
         }
     }
 
-    /// Phase 42 Task 2 (D-06): the Hermes enrollment is PROVEN by a uniquely-named test.
-    /// Asserts the hardcoded array holds the Hermes driver AND that it
-    /// passes all 7 contract checks.
-    #[test]
-    fn hermes_conformance_enrollment() {
-        let drivers: [Box<dyn AgentDriver>; 5] = [
-            Box::new(ClaudeDriver),
-            Box::new(CodexDriver),
-            Box::new(PiDriver),
-            Box::new(AntigravityDriver),
-            Box::new(HermesDriver),
-        ];
-        let hermes = drivers
-            .iter()
-            .find(|d| d.name() == "Hermes")
-            .expect("the Hermes driver must be enrolled in the shared suite");
-        let results = hermes.test_contract();
-        assert_eq!(
-            results.len(),
-            6,
-            "1 name + 3 per-stage DEVFLOW_RESULT prompts + 1 program + 1 ask declaration"
-        );
-        for result in &results {
-            assert!(
-                result.passed,
-                "Hermes failed conformance case {:?}",
-                result.name
-            );
-        }
-        // The whole suite still passes with the Hermes driver present.
-        for driver in &drivers {
-            assert!(
-                driver.test_contract().iter().all(|r| r.passed),
-                "{} must pass the shared conformance suite",
-                driver.name()
-            );
-        }
-    }
-
     /// A deliberately-broken driver: empty render + empty program. The suite
     /// must FAIL it — the negative control proving `test_contract` isn't
     /// vacuous (code-review finding #7).
@@ -757,7 +708,6 @@ mod tests {
             AgentKind::Codex,
             AgentKind::Pi,
             AgentKind::Antigravity,
-            AgentKind::Hermes,
         ] {
             let driver = driver_for(kind);
             let name = driver.name();
@@ -803,7 +753,6 @@ mod tests {
             AgentKind::Codex,
             AgentKind::Pi,
             AgentKind::Antigravity,
-            AgentKind::Hermes,
         ] {
             let driver = driver_for(kind);
             let Ok(wiring) = driver.ask_wiring(&reg) else {
@@ -1030,7 +979,7 @@ mod tests {
     /// adapter — none of Claude/Codex override it in Phase 17 (no
     /// reviewer-set storage exists yet in `state.rs`/`config.rs`, review
     /// consensus #6). A driver whose `health` runs its own CLI as a probe
-    /// (pi, Hermes) is left out: asserting on it here would spawn the
+    /// (pi) is left out: asserting on it here would spawn the
     /// operator's real binary on every test run. Those are covered in the
     /// driver's own tests with a stub binary.
     #[test]

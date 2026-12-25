@@ -359,7 +359,7 @@ fn a_hermetic_path_never_falls_through_to_a_real_agent_cli() {
     let home = common::HermeticHome::new();
     let service_bin = home.service_bin();
     let programs = common::agent_programs();
-    for registry_name in ["claude", "codex", "pi", "agy", "hermes"] {
+    for registry_name in ["claude", "codex", "pi", "agy"] {
         assert!(
             programs.contains(&registry_name),
             "agent_programs() must name {registry_name}; it is {programs:?}"

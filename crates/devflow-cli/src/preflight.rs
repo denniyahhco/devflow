@@ -1605,24 +1605,22 @@ mod tests {
     use devflow_core::test_support::preanswer_gate;
     use devflow_core::workflow;
 
-    /// Operator answer (2): hermes and antigravity are refused by
-    /// name, each message naming the agent and `devflow_ask`; claude, codex and
+    /// Operator answer (2): antigravity is refused by
+    /// name, the message naming the agent and `devflow_ask`; claude, codex and
     /// pi pass.
     #[test]
     fn an_agent_without_an_ask_registration_is_refused_by_name() {
-        for agent in [AgentKind::Hermes, AgentKind::Antigravity] {
-            let refused = ensure_ask_registration(agent)
-                .expect_err(&format!("{agent} has no registration and is refused"))
-                .to_string();
-            assert!(
-                refused.contains(&agent.to_string()),
-                "the refusal does not name {agent}: {refused}"
-            );
-            assert!(
-                refused.contains("devflow_ask"),
-                "the refusal does not name devflow_ask: {refused}"
-            );
-        }
+        let refused = ensure_ask_registration(AgentKind::Antigravity)
+            .expect_err("antigravity has no registration and is refused")
+            .to_string();
+        assert!(
+            refused.contains("antigravity"),
+            "the refusal does not name antigravity: {refused}"
+        );
+        assert!(
+            refused.contains("devflow_ask"),
+            "the refusal does not name devflow_ask: {refused}"
+        );
         for agent in [AgentKind::Claude, AgentKind::Codex, AgentKind::Pi] {
             let admitted = ensure_ask_registration(agent);
             assert!(admitted.is_ok(), "{agent} is admitted: {admitted:?}");

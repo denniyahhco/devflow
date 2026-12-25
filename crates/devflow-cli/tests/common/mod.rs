@@ -410,21 +410,16 @@ const UNLAUNCHED_AGENT_NAMES: [&str; 2] = ["antigravity", "gemini"];
 /// Every [`AgentKind`]. [`listed_agent_kind`] matches on the enum
 /// exhaustively, so a new variant fails to compile there until it is added
 /// here too.
-const AGENT_KINDS: [AgentKind; 5] = [
+const AGENT_KINDS: [AgentKind; 4] = [
     AgentKind::Claude,
     AgentKind::Codex,
     AgentKind::Pi,
     AgentKind::Antigravity,
-    AgentKind::Hermes,
 ];
 
 fn listed_agent_kind(kind: AgentKind) -> AgentKind {
     match kind {
-        AgentKind::Claude
-        | AgentKind::Codex
-        | AgentKind::Pi
-        | AgentKind::Antigravity
-        | AgentKind::Hermes => kind,
+        AgentKind::Claude | AgentKind::Codex | AgentKind::Pi | AgentKind::Antigravity => kind,
     }
 }
 

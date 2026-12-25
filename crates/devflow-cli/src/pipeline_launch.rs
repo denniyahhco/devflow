@@ -770,8 +770,8 @@ const STREAM_JSON_STAGES: &[Stage] = &[Stage::Plan, Stage::Code, Stage::Validate
 /// pipe-owning monitor.
 ///
 /// **Agent coverage (round-3 D-10):** Claude and Antigravity, purely on
-/// `STREAM_JSON_STAGES` membership. Every other agent (codex, pi,
-/// hermes) takes the capture shape, `StageShape::Capture`. There is no
+/// `STREAM_JSON_STAGES` membership. Every other agent (codex, pi)
+/// takes the capture shape, `StageShape::Capture`. There is no
 /// opt-out: Phase 52 removed Claude's pre-31 single-document launch and its
 /// flag and environment override, so one predicate governs the launch shape
 /// and the D-15 canary gate that protects it.
@@ -807,8 +807,6 @@ pub(crate) fn stream_launch_enabled(agent: AgentKind, stage: Stage) -> bool {
 /// - pi, unlisted: `pi: final-only` (writes only at exit) and
 ///   `pi-hang: self-bounded` (it ended a never-returning tool call on its own,
 ///   31 s after launch; this covers a hung tool call only).
-/// - Hermes, unlisted: out of scope for #378, tracked in #492
-///   (operator, 2026-12-08).
 /// - Claude and Antigravity run on the stream shape at every stream stage.
 pub(crate) fn capture_idle_enabled(agent: AgentKind) -> bool {
     matches!(agent, AgentKind::Codex)
@@ -10333,7 +10331,7 @@ mod tests {
                     "{agent:?} is a stream agent at {stage} (round-3 D-10)"
                 );
             }
-            for agent in [AgentKind::Codex, AgentKind::Pi, AgentKind::Hermes] {
+            for agent in [AgentKind::Codex, AgentKind::Pi] {
                 assert!(
                     !stream_launch_enabled(agent, stage),
                     "{agent:?} must stay off the stream path at {stage}"
