@@ -1,7 +1,8 @@
 # Agent Model
 
 DevFlow supports three agents today (Claude Code, Codex, Pi) through
-the modular `AgentDriver` contract (999.31).
+the modular `AgentDriver` contract (999.31). Antigravity has a driver too, but
+`devflow start` refuses it until it has a `devflow_ask` registration.
 
 ## Driver Contract
 
@@ -43,7 +44,7 @@ Each agent has a dedicated driver file under `crates/devflow-core/src/agents/`:
 
 There is no shared prompt. A `StageIntent` carries the stage's data (phase, fix kind) with no
 agent-specific syntax; each driver's `render_prompt` turns it into its own
-instruction. Claude renders the legacy slash-command text byte-for-byte; Codex/Pi render a
+instruction. Claude and Antigravity render the legacy slash-command text byte-for-byte; Codex/Pi render a
 workflow-file reference.
 
 Every prompt asks the agent to finish with a `DEVFLOW_RESULT` JSON marker. Validate additionally

@@ -3,7 +3,7 @@
 //! process group, and fails closed when one outlives its leader. pi's
 //! capability probe does not run through it yet (#572).
 
-/// Bound on how long a `health`/`capabilities` probe subprocess may run
+/// Bound on how long a probe subprocess may run
 /// before being killed (43-REVIEW.md WR-02). The probes are local,
 /// non-interactive, small-output commands — 5s is generous headroom, not a
 /// tuned budget.
@@ -268,22 +268,22 @@ impl std::error::Error for ProbeLeftLiveGroupMember {}
 
 /// Run `cmd` to completion, killing it if it does not exit within `timeout`
 /// (43-REVIEW.md WR-02). Without this, a blocked probe subprocess
-/// (hung credential re-auth prompt, network stall) stalls `health()`/
-/// `capabilities()` forever — for `capabilities()` specifically, an unbounded
-/// hang is a de facto launch refusal that never surfaces as an `Err`, directly
-/// contradicting the "this probe can never refuse a launch" contract.
+/// (hung credential re-auth prompt, network stall) stalls its caller forever.
+/// For a capability probe, which may never refuse a launch, an unbounded hang
+/// is a de facto refusal that never surfaces as an `Err`.
 ///
 /// On Linux x86-64, a pre-exec seccomp filter prevents the probe tree from calling
 /// `setsid` or `setpgid`, so its dedicated process group remains a complete
 /// kill boundary. Other platforms retain the group cleanup where available,
 /// but cannot make that stronger claim without a platform-native job/tree
 /// primitive. Their pipe readers are still deadline-bounded, so an escaped
-/// pipe holder fails the probe closed rather than hanging `health()` or
-/// `capabilities()`. Such an unsupported escape can leave a reader thread
+/// pipe holder fails the probe closed rather than hanging its caller. Such an
+/// unsupported escape can leave a reader thread
 /// waiting for the inherited descriptor; it cannot leave the caller waiting.
 ///
-/// Every driver's `health` probe runs through here (#287), so a hung probe
-/// returns `ErrorKind::TimedOut` instead of parking the caller.
+/// Every driver `health` that runs its CLI goes through here (#287; today
+/// pi's), so a hung probe returns `ErrorKind::TimedOut` instead of parking the
+/// caller. pi's capability probe does not yet (#572).
 pub(super) fn spawn_with_timeout(
     cmd: &mut std::process::Command,
     timeout: std::time::Duration,
@@ -883,8 +883,8 @@ mod tests {
     /// 43-REVIEW.md WR-02: a hung probe subprocess must be killed within its
     /// bound, not stall the caller forever. Uses a short custom timeout
     /// (well under the stub's `sleep 10`) so the test itself stays fast —
-    /// the production `PROBE_TIMEOUT` constant is exercised by the drivers'
-    /// `health()` call sites, not re-tested at its full duration here.
+    /// the production `PROBE_TIMEOUT` constant is exercised by pi's `health()`
+    /// call site, not re-tested at its full duration here.
     #[test]
     fn spawn_with_timeout_kills_a_hung_child() {
         let stub_dir = stub_hanging_on_path(10);
@@ -971,8 +971,8 @@ mod tests {
     /// CR-01 regression and negative control. The unguarded direct command
     /// proves this host's `setsid` utility can create a session; the same
     /// utility inside a probe must instead be denied before it can retain the
-    /// probe pipes from a different process group. The probe is run twice, as a
-    /// driver's health and capability probes run it, and must return promptly.
+    /// probe pipes from a different process group. The probe is run twice, so
+    /// the fixture's second call is covered too, and must return promptly.
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     #[test]
     fn probe_rejects_a_setsid_pipe_holder_before_parent_exit() {
@@ -980,7 +980,7 @@ mod tests {
             "agents::probe::tests::probe_rejects_a_setsid_pipe_holder_before_parent_exit";
         if crate::test_support::in_child_test(NAME) {
             let start = std::time::Instant::now();
-            // Twice, as a driver's health probe and its capability probe each ran it.
+            // Twice, so the fixture's second call is covered too.
             // The stub waits for its denied child, so nothing outlives it and the
             // probe completes.
             for call in 1..=2 {
@@ -1035,7 +1035,7 @@ mod tests {
             "agents::probe::tests::probe_rejects_a_setpgid_pipe_holder_before_parent_exit";
         if crate::test_support::in_child_test(NAME) {
             let start = std::time::Instant::now();
-            // Twice, as a driver's health probe and its capability probe each ran it.
+            // Twice, so the fixture's second call is covered too.
             // The stub exits once its child has published, so the denied child can
             // still be on its way out: the probe completes, or fails closed on it.
             for call in 1..=2 {
