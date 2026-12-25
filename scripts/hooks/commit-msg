@@ -81,7 +81,7 @@ if ! [[ "$subject" =~ $pattern ]]; then
     echo "    feat, fix, docs, style, refactor, perf, test, build, ci, chore, revert, release, merge, sync" >&2
     echo "" >&2
     echo "  Examples:" >&2
-    echo "    feat(cli): add hermes driver validation flag" >&2
+    echo "    feat(cli): add pi driver validation flag" >&2
     echo "    fix(core): handle missing state file on initial start" >&2
     echo "    docs: update release cut guide in contributing.md" >&2
     echo "    chore: update workspace dependencies" >&2

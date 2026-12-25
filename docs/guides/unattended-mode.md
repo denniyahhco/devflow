@@ -88,8 +88,8 @@ member of the fallback rotation (`--fallback-agent`, repeatable, or
 `devflow.toml`'s `fallback_agents` list). Agent choice is
 not a preflight condition: since 54.3 the runner engages the chain-flag guard
 for every launch shape, so no agent is refused for the shape it launches on.
-The one agent check is the `devflow_ask` registration: `opencode`, `hermes`
-and `antigravity` have none, and are refused at launch in every mode, auto and
+The one agent check is the `devflow_ask` registration: `antigravity`
+has none, and is refused at launch in every mode, auto and
 supervise alike. Each rotation member is checked at launch as far as launch
 can tell (it differs from the agent and from the other members, its binary is
 installed, it has a `devflow_ask` registration, its driver is healthy); the
@@ -236,8 +236,8 @@ guard was engaged only for a stream launch, and `--mode auto` refused every
 agent that launches on the capture shape. That restriction outlived its cause:
 before 50-11 the capture launch ran outside the runner, with no stack
 frame for the guard's `Drop`, while today both shapes run in the same runner
-frame. `opencode`, `hermes` and `antigravity` are still refused at launch in
-every mode, because they have no `devflow_ask` registration.
+frame. `antigravity` is still refused at launch in
+every mode, because it has no `devflow_ask` registration.
 
 ### 3. GSD orchestrator may block auto-approval of `gate="blocking"` checkpoints
 

@@ -28,7 +28,6 @@ Install the agents you want DevFlow to drive.
 |---|---|---|
 | **Claude Code** | `claude` | `npm i -g @anthropic-ai/claude-code` |
 | **OpenAI Codex** | `codex` | `npm i -g @openai/codex` |
-| **OpenCode** | `opencode` | `cargo install opencode` |
 
 ## Optional — Development
 
@@ -51,6 +50,5 @@ $ devflow doctor
   gh 2.78.0           ✓
   claude              ✓ (v2.1.181)
   codex               ✗ not found — install: npm i -g @openai/codex
-  opencode            ✗ not found — install: cargo install opencode
   devflow 1.2.0       ✓
 ```
