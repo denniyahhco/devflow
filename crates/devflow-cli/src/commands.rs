@@ -2538,13 +2538,21 @@ fn cleanup_finished_state(
         && let Some(recorded) = state.worktree_path.as_deref()
     {
         // The recorded path need not resolve any more (`.worktrees` was a symlink since
-        // removed, or `git worktree move` moved it), so a listed worktree of the same
-        // directory name, other than the project's own checkout, is taken for it too.
+        // removed, or `git worktree move` moved it), so git's own registration of the
+        // worktree says where it is now.
+        let registered = match registered_worktree(project_root, recorded) {
+            Ok(registered) => registered,
+            Err(why) => {
+                return unsettled(format!(
+                    "git's registration of the worktree it recorded could not be read ({why})"
+                ));
+            }
+        };
         if let Some(wt) = worktrees.iter().find(|wt| {
             crate::run_ownership::same_path(recorded, &wt.path)
-                || (recorded.file_name().is_some()
-                    && recorded.file_name() == wt.path.file_name()
-                    && !crate::run_ownership::same_path(project_root, &wt.path))
+                || registered
+                    .as_deref()
+                    .is_some_and(|path| crate::run_ownership::same_path(path, &wt.path))
         }) {
             let path = wt.path.display();
             let detached = match wt.branch {
@@ -2574,6 +2582,13 @@ fn cleanup_finished_state(
             return keep(format!(
                 "the worktree it recorded is still there, at {path}, a path cleanup removes no \
                  worktree from; remove it with `git worktree remove {path}`{detached}"
+            ));
+        }
+        if let Some(path) = registered {
+            return unsettled(format!(
+                "git holds a registration for the worktree it recorded, at {}, and does not \
+                 list it",
+                path.display()
             ));
         }
         // A project moved or renamed since takes its worktrees along, and the recorded
@@ -2650,6 +2665,37 @@ fn cleanup_finished_state(
         CleanupOutcome::PartlyRemoved
     } else {
         CleanupOutcome::Unsettled
+    }
+}
+
+/// Where git has the worktree a run recorded at `recorded` now, or `None` once git holds
+/// no registration for it. Git files a worktree under the directory name it was created
+/// with (`worktrees/<name>` in the common git directory) and keeps that name when
+/// `git worktree move` moves or renames it; the main checkout has no such entry.
+fn registered_worktree(project_root: &Path, recorded: &Path) -> Result<Option<PathBuf>, String> {
+    let Some(name) = recorded.file_name() else {
+        return Ok(None);
+    };
+    let output = devflow_core::git::git_command(project_root)
+        .args(["rev-parse", "--git-common-dir"])
+        .output()
+        .map_err(|err| err.to_string())?;
+    if !output.status.success() {
+        return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
+    }
+    let common = String::from_utf8_lossy(&output.stdout);
+    let entry = project_root
+        .join(common.trim_end_matches('\n'))
+        .join("worktrees")
+        .join(name);
+    match std::fs::read_to_string(entry.join("gitdir")) {
+        // The path of the worktree's `.git` file, relative to the entry if not absolute.
+        Ok(gitdir) => Ok(entry
+            .join(gitdir.trim_end_matches('\n'))
+            .parent()
+            .map(Path::to_path_buf)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err.to_string()),
     }
 }
 
@@ -5499,7 +5545,7 @@ fn render_pending_gate_banner(project_root: &Path, open: &[OpenGate], now: u64) 
 /// gate's stored context carries the same sentence from when the gate opened, past the
 /// point where `status` cuts the context, and the code can change while the gate waits.
 /// Empty for any other gate, for a gate file or a run state that does not read, for a run
-/// whose worktree is gone, and for a repository that records no external reviews.
+/// whose worktree is gone or is no longer a checkout, and for a repository that records no external reviews.
 fn sign_off_review_lines(project_root: &Path, gate: &OpenGate) -> Vec<String> {
     let path = Gates::gate_path(project_root, gate.phase, gate.stage);
     let kind = std::fs::read_to_string(path)
@@ -5518,8 +5564,9 @@ fn sign_off_review_lines(project_root: &Path, gate: &OpenGate) -> Vec<String> {
         return Vec::new();
     };
     let root = crate::pipeline_outcomes::evidence_root(project_root, &state);
-    if !root.is_dir() {
-        // `status` reports the missing worktree itself; git has nowhere to read from.
+    // With the worktree gone, or its `.git` file, git has nowhere to read from, or walks up
+    // to the main checkout and answers for that one's HEAD.
+    if state.worktree_path.is_some() && !root.join(".git").exists() {
         return Vec::new();
     }
     let sentence = crate::review_cover::sentence(&root);
@@ -10151,8 +10198,9 @@ mod tests {
         git(&["init", "-q"]);
         let first = commit("one");
         review(&first);
-        let elsewhere = tempfile::tempdir().unwrap();
-        let worktree = elsewhere.path().join("wt");
+        // Inside the main checkout, as a run's is: git run in it without its `.git` file
+        // answers for the main checkout.
+        let worktree = root.join(".worktrees").join("phase-6441");
         let wt = worktree.to_str().unwrap();
         git(&["worktree", "add", "-q", "-b", "feature/phase-6441", wt]);
         std::fs::write(worktree.join("a"), "two").unwrap();
@@ -10200,6 +10248,10 @@ mod tests {
         review(&head);
         for view in views(GateKind::HumanNeeded) {
             assert!(view.contains(COVERED) && !view.contains(CHANGED), "{view}");
+        }
+        std::fs::remove_file(worktree.join(".git")).unwrap();
+        for view in views(GateKind::HumanNeeded) {
+            assert!(!view.contains("external review"), "no checkout: {view}");
         }
         std::fs::remove_dir_all(&worktree).unwrap();
         for view in views(GateKind::HumanNeeded) {

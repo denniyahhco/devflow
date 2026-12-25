@@ -2135,6 +2135,78 @@ fn cleanup_keeps_a_finished_run_whose_project_was_moved() {
     );
 }
 
+/// #643: a finished run's worktree moved to another directory name with
+/// `git worktree move`, then detached, is still git's: everything is kept, naming where it
+/// is now. Once it is removed, the next `cleanup` closes the run out.
+#[test]
+fn cleanup_keeps_a_finished_run_whose_worktree_git_moved() {
+    let home = common::HermeticHome::new();
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let phase = PhaseId::new(40);
+    let wt = cleanup_fixture(root, phase, true, finished);
+    let kept = elsewhere.path().join("kept");
+    let kept_arg = kept.to_str().unwrap();
+    git(root, &["worktree", "move", wt.to_str().unwrap(), kept_arg]);
+    git(&kept, &["checkout", "-q", "--detach"]);
+    fs::write(kept.join("stray.txt"), "untracked\n").unwrap();
+
+    let out = run_cleanup(&home, root, &[]);
+    let text = cleanup_text(&out);
+    assert!(out.status.success(), "{text}");
+    assert!(
+        kept.join("stray.txt").is_file()
+            && devflow_core::workflow::state_path(root, phase).exists()
+            && phase_branch_exists(root, phase),
+        "the worktree, the state and the branch stay: {text}"
+    );
+    assert!(
+        text.contains("git worktree remove") && text.contains("kept"),
+        "{text}"
+    );
+    assert!(!text.contains("discard"), "{text}");
+
+    git(root, &["worktree", "remove", "--force", kept_arg]);
+    let out = run_cleanup(&home, root, &[]);
+    let text = cleanup_text(&out);
+    assert!(out.status.success(), "{text}");
+    assert!(
+        !devflow_core::workflow::state_path(root, phase).exists()
+            && !phase_branch_exists(root, phase),
+        "the state and the branch go: {text}"
+    );
+}
+
+/// #643: the project is a linked worktree of a main checkout that is itself named like the
+/// phase's worktree: that checkout is not taken for it, so the finished run is closed out.
+#[test]
+fn cleanup_does_not_take_the_main_checkout_for_the_recorded_worktree() {
+    let home = common::HermeticHome::new();
+    let parent = tempfile::tempdir().unwrap();
+    let main = parent.path().join("phase-41");
+    let root = parent.path().join("dev");
+    fs::create_dir(&main).unwrap();
+    init_repo(&main);
+    git(&main, &["checkout", "-q", "--detach"]);
+    git(
+        &main,
+        &["worktree", "add", "-q", root.to_str().unwrap(), "develop"],
+    );
+    let phase = PhaseId::new(41);
+    let wt = add_phase(&root, phase, true, finished);
+    git(&root, &["worktree", "remove", wt.to_str().unwrap()]);
+
+    let out = run_cleanup(&home, &root, &[]);
+    let text = cleanup_text(&out);
+    assert!(out.status.success(), "{text}");
+    assert!(
+        !devflow_core::workflow::state_path(&root, phase).exists()
+            && !phase_branch_exists(&root, phase),
+        "the state and the branch go: {text}"
+    );
+}
+
 /// #643: a finished run's worktree with its HEAD detached is kept, saying to put any
 /// commit made there on a branch; locked and with its directory gone, the line names that
 /// commit and the unlock, and no checkout in the missing directory.
@@ -2153,8 +2225,9 @@ fn cleanup_names_the_detached_commit_of_a_finished_runs_worktree() {
         .unwrap();
     let head = String::from_utf8_lossy(&head.stdout).trim().to_string();
 
-    let text = cleanup_text(&run_cleanup(&home, root, &[]));
-    assert!(wt.is_dir(), "{text}");
+    let out = run_cleanup(&home, root, &[]);
+    let text = cleanup_text(&out);
+    assert!(out.status.success() && wt.is_dir(), "{text}");
     assert!(
         text.contains("put any commit made on the detached HEAD on a branch"),
         "{text}"
@@ -2162,7 +2235,9 @@ fn cleanup_names_the_detached_commit_of_a_finished_runs_worktree() {
 
     git(root, &["worktree", "lock", wt.to_str().unwrap()]);
     fs::remove_dir_all(&wt).unwrap();
-    let text = cleanup_text(&run_cleanup(&home, root, &[]));
+    let out = run_cleanup(&home, root, &[]);
+    let text = cleanup_text(&out);
+    assert!(out.status.success(), "{text}");
     assert!(
         devflow_core::workflow::state_path(root, phase).exists()
             && phase_branch_exists(root, phase),
