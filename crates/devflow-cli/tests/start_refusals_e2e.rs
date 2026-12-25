@@ -949,16 +949,12 @@ fn assert_refused_without_registration(home: &common::HermeticHome, out: &Output
     );
 }
 
-/// Operator answers (2) and OD-2: `start` refuses antigravity, hermes and opencode,
+/// Operator answers (2) and OD-2: `start` refuses antigravity and hermes,
 /// each with its program stubbed so only the ask check can refuse, before any unit
 /// starts.
 #[test]
 fn start_refuses_an_agent_without_an_ask_registration() {
-    for (agent, program) in [
-        ("antigravity", "agy"),
-        ("hermes", "hermes"),
-        ("opencode", "opencode"),
-    ] {
+    for (agent, program) in [("antigravity", "agy"), ("hermes", "hermes")] {
         let home = common::HermeticHome::new();
         let repo = tempfile::tempdir().unwrap();
         let root = repo.path();

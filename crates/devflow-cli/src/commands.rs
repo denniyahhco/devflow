@@ -8639,7 +8639,6 @@ fn doctor_checks() -> Vec<Check> {
             "npm i -g @anthropic-ai/claude-code",
         ),
         cmd_check("codex", "codex", "--version", "npm i -g @openai/codex"),
-        cmd_check("opencode", "opencode", "--version", "npm i -g opencode-ai"),
         cmd_check(
             "pi",
             "pi",
@@ -8664,7 +8663,6 @@ fn doctor_checks() -> Vec<Check> {
             "Install the Hermes Agent CLI so `hermes` is on PATH",
         ),
         pi_subagent_dispatch_check(),
-        opencode_subagent_dispatch_check(),
         devflow_check(),
         rust_log_check(std::env::var("RUST_LOG").ok().as_deref()),
     ]
@@ -8912,43 +8910,6 @@ fn pi_subagent_dispatch_check_for(dispatch: bool) -> Check {
         } else {
             Some(
                 "optional — `pi install npm:@bacnh85/pi-subagent` (user scope) enables subagent dispatch"
-                    .into(),
-            )
-        },
-    }
-}
-
-/// The `opencode subagent dispatch` doctor check (43-REVIEW.md WR-01): reports
-/// whether OpenCode has a genuinely dispatchable subagent configured, mirroring
-/// `pi_subagent_dispatch_check` exactly. Without this, `OpenCodeDriver::capabilities()`
-/// — built for OPCD-03/D-10 — had no production caller and was dead code outside
-/// its own test module.
-fn opencode_subagent_dispatch_check() -> Check {
-    let dispatch = agents::driver_for(AgentKind::OpenCode)
-        .capabilities()
-        .subagent_dispatch;
-    opencode_subagent_dispatch_check_for(dispatch)
-}
-
-/// The pure boolean→`Check` mapping behind [`opencode_subagent_dispatch_check`],
-/// separated from the `opencode agent list` probe so the doctor rendering is
-/// testable without spawning a process — same split as
-/// [`pi_subagent_dispatch_check_for`].
-fn opencode_subagent_dispatch_check_for(dispatch: bool) -> Check {
-    Check {
-        name: "opencode subagent dispatch".into(),
-        status: if dispatch { "ok".into() } else { "warn".into() },
-        version: Some(if dispatch {
-            "available".into()
-        } else {
-            "not configured".into()
-        }),
-        install_hint: if dispatch {
-            None
-        } else {
-            Some(
-                "optional — configure a (subagent)/(all)-mode agent via `opencode agent create` \
-                 to enable subagent dispatch"
                     .into(),
             )
         },
@@ -15739,30 +15700,6 @@ mod tests {
         );
     }
 
-    /// 43-REVIEW.md WR-01: same pure-mapping test as
-    /// `pi_subagent_dispatch_check_renders_both_arms`, for the OpenCode check
-    /// this fix wires into `doctor_checks()`.
-    #[test]
-    fn opencode_subagent_dispatch_check_renders_both_arms() {
-        let available = opencode_subagent_dispatch_check_for(true);
-        assert_eq!(available.name, "opencode subagent dispatch");
-        assert_eq!(available.status, "ok");
-        assert_eq!(available.version.as_deref(), Some("available"));
-        assert_eq!(available.install_hint, None);
-
-        let missing = opencode_subagent_dispatch_check_for(false);
-        assert_eq!(missing.name, "opencode subagent dispatch");
-        assert_eq!(missing.status, "warn");
-        assert_eq!(missing.version.as_deref(), Some("not configured"));
-        assert!(
-            missing
-                .install_hint
-                .as_deref()
-                .is_some_and(|h| h.contains("opencode agent create")),
-            "the absent hint must name the configuration command"
-        );
-    }
-
     /// 999.78/A-11, reset event ZERO — the one that must NOT happen. The
     /// per-phase Validate-failure total survives a new `devflow start` of
     /// the same phase, because a bound a restart resets does not
@@ -20066,10 +20003,10 @@ mod tests {
             ),
             (
                 check_row(
-                    "opencode",
+                    "pi",
                     "warn",
                     Some("broken"),
-                    Some("`opencode --version` exited non-zero — reinstall or check PATH"),
+                    Some("`pi --version` exited non-zero — reinstall or check PATH"),
                 ),
                 "!",
                 "broken",
@@ -20100,7 +20037,6 @@ mod tests {
             })
             .collect();
         checks.push(pi_subagent_dispatch_check_for(true));
-        checks.push(opencode_subagent_dispatch_check_for(false));
         let facts = vec![doctor_reconciliation::agreeing_facts(PhaseId::new(7))];
         let text = doctor_text(&checks, &facts, &[], &[], &[], false);
 
@@ -20154,7 +20090,6 @@ mod tests {
             check_row("git", "ok", Some("git version 2.56.1"), None),
             check_row("codex", "missing", None, Some("npm i -g @openai/codex")),
             pi_subagent_dispatch_check_for(true),
-            opencode_subagent_dispatch_check_for(false),
             check_row("devflow v9.9.9", "ok", Some("9.9.9"), None),
             rust_log_check(None),
         ];
@@ -20182,10 +20117,6 @@ mod tests {
                  "install_hint": "npm i -g @openai/codex"},
                 {"name": "pi subagent dispatch", "status": "ok", "version": "available",
                  "install_hint": null},
-                {"name": "opencode subagent dispatch", "status": "warn",
-                 "version": "not configured",
-                 "install_hint": "optional — configure a (subagent)/(all)-mode agent via \
-                                  `opencode agent create` to enable subagent dispatch"},
                 {"name": "devflow v9.9.9", "status": "ok", "version": "9.9.9",
                  "install_hint": null},
                 {"name": "RUST_LOG", "status": "info",
@@ -20249,15 +20180,11 @@ mod tests {
 
     #[test]
     fn doctor_labels_explain_themselves() {
-        let checks = vec![
-            pi_subagent_dispatch_check_for(true),
-            opencode_subagent_dispatch_check_for(true),
-        ];
+        let checks = vec![pi_subagent_dispatch_check_for(true)];
         let facts = vec![doctor_reconciliation::agreeing_facts(PhaseId::new(7))];
         let text = doctor_text(&checks, &facts, &[], &[], &[], false);
         for wanted in [
             "  ✓ pi: typed subagents (optional, for GSD stages that dispatch subagents)\n",
-            "  ✓ opencode: typed subagents (optional, for GSD stages that dispatch subagents)\n",
             "  ✓ run records agree (state, gates, runner) — phase 7\n",
             "  ✓ release versions in ROADMAP/STATE all have git tags\n",
         ] {
@@ -23285,14 +23212,14 @@ mod tests {
 
     /// D-02, #393: in `--mode auto` an installed fallback without a `devflow_ask`
     /// registration is refused before anything is written, naming the fallback and the
-    /// registration. The `opencode` stub on the PATH makes the refusal the registration's,
+    /// registration. The `agy` stub on the PATH makes the refusal the registration's,
     /// not a missing binary's.
     #[test]
     fn start_in_auto_mode_refuses_a_fallback_without_an_ask_registration() {
         const NAME: &str = "commands::tests::\
                             start_in_auto_mode_refuses_a_fallback_without_an_ask_registration";
         if !devflow_core::test_support::in_child_test(NAME) {
-            let path_dir = crate::test_support::agent_free_dir_with_agent_stub("opencode");
+            let path_dir = crate::test_support::agent_free_dir_with_agent_stub("agy");
             let output =
                 crate::test_support::run_hermetic_test_in_child(NAME, path_dir.path(), &[]);
             devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
@@ -23307,12 +23234,12 @@ mod tests {
             phase,
             AgentKind::Claude,
             Mode::Auto,
-            Some(AgentKind::OpenCode),
+            Some(AgentKind::Antigravity),
         )
-        .expect_err("opencode has no devflow_ask registration")
+        .expect_err("antigravity has no devflow_ask registration")
         .to_string();
 
-        assert!(err.contains("opencode"), "names the fallback: {err}");
+        assert!(err.contains("antigravity"), "names the fallback: {err}");
         assert!(err.contains("devflow_ask"), "names the registration: {err}");
         assert!(
             !workflow::state_path(root, phase).exists(),

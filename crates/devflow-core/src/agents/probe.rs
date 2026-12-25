@@ -3,9 +3,9 @@
 //! time, with its process group, and fails closed when one outlives its leader.
 
 /// Bound on how long a `health`/`capabilities` probe subprocess may run
-/// before being killed (43-REVIEW.md WR-02). `opencode providers list` and
-/// `opencode agent list` are local, non-interactive, small-output commands —
-/// 5s is generous headroom, not a tuned budget.
+/// before being killed (43-REVIEW.md WR-02). The probes are local,
+/// non-interactive, small-output commands — 5s is generous headroom, not a
+/// tuned budget.
 pub(super) const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// How often [`spawn_with_timeout`] polls the child for exit.
@@ -266,7 +266,7 @@ impl std::fmt::Display for ProbeLeftLiveGroupMember {
 impl std::error::Error for ProbeLeftLiveGroupMember {}
 
 /// Run `cmd` to completion, killing it if it does not exit within `timeout`
-/// (43-REVIEW.md WR-02). Without this, a blocked `opencode` subprocess
+/// (43-REVIEW.md WR-02). Without this, a blocked probe subprocess
 /// (hung credential re-auth prompt, network stall) stalls `health()`/
 /// `capabilities()` forever — for `capabilities()` specifically, an unbounded
 /// hang is a de facto launch refusal that never surfaces as an `Err`, directly

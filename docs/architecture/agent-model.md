@@ -1,6 +1,6 @@
 # Agent Model
 
-DevFlow supports four agents today (Claude Code, Codex, OpenCode, Pi) through
+DevFlow supports three agents today (Claude Code, Codex, Pi) through
 the modular `AgentDriver` contract (999.31).
 
 ## Driver Contract
@@ -25,7 +25,6 @@ pub trait AgentDriver {
 |-------|-----------|--------------|---------|
 | Claude Code | `claude` | `AgentKind::Claude` | `claude` |
 | OpenAI Codex | `codex` | `AgentKind::Codex` | `codex` |
-| OpenCode | `opencode` | `AgentKind::OpenCode` | `opencode`, `open-code` |
 | Pi | `pi` | `AgentKind::Pi` | `pi` |
 
 ## Drivers
@@ -34,7 +33,6 @@ Each agent has a dedicated driver file under `crates/devflow-core/src/agents/`:
 
 - `claude.rs` — Claude Code driver
 - `codex.rs` — Codex driver
-- `opencode.rs` — OpenCode driver
 - `pi.rs` — Pi driver
 - `mod.rs` — `AgentDriver` trait definition + `driver_for()` factory + conformance suite
 
@@ -42,7 +40,7 @@ Each agent has a dedicated driver file under `crates/devflow-core/src/agents/`:
 
 There is no shared prompt. A `StageIntent` carries the stage's data (phase, fix kind) with no
 agent-specific syntax; each driver's `render_prompt` turns it into its own
-instruction. Claude/OpenCode render the legacy slash-command text byte-for-byte; Codex/Pi render a
+instruction. Claude renders the legacy slash-command text byte-for-byte; Codex/Pi render a
 workflow-file reference.
 
 Every prompt asks the agent to finish with a `DEVFLOW_RESULT` JSON marker. Validate additionally

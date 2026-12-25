@@ -620,8 +620,6 @@ pub enum AgentKind {
     Claude,
     /// OpenAI Codex CLI.
     Codex,
-    /// OpenCode CLI.
-    OpenCode,
     /// Pi coding-agent harness.
     Pi,
     /// Antigravity CLI (`agy`), stream-json transport (phase 41).
@@ -655,7 +653,6 @@ impl fmt::Display for AgentKind {
         let name = match self {
             AgentKind::Claude => "claude",
             AgentKind::Codex => "codex",
-            AgentKind::OpenCode => "opencode",
             AgentKind::Pi => "pi",
             AgentKind::Antigravity => "antigravity",
             AgentKind::Hermes => "hermes",
@@ -671,7 +668,6 @@ impl FromStr for AgentKind {
         match value.to_ascii_lowercase().as_str() {
             "claude" => Ok(AgentKind::Claude),
             "codex" => Ok(AgentKind::Codex),
-            "opencode" | "open-code" => Ok(AgentKind::OpenCode),
             "pi" => Ok(AgentKind::Pi),
             "antigravity" => Ok(AgentKind::Antigravity),
             "hermes" => Ok(AgentKind::Hermes),
@@ -682,7 +678,7 @@ impl FromStr for AgentKind {
 
 /// Error returned when parsing an unsupported agent name.
 #[derive(Debug, Clone, thiserror::Error)]
-#[error("unsupported agent `{0}`; expected claude, codex, opencode, pi, antigravity, or hermes")]
+#[error("unsupported agent `{0}`; expected claude, codex, pi, antigravity, or hermes")]
 pub struct AgentParseError(String);
 
 impl State {
@@ -766,11 +762,11 @@ mod tests {
         use crate::agents::driver_for;
         assert_eq!(driver_for(AgentKind::Claude).name(), "Claude Code");
         assert_eq!(driver_for(AgentKind::Codex).name(), "OpenAI Codex");
-        assert_eq!(driver_for(AgentKind::OpenCode).name(), "OpenCode");
+        assert_eq!(driver_for(AgentKind::Pi).name(), "Pi");
 
         assert_eq!(AgentKind::Claude.to_string(), "claude");
         assert_eq!(AgentKind::Codex.to_string(), "codex");
-        assert_eq!(AgentKind::OpenCode.to_string(), "opencode");
+        assert_eq!(AgentKind::Pi.to_string(), "pi");
     }
 
     #[test]
@@ -778,20 +774,17 @@ mod tests {
         assert_eq!("claude".parse::<AgentKind>().unwrap(), AgentKind::Claude);
         assert_eq!("CLAUDE".parse::<AgentKind>().unwrap(), AgentKind::Claude);
         assert_eq!("codex".parse::<AgentKind>().unwrap(), AgentKind::Codex);
-        assert_eq!(
-            "opencode".parse::<AgentKind>().unwrap(),
-            AgentKind::OpenCode
-        );
-        assert_eq!(
-            "open-code".parse::<AgentKind>().unwrap(),
-            AgentKind::OpenCode
-        );
+        assert_eq!("pi".parse::<AgentKind>().unwrap(), AgentKind::Pi);
     }
 
     #[test]
     fn agent_from_str_rejects_unknown() {
         let err = "aider".parse::<AgentKind>().unwrap_err();
         assert!(err.to_string().contains("aider"));
+        // #648: OpenCode is no longer an agent.
+        for removed in ["opencode", "open-code"] {
+            assert!(removed.parse::<AgentKind>().is_err(), "{removed}");
+        }
     }
 
     /// CUT-01: a fresh run starts at Plan, not Define.

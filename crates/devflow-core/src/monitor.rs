@@ -72,7 +72,7 @@ pub enum MonitorError {
 pub const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 900;
 
 /// The fixed idle window in seconds for every agent with no idle-timeout
-/// variable of its own (Codex, pi, OpenCode, Hermes): they never read Claude's
+/// variable of its own (Codex, pi, Hermes): they never read Claude's
 /// or Antigravity's variable, and no variable sets this one (#378).
 ///
 /// The capture file carries no item vocabulary DevFlow parses, so its class is
@@ -94,7 +94,7 @@ pub const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 900;
 ///   capture growth would kill its healthy long runs), hang verdict
 ///   `self-bounded`: it ended a never-returning tool call on its own, 31 s
 ///   after launch. This covers a hung tool call only, not a hung model turn.
-/// - OpenCode and Hermes: no window; out of scope for #378, tracked in #492
+/// - Hermes: no window; out of scope for #378, tracked in #492
 ///   (operator, 2026-12-08).
 pub const CAPTURE_IDLE_TIMEOUT_SECS: u64 = idle_budget::EXTENDED_BUDGET.as_secs();
 
@@ -5237,12 +5237,7 @@ exit 0
             )
             .timeout
         };
-        for agent in [
-            AgentKind::Codex,
-            AgentKind::Pi,
-            AgentKind::OpenCode,
-            AgentKind::Hermes,
-        ] {
+        for agent in [AgentKind::Codex, AgentKind::Pi, AgentKind::Hermes] {
             assert_eq!(
                 timeout(agent, Some("120"), None),
                 Duration::from_secs(1800),

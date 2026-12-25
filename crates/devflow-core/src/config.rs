@@ -1898,11 +1898,6 @@ mod tests {
             Ok(Some(AgentKind::Codex)),
             "the key is case-insensitive, like the flag"
         );
-        assert_eq!(
-            resolve(Some("fallback_agent = \"open-code\"\n")),
-            Ok(Some(AgentKind::OpenCode)),
-            "the key accepts `open-code`, like the flag"
-        );
 
         let unknown = resolve(Some("fallback_agent = \"nosuch\"\n"))
             .expect_err("a value naming no agent is refused");
