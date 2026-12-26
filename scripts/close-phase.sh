@@ -20,7 +20,7 @@
 # A re-run of pr cuts again over a local PR branch only when its tip is the one this
 # script's last cut left (cut.made); any other PR branch, and one on the remote, is refused.
 #
-# It never merges a PR, never runs devflow discard, never deletes a branch, and
+# It never merges a PR, never runs devflow cleanup or discard, never deletes a branch, and
 # removes only its own .worktrees/_close-out-push. Those steps are printed.
 # State and logs live outside the repository, under
 # ${XDG_STATE_HOME:-$HOME/.local/state}/devflow-close-out/<repo-hash>/<N>/.
@@ -706,7 +706,7 @@ run_finish() {
     install_devflow
     echo
     echo "Next: the remaining steps and their order are in the phase-close skill. This repo's commands for them:"
-    echo "  devflow discard --phase $PHASE   (removes run state, the phase worktree with --force, and $PHASE_BRANCH; check the worktree for untracked work first)"
+    echo "  devflow cleanup   (removes each finished, merged run with a clean worktree: its state, worktree and branch, here $PHASE_BRANCH; says why it keeps any other)"
     echo "  git branch -d $PR_BRANCH"
 }
 

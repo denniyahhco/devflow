@@ -1243,7 +1243,9 @@ fn pr_prints_the_merge_command_for_the_head_without_running_it() {
     assert!(gh_log.contains("pr create"), "gh log {gh_log:?}");
     assert!(gh_log.contains("pr checks"), "gh log {gh_log:?}");
     assert!(!gh_log.contains("pr merge"), "gh log {gh_log:?}");
-    assert!(!fixture.ctl_log("devflow.log").contains("discard"));
+    let devflow_log = fixture.ctl_log("devflow.log");
+    assert!(!devflow_log.contains("discard"), "{devflow_log:?}");
+    assert!(!devflow_log.contains("cleanup"), "{devflow_log:?}");
 }
 
 #[test]
@@ -1322,11 +1324,9 @@ fn finish_points_to_the_phase_close_skill_instead_of_listing_its_steps() {
     assert_succeeded(&out);
     let text = combined(&out);
     assert!(text.contains("phase-close skill"), "{}", describe(&out));
-    assert!(
-        text.contains("devflow discard --phase 7.1"),
-        "{}",
-        describe(&out)
-    );
+    assert!(text.contains("  devflow cleanup "), "{}", describe(&out));
+    // #643: discard drops a finished run's Jev results from the recalibration check.
+    assert!(!text.contains("devflow discard"), "{}", describe(&out));
     assert!(
         !text.contains("/gsd-extract-learnings"),
         "{}",
