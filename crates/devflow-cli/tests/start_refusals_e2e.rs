@@ -114,12 +114,22 @@ fn start_phase(
     root: &Path,
     extra: &[&str],
 ) -> (Output, common::LaunchedRunReaper) {
+    start_in_mode(home, root, "supervise", extra)
+}
+
+/// [`start_phase`] in `mode`.
+fn start_in_mode(
+    home: &common::HermeticHome,
+    root: &Path,
+    mode: &str,
+    extra: &[&str],
+) -> (Output, common::LaunchedRunReaper) {
     let reaper = common::LaunchedRunReaper::for_home(home, root, PhaseId::new(PHASE));
     let fake_bin = fake_codex();
     let parent = std::env::var_os("PATH").unwrap_or_default();
     let output = common::hermetic_devflow(home)
         .args(["start", "--phase", &PHASE.to_string()])
-        .args(["--agent", "codex", "--mode", "supervise"])
+        .args(["--agent", "codex", "--mode", mode])
         .args(extra)
         .arg(root)
         .hermetic_path(format!(
@@ -662,6 +672,21 @@ fn repo_snapshot(root: &Path) -> (Vec<(PathBuf, Vec<u8>)>, String) {
     (devflow_tree(root), git_stdout(root, &["for-each-ref"]))
 }
 
+/// Every ref, every worktree and phase 12's state file, the things a refused real start
+/// must leave as they were. Not [`repo_snapshot`]: a real start claims the phase's holder
+/// under `.devflow/` before it resolves the base, so that differs after a correct refusal.
+fn start_snapshot(root: &Path) -> (String, String, Option<Vec<u8>>) {
+    (
+        git_stdout(root, &["for-each-ref"]),
+        git_stdout(root, &["worktree", "list", "--porcelain"]),
+        fs::read(devflow_core::workflow::state_path(
+            root,
+            PhaseId::new(PHASE),
+        ))
+        .ok(),
+    )
+}
+
 /// 52.1 D-26: `start --dry-run` over a finished phase prints the refusal a real
 /// `start` prints, and fails as it does.
 #[test]
@@ -1173,8 +1198,9 @@ fn start_warns_about_gsd_derived_files_from_the_run_checkout() {
     );
 }
 
-/// D-04, 52.1 D-27: the dry run probes no base tree, so with `--reviews` it names the
-/// REVIEWS.md check among those it skips; without the flag its line is unchanged.
+/// D-04, 52.1 D-27: of the base's tree the dry run reads only the planning config (56
+/// D-10), so with `--reviews` it names the REVIEWS.md check among those it skips. Without
+/// the flag its line is the one below, which says which tip that config was read from.
 #[test]
 fn dry_run_with_reviews_names_the_reviews_check_as_not_checked() {
     let not_checked_line = |extra: &[&str]| {
@@ -1201,8 +1227,9 @@ fn dry_run_with_reviews_names_the_reviews_check_as_not_checked() {
     let (plain, _) = not_checked_line(&["--dry-run"]);
     assert_eq!(
         plain,
-        "not checked by the dry run: base currency (`develop` against its remote), phase \
-         reachability (phase 12 on `develop`), and the CONTEXT.md/PLAN.md checks on \
+        "not checked by the dry run: base currency (`develop` against its remote; the \
+         planning config was read from the local `develop`, which was not brought up to date \
+         first), phase reachability (phase 12 on `develop`), and the CONTEXT.md/PLAN.md checks on \
          `develop`; a real start runs them after these checks",
         "without --reviews the skipped-checks line changed"
     );
@@ -1557,4 +1584,201 @@ fn resume_has_no_base_flag() {
         "resume accepted --base: {}",
         combined(&out)
     );
+}
+
+/// [`init_repo`] whose one plan needs a human, so an auto run that gets past `start`'s
+/// checks parks at its Plan gate and launches no agent. `config` replaces the base's
+/// `.planning/config.json`; `None` removes it.
+fn init_repo_with_config(root: &Path, config: Option<&str>) {
+    init_repo(root);
+    fs::write(
+        root.join(".planning/phases/12-test/12-01-PLAN.md"),
+        "---\nphase: 12\nplan: 01\n---\n\n<task type=\"checkpoint:human-action\">\n</task>\n",
+    )
+    .unwrap();
+    commit_config(root, config);
+}
+
+/// Commit `config` as the checked-out branch's `.planning/config.json`, or its removal.
+fn commit_config(root: &Path, config: Option<&str>) {
+    let path = root.join(".planning/config.json");
+    match config {
+        Some(text) => fs::write(path, text).unwrap(),
+        None => fs::remove_file(path).unwrap(),
+    }
+    git(root, &["add", "-A", ".planning"]);
+    git(root, &["commit", "-q", "-m", "planning config"]);
+}
+
+/// [`start_phase`] in auto mode.
+fn start_auto(
+    home: &common::HermeticHome,
+    root: &Path,
+    extra: &[&str],
+) -> (Output, common::LaunchedRunReaper) {
+    start_in_mode(home, root, "auto", extra)
+}
+
+/// Assert `out` launched phase 12 from `develop` and its run parked on the plan that needs
+/// a human, so nothing about the planning config stopped it.
+fn assert_started_and_parked(home: &common::HermeticHome, root: &Path, out: Output) {
+    let shown = combined(&out);
+    let (_, line) = common::follow_to_a_stop(home, root, &PHASE.to_string(), out, None);
+    assert!(
+        branch_tip(root, &phase_branch()).is_some(),
+        "the start made no phase branch: {line}\n{shown}"
+    );
+    wait_for_settled(root);
+    common::assert_parked_on_a_human_only_plan(root, PhaseId::new(PHASE));
+}
+
+/// D-10: an auto start, real or dry, refuses a base whose tip has no planning config, one
+/// that does not parse and one that is not an object. It names the base, where its name
+/// came from and `devflow init`, and leaves nothing behind. Control: with `{}` on the base
+/// the same start launches.
+#[test]
+fn start_auto_refuses_a_base_without_a_usable_config() {
+    for (config, what) in [
+        (None, "has no `.planning/config.json`"),
+        (Some("not json\n"), "does not parse"),
+        (Some("[]\n"), "is not a JSON object"),
+    ] {
+        let home = common::HermeticHome::new();
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        init_repo_with_config(root, config);
+
+        let before = repo_snapshot(root);
+        let (dry, _dry_reaper) = start_auto(&home, root, &["--dry-run"]);
+        assert_eq!(
+            repo_snapshot(root),
+            before,
+            "{config:?}: the refused dry run wrote: {}",
+            combined(&dry)
+        );
+        let before = start_snapshot(root);
+        let (real, _reaper) = start_auto(&home, root, &[]);
+        for (run, out) in [("dry run", &dry), ("start", &real)] {
+            let text = combined(out);
+            assert!(
+                !out.status.success(),
+                "{config:?}: the {run} was not refused: {text}"
+            );
+            for part in [what, "`develop`", "built-in default", "`devflow init`"] {
+                assert!(
+                    text.contains(part),
+                    "{config:?}: the {run}'s refusal does not say {part:?}: {text}"
+                );
+            }
+            assert!(
+                !text.contains(&root.display().to_string()),
+                "{config:?}: the {run}'s refusal holds an absolute path: {text}"
+            );
+        }
+        assert_same_refusal("planning config check", &real, &dry);
+        let after = start_snapshot(root);
+        assert_eq!(after, before, "{config:?}: the refused start wrote");
+        assert_eq!(after.2, None, "{config:?}: the refused start left a state");
+        assert!(
+            !root.join(".worktrees").exists(),
+            "{config:?}: the refused start left a worktree directory"
+        );
+    }
+
+    let home = common::HermeticHome::new();
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    init_repo_with_config(root, Some("{}\n"));
+    let (dry, _dry_reaper) = start_auto(&home, root, &["--dry-run"]);
+    assert!(
+        dry.status.success(),
+        "control: a base with a config was refused by the dry run: {}",
+        combined(&dry)
+    );
+    let (real, _reaper) = start_auto(&home, root, &[]);
+    assert_started_and_parked(&home, root, real);
+}
+
+/// D-10: in supervise mode the same finding is one note on stderr, for the dry run too, and
+/// the run starts.
+#[test]
+fn start_supervise_notes_an_unusable_config_and_starts() {
+    let home = common::HermeticHome::new();
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    init_repo_with_config(root, None);
+
+    let (dry, _dry_reaper) = start_phase(&home, root, &["--dry-run"]);
+    let (real, _reaper) = start_phase(&home, root, &[]);
+    for (run, out) in [("dry run", &dry), ("start", &real)] {
+        let text = combined(out);
+        assert!(out.status.success(), "the {run} was refused: {text}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let notes: Vec<&str> = stderr
+            .lines()
+            .filter(|line| line.contains(".planning/config.json"))
+            .collect();
+        assert_eq!(notes.len(), 1, "the {run} did not print one note: {text}");
+        for part in ["note: ", "`develop`", "built-in default", "`devflow init`"] {
+            assert!(
+                notes[0].contains(part),
+                "the {run}'s note does not say {part:?}: {}",
+                notes[0]
+            );
+        }
+    }
+    assert!(
+        branch_tip(root, &phase_branch()).is_some(),
+        "the start made no phase branch: {}",
+        combined(&real)
+    );
+    wait_for_settled(root);
+}
+
+/// D-10, D-13.1, T-56-26: the config that counts is the one on the forked commit. One that
+/// is only in the primary checkout's working tree and on a tag named like the base does not
+/// pass. A config the remote base has does, for a real start, which brings the base up to
+/// date first; the dry run reads the local tip and refuses.
+#[test]
+fn the_config_is_read_from_the_forked_commit() {
+    let home = common::HermeticHome::new();
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    init_repo_with_config(root, None);
+    git(root, &["checkout", "-q", "-b", "elsewhere"]);
+    commit_config(root, Some("{}\n"));
+    git(root, &["tag", "develop"]);
+    git(root, &["checkout", "-q", "develop", "--"]);
+    fs::write(root.join(".planning/config.json"), "{}\n").unwrap();
+    let before = start_snapshot(root);
+    let (dry, _dry_reaper) = start_auto(&home, root, &["--dry-run"]);
+    let (real, _reaper) = start_auto(&home, root, &[]);
+    for out in [&dry, &real] {
+        let text = combined(out);
+        assert!(
+            !out.status.success() && text.contains("has no `.planning/config.json`"),
+            "a config the forked commit lacks was accepted: {text}"
+        );
+    }
+    assert_eq!(start_snapshot(root), before, "the refused start wrote");
+
+    let home = common::HermeticHome::new();
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    let remote = tempfile::tempdir().unwrap();
+    git(remote.path(), &["init", "-q", "--bare"]);
+    init_repo_with_config(root, None);
+    commit_config(root, Some("{}\n"));
+    let url = remote.path().display().to_string();
+    git(root, &["remote", "add", "origin", &url]);
+    git(root, &["push", "-q", "origin", "develop"]);
+    git(root, &["reset", "-q", "--hard", "HEAD~1"]);
+    let (dry, _dry_reaper) = start_auto(&home, root, &["--dry-run"]);
+    assert!(
+        !dry.status.success() && combined(&dry).contains("has no `.planning/config.json`"),
+        "the dry run did not read the local tip: {}",
+        combined(&dry)
+    );
+    let (real, _reaper) = start_auto(&home, root, &[]);
+    assert_started_and_parked(&home, root, real);
 }

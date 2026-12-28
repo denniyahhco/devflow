@@ -74,6 +74,8 @@ mod stop_record;
 
 mod discard_registry;
 
+mod setup;
+
 mod review;
 
 mod review_cover;
