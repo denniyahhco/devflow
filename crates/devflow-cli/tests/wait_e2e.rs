@@ -1263,3 +1263,192 @@ fn wait_json_names_an_open_question_gate() {
     assert_eq!(object["message"], plain_line.trim_end(), "{object}");
     registration.finish();
 }
+
+/// #423, D-24: the branch history cannot tell a question from the end of a run, and
+/// `wait --json` can. Over one repository whose phase branch never changes, the run at a
+/// question gate, paused, stopped, at its `--until` cap and finished gives five different
+/// kinds. All five exit 0, so the exit code alone does not tell them apart either.
+#[test]
+fn one_branch_history_gives_five_kinds() {
+    type Adjust = fn(&mut devflow_core::state::State);
+    const STATES: [(&str, Adjust); 5] = [
+        ("question_open", |_| {}),
+        ("paused", |state| {
+            state.stopped = true;
+            state.stop_reason = Some("paused after code completed (devflow pause)".to_string());
+        }),
+        ("stopped", |state| {
+            state.stopped = true;
+            state.stop_reason = Some("stopped by SIGTERM to the runner".to_string());
+        }),
+        ("until_cap", |state| {
+            state.stopped = true;
+            state.stop_until = Some(Stage::Code);
+            state.stop_reason = Some("stopped after code completed (--until code)".to_string());
+        }),
+        ("finished", |state| {
+            state.stage = Stage::Validate;
+            state.finished = true;
+        }),
+    ];
+    let home = common::HermeticHome::new();
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path().canonicalize().unwrap();
+    let phase = PhaseId::new(424);
+    init_repo(&root, phase);
+    let branch = format!("feature/phase-{phase}");
+    git(&root, &["checkout", "-q", "-b", &branch]);
+    for commit in ["one", "two"] {
+        git(&root, &["commit", "-q", "--allow-empty", "-m", commit]);
+    }
+    let history = || {
+        let log = devflow_core::test_support::git_command(&root)
+            .args(["log", "--format=%H %s", &branch, "--"])
+            .output()
+            .expect("spawn git log");
+        assert!(log.status.success(), "{}", describe(&log));
+        String::from_utf8(log.stdout).unwrap()
+    };
+    let before = history();
+    assert_eq!(before.lines().count(), 3, "premise: {before}");
+
+    let mut kinds = std::collections::BTreeSet::new();
+    for (expected, adjust) in STATES {
+        save_run(&root, phase, Stage::Code, adjust);
+        let waiting = (expected == "question_open").then(|| {
+            let (_opened, registration) = open_question(&root, phase, Stage::Code);
+            let hold = devflow_core::liveness::claim_runner_lock(&root, phase);
+            (registration, hold.expect("hold the lock"))
+        });
+        let (output, _) = wait_with_args(&home, &root, phase, &["--json"], &String::new);
+        let object = only_json_object(&output);
+        assert_eq!(object["kind"], expected, "{}", describe(&output));
+        assert_eq!(object["exit_code"], 0, "{expected}: {object}");
+        assert_eq!(output.status.code(), Some(0), "{}", describe(&output));
+        assert_eq!(object["runner_exiting"], false, "{expected}: {object}");
+        assert_eq!(history(), before, "{expected}: the branch history changed");
+        kinds.insert(object["kind"].to_string());
+        if let Some((registration, _hold)) = waiting {
+            registration.finish();
+            std::fs::remove_file(Gates::gate_path(&root, phase, Stage::Code)).unwrap();
+        }
+    }
+    assert_eq!(kinds.len(), 5, "{kinds:?}");
+}
+
+/// D-15: what fails before the wait starts, a bad phase or a project path that does not
+/// exist, is text on stderr with nothing on stdout, also under `--json`.
+#[test]
+fn wait_json_errors_before_the_wait_leave_stdout_empty() {
+    let home = common::HermeticHome::new();
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("no-such-project");
+    for (phase, project, code, message) in [
+        ("not-a-phase", dir.path(), 2, "not-a-phase"),
+        ("425", missing.as_path(), 1, "project path does not exist"),
+    ] {
+        let output = common::hermetic_devflow(&home)
+            .args(["wait", "--json", "--phase", phase])
+            .arg(project)
+            .current_dir(dir.path())
+            .output()
+            .expect("run devflow wait");
+        assert!(output.stdout.is_empty(), "{}", describe(&output));
+        assert_eq!(output.status.code(), Some(code), "{}", describe(&output));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(message), "{}", describe(&output));
+        assert!(
+            serde_json::from_str::<serde_json::Value>(&stderr).is_err(),
+            "{}",
+            describe(&output)
+        );
+    }
+}
+
+/// D-15, D-16: an existing directory that holds no project has no run, which is an answer
+/// and not an error before the wait: one JSON object of kind `no_run`, exit code 1.
+#[test]
+fn wait_json_in_a_directory_without_a_project_says_no_run() {
+    let home = common::HermeticHome::new();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let phase = PhaseId::new(426);
+    let (output, _) = wait_with_args(&home, &root, phase, &["--json"], &String::new);
+    let object = only_json_object(&output);
+    assert_eq!(object["kind"], "no_run", "{object}");
+    assert_eq!(object["exit_code"], 1, "{object}");
+    assert_eq!(output.status.code(), Some(1), "{}", describe(&output));
+    assert!(object["stage"].is_null(), "{object}");
+    assert!(object["gate_id"].is_null(), "{object}");
+}
+
+/// The keys of the object `wait --json` prints (D-17).
+const KEYS: [&str; 8] = [
+    "kind",
+    "phase",
+    "stage",
+    "exit_code",
+    "message",
+    "gate_id",
+    "gate_kind",
+    "runner_exiting",
+];
+
+/// The kinds `wait --json` can name (D-16).
+const KINDS: [&str; 16] = [
+    "gate_open",
+    "question_open",
+    "stage_failure_gate",
+    "rate_limit_gate",
+    "unknown_gate",
+    "finished",
+    "until_cap",
+    "paused",
+    "stopped",
+    "failed",
+    "aborted",
+    "runner_dead",
+    "running",
+    "no_run",
+    "state_unreadable",
+    "liveness_unreadable",
+];
+
+/// D-18: the help of `wait` and its OPERATIONS.md row name every key and kind, say that
+/// exit code 0 alone does not name the stop, and say that `finished` is not a merge.
+#[test]
+fn the_wait_texts_name_every_kind_and_say_finished_is_not_merged() {
+    let home = common::HermeticHome::new();
+    let output = common::hermetic_devflow(&home)
+        .args(["wait", "--help"])
+        .output()
+        .expect("run devflow wait --help");
+    assert!(output.status.success(), "{}", describe(&output));
+    let help = String::from_utf8(output.stdout).unwrap();
+    let operations = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../OPERATIONS.md");
+    let operations = std::fs::read_to_string(operations).unwrap();
+    let row = operations
+        .lines()
+        .find(|line| line.starts_with("| `devflow wait "))
+        .expect("OPERATIONS.md has a wait row");
+    assert!(row.contains("--json"), "{row}");
+    for (place, text) in [("the help", help.as_str()), ("the OPERATIONS.md row", row)] {
+        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        for name in KEYS.iter().chain(&KINDS) {
+            assert!(
+                text.contains(&format!("`{name}`")),
+                "{place} does not name `{name}`: {text}"
+            );
+        }
+        for sentence in [
+            "Exit code 0 alone does not tell these stops apart",
+            "`finished` means the run ended after a passing Validate; it does not mean the \
+             phase is merged",
+        ] {
+            assert!(
+                text.contains(sentence),
+                "{place} does not say \"{sentence}\": {text}"
+            );
+        }
+    }
+}
