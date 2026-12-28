@@ -37,7 +37,7 @@ use devflow_core::gates::{
     AnswerRead, GateError, GateFile, GateId, GateKind, GateResponse, Gates, OpenGate,
     QuarantinedAnswer, WaiterStatus, is_gate_id,
 };
-use devflow_core::git::{GitFlow, git_command};
+use devflow_core::git::{GitFlow, Revision, git_command};
 use devflow_core::history;
 use devflow_core::liveness;
 use devflow_core::mode::Mode;
@@ -76,7 +76,7 @@ pub(crate) fn phase_artifact_on_base(
     project_root: &Path,
     phase: PhaseId,
     suffix: &str,
-    base: &str,
+    base: &Revision,
 ) -> bool {
     let prefix = format!(".planning/phases/{padded}-", padded = phase.padded());
     let output = git_command(project_root)
@@ -84,7 +84,7 @@ pub(crate) fn phase_artifact_on_base(
             "ls-tree",
             "-r",
             "--name-only",
-            base,
+            base.as_str(),
             "--",
             ".planning/phases/",
         ])
@@ -103,15 +103,12 @@ pub(crate) fn phase_artifact_on_base(
 /// where the name came from, for the refusal (56 D-12).
 ///
 /// Closes a bypass the pure string check in `config::validate_base_branch`
-/// cannot: `preflight::phase_reachability_on_base` probes the base with
-/// `git rev-parse --verify <base>`, which accepts ANY commit-ish, and
-/// `worktree::add` forwards the value untouched to `git worktree add` as a
-/// raw `<start_point>`. A value naming the production branch indirectly —
-/// through a remote-tracking name (`origin/main`), a fully-qualified ref path
-/// (`refs/heads/main`), an alias (`HEAD`), or a bare SHA — therefore
-/// satisfies every other check and the "never fork from production" guard is
-/// bypassable by spelling. Anchoring on `refs/heads/{base}` rejects all four
-/// at once: none exists as a local branch under that spelling.
+/// cannot: a value may name the production branch indirectly, through a
+/// remote-tracking name (`origin/main`), a fully-qualified ref path
+/// (`refs/heads/main`), an alias (`HEAD`), or a bare SHA, and the "never fork
+/// from production" guard would be bypassable by spelling. Anchoring on
+/// `refs/heads/{base}` rejects all four at once: none exists as a local branch
+/// under that spelling.
 ///
 /// It is also the correct requirement independently of the bypass: a run is
 /// measured against its base as well as forked from it, and what it is measured
@@ -119,10 +116,8 @@ pub(crate) fn phase_artifact_on_base(
 ///
 /// **Scoped by the caller to a non-`Default` base**, deliberately: a fresh
 /// clone can legitimately have `develop` only as `origin/develop` with no
-/// local branch, a case that falls open today through
-/// `phase_reachability_on_base`'s `Undeterminable` arm. Applying this check
-/// unconditionally would convert that fall-open into a hard refusal and
-/// regress every existing project.
+/// local branch. `start` refuses that too, once it resolves the base to a
+/// commit (56 D-13.1); a dry run still falls open there.
 ///
 /// **Two ORDERED calls (46-02, D-07/D-08).** `rev-parse --verify` is a
 /// revision PARSER, and using one as a ref existence check is the root of
@@ -137,13 +132,11 @@ pub(crate) fn phase_artifact_on_base(
 /// from git's own rules (`..`, trailing `.lock`, a bare `@`, control
 /// characters) while the plumbing cannot.
 ///
-/// **What this does NOT close (R-01, `46-REVIEWS.md`).** This function
-/// qualifies `refs/heads/{base}`, but `crates/devflow-core/src/worktree.rs:64-83`
-/// forwards the RAW `{base}` to `git worktree add`. A value that is both a
-/// legal literal ref name and a revision expression (`@` is the demonstrated
-/// case) passes here and then forks from something else. That asymmetry is
-/// pre-existing, is not narrowed by the switch to `show-ref`, and is tracked
-/// as R-01 — closing it needs validator and consumer to agree on one spelling.
+/// **The branch checked is the branch used (R-01, `46-REVIEWS.md`; closed by
+/// #207).** A legal branch name can also be a revision expression (`@`) or the
+/// name of a tag. It passes here, and `start` then resolves the same
+/// `refs/heads/{base}` to one commit, which it checks, forks from and records
+/// (56 D-13.1); from there on the bare name is no revision to git.
 pub(crate) fn ensure_base_is_a_local_branch(
     project_root: &Path,
     base: &str,
@@ -1037,13 +1030,15 @@ pub(crate) fn reviews_file_refusal(verb: LaunchVerb, phase: PhaseId, location: &
 
 /// D-04 (F02): refuse `start --reviews` unless the phase's review file is on `base`, the
 /// tree the run forks from: exactly one `.planning/phases/{NN}-*` directory there, holding
-/// `{NN}-REVIEWS.md` itself. Unlike [`phase_artifact_on_base`] this fails closed: a base
-/// git cannot list refuses with git's error, and two phase directories refuse naming both,
-/// as `resume --reviews` does in the run's checkout.
+/// `{NN}-REVIEWS.md` itself. `tree` is that base as git reads it, `base` its name for the
+/// messages. Unlike [`phase_artifact_on_base`] this fails closed: a base git cannot list
+/// refuses with git's error, and two phase directories refuse naming both, as
+/// `resume --reviews` does in the run's checkout.
 pub(crate) fn require_reviews_file_on_base(
     project_root: &Path,
     phase: PhaseId,
     base: &str,
+    tree: &Revision,
 ) -> Result<(), CliError> {
     let unreadable = |why: String| {
         CliError::Message(format!(
@@ -1056,7 +1051,7 @@ pub(crate) fn require_reviews_file_on_base(
             "ls-tree",
             "-r",
             "--name-only",
-            base,
+            tree.as_str(),
             "--",
             ".planning/phases/",
         ])
@@ -1227,7 +1222,7 @@ fn start_reserved(
     // Resolved before anything is spawned or mutated. A `main`, blank or
     // flag-shaped base is refused rather than silently falling back to
     // `develop`, and a base any source names must be a local branch: a commit-ish
-    // that is not one would be forwarded raw to `git worktree add` (46-02, D-07).
+    // that is not one is no base (46-02, D-07).
     let resolved_base = crate::preflight::resolve_start_base(project_root, base_flag)?;
     let base = resolved_base.value.as_str();
     fork.base = resolved_base.value.clone();
@@ -1264,18 +1259,22 @@ fn start_reserved(
     // doc comment for the full decision).
     ensure_base_ref_current(project_root, base)?;
 
+    // 56 D-13.1, D-14 (#207): the base branch becomes one commit here, after the
+    // currency check may have moved it, and that commit is what every check below
+    // reads, what both fork paths fork from and what the state records. From here on
+    // `base` is only a name, for messages: reading it again could see a commit the
+    // checks did not, and git would take a tag of that name before the branch.
+    let git = GitFlow::new(project_root);
+    let fork_point = git.resolve_local_branch(base)?;
+    state.base_fork_commit = Some(fork_point.to_string());
+
     // 23f (gap closure, 23-12): refuse before ANY git mutation when phase N
-    // is not reachable from the resolved base — the exact branch
-    // `ensure_phase_worktree` passes to `worktree::add` as `start_point`, so
-    // the branch this guard inspects and the branch the run forks can never
-    // disagree. That identity is now maintained by passing one resolved value
-    // (45-01/D-01) rather than by both sites naming the same constant.
-    // Precedes BOTH fork paths (`ensure_phase_worktree` below, and
-    // `GitFlow::feature_start` in the `else` branch), and precedes the Codex
-    // leg deliberately: if phase N is absent from the base entirely, "no
-    // CONTEXT.md on the base" is a narrower and misleading diagnosis of the
-    // same root fact.
-    ensure_phase_reachable_on_base(project_root, phase, base)?;
+    // is not reachable from the commit the run forks from. Precedes BOTH fork
+    // paths (`ensure_phase_worktree` below, and `GitFlow::feature_start_at` in
+    // the `else` branch), and precedes the Codex leg deliberately: if phase N
+    // is absent from the base entirely, "no CONTEXT.md on the base" is a
+    // narrower and misleading diagnosis of the same root fact.
+    ensure_phase_reachable_on_base(project_root, phase, base, &fork_point)?;
 
     // 999.106 driver-driven pre-flight: whether a fresh headless run can pass
     // a stage is declared by the driver's `interactivity_mode`, not a
@@ -1287,7 +1286,7 @@ fn start_reserved(
     // 45-01, does not silently probe a branch the run will not use.
     let driver = agents::driver_for(agent);
     if start_requires_phase_context(driver.as_ref())
-        && !phase_artifact_on_base(project_root, phase, "-CONTEXT.md", base)
+        && !phase_artifact_on_base(project_root, phase, "-CONTEXT.md", &fork_point)
     {
         return Err(CliError::Message(format!(
             "phase {phase} has no CONTEXT.md on `{base}`, and {} cannot run an \
@@ -1302,11 +1301,11 @@ fn start_reserved(
     // is: a worktree, and a `--no-worktree` feature branch, carry the base's tree, not the
     // primary checkout's.
     if state.reviews_pass {
-        require_reviews_file_on_base(project_root, phase, base)?;
+        require_reviews_file_on_base(project_root, phase, base, &fork_point)?;
     }
 
     if driver.interactivity_mode(Stage::Plan) == agents::InteractivityMode::RequiresExistingArtifact
-        && !phase_artifact_on_base(project_root, phase, "-PLAN.md", base)
+        && !phase_artifact_on_base(project_root, phase, "-PLAN.md", &fork_point)
     {
         eprintln!(
             "warning: phase {phase} has no PLAN.md on `{base}` — headless {} \
@@ -1315,18 +1314,10 @@ fn start_reserved(
         );
     }
 
-    // CR-45-03: the `--no-worktree` fork below uses the base resolved once at the top
-    // and persisted onto `State`, never a second read of `devflow.toml` / the
-    // environment, which falls soft to `develop` where `base_branch` fails hard.
     // 52.1 D-24: no check of how far the primary checkout is behind the base runs
-    // here: `feature_start` cuts the phase branch from the base whatever is checked out.
-    let resolved_git_flow = devflow_core::config::GitFlowConfig {
-        develop: resolved_base.value.clone(),
-        ..devflow_core::config::GitFlowConfig::default()
-    };
-
+    // here: both forks start at `fork_point`, whatever is checked out.
     if worktree {
-        let wt = ensure_phase_worktree(project_root, phase, base)?;
+        let wt = ensure_phase_worktree(project_root, phase, base, &fork_point)?;
         fork.worktree = Some(wt.clone());
         fork.branch = Some(format!(
             "{FEATURE_PREFIX}phase-{padded}",
@@ -1339,23 +1330,18 @@ fn start_reserved(
         );
         state.worktree_path = Some(wt);
     } else {
-        // Review round 2 (F3): `GitFlow::new` hardcodes the default trunk,
-        // so this arm validated the configured base, checked its currency and
-        // reachability, printed a note naming it — and then forked from
-        // `develop` anyway. Both fork paths now agree, and (CR-45-03) they
-        // agree on the value resolved ONCE above and persisted onto `State`,
-        // not on a fresh read that can differ from it.
-        let git = GitFlow::with_config(project_root, resolved_git_flow);
-        // 52.1 D-09.1, D-10: a leftover branch is refused before `feature_start`, which
-        // would switch the primary checkout to the base before failing on it.
+        // 52.1 D-09.1, D-10: a leftover branch is refused here, naming `devflow discard`,
+        // rather than by `git checkout -b`'s own error.
         let branch = format!("{FEATURE_PREFIX}phase-{padded}", padded = phase.padded());
         if git.branch_exists(&branch) {
             return Err(leftover_refusal(phase, &format!("branch `{branch}`"), base));
         }
-        // #370, #349 (D-09): `feature_start` switches the primary checkout; a refused
+        // #370, #349 (D-09): the fork switches the primary checkout; a refused
         // start puts it back where it found it (`run_ownership::undo_refused_start`).
         fork.prior_checkout = crate::run_ownership::current_checkout(project_root);
-        let branch = git.feature_start(phase)?;
+        // 56 D-13.2: never checks the base out, which git refuses while another
+        // worktree holds it.
+        let branch = git.feature_start_at(phase, &fork_point)?;
         fork.branch = Some(branch.clone());
         eprintln!("created feature branch: {branch}");
     }
@@ -17750,19 +17736,19 @@ mod tests {
             root,
             PhaseId::new(3),
             "-CONTEXT.md",
-            "develop"
+            &Revision::local_branch("develop")
         ));
         assert!(!phase_artifact_on_base(
             root,
             PhaseId::new(3),
             "-PLAN.md",
-            "develop"
+            &Revision::local_branch("develop")
         ));
         assert!(!phase_artifact_on_base(
             root,
             PhaseId::new(4),
             "-CONTEXT.md",
-            "develop"
+            &Revision::local_branch("develop")
         ));
 
         // Fail-open: outside a repo (or with no develop branch) the
@@ -17772,7 +17758,7 @@ mod tests {
             empty.path(),
             PhaseId::new(3),
             "-CONTEXT.md",
-            "develop"
+            &Revision::local_branch("develop")
         ));
     }
 
@@ -18018,14 +18004,24 @@ mod tests {
         run(&["checkout", "-q", "develop"]);
 
         assert!(
-            phase_artifact_on_base(root, PhaseId::new(45), "-CONTEXT.md", "workspace/example"),
+            phase_artifact_on_base(
+                root,
+                PhaseId::new(45),
+                "-CONTEXT.md",
+                &Revision::local_branch("workspace/example")
+            ),
             "the probe must see an artifact on the branch it was pointed at"
         );
 
         // NEGATIVE CONTROL: the identical repo and phase, probed against the
         // default trunk, must report absence.
         assert!(
-            !phase_artifact_on_base(root, PhaseId::new(45), "-CONTEXT.md", "develop"),
+            !phase_artifact_on_base(
+                root,
+                PhaseId::new(45),
+                "-CONTEXT.md",
+                &Revision::local_branch("develop")
+            ),
             "the probe must not report an artifact that is absent from the branch probed"
         );
     }
@@ -18035,11 +18031,9 @@ mod tests {
     /// validated the configured base — a silent failure of AUTO-01's core
     /// promise on a supported path.
     ///
-    /// Asserted one level BELOW the CLI entry point, on the
-    /// `GitFlow::for_project(..).feature_start(..)` call the `--no-worktree`
-    /// arm was converted to use. Driving `commands::start` itself would
-    /// require an agent binary, a network fetch and a monitor spawn, none of
-    /// which bear on the fork point.
+    /// Asserted one level BELOW the CLI entry point, on the calls the
+    /// `--no-worktree` arm makes: the resolved base, its commit, the fork.
+    /// `tests/base_revision_e2e.rs` drives the binary.
     #[test]
     fn no_worktree_start_forks_the_feature_branch_from_the_configured_base() {
         let dir = tempfile::tempdir().unwrap();
@@ -18062,9 +18056,12 @@ mod tests {
              devflow.toml, so this test cannot measure the file"
         );
 
-        let branch = GitFlow::for_project(root)
-            .feature_start(PhaseId::new(45))
-            .expect("feature_start off the configured base");
+        let base = crate::preflight::resolve_start_base(root, None).expect("the configured base");
+        let git = GitFlow::new(root);
+        let fork_point = git.resolve_local_branch(&base.value).expect("its commit");
+        let branch = git
+            .feature_start_at(PhaseId::new(45), &fork_point)
+            .expect("fork off the configured base");
 
         assert!(
             root.join(".planning/config.json").exists(),
@@ -23820,7 +23817,8 @@ mod tests {
         let (root, phase) = (dir.path(), PhaseId::new(5305));
         init_start_repo(root, phase);
         let killed = state_of_a_start_killed_in_mode(root, phase, Mode::Supervise);
-        let worktree_path = ensure_phase_worktree(root, phase, DEVELOP).unwrap();
+        let worktree_path =
+            ensure_phase_worktree(root, phase, DEVELOP, &Revision::local_branch(DEVELOP)).unwrap();
 
         let err = refuse_unprepared_run(&killed).unwrap_err().to_string();
         let verb = format!(
@@ -25383,9 +25381,14 @@ mod tests {
         let repo = tempfile::tempdir().unwrap();
         let root = repo.path();
         crate::test_support::init_repo(root);
-        let err = require_reviews_file_on_base(root, PhaseId::new(12), "no-such-branch")
-            .expect_err("a base git cannot list is refused")
-            .to_string();
+        let err = require_reviews_file_on_base(
+            root,
+            PhaseId::new(12),
+            "no-such-branch",
+            &Revision::local_branch("no-such-branch"),
+        )
+        .expect_err("a base git cannot list is refused")
+        .to_string();
         assert!(
             err.contains("could not read .planning/phases/ on no-such-branch"),
             "the refusal does not say the base's listing could not be read: {err}"
@@ -25415,18 +25418,33 @@ mod tests {
                 ".planning/phases/14-y/archive/old-REVIEWS.md",
             ],
         );
-        let err = require_reviews_file_on_base(root, PhaseId::new(12), "develop")
-            .expect_err("two phase directories are refused")
-            .to_string();
+        let err = require_reviews_file_on_base(
+            root,
+            PhaseId::new(12),
+            "develop",
+            &Revision::local_branch("develop"),
+        )
+        .expect_err("two phase directories are refused")
+        .to_string();
         assert!(
             err.contains(".planning/phases/12-a") && err.contains(".planning/phases/12-b"),
             "the refusal does not name both phase directories: {err}"
         );
-        require_reviews_file_on_base(root, PhaseId::new(13), "develop")
-            .expect("the exact REVIEWS.md in one phase directory is accepted");
-        let nested = require_reviews_file_on_base(root, PhaseId::new(14), "develop")
-            .expect_err("a nested REVIEWS.md is refused")
-            .to_string();
+        require_reviews_file_on_base(
+            root,
+            PhaseId::new(13),
+            "develop",
+            &Revision::local_branch("develop"),
+        )
+        .expect("the exact REVIEWS.md in one phase directory is accepted");
+        let nested = require_reviews_file_on_base(
+            root,
+            PhaseId::new(14),
+            "develop",
+            &Revision::local_branch("develop"),
+        )
+        .expect_err("a nested REVIEWS.md is refused")
+        .to_string();
         assert!(nested.contains("it is not there"), "{nested}");
     }
 
