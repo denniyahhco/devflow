@@ -1459,8 +1459,15 @@ fn open_and_await(
     loop {
         // A crash inside this call before the publish leaves `gate_pending` with no
         // gate file, which `doctor`'s `check_gate_pending_without_gate` reports.
-        let (opened, registration) =
-            Gates::open_registered(project_root, state.phase, stage, label, &context)?;
+        // D-22: the short approve clause goes with every reopen, unchanged.
+        let (opened, registration) = Gates::open_registered_with_approve_clause(
+            project_root,
+            state.phase,
+            stage,
+            label,
+            &context,
+            prompt.approve_clause.as_deref(),
+        )?;
         if announce_cleared_pause {
             // Only once the gate is published, so a gate that never opened is never
             // announced.
