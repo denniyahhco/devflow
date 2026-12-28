@@ -5,17 +5,17 @@ milestone_name: milestone (ACTIVE — Session Continuity)
 current_phase: 56
 current_phase_name: devflow init and run chaining
 status: executing
-stopped_at: Completed 56-18-PLAN.md
-last_updated: "2026-12-28T19:09:40.185Z"
+stopped_at: Completed 56-05-PLAN.md
+last_updated: "2026-12-28T19:51:11.745Z"
 last_activity: 2026-12-28
 last_activity_desc: Phase 56 execution started
-state_head: 4a3d65a8dc9272d9c01ac6fc63a405bb9eb8050a
+state_head: 812dc9e9d2ff828aa87caaeb7eea1ccad24cf86f
 progress:
   total_phases: 20
   completed_phases: 1
   total_plans: 328
-  completed_plans: 315
-  percent: 91
+  completed_plans: 316
+  percent: 92
 last_gate_trip: 54.8-43/1
 ---
 
@@ -180,7 +180,7 @@ change earns 2.0.
 ## Current Position
 
 Phase: 56 (devflow init and run chaining) — EXECUTING
-Plan: 6 of 18
+Plan: 7 of 18
 Status: In progress
 Last activity: 2026-12-28 — Phase 56 execution started
 ## Recently Shipped
@@ -1453,6 +1453,8 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 56]: [auto] At a failure_cap gate over a changed reviewer the approve clause says approve opens a new gate that lists the files, because that gate lists none and approve_route reopens it; the planned words would have been false there (56-04)
 - [Phase 56]: [auto] The short approve clause says 'does not finish the run' only for the gap-closure pass; a review round or a new Validate can end in a finish in auto mode (56-04)
 - [Phase 56]: [auto] Resumes that park again at Plan are checked for their reason too, not only starts: each opens a new gate, which could name another cause (56-18)
+- [Phase 56]: [auto] 56-05: measure_start runs in the idle timeout's workdir, where the git log already ran, so both answers come from one place
+- [Phase 56]: [auto] 56-05: no property test in devflow-core (no proptest dependency, Cargo.toml unchanged in this phase); plan 56-16 holds the name-collision property
 
 ## Roadmap Evolution
 
@@ -1872,11 +1874,12 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 56 P03 | 28 min | 2 tasks | 6 files |
 | Phase 56 P04 | 40min | 3 tasks | 5 files |
 | Phase 56 P18 | 31 min | 2 tasks | 4 files |
+| Phase 56 P05 | 20 min | 2 tasks | 2 files |
 
 ## Session
 
-**Last session:** 2026-12-28T19:09:17.689Z
-**Stopped at:** Completed 56-18-PLAN.md
+**Last session:** 2026-12-28T19:51:04.967Z
+**Stopped at:** Completed 56-05-PLAN.md
 **Resume file:** None
 
 ## Operator Next Steps
