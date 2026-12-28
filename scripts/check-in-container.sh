@@ -269,6 +269,5 @@ exec "${DOCKER[@]}" run --rm "${RUN_TTY[@]}" "${RUN_EXTRA[@]}" \
     -e DEVFLOW_E2E_POLL_BUDGET_SECS="${DEVFLOW_E2E_POLL_BUDGET_SECS:-30}" \
     -e DEVFLOW_CI_MEMORY="$MEMORY" \
     "$IMAGE" \
-    scripts/run-noting-oom.sh \
     bash -c 'scripts/install-nextest.sh /ctarget/tools/bin && PATH="/ctarget/tools/bin:$PATH" exec "$@"' install-nextest \
-    "${CPU_PIN[@]}" "${RUN_CMD[@]}"
+    scripts/run-noting-oom.sh "${CPU_PIN[@]}" "${RUN_CMD[@]}"

@@ -1281,7 +1281,7 @@ fn container_gate_caps_memory_and_swap_in_both_modes() {
             "{args:?}: {line}"
         );
         assert!(
-            line.contains(" scripts/run-noting-oom.sh bash -c "),
+            line.contains(" scripts/run-noting-oom.sh taskset "),
             "{args:?}: {line}"
         );
     }
