@@ -164,6 +164,123 @@ fn doctor_judges_the_base_and_not_the_topic_checkout() {
     assert_eq!(found["read_from"], "branch `develop`", "{found}");
 }
 
+/// D-09: outside a git project there is no setup section, in either form.
+#[test]
+fn doctor_setup_is_null_outside_a_git_project() {
+    let home = common::HermeticHome::new();
+    let dir = tempfile::tempdir().unwrap();
+    let document = json(doctor(&home, dir.path(), &["--json"]));
+    let body = document.as_object().unwrap();
+    assert!(body.contains_key("setup"), "no setup key: {document}");
+    assert!(body["setup"].is_null(), "{document}");
+
+    let out = doctor(&home, dir.path(), &[]).output().unwrap();
+    assert!(out.status.success());
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(!text.contains("setup:"), "{text}");
+
+    init_repo(dir.path());
+    let document = json(doctor(&home, dir.path(), &["--json"]));
+    assert!(document["setup"].is_array(), "control: {document}");
+}
+
+/// D-09: a setup check that failed is a finding and no failure of `doctor`, and the text
+/// form prints what was read and the repair. `doctor` does not even refresh git's index,
+/// which a plain `git status` would do for the file written again here.
+#[test]
+fn doctor_exits_zero_with_a_failed_setup_check() {
+    let home = common::HermeticHome::new();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    init_repo(root);
+    commit(root, ".gitignore", RULES);
+    git(root, &["rm", "-q", ".planning/config.json"]);
+    git(root, &["commit", "-q", "-m", "no config"]);
+    let rules = std::fs::File::options()
+        .write(true)
+        .open(root.join(".gitignore"))
+        .unwrap();
+    rules
+        .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3600))
+        .unwrap();
+
+    let before = all_files(root);
+    let document = json(doctor(&home, root, &["--json"]));
+    let base = setup_check(&document, "base branch");
+    assert_eq!(base["severity"], "problem", "{base}");
+    assert_eq!(setup_check(&document, "clean checkout")["severity"], "ok");
+
+    let out = doctor(&home, root, &[]).output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(out.status.success(), "doctor must exit 0: {text}");
+    let setup: Vec<&str> = text
+        .lines()
+        .skip_while(|line| *line != "setup:")
+        .take_while(|line| !line.is_empty())
+        .collect();
+    assert_eq!(
+        setup[..3],
+        [
+            "setup:",
+            "  ✗ base branch (branch `develop`): the base `develop` (from built-in default) has \
+             no `.planning/config.json`",
+            "    repair: run `devflow init`",
+        ],
+        "{text}"
+    );
+    assert_eq!(setup.len(), 7, "one line for each other check: {text}");
+    assert_unchanged(&before, root);
+}
+
+/// D-07, D-09: a base named by `DEVFLOW_BASE_BRANCH` is repaired there, because the
+/// variable outranks devflow.toml and `init` refuses while it names another branch.
+#[test]
+fn doctor_repairs_a_base_set_in_the_environment() {
+    let home = common::HermeticHome::new();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    init_repo(root);
+    commit(root, ".gitignore", RULES);
+    git(root, &["checkout", "-q", "-b", "bare", "develop"]);
+    git(root, &["rm", "-q", ".planning/config.json"]);
+    git(root, &["commit", "-q", "-m", "no config"]);
+    let base_with = |value: &str| {
+        let mut command = doctor(&home, root, &["--json"]);
+        command.env("DEVFLOW_BASE_BRANCH", value);
+        json(command)
+    };
+
+    for value in ["main", "nowhere", "bare"] {
+        let document = base_with(value);
+        let base = setup_check(&document, "base branch");
+        assert_eq!(base["severity"], "problem", "{value}: {base}");
+        assert!(base["detail"].as_str().unwrap().contains(value), "{base}");
+        let repair = base["repair"].as_str().unwrap();
+        assert!(
+            repair.starts_with("run `unset DEVFLOW_BASE_BRANCH`"),
+            "{value}: {repair}"
+        );
+        for part in ["`.planning/config.json`", "`bare`"] {
+            assert_eq!(repair.contains(part), value == "bare", "{value}: {repair}");
+        }
+    }
+
+    let document = base_with("");
+    assert_eq!(setup_check(&document, "base branch")["severity"], "ok");
+
+    // The variable outranks a file the resolver would refuse, so only the file fails.
+    std::fs::write(root.join("devflow.toml"), "capture_retention = \"5\"\n").unwrap();
+    let document = base_with("develop");
+    assert_eq!(setup_check(&document, "base branch")["severity"], "ok");
+    assert_eq!(
+        setup_check(&document, "devflow.toml")["severity"],
+        "problem"
+    );
+    let document = base_with("main");
+    let repair = &setup_check(&document, "base branch")["repair"];
+    assert_eq!(*repair, "run `unset DEVFLOW_BASE_BRANCH`");
+}
+
 /// The `gate_waiter` of every `reconciliation` entry for phase 1, from one real
 /// `devflow doctor --json <root>`.
 fn phase_one_gate_waiters(home: &common::HermeticHome, root: &Path) -> Vec<serde_json::Value> {

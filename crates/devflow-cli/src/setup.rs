@@ -356,6 +356,17 @@ fn untrack_command(files: &[String]) -> String {
     format!("git rm {flag}--cached {}", tracked.join(" "))
 }
 
+/// Stub, replaced when the tests below are made to pass.
+pub(crate) fn commits_ahead_of_origin(_: &Path, _: &str) -> Result<Option<usize>, String> {
+    Ok(None)
+}
+
+/// Stub, replaced when the tests below are made to pass.
+fn check_unpushed(root: &Path, base: &str) -> SetupFinding {
+    let _ = commits_ahead_of_origin(root, base);
+    check_ignore_rules(root, base)
+}
+
 /// The setup section of `doctor` (#261, D-09). `None` outside a git work tree. It reads
 /// only: the one thing it writes is a scratch repository in the temp directory.
 pub(crate) fn setup_findings(root: &Path) -> Option<Vec<SetupFinding>> {
@@ -891,5 +902,343 @@ mod tests {
                 format!("{} '<path>' {}", before.join(" "), after.join("/"))
             );
         });
+    }
+
+    /// A project `init` set up, without a `devflow.toml`: `develop` is checked out and
+    /// clean, has the config and every ignore rule, and is level with `origin/develop`.
+    /// `main` holds the same, for the rows that take `develop` away.
+    fn set_up_project() -> tempfile::TempDir {
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        crate::test_support::init_repo(root);
+        commit_only(root, &[(CONFIG_PATH, "{}"), (".gitignore", ALL_LINES)]);
+        git(root, &["branch", "-f", "main", "develop"]);
+        level_with_origin(root);
+        repo
+    }
+
+    /// Make `origin/develop` what `develop` is, as a push would.
+    fn level_with_origin(root: &Path) {
+        let (origin, local) = ("refs/remotes/origin/develop", "refs/heads/develop");
+        git(root, &["update-ref", origin, local]);
+    }
+
+    /// Commit the removal of `develop`'s planning config.
+    fn drop_config(root: &Path) {
+        git(root, &["rm", "-q", CONFIG_PATH]);
+        git(root, &["commit", "-q", "-m", "no config"]);
+        level_with_origin(root);
+    }
+
+    /// Delete the local `develop`.
+    fn drop_develop(root: &Path) {
+        git(root, &["checkout", "-q", "main"]);
+        git(root, &["branch", "-q", "-D", "develop"]);
+    }
+
+    fn write_settings(root: &Path, text: &str) {
+        std::fs::write(root.join(DEVFLOW_TOML), text).unwrap();
+    }
+
+    /// Run the test `$name` in a child whose `DEVFLOW_BASE_BRANCH` is empty, which
+    /// `config::base_branch` reads as unset, and return from it in this process.
+    macro_rules! without_a_base_in_the_environment {
+        ($name:expr) => {
+            if !devflow_core::test_support::in_child_test($name) {
+                let path_dir = crate::test_support::agent_free_git_only_path_dir();
+                let output = crate::test_support::run_hermetic_test_in_child(
+                    $name,
+                    path_dir.path(),
+                    &[("DEVFLOW_BASE_BRANCH", std::ffi::OsStr::new(""))],
+                );
+                devflow_core::test_support::assert_child_ran_exactly_one_passing_test(
+                    &output, $name,
+                );
+                return;
+            }
+        };
+    }
+
+    const BASE: &str = "base branch";
+    const SETTINGS: &str = "devflow.toml";
+    const RULES: &str = "ignore rules";
+    const AHEAD: &str = "unpushed commits";
+    const CLEAN: &str = "clean checkout";
+
+    /// One broken setup, and what `doctor` must say about it.
+    struct Broken {
+        name: &'static str,
+        break_it: fn(&Path),
+        /// The checks that fail, each with the repair below.
+        fails: &'static [&'static str],
+        severity: Severity,
+        read_from: &'static str,
+        repair: &'static str,
+    }
+
+    /// D-09: each check fails when its own thing is broken and only then, says which branch
+    /// or checkout it read, and names a repair that fits.
+    #[test]
+    fn each_setup_check_fails_alone() {
+        without_a_base_in_the_environment!("setup::tests::each_setup_check_fails_alone");
+        const DEVELOP: &str = "branch `develop`";
+        const CHECKOUT: &str = "the primary checkout";
+        const CORRECT_CONFIG: &str = "correct `.planning/config.json` on `develop`, which must \
+                                      hold a JSON object, and commit it there";
+        const SET_ANOTHER: &str = "set `base_branch` in devflow.toml to the branch that holds \
+                                   the planning files, or remove that line and run `devflow init`";
+        let problem = Severity::Problem;
+        let warn = Severity::Warn;
+        let rows = [
+            Broken {
+                name: "the default develop lacks the config",
+                break_it: drop_config,
+                fails: &[BASE],
+                severity: problem,
+                read_from: DEVELOP,
+                repair: "run `devflow init`",
+            },
+            Broken {
+                name: "there is no develop",
+                break_it: |root| {
+                    drop_develop(root);
+                    git(root, &["update-ref", "-d", "refs/remotes/origin/develop"]);
+                },
+                fails: &[BASE],
+                severity: problem,
+                read_from: DEVELOP,
+                repair: "run `devflow init`",
+            },
+            Broken {
+                name: "only origin has develop",
+                break_it: drop_develop,
+                fails: &[BASE],
+                severity: problem,
+                read_from: DEVELOP,
+                repair: "run `git branch develop origin/develop`",
+            },
+            Broken {
+                name: "develop's config is not an object",
+                break_it: |root| {
+                    commit_config(root, "[]");
+                    level_with_origin(root);
+                },
+                fails: &[BASE],
+                severity: problem,
+                read_from: DEVELOP,
+                repair: CORRECT_CONFIG,
+            },
+            Broken {
+                name: "a set develop lacks the config",
+                break_it: |root| {
+                    drop_config(root);
+                    write_settings(root, "base_branch = \"develop\"\n");
+                },
+                fails: &[BASE],
+                severity: problem,
+                read_from: DEVELOP,
+                repair: CORRECT_CONFIG,
+            },
+            Broken {
+                name: "a set branch exists nowhere",
+                break_it: |root| write_settings(root, "base_branch = \"trunk\"\n"),
+                fails: &[BASE],
+                severity: problem,
+                read_from: "branch `trunk`",
+                repair: SET_ANOTHER,
+            },
+            Broken {
+                name: "main is set",
+                break_it: |root| write_settings(root, "base_branch = \"main\"\n"),
+                fails: &[BASE],
+                severity: problem,
+                read_from: CHECKOUT,
+                repair: SET_ANOTHER,
+            },
+            Broken {
+                name: "devflow.toml is broken text",
+                break_it: |root| write_settings(root, "base_branch = \"dev\nx"),
+                fails: &[BASE, SETTINGS],
+                severity: problem,
+                read_from: CHECKOUT,
+                repair: "correct devflow.toml",
+            },
+            Broken {
+                name: "devflow.toml has a wrong-typed key",
+                break_it: |root| write_settings(root, "capture_retention = \"5\"\n"),
+                fails: &[BASE, SETTINGS],
+                severity: problem,
+                read_from: CHECKOUT,
+                repair: "correct devflow.toml",
+            },
+            Broken {
+                name: "the base lacks a rule",
+                break_it: |root| {
+                    let rules = ALL_LINES.replace(".worktrees/\n", "");
+                    commit_only(root, &[(CONFIG_PATH, "{}"), (".gitignore", &rules)]);
+                    level_with_origin(root);
+                },
+                fails: &[RULES],
+                severity: problem,
+                read_from: DEVELOP,
+                repair: "run `devflow init`",
+            },
+            Broken {
+                name: "the base tracks a derived file",
+                break_it: |root| {
+                    std::fs::write(root.join(".planning/state.json"), "{}").unwrap();
+                    git(root, &["add", "-f", ".planning/state.json"]);
+                    git(root, &["commit", "-q", "-m", "state"]);
+                    level_with_origin(root);
+                },
+                fails: &[RULES],
+                severity: problem,
+                read_from: DEVELOP,
+                repair: "on `develop`, run `git rm --cached .planning/state.json` and commit",
+            },
+            Broken {
+                name: "the base is ahead of origin",
+                break_it: |root| git(root, &["commit", "-q", "--allow-empty", "-m", "ahead"]),
+                fails: &[AHEAD],
+                severity: warn,
+                read_from: DEVELOP,
+                repair: "run `git push origin develop`",
+            },
+            Broken {
+                name: "the checkout is dirty",
+                break_it: |root| std::fs::write(root.join("new.txt"), "").unwrap(),
+                fails: &[CLEAN],
+                severity: warn,
+                read_from: CHECKOUT,
+                repair: "commit or remove the changes",
+            },
+        ];
+
+        let whole = set_up_project();
+        for finding in setup_findings(whole.path()).unwrap() {
+            assert_eq!(finding.severity, Severity::Ok, "set up: {finding:?}");
+            assert_eq!(finding.repair, None, "set up: {finding:?}");
+        }
+        for row in rows {
+            let repo = set_up_project();
+            let root = repo.path();
+            (row.break_it)(root);
+            let findings = setup_findings(root).unwrap();
+            let checks: Vec<_> = findings.iter().map(|f| f.check).collect();
+            assert_eq!(
+                checks,
+                [BASE, SETTINGS, RULES, AHEAD, CLEAN],
+                "{}",
+                row.name
+            );
+            for finding in &findings {
+                let shown = format!("{}: {finding:?}", row.name);
+                assert!(!shown.contains(root.to_str().unwrap()), "{shown}");
+                if row.fails.contains(&finding.check) {
+                    assert_eq!(finding.severity, row.severity, "{shown}");
+                    assert_eq!(finding.read_from, row.read_from, "{shown}");
+                    assert_eq!(finding.repair.as_deref(), Some(row.repair), "{shown}");
+                } else {
+                    let skipped = finding.severity == Severity::Info
+                        && finding.detail.starts_with("not checked");
+                    assert!(finding.severity == Severity::Ok || skipped, "{shown}");
+                    assert_eq!(finding.repair, None, "{shown}");
+                }
+            }
+        }
+    }
+
+    /// The order of check 1's repairs where more than one could apply, and the settings a
+    /// broken row of the table above does not reach.
+    #[test]
+    fn the_repair_that_works_comes_first() {
+        without_a_base_in_the_environment!("setup::tests::the_repair_that_works_comes_first");
+        let repair_of = |check: &str, root: &Path| {
+            let findings = setup_findings(root).unwrap();
+            let found = findings.into_iter().find(|f| f.check == check);
+            let found = found.unwrap_or_else(|| panic!("no {check} check"));
+            assert_ne!(found.severity, Severity::Ok, "{found:?}");
+            found.repair.unwrap()
+        };
+
+        let repo = set_up_project();
+        let root = repo.path();
+        git(
+            root,
+            &["update-ref", "refs/remotes/origin/trunk", "develop"],
+        );
+        git(root, &["update-ref", "refs/remotes/origin/HEAD", "develop"]);
+        write_settings(root, "base_branch = \"trunk\"\n");
+        assert_eq!(repair_of(BASE, root), "run `git branch trunk origin/trunk`");
+        write_settings(root, "base_branch = \"HEAD\"\n");
+        assert!(
+            repair_of(BASE, root).starts_with("set `base_branch` in devflow.toml"),
+            "git makes no branch named HEAD"
+        );
+
+        // A file that is no text: the resolver falls back to `develop`, which is not here.
+        std::fs::write(root.join(DEVFLOW_TOML), b"\xff\xfe").unwrap();
+        assert_eq!(repair_of(SETTINGS, root), "correct devflow.toml");
+        drop_develop(root);
+        assert_eq!(repair_of(BASE, root), "correct devflow.toml");
+
+        let repo = set_up_project();
+        let root = repo.path();
+        commit_only(
+            root,
+            &[
+                (CONFIG_PATH, "{}"),
+                (".gsd/a b", ""),
+                (".planning/state.json", "{}"),
+            ],
+        );
+        assert_eq!(
+            repair_of(RULES, root),
+            "on `develop`, run `git rm -r --cached .planning/state.json .gsd` and commit, then \
+             run `devflow init`",
+            "init refuses while a derived file is tracked"
+        );
+    }
+
+    /// A project that was never pushed has nothing to be ahead of, and says so.
+    #[test]
+    fn a_base_without_a_remote_branch_is_not_ahead() {
+        let repo = set_up_project();
+        let root = repo.path();
+        assert_eq!(commits_ahead_of_origin(root, "develop"), Ok(Some(0)));
+        for _ in 0..2 {
+            git(root, &["commit", "-q", "--allow-empty", "-m", "ahead"]);
+        }
+        git(root, &["tag", "develop", "develop~2"]);
+        assert_eq!(commits_ahead_of_origin(root, "develop"), Ok(Some(2)));
+        git(root, &["update-ref", "-d", "refs/remotes/origin/develop"]);
+        assert_eq!(commits_ahead_of_origin(root, "develop"), Ok(None));
+        assert_eq!(check_unpushed(root, "develop").severity, Severity::Ok);
+
+        level_with_origin(root);
+        let gone = commits_ahead_of_origin(root, "gone");
+        assert_eq!(gone, Ok(None), "no such branch at origin");
+    }
+
+    /// Outside a repository there is no setup section. A git that cannot run is not that
+    /// answer: it is a failed check.
+    #[test]
+    fn a_git_that_cannot_run_is_a_finding() {
+        const NAME: &str = "setup::tests::a_git_that_cannot_run_is_a_finding";
+        let plain = tempfile::tempdir().unwrap();
+        if !devflow_core::test_support::in_child_test(NAME) {
+            assert_eq!(setup_findings(plain.path()), None);
+            let empty = tempfile::tempdir().unwrap();
+            let output = crate::test_support::run_hermetic_test_in_child(NAME, empty.path(), &[]);
+            devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
+            return;
+        }
+        let findings = setup_findings(plain.path()).expect("a section");
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(findings[0].severity, Severity::Problem);
+        assert!(
+            findings[0].detail.contains("git could not be run"),
+            "{findings:?}"
+        );
     }
 }
