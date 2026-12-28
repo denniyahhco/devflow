@@ -128,7 +128,6 @@ impl StopKind {
     }
 
     /// The stop's stable snake_case name, as an event records it.
-    #[allow(dead_code, reason = "the notify hook sites read it")]
     pub(crate) fn name(self) -> &'static str {
         match self {
             StopKind::GateOpen => "gate_open",
@@ -167,22 +166,90 @@ impl StopKind {
         }
     }
 
-    /// This stop's outcome with `line`.
+    /// This stop's outcome with `line`; it names no stage and no gate.
     fn outcome(self, line: String) -> WaitOutcome {
         WaitOutcome {
             code: self.exit_code(),
             line,
+            kind: WaitKind::Stop(self),
+            stage: None,
+            gate_id: None,
+            gate_kind: None,
+            runner_exiting: false,
         }
     }
 }
 
-/// What one `wait` reports: the line it prints and the code it exits with.
+/// What a [`WaitOutcome`] reports: a stop, or one of the four answers that are not a stop
+/// (56 D-16). Those four stay out of [`StopKind`], which lists the run's stop points only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WaitKind {
+    /// The run is at this stop.
+    Stop(StopKind),
+    /// The run was still running at the deadline.
+    Running,
+    /// The phase has no run and no record of one.
+    NoRun,
+    /// The run's state file does not load.
+    StateUnreadable,
+    /// Whether a run is live could not be read.
+    LivenessUnreadable,
+}
+
+impl WaitKind {
+    /// The stable snake_case name `wait --json` prints as `kind`.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            WaitKind::Stop(stop) => stop.name(),
+            WaitKind::Running => "running",
+            WaitKind::NoRun => "no_run",
+            WaitKind::StateUnreadable => "state_unreadable",
+            WaitKind::LivenessUnreadable => "liveness_unreadable",
+        }
+    }
+}
+
+/// What one `wait` reports: the line it prints, the code it exits with and, for
+/// `wait --json`, what kind of answer it is (56 D-16, D-17). No default and no optional
+/// kind: a build site that names none does not compile.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct WaitOutcome {
     /// The process exit code.
     pub(crate) code: i32,
     /// The one line printed to stdout.
     pub(crate) line: String,
+    /// What this outcome is.
+    pub(crate) kind: WaitKind,
+    /// The stage the run is at, or completed at a pause; `None` when none is known.
+    pub(crate) stage: Option<Stage>,
+    /// The id of the gate the run waits at, `None` at no gate or an unreadable one.
+    pub(crate) gate_id: Option<String>,
+    /// That gate's kind, `None` when it cannot be read or recovered.
+    pub(crate) gate_kind: Option<GateKind>,
+    /// Whether the line ends with [`STILL_EXITING`].
+    pub(crate) runner_exiting: bool,
+}
+
+impl WaitOutcome {
+    /// This outcome at `stage`.
+    fn at(self, stage: Option<Stage>) -> WaitOutcome {
+        WaitOutcome { stage, ..self }
+    }
+
+    /// The object `wait --json` prints for `phase` (56 D-17): always these eight keys,
+    /// `phase` always a string, an absent value `null`.
+    pub(crate) fn json(&self, phase: PhaseId) -> serde_json::Value {
+        serde_json::json!({
+            "kind": self.kind.name(),
+            "phase": phase.to_string(),
+            "stage": self.stage,
+            "exit_code": self.code,
+            "message": self.line,
+            "gate_id": self.gate_id,
+            "gate_kind": self.gate_kind,
+            "runner_exiting": self.runner_exiting,
+        })
+    }
 }
 
 /// Where a `wait` starts reading the run from.
@@ -414,6 +481,11 @@ fn unloadable(phase: PhaseId, error: &str) -> WaitOutcome {
             "phase {phase}: its state file does not load ({error}); remove it with \
              `devflow discard --phase {phase}`"
         ),
+        kind: WaitKind::StateUnreadable,
+        stage: None,
+        gate_id: None,
+        gate_kind: None,
+        runner_exiting: false,
     }
 }
 
@@ -586,6 +658,11 @@ fn no_run(phase: PhaseId, liveness: &Result<RunnerLiveness, LivenessError>) -> O
         _ => Observation::Stop(WaitOutcome {
             code: 1,
             line: format!("phase {phase}: no run and no record of one"),
+            kind: WaitKind::NoRun,
+            stage: None,
+            gate_id: None,
+            gate_kind: None,
+            runner_exiting: false,
         }),
     }
 }
@@ -611,7 +688,7 @@ fn state_observation(
     Ok(match liveness {
         Err(LivenessError::OutOfTime(_)) | Ok(RunnerLiveness::Stopping { .. }) => running(None),
         Err(LivenessError::Failed(why)) => Observation::Stop(liveness_error(phase, why)),
-        Ok(RunnerLiveness::NotLive) => Observation::Stop(runner_dead(state)),
+        Ok(RunnerLiveness::NotLive) => Observation::Stop(runner_dead(state).at(Some(state.stage))),
         Ok(RunnerLiveness::Live { .. }) => match live_stop(project_root, state, held, reads)? {
             Some(stop) => Observation::Stop(stop),
             // [auto] Research open question 4: only a live run at Validate with no stop
@@ -654,8 +731,19 @@ fn launch_record_outcome(phase: PhaseId, record: &TerminalRecord) -> WaitOutcome
     ))
 }
 
-/// The stop a finished or stopped state records, `None` for a run that is neither.
+/// [`recorded_stop`] at its stage: the one a pause completed, which its line names, else
+/// the state's.
 fn terminal_stop(state: &State) -> Option<WaitOutcome> {
+    let outcome = recorded_stop(state)?;
+    let completed = match outcome.kind {
+        WaitKind::Stop(StopKind::Paused) => paused_after(state),
+        _ => None,
+    };
+    Some(outcome.at(completed.or(Some(state.stage))))
+}
+
+/// The stop a finished or stopped state records, `None` for a run that is neither.
+fn recorded_stop(state: &State) -> Option<WaitOutcome> {
     let phase = state.phase;
     let discard = format!("`devflow discard --phase {phase}`");
     if state.finished {
@@ -736,6 +824,11 @@ fn liveness_error(phase: PhaseId, why: &str) -> WaitOutcome {
     WaitOutcome {
         code: 1,
         line: format!("phase {phase}: whether a run is live could not be read: {why}"),
+        kind: WaitKind::LivenessUnreadable,
+        stage: None,
+        gate_id: None,
+        gate_kind: None,
+        runner_exiting: false,
     }
 }
 
@@ -790,7 +883,8 @@ fn live_stop(
     Ok(Some(gate_outcome(stop, phase, stage, &gate)))
 }
 
-/// The line of a gate stop: what the gate is, then the answers its kind accepts.
+/// The outcome of a gate stop: what the gate is, then the answers its kind accepts, with
+/// the id and kind `gate` holds; an unreadable gate file gives neither.
 fn gate_outcome(stop: StopKind, phase: PhaseId, stage: Stage, gate: &PendingGate) -> WaitOutcome {
     let what = match stop {
         StopKind::StageFailureGate => format!("its {stage} stage failed and waits at its gate"),
@@ -802,10 +896,21 @@ fn gate_outcome(stop: StopKind, phase: PhaseId, stage: Stage, gate: &PendingGate
         }
         _ => format!("waiting at its {stage} gate"),
     };
-    stop.outcome(format!(
+    let (gate_id, gate_kind) = match gate {
+        PendingGate::Read { kind, gate_id, .. } => (Some(gate_id.clone()), *kind),
+        PendingGate::Unreadable | PendingGate::NotWritten | PendingGate::StageUnknown => {
+            (None, None)
+        }
+    };
+    let line = format!(
         "phase {phase}: {what} — {}",
         commands::gate_answer_clause(gate, phase)
-    ))
+    );
+    WaitOutcome {
+        gate_id,
+        gate_kind,
+        ..stop.outcome(line).at(Some(stage))
+    }
 }
 
 /// The question gate open at `state`'s stage, read from that stage's gate file alone,
@@ -823,12 +928,17 @@ fn open_question(project_root: &Path, state: &State, held: Option<&GateId>) -> O
         return None;
     }
     let gate_id = GateId::parse(&gate.gate_id).ok()?;
-    Some(StopKind::QuestionOpen.outcome(format!(
+    let line = format!(
         "phase {phase}: waiting at its {stage} question gate {gate_id} — answer it with \
          `{answer}`{options}; end it with `devflow stop --phase {phase}`",
         answer = commands::question_answer_line(phase, stage, &gate_id),
         options = question_options_clause(&text),
-    )))
+    );
+    Some(WaitOutcome {
+        gate_id: Some(gate.gate_id),
+        gate_kind: gate.gate_kind,
+        ..StopKind::QuestionOpen.outcome(line).at(Some(stage))
+    })
 }
 
 /// `; options: a) <id>: <label>, b) …` for the question the gate file `text`
@@ -1256,6 +1366,11 @@ fn still_running(
         line: format!(
             "phase {phase}: still running{at}{review}{why} call `devflow wait --phase {phase}` again"
         ),
+        kind: WaitKind::Running,
+        stage,
+        gate_id: None,
+        gate_kind: None,
+        runner_exiting: false,
     }
 }
 
