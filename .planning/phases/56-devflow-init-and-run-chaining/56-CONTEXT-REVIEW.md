@@ -75,3 +75,44 @@ The operator decided the four open items in the discuss session:
 - D: #479 and #478 with #556 are added (D-27, D-28).
 
 The revised CONTEXT has not had its own review round.
+
+## Round 2 (2026-12-28, revised CONTEXT at `81f659d`)
+**Lanes:** codex `gpt-6.3-astra` medium — returned (8 findings). claude `claude-fable-5-2` medium — returned (8 findings;
+same family as the driving agent). agy `gemini-4-neon-high` high — returned (8 findings). All read only; the snapshot
+differs from a fresh archive only by the added `REVIEW-INPUT/` directory.
+**Verification:** ✓ marks what Claude checked in the source before folding it in.
+
+Folded into CONTEXT, none needing an operator decision:
+1. **D-13's fork commit cannot answer "is it merged"** (all three) ✓ `git.rs:232-240` reads zero commits in
+   `<base>..<branch>` as merged; a fixed commit never reaches zero. ✓ `agent_result.rs:2783` returns a plain zero for
+   an invalid range. ✓ abort, cleanup and discard delete the state (`commands.rs:227-229`), and `discard_base` falls
+   back to the project base (`:3265-3271`). D-13 now uses the fork commit only for "the phase's own commits", only
+   while it is an ancestor of the phase branch, and leaves the merge checks with today's safeguards.
+2. **The checked, forked and recorded commit could be three different ones** (codex, claude) ✓ the currency step can
+   fast-forward the base before the fork (`commands.rs:1230-1244`). D-13 item 1 resolves once.
+3. **D-10 ran before the fast-forward, and its control was unreachable** (all three) ✓ same lines; ✓ supervise returns
+   early in the runner check (`preflight.rs:1301`). D-10 now runs after the currency step, tests for a JSON object,
+   amends 52.1 D-27 for the dry run, and D-24 splits the control in two.
+4. **"Every consumer" missed sites, and the other side of the range** (all three) ✓ `GitFlowConfig.develop` is used as
+   a name (`git.rs:261`) and as a revision (`:218`, `:233`). D-14 qualifies inside the functions, on both operands
+   and for remote refs, lists the known sites and adds a source-scan test. The site list was not checked line by line.
+5. **No place to store the clause without a semver break** (all three) ✓ `GateFile` is public and exhaustive
+   (`gates.rs:44-45`); ✓ `WithQuestion` already writes extra keys beside it (`gates.rs:2717-2728`). D-22 decides the
+   storage and keeps review-gate contexts unchanged.
+6. **Setup checks read the checked-out tree, not the base** (all three) ✓ `check-ignore --no-index` in the primary
+   checkout (`commands.rs:707-709`). D-05, D-07 and D-09 now judge the base's committed tree.
+7. **`.devflow/` is ignored by nothing** (claude) ✓ no production code writes a rule; this repository lists the files
+   by hand. Added to D-05's lines.
+8. **`init`'s local commit leads to a "diverged" refusal once the remote moves** (claude) ✓ by the currency code read
+   in round 1. D-03 prints the push line whenever the base is ahead; D-09 gains a warning.
+9. **The `git switch -c develop` hint could branch from the wrong commit** (codex). D-03 names `main` as start point.
+10. **No refusal exists outside a git work tree** (agy) ✓ `main.rs:1043-1076`. D-11 adds one.
+11. **A second configuration read in `gather_guard_facts`** (agy): `GitFlow::for_project` near `commands.rs:1638`. Not
+    checked beyond the call's presence. D-12 covers it and keeps the refusal order.
+12. **JSON types** (agy) ✓ `PhaseId` serializes as a number or a string (`phase_id.rs:189-191`). D-17 fixes the types.
+13. **Proofs with false greens** (all three): D-24, D-25, D-27 and D-28 rewritten. ✓ the `### Phase 70:` control
+    already passes today (`preflight.rs:206-209`). ✓ the CLI crate has no library target.
+
+Not taken: a launch id in the wait JSON (Phase 57); serialising two concurrent `init` runs.
+
+The CONTEXT as revised after round 2 has not had a third round. The plans get their own review before Code (D-26).
