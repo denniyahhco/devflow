@@ -158,7 +158,9 @@ pub(crate) fn resolve_start_base(
     use devflow_core::config::{self, BaseBranchSource};
     let base = match flag {
         Some(value) => {
-            config::validate_base_branch(value).map_err(CliError::Message)?;
+            config::validate_base_branch(value).map_err(|reason| {
+                CliError::Message(format!("{}: {reason}", StartBaseSource::Flag.label()))
+            })?;
             StartBase {
                 value: value.to_string(),
                 source: StartBaseSource::Flag,
