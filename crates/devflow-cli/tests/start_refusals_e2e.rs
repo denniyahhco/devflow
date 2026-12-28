@@ -1619,6 +1619,16 @@ fn start_auto(
     start_in_mode(home, root, "auto", extra)
 }
 
+/// The `error: ` line `out` ended with.
+fn error_line(out: &Output) -> String {
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    stderr
+        .lines()
+        .find(|line| line.starts_with("error: "))
+        .unwrap_or_else(|| panic!("no error line: {stderr}"))
+        .to_string()
+}
+
 /// Assert `out` launched phase 12 from `develop` and its run parked on the plan that needs
 /// a human, so nothing about the planning config stopped it.
 fn assert_started_and_parked(home: &common::HermeticHome, root: &Path, out: Output) {
@@ -1675,7 +1685,12 @@ fn start_auto_refuses_a_base_without_a_usable_config() {
                 "{config:?}: the {run}'s refusal holds an absolute path: {text}"
             );
         }
-        assert_same_refusal("planning config check", &real, &dry);
+        // The refusals alone: a real start also warns that it could not check the remote.
+        assert_eq!(
+            error_line(&dry),
+            error_line(&real),
+            "{config:?}: the dry run and the start refuse in different words"
+        );
         let after = start_snapshot(root);
         assert_eq!(after, before, "{config:?}: the refused start wrote");
         assert_eq!(after.2, None, "{config:?}: the refused start left a state");
@@ -1773,6 +1788,8 @@ fn the_config_is_read_from_the_forked_commit() {
     git(root, &["remote", "add", "origin", &url]);
     git(root, &["push", "-q", "origin", "develop"]);
     git(root, &["reset", "-q", "--hard", "HEAD~1"]);
+    // A start fast-forwards the base only while no checkout holds it.
+    git(root, &["checkout", "-q", "-b", "elsewhere"]);
     let (dry, _dry_reaper) = start_auto(&home, root, &["--dry-run"]);
     assert!(
         !dry.status.success() && combined(&dry).contains("has no `.planning/config.json`"),
@@ -1781,4 +1798,28 @@ fn the_config_is_read_from_the_forked_commit() {
     );
     let (real, _reaper) = start_auto(&home, root, &[]);
     assert_started_and_parked(&home, root, real);
+}
+
+/// D-10: a config git cannot read is not taken as a good one: an auto start, real or dry,
+/// refuses with git's error, and not as if the file were missing.
+#[test]
+fn start_auto_refuses_a_config_git_cannot_read() {
+    let home = common::HermeticHome::new();
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    init_repo_with_config(root, Some("{}\n"));
+    let blob = git_stdout(root, &["rev-parse", "develop:.planning/config.json"]);
+    let (dir, file) = blob.split_at(2);
+    fs::remove_file(root.join(".git/objects").join(dir).join(file)).unwrap();
+    let before = start_snapshot(root);
+
+    let (dry, _dry_reaper) = start_auto(&home, root, &["--dry-run"]);
+    let (real, _reaper) = start_auto(&home, root, &[]);
+    for out in [&dry, &real] {
+        let refusal = error_line(out);
+        for part in ["could not be read: git show", "`develop`", "`devflow init`"] {
+            assert!(refusal.contains(part), "no {part:?}: {refusal}");
+        }
+    }
+    assert_eq!(start_snapshot(root), before, "the refused start wrote");
 }

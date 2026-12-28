@@ -938,11 +938,11 @@ fn failed_launch_message(phase: PhaseId, worktree: bool, why: &str) -> String {
 }
 
 /// `start --dry-run` (52.1 D-26, D-27): the real start's guard sequence, read-only and
-/// in its order, then the agent-binary check and the base's resolution, then the line
-/// naming what it skipped and the pipeline preview. The manager probe comes first, as
-/// in [`start`] (D-03); the facts are read without the phase holder, the write lock or
-/// a reservation, and the state is read without the lock, so nothing is written. Never
-/// [`crate::preflight::ensure_base_ref_current`], which fetches and may fast-forward.
+/// in its order, then the agent-binary check, the base's resolution and its planning
+/// config, then the line naming what it skipped and the pipeline preview. The manager
+/// probe comes first, as in [`start`] (D-03); the facts are read without the phase holder,
+/// the write lock or a reservation, and the state is read without the lock, so nothing is
+/// written. Never [`crate::preflight::ensure_base_ref_current`], which fetches and may fast-forward.
 fn start_dry_run(
     project_root: &Path,
     state: &State,
@@ -965,22 +965,58 @@ fn start_dry_run(
     // 52.1 D-27: the two local checks, at the real start's position after its guards.
     ensure_agent_binary(agent_program(state.agent))?;
     crate::preflight::ensure_ask_registration(state.agent)?;
-    let base = crate::preflight::resolve_start_base(project_root, base_flag)?.value;
-    // #285 (D-13): after the dry run's last refusal. It reads no base tree (52.1 D-27), so
-    // it reads the primary checkout's ignore rules.
+    let base = crate::preflight::resolve_start_base(project_root, base_flag)?;
+    // 56 D-10, which amends 52.1 D-27 for this one read of the base's tree: the local tip
+    // as it is, since a dry run fetches nothing; the line below says so.
+    let tip = Revision::local_branch(&base.value);
+    judge_base_config(project_root, &base, &tip, state.mode)?;
+    // #285 (D-13): after the dry run's last refusal. It reads the primary checkout's
+    // ignore rules, not the base's.
     if let Some(warning) = gsd_derived_paths_warning(project_root) {
         eprintln!("{warning}");
     }
     println!(
         "{}",
-        dry_run_not_checked_line(phase, &base, state.reviews_pass)
+        dry_run_not_checked_line(phase, &base.value, state.reviews_pass)
     );
     print_dry_run(state);
     Ok(())
 }
 
+/// D-10: refuse an auto start whose base has no usable `.planning/config.json` at `at`,
+/// or whose config git could not read; a supervised start is told and goes on. `at` is
+/// what the run forks from: the resolved commit for a real start, the local tip for a dry
+/// run.
+fn judge_base_config(
+    project_root: &Path,
+    base: &crate::preflight::StartBase,
+    at: &Revision,
+    mode: Mode,
+) -> Result<(), CliError> {
+    let source = base.source.label();
+    let problem = match crate::setup::base_config(project_root, at) {
+        Ok(config) => crate::setup::base_config_problem(&base.value, source, &config),
+        Err(why) => Some(format!(
+            "the `.planning/config.json` on base branch `{}` (from {source}) could not be \
+             read: {why}. An unattended run needs it; once git can read the branch, \
+             `devflow init` sets the project up.",
+            base.value
+        )),
+    };
+    match problem {
+        Some(problem) if mode == Mode::Auto => Err(CliError::Message(problem)),
+        Some(problem) => {
+            eprintln!("note: {problem}");
+            Ok(())
+        }
+        None => Ok(()),
+    }
+}
+
 /// The start checks a dry run skips (52.1 D-27): each reads the remote or the base's
-/// tree, and the first may fast-forward the base, so only a real start runs them. With
+/// tree, and the first may fast-forward the base, so only a real start runs them. The one
+/// read of the base's tree a dry run does make, its planning config (56 D-10), is named
+/// with the first, because it saw the base as it was before that fast-forward. With
 /// `reviews` (D-04) the list also names `start --reviews`'s REVIEWS.md check on the base.
 fn dry_run_not_checked_line(phase: PhaseId, base: &str, reviews: bool) -> String {
     let reviews_check = if reviews {
@@ -989,7 +1025,8 @@ fn dry_run_not_checked_line(phase: PhaseId, base: &str, reviews: bool) -> String
         String::new()
     };
     format!(
-        "not checked by the dry run: base currency (`{base}` against its remote), phase \
+        "not checked by the dry run: base currency (`{base}` against its remote; the planning \
+         config was read from the local `{base}`, which was not brought up to date first), phase \
          reachability (phase {phase} on `{base}`), and the CONTEXT.md/PLAN.md checks on \
          `{base}`{reviews_check}; a real start runs them after these checks"
     )
@@ -1293,6 +1330,11 @@ fn start_reserved(
     // is absent from the base entirely, "no CONTEXT.md on the base" is a
     // narrower and misleading diagnosis of the same root fact.
     ensure_phase_reachable_on_base(project_root, phase, base, &fork_point)?;
+
+    // 56 D-10 (#261): the planning config is on the commit the run forks from, or an auto
+    // run is refused here and not by its runner after the fork. After reachability, which
+    // is the wider diagnosis when the base does not hold the phase at all.
+    judge_base_config(project_root, &resolved_base, &fork_point, state.mode)?;
 
     // 999.106 driver-driven pre-flight: whether a fresh headless run can pass
     // a stage is declared by the driver's `interactivity_mode`, not a

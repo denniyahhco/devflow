@@ -24,25 +24,55 @@ pub(crate) enum BaseConfig {
     NotAnObject,
 }
 
-/// The planning config at `at`, in the repository at `project_root`.
+/// The planning config at `at`, in the repository at `project_root`. Read from the
+/// repository's root, where a phase worktree has it, whatever directory below it
+/// `project_root` is.
+///
+/// Its own test and not the runner's: `gsd_config::auto_chain_active` accepts any JSON
+/// value, `[]` included (D-10).
 pub(crate) fn base_config(project_root: &Path, at: &Revision) -> Result<BaseConfig, String> {
-    let _ = (project_root, at, git_command, CONFIG_PATH);
-    Ok(classify_config(b"{}"))
+    let read = |args: &[&str]| {
+        let out = git_command(project_root)
+            .args(args)
+            .output()
+            .map_err(|err| format!("git {}: {err}", args[0]))?;
+        if out.status.success() {
+            return Ok(out.stdout);
+        }
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        Err(format!("git {}: {stderr} ({})", args[0], out.status))
+    };
+    if read(&["ls-tree", "--full-tree", at.as_str(), "--", CONFIG_PATH])?.is_empty() {
+        return Ok(BaseConfig::Missing);
+    }
+    read(&["show", &format!("{at}:{CONFIG_PATH}")]).map(|bytes| classify_config(&bytes))
 }
 
 /// [`base_config`] over the file's bytes.
-fn classify_config(_bytes: &[u8]) -> BaseConfig {
-    BaseConfig::Object
+fn classify_config(bytes: &[u8]) -> BaseConfig {
+    match serde_json::from_slice::<serde_json::Value>(bytes) {
+        Ok(value) if value.is_object() => BaseConfig::Object,
+        Ok(_) => BaseConfig::NotAnObject,
+        Err(err) => BaseConfig::Unparsable(err.to_string()),
+    }
 }
 
 /// What to tell the operator about `config` on `base`, whose name came from `source`.
 /// `None` when it is usable.
-pub(crate) fn base_config_problem(
-    _base: &str,
-    _source: &str,
-    _config: &BaseConfig,
-) -> Option<String> {
-    None
+pub(crate) fn base_config_problem(base: &str, source: &str, config: &BaseConfig) -> Option<String> {
+    let what = match config {
+        BaseConfig::Object => return None,
+        BaseConfig::Missing => format!("has no `{CONFIG_PATH}`"),
+        BaseConfig::Unparsable(why) => {
+            format!("has a `{CONFIG_PATH}` that does not parse as JSON ({why})")
+        }
+        BaseConfig::NotAnObject => format!("has a `{CONFIG_PATH}` that is not a JSON object"),
+    };
+    Some(format!(
+        "base branch `{base}` (from {source}) {what}, and an unattended run needs GSD's config \
+         there. Commit it on `{base}`, or run `devflow init` to set DevFlow up on the branch that \
+         has it."
+    ))
 }
 
 #[cfg(test)]
@@ -158,11 +188,15 @@ mod tests {
         })
     }
 
-    proptest! {
-        /// D-10, T-56-27: exactly the JSON objects are usable, cut-off text never is, and
-        /// no bytes panic.
-        #[test]
-        fn only_a_json_object_is_usable(value in json(), noise in any::<Vec<u8>>()) {
+    /// D-10, T-56-27: exactly the JSON objects are usable, cut-off text never is, and no
+    /// bytes panic.
+    #[test]
+    fn only_a_json_object_is_usable() {
+        let config = proptest::test_runner::Config {
+            failure_persistence: None,
+            ..proptest::test_runner::Config::with_cases(256)
+        };
+        proptest!(config, |(value in json(), noise in any::<Vec<u8>>())| {
             let text = value.to_string();
             prop_assert_eq!(
                 classify_config(text.as_bytes()) == BaseConfig::Object,
@@ -178,6 +212,6 @@ mod tests {
                 classify_config(&noise) == BaseConfig::Object,
                 parsed.is_ok_and(|value| value.is_object())
             );
-        }
+        });
     }
 }
