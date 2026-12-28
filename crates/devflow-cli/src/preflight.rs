@@ -470,8 +470,13 @@ pub(crate) enum BaseRefCurrency {
 /// `git fetch` so the comparison is made against a freshly-updated
 /// remote-tracking ref rather than merely "nobody has fetched recently."
 ///
-/// The fetch updates ONLY the remote-tracking ref (`git fetch <remote> <base>`)
-/// — it never touches the local branch or the working tree, so it
+/// Both sides are named by their full refs, `refs/heads/<base>` and
+/// `refs/remotes/origin/<base>`, in the fetch and in every comparison: git reads
+/// a bare name as a tag first, so a tag with the base's name could hide a moved
+/// branch (D-14, #207).
+///
+/// The fetch updates ONLY the remote-tracking ref (`git fetch <remote>
+/// refs/heads/<base>`) — it never touches the local branch or the working tree, so it
 /// cannot fail with a "branch is checked out" error the way a refspec fetch
 /// into the local branch would. On spawn error or non-zero exit the fetch
 /// fails SOFT: a warning is printed and the comparison proceeds against
@@ -503,7 +508,7 @@ fn base_ref_currency_to(
 /// How often a bounded fetch is polled for its exit.
 const FETCH_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
-/// Run `git fetch --quiet origin <base>` and report whether it succeeded within
+/// Run `git fetch --quiet origin refs/heads/<base>` and report whether it succeeded within
 /// `bound`. Only the exit status is read, so every stream is null and no pipe can
 /// hold the call. The fetch runs in its own process group, so on expiry the group
 /// (git and the ssh or helper it spawned) is killed and reaped, and the fetch counts
@@ -511,7 +516,8 @@ const FETCH_POLL_INTERVAL: Duration = Duration::from_millis(50);
 fn fetch_within(project_root: &Path, base: &str, bound: Duration) -> bool {
     use std::os::unix::process::CommandExt as _;
     let spawned = git_command(project_root)
-        .args(["fetch", "--quiet", ORIGIN, base])
+        .args(["fetch", "--quiet", ORIGIN])
+        .arg(Revision::local_branch(base).as_str())
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -547,19 +553,22 @@ fn base_ref_currency_within(
     base: &str,
     bound: Duration,
 ) -> BaseRefCurrency {
-    let remote_ref = format!("{ORIGIN}/{base}");
+    // The name an operator reads, and the two refs git compares.
+    let remote_name = format!("{ORIGIN}/{base}");
+    let local = Revision::local_branch(base);
+    let remote = Revision::origin_branch(base);
 
     let fetch_ok = fetch_within(project_root, base, bound);
     if !fetch_ok {
         let _ = writeln!(
             out,
             "warning: could not fetch `{ORIGIN} {base}` — comparing `{base}` against \
-             whatever `{remote_ref}` currently resolves to locally, which may be stale"
+             whatever `{remote_name}` currently resolves to locally, which may be stale"
         );
     }
 
     let ref_exists = git_command(project_root)
-        .args(["rev-parse", "--verify", "--quiet", &remote_ref])
+        .args(["rev-parse", "--verify", "--quiet", remote.as_str()])
         .output()
         .map(|out| out.status.success())
         .unwrap_or(false);
@@ -567,15 +576,16 @@ fn base_ref_currency_within(
         return BaseRefCurrency::Undeterminable;
     }
 
-    let is_ancestor = |ancestor: &str, descendant: &str| {
+    let is_ancestor = |ancestor: &Revision, descendant: &Revision| {
         git_command(project_root)
-            .args(["merge-base", "--is-ancestor", ancestor, descendant])
+            .args(["merge-base", "--is-ancestor"])
+            .args([ancestor.as_str(), descendant.as_str()])
             .output()
             .map(|out| out.status.success())
             .unwrap_or(false)
     };
-    let local_is_ancestor_of_remote = is_ancestor(base, &remote_ref);
-    let remote_is_ancestor_of_local = is_ancestor(&remote_ref, base);
+    let local_is_ancestor_of_remote = is_ancestor(&local, &remote);
+    let remote_is_ancestor_of_local = is_ancestor(&remote, &local);
 
     match (local_is_ancestor_of_remote, remote_is_ancestor_of_local) {
         (true, true) => BaseRefCurrency::Current,
@@ -583,7 +593,7 @@ fn base_ref_currency_within(
         (false, false) => BaseRefCurrency::Diverged,
         (true, false) => {
             let count = git_command(project_root)
-                .args(["rev-list", "--count", &format!("{base}..{remote_ref}")])
+                .args(["rev-list", "--count", &local.range_to(&remote)])
                 .output()
                 .ok()
                 .filter(|out| out.status.success())
