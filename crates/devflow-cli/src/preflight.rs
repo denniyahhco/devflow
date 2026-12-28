@@ -1134,19 +1134,26 @@ fn unattended_launch_check_applies(stage: Stage) -> bool {
 /// so its `Display` is deliberately NOT used; the `Io` arm reports
 /// [`std::io::ErrorKind`] rather than the error's own message for the same
 /// reason.
-fn unattended_config_condition(launch_root: &Path) -> ConditionState {
+///
+/// `base` is the branch the run recorded at its start, named with `devflow init` in every
+/// reason so a `resume` says what to do (56 D-10). What is accepted is less strict than
+/// `start`'s own check, [`crate::setup::base_config`]: any JSON value passes here.
+fn unattended_config_condition(launch_root: &Path, base: Option<&str>) -> ConditionState {
+    let forked = base.map_or(String::new(), |base| {
+        format!("the run forked from `{base}`; ")
+    });
+    let way_on = format!(" ({forked}`devflow init` sets the project up)");
     match gsd_config::auto_chain_active(launch_root) {
         Ok(_) => ConditionState::Holds,
-        Err(GsdConfigError::Missing(_)) => ConditionState::DoesNotHold(
+        Err(GsdConfigError::Missing(_)) => ConditionState::DoesNotHold(format!(
             "no `.planning/config.json` under the launch root — nowhere for the chain flag \
-             to live"
-                .to_string(),
-        ),
+             to live{way_on}"
+        )),
         Err(GsdConfigError::Json(err)) => ConditionState::Undetermined(format!(
-            "`.planning/config.json` does not parse ({err}) — unreadable is not absent"
+            "`.planning/config.json` does not parse ({err}) — unreadable is not absent{way_on}"
         )),
         Err(GsdConfigError::Io(err)) => ConditionState::Undetermined(format!(
-            "`.planning/config.json` could not be read ({}) — unreadable is not absent",
+            "`.planning/config.json` could not be read ({}) — unreadable is not absent{way_on}",
             err.kind()
         )),
     }
@@ -1498,7 +1505,7 @@ fn unattended_launch_check_reporting_to(
     let conditions = [
         (
             "GSD config can hold the chain flag",
-            unattended_config_condition(launch_root),
+            unattended_config_condition(launch_root, state.base_branch.as_deref()),
         ),
         (
             "no plan declares a human-only checkpoint",
