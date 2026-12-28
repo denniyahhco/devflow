@@ -1559,12 +1559,11 @@ fn a_finished_run_is_kept_by_cleanup_and_refused_by_resume() {
 
 /// GATE-03's never-lies rule for one gate context: a context names GSD's
 /// `status`, and says `passed` only when GSD returned `passed`. `Err` names
-/// the lie. The rule reads how the gate reports GSD's status, the cause after
-/// the way-on sentence: that sentence's finish rule names `passed` on every
-/// verification gate (GATE-04, U10), whatever GSD returned.
+/// the lie. At a `gaps_found` gate the rule reads the cause after the way-on
+/// sentence, so the status that sentence names cannot stand in for the cause's.
 fn never_lies(context: &str, status: &str) -> Result<(), String> {
     let body = context.strip_prefix("[never-silent] ").unwrap_or(context);
-    let context = body.strip_prefix(VERIFICATION_WAY_ON).unwrap_or(context);
+    let context = body.strip_prefix(GAPS_FOUND_WAY_ON).unwrap_or(context);
     if !context.contains(status) {
         return Err(format!(
             "the context does not name GSD's status {status}: {context}"
@@ -1624,6 +1623,10 @@ fn a_gaps_found_report_never_reads_as_passed() {
         .as_str()
         .expect("a gate context")
         .to_string();
+    assert!(
+        context.starts_with(GAPS_FOUND_WAY_ON),
+        "the gate says approve runs a gap-closure pass (#541): {context}"
+    );
     never_lies(&context, "gaps_found").unwrap_or_else(|lie| panic!("{lie}\nevents:\n{log}"));
     for mut event in rig.events() {
         if event["event"] == "gate_fired" {
@@ -1663,7 +1666,7 @@ fn a_gaps_found_report_never_reads_as_passed() {
     );
     assert!(
         never_lies(
-            &format!("{VERIFICATION_WAY_ON} GSD verification: passed. gaps_found"),
+            &format!("{GAPS_FOUND_WAY_ON} GSD verification: passed. gaps_found"),
             "gaps_found"
         )
         .is_err(),
@@ -2213,16 +2216,22 @@ fn rejecting_a_clean_validate_pass_runs_gsd_quick_with_the_note() {
     );
 }
 
-/// The sentence the way-on helper renders for every verification gate
-/// (GATE-04, U10): approve states the finish rule rather than a route chosen
-/// from the evidence the gate was opened over, reject runs `/gsd-quick` with
-/// the note, abort ends the run. The unit test
+/// The sentence a verification gate over a `passed` whose Validate pass counts
+/// leads with (GATE-04, #541): approve says what it runs over the evidence the
+/// gate was opened with, reject runs `/gsd-quick` with the note, abort ends the
+/// run. The unit test
 /// `pipeline_outcomes::tests::every_gate_names_only_the_routes_its_answers_run`
 /// pins the helper to the routers; this copy pins what a live gate file says.
-const VERIFICATION_WAY_ON: &str = "Answers — approve: reads GSD's verification status again \
-     and finishes the run only on `passed` with a Validate pass on this commit over a clean \
-     tree, otherwise taking the route the fresh read names; reject with a note: runs \
-     `/gsd-quick` with the note, then Validate; abort: ends the run.";
+const PASSED_WAY_ON: &str = "Answers — approve: GSD's status is `passed`, so approve finishes \
+     the run (approve reads GSD's status again; if it has changed, the new status decides); \
+     reject with a note: runs `/gsd-quick` with the note, then Validate; abort: ends the run.";
+
+/// [`PASSED_WAY_ON`]'s counterpart over `gaps_found`.
+const GAPS_FOUND_WAY_ON: &str = "Answers — approve: GSD's status is `gaps_found` (gaps remain), \
+     so approve runs a gap-closure pass (Plan `--gaps`, Code `--gaps-only`, then Validate) and \
+     does not finish the run (approve reads GSD's status again; if it has changed, the new \
+     status decides); reject with a note: runs `/gsd-quick` with the note, then Validate; \
+     abort: ends the run.";
 
 /// The answer files written under `rig`'s gates directory.
 fn response_files(rig: &FinishRig) -> Vec<String> {
@@ -2270,7 +2279,7 @@ fn a_validate_gate_names_the_route_its_reject_records_and_runs() {
     assert_eq!(gate["gate_kind"], "clean_pass", "{gate}");
     let context = gate["context"].as_str().unwrap_or_default();
     assert!(
-        context.starts_with(VERIFICATION_WAY_ON),
+        context.starts_with(PASSED_WAY_ON),
         "the gate leads with its way on: {context}"
     );
 
