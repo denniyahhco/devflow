@@ -159,6 +159,14 @@ pub(crate) enum PhaseReachability {
     },
 }
 
+/// Whether `roadmap` has a `### Phase N:` heading for `phase`.
+fn roadmap_names_phase(roadmap: &str, phase: PhaseId) -> bool {
+    let heading = format!("### Phase {phase}:");
+    roadmap
+        .lines()
+        .any(|line| line.trim_start().starts_with(&heading))
+}
+
 /// Probe whether `phase` is reachable from `base` in the repository at
 /// `project_root`: four ordered git invocations, each a spawn error or
 /// non-success status short-circuiting to `Undeterminable` per the
@@ -203,10 +211,7 @@ pub(crate) fn phase_reachability_on_base(
     // load-bearing — it stops a probe for phase 2 from matching
     // `### Phase 24:`; every heading in this project's ROADMAP already uses
     // this exact form.
-    let heading = format!("### Phase {phase}:");
-    let roadmap_entry_found = roadmap_text
-        .lines()
-        .any(|line| line.trim_start().starts_with(&heading));
+    let roadmap_entry_found = roadmap_names_phase(&roadmap_text, phase);
 
     // Step 4: does the phase directory exist on the base branch? Same
     // `strip_prefix` + `rest.contains('/')` idiom as
@@ -2473,6 +2478,113 @@ mod tests {
                 phase_dir_found: true,
             }
         );
+    }
+
+    /// D-28 (#478, #556): GSD pads the phase number in some roadmaps and not in others, so
+    /// a phase is found under either form. The phase directory is committed in every
+    /// fixture, so only the heading decides.
+    #[test]
+    fn reachability_finds_both_heading_forms() {
+        for (phase, heading) in [
+            (PhaseId::new(7), "### Phase 7:"),
+            (PhaseId::new(7), "### Phase 07:"),
+            (PhaseId::with_minor(7, 1), "### Phase 7.1:"),
+            (PhaseId::with_minor(7, 1), "### Phase 07.1:"),
+        ] {
+            let dir = reachability_fixture(
+                &format!("# Roadmap\n\n{heading} Something\n"),
+                Some((phase, "something")),
+            );
+            assert_eq!(
+                phase_reachability_on_base(dir.path(), phase, "develop"),
+                PhaseReachability::Reachable,
+                "phase {phase} was not found under `{heading}`"
+            );
+        }
+    }
+
+    /// D-28 (T-56-07): the padded form is matched up to its colon too, so a neighbouring
+    /// phase's heading never stands in for the phase asked for.
+    #[test]
+    fn reachability_rejects_near_miss_headings() {
+        for (phase, heading) in [
+            (PhaseId::new(7), "### Phase 07.1:"),
+            (PhaseId::new(7), "### Phase 70:"),
+            (PhaseId::with_minor(7, 1), "### Phase 07.10:"),
+        ] {
+            let dir = reachability_fixture(
+                &format!("# Roadmap\n\n{heading} Something\n"),
+                Some((phase, "something")),
+            );
+            assert_eq!(
+                phase_reachability_on_base(dir.path(), phase, "develop"),
+                PhaseReachability::Unreachable {
+                    roadmap_entry_found: false,
+                    phase_dir_found: true,
+                },
+                "phase {phase} against `{heading}`"
+            );
+        }
+    }
+
+    /// D-28 as a rule: a heading in either form names exactly the phase it was written for.
+    #[test]
+    fn a_heading_in_either_form_names_only_its_own_phase() {
+        use proptest::prelude::*;
+        // Small numbers, so the two phases are often equal or share leading digits.
+        let id = || (0u32..=120, proptest::option::of(0u32..=12));
+        let phase_id = |(major, minor): (u32, Option<u32>)| match minor {
+            Some(minor) => PhaseId::with_minor(major, minor),
+            None => PhaseId::new(major),
+        };
+        let config = proptest::test_runner::Config {
+            failure_persistence: None,
+            ..proptest::test_runner::Config::default()
+        };
+        proptest!(config, |(
+            written in id(),
+            other in id(),
+            padded in any::<bool>(),
+            title in "[ -~]{0,20}",
+        )| {
+            let (major, minor) = written;
+            let major = if padded { format!("{major:02}") } else { major.to_string() };
+            let minor = minor.map(|minor| format!(".{minor}")).unwrap_or_default();
+            let roadmap = format!("# Roadmap\n\n### Phase {major}{minor}:{title}\n");
+            prop_assert!(
+                roadmap_names_phase(&roadmap, phase_id(written)),
+                "{written:?} was not found in {roadmap:?}"
+            );
+            prop_assert_eq!(
+                roadmap_names_phase(&roadmap, phase_id(other)),
+                other == written,
+                "{:?} against {:?}", other, roadmap
+            );
+        });
+    }
+
+    /// D-28: the refusal names both forms start looks for, and one when they are equal.
+    #[test]
+    fn unreachable_message_names_both_heading_forms() {
+        for (phase, line) in [
+            (
+                PhaseId::new(7),
+                "  missing: the `### Phase 7:` or `### Phase 07:` heading in `ROADMAP.md` on \
+                 `develop`\n",
+            ),
+            (
+                PhaseId::with_minor(7, 1),
+                "  missing: the `### Phase 7.1:` or `### Phase 07.1:` heading in `ROADMAP.md` \
+                 on `develop`\n",
+            ),
+            (
+                PhaseId::new(12),
+                "  missing: the `### Phase 12:` heading in `ROADMAP.md` on `develop`\n",
+            ),
+        ] {
+            let message = unreachable_message(phase, "develop", false, true);
+            assert!(message.contains(line), "phase {phase}: {message}");
+        }
     }
 
     #[test]
