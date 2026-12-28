@@ -25436,6 +25436,41 @@ mod tests {
         );
     }
 
+    /// D-27: the tracked-file list is separate from the ignore list, so each of its paths
+    /// is held here. A name git would quote is printed as `git ls-files -z` gives it.
+    #[test]
+    fn a_tracked_file_under_each_gsd_path_is_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        crate::test_support::init_repo(root);
+        git_out(root, &["config", "core.excludesFile", "/dev/null"]);
+        for path in [
+            ".planning/state.json",
+            ".planning/milestone.lock",
+            ".gsd/caf\u{e9}.json",
+        ] {
+            let file = root.join(path);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, "{}").unwrap();
+            git_out(root, &["add", "-f", path]);
+        }
+        git_out(root, &["commit", "-q", "-m", "commit GSD's files"]);
+        let text = gsd_derived_paths_warning(root).expect("a warning");
+        let named: Vec<&str> = text
+            .lines()
+            .filter_map(|line| line.strip_prefix("  untrack it: git rm --cached "))
+            .collect();
+        assert_eq!(
+            named,
+            [
+                ".planning/state.json",
+                ".planning/milestone.lock",
+                ".gsd/caf\u{e9}.json",
+            ],
+            "{text}"
+        );
+    }
+
     /// F04: a check git could not answer is listed under its own header, never under
     /// `add these lines to .gitignore`. Control: a line to add still gets that header.
     #[test]
