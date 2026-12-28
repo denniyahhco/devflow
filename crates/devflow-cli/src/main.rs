@@ -112,6 +112,11 @@ enum Command {
         /// isolated worktree (not recommended for unattended runs).
         #[arg(long)]
         no_worktree: bool,
+        /// Local branch this run forks from and is measured against. Applies to
+        /// this run only: it outranks DEVFLOW_BASE_BRANCH and devflow.toml's
+        /// base_branch, and is not written to devflow.toml.
+        #[arg(long, value_name = "BRANCH")]
+        base: Option<String>,
         /// Check, read-only, what a real start would refuse, then print the
         /// pipeline that would run; launches and writes nothing and names the
         /// start checks it skips.
@@ -821,6 +826,7 @@ fn run() -> Result<(), CliError> {
             agent,
             mode,
             no_worktree,
+            base,
             dry_run,
             until,
             reviews,
@@ -839,6 +845,7 @@ fn run() -> Result<(), CliError> {
                 agent,
                 mode,
                 worktree,
+                base.as_deref(),
                 dry_run,
                 until,
                 reviews,

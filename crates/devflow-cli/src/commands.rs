@@ -420,7 +420,8 @@ fn review_start_note(config: &crate::review::ReviewConfig, state: &State) -> Str
     )
 }
 
-/// [`start_with_review`] with no `--reviewers` or `--review-rounds`: the entry the tests use.
+/// [`start_with_review`] with no `--base`, `--reviewers` or `--review-rounds`: the entry
+/// the tests use.
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn start(
@@ -441,6 +442,7 @@ pub(crate) fn start(
         agent,
         mode,
         worktree,
+        None,
         dry_run,
         until,
         reviews,
@@ -450,11 +452,11 @@ pub(crate) fn start(
     )
 }
 
-/// `devflow start`. D-03, D-14, D-20: `review`, the `--reviewers` and
-/// `--review-rounds` flags, and the `[review]` table are judged with the other
-/// refusals, before the dry-run return and any write. D-29: the fresh state records
-/// the required review before it is first written. D-31: a configured review is named
-/// through the pre-follow stream after every start refusal.
+/// `devflow start`. D-12: `base_flag` is `--base`, for this run only. D-03, D-14,
+/// D-20: `review`, the `--reviewers` and `--review-rounds` flags, and the `[review]`
+/// table are judged with the other refusals, before the dry-run return and any write.
+/// D-29: the fresh state records the required review before it is first written. D-31:
+/// a configured review is named through the pre-follow stream after every start refusal.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn start_with_review(
     project_root: &Path,
@@ -462,6 +464,7 @@ pub(crate) fn start_with_review(
     agent: AgentKind,
     mode: Mode,
     worktree: bool,
+    base_flag: Option<&str>,
     dry_run: bool,
     until: Option<Stage>,
     reviews: bool,
@@ -578,7 +581,7 @@ pub(crate) fn start_with_review(
         .map(|config| review_start_note(config, &state));
 
     if dry_run {
-        start_dry_run(project_root, &state)?;
+        start_dry_run(project_root, &state, base_flag)?;
         if let Some(note) = &review_note {
             let _ = writeln!(out, "{note}");
         }
@@ -593,7 +596,7 @@ pub(crate) fn start_with_review(
     let phase_holder = claim_foreground_holder(project_root, phase)?;
     // D-07a, D-12: the guards' facts are read under the holder, before the write lock; a
     // unit still stopping is waited out there before liveness is read.
-    let facts = gather_guard_facts(project_root, phase, LaunchVerb::Start)?;
+    let facts = gather_guard_facts(project_root, phase, LaunchVerb::Start, base_flag)?;
 
     // D-01, D-08: the guards run before any gate cleanup, git mutation or run state,
     // so a refusal changes nothing.
@@ -606,7 +609,14 @@ pub(crate) fn start_with_review(
     // #370, #349 (D-09, D-33): what this call created before it failed is undone from
     // its own record, so the next start is not refused as a leftover.
     let mut fork = crate::run_ownership::StartCreated::default();
-    let result = start_reserved(project_root, state, worktree, &mut created, &mut fork);
+    let result = start_reserved(
+        project_root,
+        state,
+        worktree,
+        base_flag,
+        &mut created,
+        &mut fork,
+    );
     if result.is_err() {
         for line in crate::run_ownership::undo_refused_start(project_root, phase, &fork) {
             eprintln!("{line}");
@@ -938,10 +948,14 @@ fn failed_launch_message(phase: PhaseId, worktree: bool, why: &str) -> String {
 /// in [`start`] (D-03); the facts are read without the phase holder, the write lock or
 /// a reservation, and the state is read without the lock, so nothing is written. Never
 /// [`crate::preflight::ensure_base_ref_current`], which fetches and may fast-forward.
-fn start_dry_run(project_root: &Path, state: &State) -> Result<(), CliError> {
+fn start_dry_run(
+    project_root: &Path,
+    state: &State,
+    base_flag: Option<&str>,
+) -> Result<(), CliError> {
     let phase = state.phase;
     refuse_without_a_user_manager(phase, LaunchVerb::Start)?;
-    let facts = gather_guard_facts(project_root, phase, LaunchVerb::Start)?;
+    let facts = gather_guard_facts(project_root, phase, LaunchVerb::Start, base_flag)?;
     let state_file = workflow::state_path(project_root, phase);
     let existing = match workflow::load_state(project_root, phase) {
         Ok(loaded) => workflow::Existing::Loaded(loaded),
@@ -956,7 +970,7 @@ fn start_dry_run(project_root: &Path, state: &State) -> Result<(), CliError> {
     // 52.1 D-27: the two local checks, at the real start's position after its guards.
     ensure_agent_binary(agent_program(state.agent))?;
     crate::preflight::ensure_ask_registration(state.agent)?;
-    let base = crate::preflight::resolve_start_base(project_root)?.value;
+    let base = crate::preflight::resolve_start_base(project_root, base_flag)?.value;
     // #285 (D-13): after the dry run's last refusal. It reads no base tree (52.1 D-27), so
     // it reads the primary checkout's ignore rules.
     if let Some(warning) = gsd_derived_paths_warning(project_root) {
@@ -1194,6 +1208,7 @@ fn start_reserved(
     project_root: &Path,
     mut state: State,
     worktree: bool,
+    base_flag: Option<&str>,
     created: &mut bool,
     fork: &mut crate::run_ownership::StartCreated,
 ) -> Result<(), CliError> {
@@ -1211,7 +1226,7 @@ fn start_reserved(
     // flag-shaped base is refused rather than silently falling back to
     // `develop`, and a configured base must be a local branch: a commit-ish
     // that is not one would be forwarded raw to `git worktree add` (46-02, D-07).
-    let resolved_base = crate::preflight::resolve_start_base(project_root)?;
+    let resolved_base = crate::preflight::resolve_start_base(project_root, base_flag)?;
     let base = resolved_base.value.as_str();
     fork.base = resolved_base.value.clone();
     // CR-02 (45-REVIEW.md): persist the resolved trunk before
@@ -1222,16 +1237,12 @@ fn start_reserved(
     // silently re-resolves `develop`.
     state.base_branch = Some(resolved_base.value.clone());
     // T-45-02's compensating control, the same shape as D-12's above: a
-    // standing or ambient trunk redirect is never silent.
-    if base != DEVELOP {
-        let source = match resolved_base.source {
-            config::BaseBranchSource::Env => "DEVFLOW_BASE_BRANCH",
-            config::BaseBranchSource::ConfigFile => "devflow.toml (base_branch)",
-            config::BaseBranchSource::Default => "built-in default",
-        };
+    // standing or ambient trunk redirect is never silent. `--base develop` is named
+    // too, since it can outrank another configured base (56 D-13).
+    if base != DEVELOP || resolved_base.source == crate::preflight::StartBaseSource::Flag {
         eprintln!(
-            "note: base branch is `{base}` (from {source}) — phase worktrees fork from it \
-             and phase work merges back into it (D-01, 45-CONTEXT.md)"
+            "note: the run forks from `{base}` and is measured against it (source: `{}`)",
+            resolved_base.source.label()
         );
     }
 
@@ -1630,6 +1641,9 @@ impl GuardFacts {
 /// [`wait_out_a_stopping_unit`], whose liveness read gives the live row, then the
 /// phase's gate files, then whether its worktree and branch exist (`git`).
 ///
+/// D-12: with `base_flag` (`--base`) the project's configured base is not read, so a bad
+/// value the flag outranks neither refuses nor warns here.
+///
 /// # Errors
 /// A liveness read that failed, a unit still not inactive after the bound, an
 /// unreadable gates directory, or, with a leftover found, a base that does not resolve.
@@ -1637,19 +1651,25 @@ pub(crate) fn gather_guard_facts(
     project_root: &Path,
     phase: PhaseId,
     verb: LaunchVerb,
+    base_flag: Option<&str>,
 ) -> Result<GuardFacts, CliError> {
     let liveness = wait_out_a_stopping_unit(project_root, phase, verb)?;
     let orphan_gate_files = phase_gate_files(project_root, phase)?;
     let worktree_path = worktree::phase_path(project_root, phase);
     let leftover_worktree = worktree_path.exists().then_some(worktree_path);
     let branch = format!("{FEATURE_PREFIX}phase-{}", phase.padded());
-    let leftover_branch = GitFlow::for_project(project_root)
+    let leftover_branch = GitFlow::new(project_root)
         .branch_exists(&branch)
         .then_some(branch);
     let base = if leftover_worktree.is_some() || leftover_branch.is_some() {
-        config::base_branch(project_root)
-            .map_err(CliError::Message)?
-            .value
+        match base_flag {
+            Some(base) => base.to_string(),
+            None => {
+                config::base_branch(project_root)
+                    .map_err(CliError::Message)?
+                    .value
+            }
+        }
     } else {
         String::new()
     };
@@ -22863,6 +22883,7 @@ mod tests {
             AgentKind::Codex,
             Mode::Supervise,
             false,
+            None,
             dry_run,
             None,
             false,

@@ -1223,19 +1223,6 @@ fn init_repo_with_other(root: &Path) {
     );
 }
 
-/// [`start_phase`] with `envs` set over it.
-fn start_phase_with_env(
-    home: &common::HermeticHome,
-    root: &Path,
-    extra: &[&str],
-    envs: &[(&str, &str)],
-) -> (Output, common::LaunchedRunReaper) {
-    let fake_bin = fake_codex();
-    let parent = std::env::var_os("PATH").unwrap_or_default();
-    let path = format!("{}:{}", fake_bin.path.display(), parent.to_string_lossy());
-    start_phase_on_path(home, root, extra, path.as_ref(), envs)
-}
-
 /// The base note's lines on `out`'s stderr.
 fn base_notes(out: &Output) -> Vec<String> {
     String::from_utf8_lossy(&out.stderr)
