@@ -1463,6 +1463,51 @@ mod tests {
         );
     }
 
+    /// The git commands in the repairs do what the repair is for. `origin` is a real
+    /// repository, so the push is one too.
+    #[test]
+    fn the_git_repairs_clear_their_finding() {
+        without_a_base_in_the_environment!("setup::tests::the_git_repairs_clear_their_finding");
+        let origin = tempfile::tempdir().unwrap();
+        git(origin.path(), &["init", "-q", "--bare"]);
+        let repo = set_up_project();
+        let root = repo.path();
+        let url = origin.path().to_str().unwrap();
+        git(root, &["remote", "add", "origin", url]);
+        git(root, &["push", "-q", "origin", "develop"]);
+        let find = |check: &str| {
+            let findings = setup_findings(root).unwrap();
+            findings.into_iter().find(|f| f.check == check).unwrap()
+        };
+        let run_repair_of = |check: &str| {
+            let repair = find(check).repair.expect("a repair");
+            let command = repair.split('`').find(|part| part.starts_with("git "));
+            let words: Vec<_> = command.expect("a command").split(' ').skip(1).collect();
+            git(root, &words);
+        };
+
+        commit_only(
+            root,
+            &[
+                (CONFIG_PATH, "{}"),
+                (".gitignore", ALL_LINES),
+                (".gsd/a b", ""),
+                (".planning/state.json", "{}"),
+            ],
+        );
+        run_repair_of(RULES);
+        git(root, &["commit", "-q", "-m", "untrack"]);
+        assert_eq!(find(RULES).severity, Severity::Ok, "{:?}", find(RULES));
+
+        assert_eq!(find(AHEAD).severity, Severity::Warn);
+        run_repair_of(AHEAD);
+        assert_eq!(find(AHEAD).severity, Severity::Ok, "{:?}", find(AHEAD));
+
+        drop_develop(root);
+        run_repair_of(BASE);
+        assert_eq!(find(BASE).severity, Severity::Ok, "{:?}", find(BASE));
+    }
+
     /// A project that was never pushed has nothing to be ahead of, and says so.
     #[test]
     fn a_base_without_a_remote_branch_is_not_ahead() {
