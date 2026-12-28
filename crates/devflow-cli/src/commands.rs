@@ -20596,7 +20596,8 @@ mod tests {
         true
     }
 
-    /// A repo `start` can launch from: `develop` carries a ROADMAP naming `phase`.
+    /// A repo `start` can launch from: `develop` carries a ROADMAP naming `phase` and a
+    /// planning config, as a real project's does.
     fn init_start_repo(root: &Path, phase: PhaseId) {
         crate::test_support::init_repo(root);
         std::fs::create_dir_all(root.join(".planning")).unwrap();
@@ -20605,13 +20606,14 @@ mod tests {
             format!("# Roadmap\n\n### Phase {phase}: reservation fixture\n"),
         )
         .unwrap();
+        std::fs::write(root.join(".planning/config.json"), "{}\n").unwrap();
         // `start` refuses a Codex run without the phase's CONTEXT.md on the base.
         let padded = phase.padded();
         let context = format!(".planning/phases/{padded}-fixture/{padded}-CONTEXT.md");
         std::fs::create_dir_all(root.join(&context).parent().unwrap()).unwrap();
         std::fs::write(root.join(&context), "# Context\n").unwrap();
         for args in [
-            &["add", ".planning/ROADMAP.md", context.as_str()][..],
+            &["add", ".planning"][..],
             &["commit", "-q", "-m", "roadmap"][..],
         ] {
             let status = devflow_core::test_support::git_command(root)
