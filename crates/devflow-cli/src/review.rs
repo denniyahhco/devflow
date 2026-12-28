@@ -21,8 +21,10 @@
 use crate::CliError;
 use crate::pipeline_launch::commit;
 use crate::pipeline_outcomes::{evidence_root, truncate_reason};
+use crate::run_ownership::recorded_branch;
 use devflow_core::events;
 use devflow_core::gates::{GATE_CONTEXT_DISPLAY_CHARS, render_gate_context};
+use devflow_core::git::{MeasureStart, measure_start};
 use devflow_core::phase_id::PhaseId;
 use devflow_core::state::State;
 use serde_json::Value;
@@ -820,22 +822,49 @@ pub(crate) fn review_fact(
 }
 
 /// The base the review is measured from: [`State::review_base`] once round 1
-/// recorded it, else `git merge-base <base branch> HEAD` in `worktree`
-/// ([auto] research A6: the review covers the phase's own commits). The base
-/// branch is the run's, else the project's configured one.
+/// recorded it, else `git merge-base <start> HEAD` in `worktree` ([auto]
+/// research A6: the review covers the phase's own commits), where the start is
+/// what [`measure_start`] chooses for the run's base branch, else the project's
+/// configured one.
+///
+/// [`measure_start`] is asked first in every round. Its refusal, a deleted base
+/// and a rebased phase branch, is the error even over a recorded base, which the
+/// same rebase made stale (D-13.4). In every other case the recorded one is the
+/// answer. A fork commit used in the base's place is said on stderr, once per
+/// call.
 pub(crate) fn review_base_for(
     project_root: &Path,
     state: &State,
     worktree: &Path,
 ) -> Result<String, String> {
-    if let Some(base) = &state.review_base {
-        return Ok(base.clone());
-    }
     let branch = match &state.base_branch {
         Some(branch) => branch.clone(),
-        None => devflow_core::config::base_branch(project_root)?.value,
+        None => match devflow_core::config::base_branch(project_root) {
+            Ok(base) => base.value,
+            Err(error) => return state.review_base.clone().ok_or(error),
+        },
     };
-    git_line(worktree, &["merge-base", &branch, "HEAD"])
+    let start = measure_start(
+        worktree,
+        &branch,
+        state.base_fork_commit.as_deref(),
+        &recorded_branch(state.phase),
+    );
+    match (start, &state.review_base) {
+        (MeasureStart::Refused { message }, _) => Err(message),
+        (_, Some(recorded)) => Ok(recorded.clone()),
+        (MeasureStart::Unmeasured { reason }, None) => Err(reason),
+        (MeasureStart::At { revision, notice }, None) => {
+            if let Some(notice) = notice {
+                eprintln!("note: {notice}");
+            }
+            // The revision is a commit id, which does not tell the operator
+            // which branch the review was to be measured from.
+            git_line(worktree, &["merge-base", revision.as_str(), "HEAD"]).map_err(|error| {
+                format!("no merge base with the base branch `{branch}` was read: {error}")
+            })
+        }
+    }
 }
 
 /// The reviewer files the phase diff changed (D-25, review item 3): for every
