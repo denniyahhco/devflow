@@ -8081,6 +8081,53 @@ mod tests {
         );
     }
 
+    /// D-13.4 (T-56-40), over any counters on disk: with the base deleted, a failure
+    /// whose start is not known moves the total and the streak up by one and leaves the
+    /// baseline, whatever it was; and one that is refused moves nothing.
+    #[test]
+    fn an_uncounted_start_moves_both_counters_and_a_refused_one_moves_none() {
+        use proptest::prelude::*;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5826);
+        let (state, fork) = failed_run_without_its_base(root, phase, false);
+        let rebuilt = git_stdout_of(root, &["commit-tree", "HEAD^{tree}", "-m", "rebuilt"]);
+        git_stdout_of(root, &["reset", "-q", "--soft", &rebuilt]);
+        let counter = || prop_oneof![8 => 0..20u32, 1 => Just(u32::MAX)];
+        let inputs = (
+            counter(),
+            counter(),
+            proptest::option::of(counter()),
+            any::<bool>(),
+        );
+        let config = proptest::test_runner::Config {
+            cases: 48,
+            failure_persistence: None,
+            ..proptest::test_runner::Config::default()
+        };
+        proptest::test_runner::TestRunner::new(config)
+            .run(&inputs, |(total, streak, baseline, refused)| {
+                let mut state = state.clone();
+                state.phase_validate_failures = total;
+                state.consecutive_failures = streak;
+                state.last_validate_failure_commit_count = baseline;
+                state.base_fork_commit = refused.then(|| fork.clone());
+                workflow::save_state(&state).unwrap();
+
+                let recorded = record_validate_failure(root, &mut state);
+
+                prop_assert_eq!(recorded.is_err(), refused);
+                let expected = if refused {
+                    (total, streak, baseline)
+                } else {
+                    (total.saturating_add(1), streak.saturating_add(1), baseline)
+                };
+                prop_assert_eq!(failure_counters(root, phase), expected);
+                Ok(())
+            })
+            .unwrap();
+    }
+
     /// D-08: an infra outcome increments the counter on disk, not the caller's copy.
     #[test]
     fn an_infra_outcome_increments_the_on_disk_counter() {
