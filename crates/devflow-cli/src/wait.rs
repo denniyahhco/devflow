@@ -394,6 +394,7 @@ impl Carried {
         if let Some(outcome) = &self.exiting {
             return WaitOutcome {
                 line: format!("{}{STILL_EXITING}", outcome.line),
+                runner_exiting: true,
                 ..outcome.clone()
             };
         }
@@ -649,7 +650,7 @@ fn released(
 fn no_run(phase: PhaseId, liveness: &Result<RunnerLiveness, LivenessError>) -> Observation {
     let slow = matches!(liveness, Err(LivenessError::OutOfTime(_)));
     match liveness {
-        Err(LivenessError::Failed(why)) => Observation::Stop(liveness_error(phase, why)),
+        Err(LivenessError::Failed(why)) => Observation::Stop(liveness_error(phase, None, why)),
         _ if runner_held(liveness) || slow => Observation::Running {
             stage: None,
             slow,
@@ -687,7 +688,9 @@ fn state_observation(
     };
     Ok(match liveness {
         Err(LivenessError::OutOfTime(_)) | Ok(RunnerLiveness::Stopping { .. }) => running(None),
-        Err(LivenessError::Failed(why)) => Observation::Stop(liveness_error(phase, why)),
+        Err(LivenessError::Failed(why)) => {
+            Observation::Stop(liveness_error(phase, Some(state.stage), why))
+        }
         Ok(RunnerLiveness::NotLive) => Observation::Stop(runner_dead(state).at(Some(state.stage))),
         Ok(RunnerLiveness::Live { .. }) => match live_stop(project_root, state, held, reads)? {
             Some(stop) => Observation::Stop(stop),
@@ -819,13 +822,13 @@ fn runner_dead(state: &State) -> WaitOutcome {
     ))
 }
 
-/// The line of a liveness read that failed.
-fn liveness_error(phase: PhaseId, why: &str) -> WaitOutcome {
+/// The outcome of a liveness read that failed, at the state's `stage` when it was loaded.
+fn liveness_error(phase: PhaseId, stage: Option<Stage>, why: &str) -> WaitOutcome {
     WaitOutcome {
         code: 1,
         line: format!("phase {phase}: whether a run is live could not be read: {why}"),
         kind: WaitKind::LivenessUnreadable,
-        stage: None,
+        stage,
         gate_id: None,
         gate_kind: None,
         runner_exiting: false,
@@ -1007,7 +1010,7 @@ fn recorded_end(
 fn recorded_outcome(phase: PhaseId, event: &serde_json::Value) -> WaitOutcome {
     let start = format!("`devflow start --phase {phase}`");
     let gone = "its run state is gone";
-    match event["event"].as_str() {
+    let outcome = match event["event"].as_str() {
         Some("workflow_aborted" | "abort_started") => {
             let reason = render_gate_context(
                 event["reason"].as_str().unwrap_or("no reason recorded"),
@@ -1034,7 +1037,13 @@ fn recorded_outcome(phase: PhaseId, event: &serde_json::Value) -> WaitOutcome {
         _ => StopKind::Stopped.outcome(format!(
             "phase {phase}: stopped and {gone}; start it again with {start}"
         )),
-    }
+    };
+    outcome.at(event_stage(event))
+}
+
+/// The stage a terminal event records, `None` when it names none that parses.
+fn event_stage(event: &serde_json::Value) -> Option<Stage> {
+    event["stage"].as_str()?.parse().ok()
 }
 
 /// The review round running now, as [`commands::review_progress`] words it: the phase's
