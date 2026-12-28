@@ -8,7 +8,7 @@
 use crate::agent_result::{
     CaptureDenial, IdleTimeoutCause, IdleTimeoutCommit, IdleTimeoutRecord, IdleTimeoutRecordOnDisk,
 };
-use crate::git::hermetic_command;
+use crate::git::{MeasureStart, Revision, hermetic_command, measure_start};
 use crate::phase_id::PhaseId;
 use crate::stage::Stage;
 use crate::state::AgentKind;
@@ -2131,10 +2131,14 @@ fn withdraw_denial_suppression_unless_denied(
 /// Enumerate the commits on this phase's feature branch, as
 /// `(commits, degradation note)`.
 ///
-/// Same range construction `evaluate_layer2`'s commit COUNT uses
-/// (`{base}..{feature_prefix}phase-NN`) — the same question asked with
-/// `git log` instead of `rev-list --count`, so the two can never disagree
-/// about which commits are the agent's.
+/// Same range construction `evaluate_agent_result`'s commit COUNT uses (from
+/// what [`measure_start`] chooses to the phase branch's full ref): the same
+/// question asked with `git log` instead of `rev-list --count`, so the two can
+/// never disagree about which commits are the agent's.
+///
+/// With the base branch deleted, the names come from the run's recorded fork
+/// commit and the note says so. When that commit does not answer either, the
+/// list is empty and the note gives the reason (D-13.4).
 ///
 /// **`project_root` and `workdir` are deliberately distinct (45-01, review
 /// round 2).** The git-flow config resolves from `project_root` — the
@@ -2169,12 +2173,18 @@ fn enumerate_phase_commits(
     // it. A missing or unreadable state degrades to the
     // ambient resolution — the pre-existing behaviour, never an abort,
     // because losing the verdict is worse than losing the commit names.
-    let persisted_base = crate::workflow::load_state(project_root, phase)
-        .ok()
-        .and_then(|state| state.base_branch);
+    let (persisted_base, fork_commit) = crate::workflow::load_state(project_root, phase)
+        .map(|state| (state.base_branch, state.base_fork_commit))
+        .unwrap_or_default();
     let git_flow = crate::config::git_flow_for_run(project_root, persisted_base.as_deref());
     let branch = format!("{}phase-{}", git_flow.feature_prefix, phase.padded());
-    let range = format!("{}..{branch}", git_flow.develop);
+    let base = &git_flow.develop;
+    let (start, notice) = match measure_start(workdir, base, fork_commit.as_deref(), &branch) {
+        MeasureStart::At { revision, notice } => (revision, notice),
+        MeasureStart::Unmeasured { reason } => return (Vec::new(), Some(reason)),
+        MeasureStart::Refused { message } => return (Vec::new(), Some(message)),
+    };
+    let range = start.range_to(&Revision::local_branch(&branch));
 
     let output = match crate::git::git_command(workdir)
         .args(["log", "--format=%H %s", &range])
@@ -2188,7 +2198,9 @@ fn enumerate_phase_commits(
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         return (
             Vec::new(),
-            Some(format!("git log {range} failed: {stderr}")),
+            Some(format!(
+                "git log {range} (base branch `{base}`) failed: {stderr}"
+            )),
         );
     }
 
@@ -2211,7 +2223,7 @@ fn enumerate_phase_commits(
         })
         .collect();
 
-    (commits, None)
+    (commits, notice)
 }
 
 /// Write the idle-timeout verdict and get it onto the platter before returning.
