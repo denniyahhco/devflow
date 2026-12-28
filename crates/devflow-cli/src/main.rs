@@ -323,6 +323,9 @@ enum Command {
         /// Seconds to wait, 1-600 (default 8).
         #[arg(long = "for", value_name = "SECONDS", value_parser = wait_for::parse_wait_for)]
         for_: Option<std::time::Duration>,
+        /// Print one JSON object that names the kind of stop, instead of the line.
+        #[arg(long)]
+        json: bool,
         /// Project root.
         #[arg(default_value = ".")]
         project: PathBuf,
@@ -742,8 +745,8 @@ fn main() {
 /// Follow `phase` from `from` with one `wait` and exit with its code, its line the last
 /// one on stdout (#376, D-09, D-03, D-04); `None` (a dry run, an abort) returns at once.
 /// The deadline is taken here, when the follow starts: `bound` covers the follow, not the
-/// launch or answer before it (CONTEXT D-09 as amended). Only `wait` passes its `--for`;
-/// start, resume and the gate verbs pass [`wait::WAIT_BOUND`] (D-00b).
+/// launch or answer before it (CONTEXT D-09 as amended). Start, resume and the gate verbs
+/// pass [`wait::WAIT_BOUND`] (D-00b).
 fn follow_and_exit(
     root: &std::path::Path,
     phase: PhaseId,
@@ -754,10 +757,33 @@ fn follow_and_exit(
         return Ok(());
     };
     let outcome = wait::wait(root, phase, &from, std::time::Instant::now() + bound);
-    println!("{}", outcome.line);
+    print_and_exit(&outcome.line, outcome.code)
+}
+
+/// `devflow wait`: wait up to `bound` for `phase`'s next stop from now, print it and exit
+/// with its code. With `json`, stdout is the one object of [`wait::WaitOutcome::json`]
+/// instead of the line; only `wait` has it (56 D-15, D-19).
+fn wait_and_exit(
+    root: &std::path::Path,
+    phase: PhaseId,
+    bound: std::time::Duration,
+    json: bool,
+) -> Result<(), CliError> {
+    let deadline = std::time::Instant::now() + bound;
+    let outcome = wait::wait(root, phase, &wait::WaitFrom::Now, deadline);
+    if json {
+        print_and_exit(&outcome.json(phase).to_string(), outcome.code)
+    } else {
+        print_and_exit(&outcome.line, outcome.code)
+    }
+}
+
+/// Print `text` as the last line of stdout, then exit with `code`; 0 returns.
+fn print_and_exit(text: &str, code: i32) -> Result<(), CliError> {
+    println!("{text}");
     use std::io::Write as _;
     let _ = std::io::stdout().flush();
-    match outcome.code {
+    match code {
         0 => Ok(()),
         code => std::process::exit(code),
     }
@@ -974,12 +1000,13 @@ fn run() -> Result<(), CliError> {
         Command::Wait {
             phase,
             for_,
+            json,
             project,
-        } => follow_and_exit(
+        } => wait_and_exit(
             &project_root(project)?,
             phase,
-            Some(wait::WaitFrom::Now),
             for_.unwrap_or(wait::WAIT_BOUND),
+            json,
         ),
         Command::History {
             phase,
