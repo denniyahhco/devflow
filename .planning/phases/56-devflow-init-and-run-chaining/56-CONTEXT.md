@@ -52,8 +52,9 @@ The operator agreed to these in the discuss session, after review round 1:
   writes it to `devflow.toml` as `base_branch`. No branch name is hardcoded.
 - **D-02 [review]:** How it picks the branch, in order: `--base <branch>` when given; else a `base_branch` already in
   `devflow.toml` that passes the checks (the project is set up); else `develop` when it tracks the file; else the only
-  local branch that tracks it. The checked-out branch gets no preference, because every topic branch cut from the
-  trunk tracks the file too. Phase branches (`feature/phase-*`) and `main` are never candidates. Several candidates:
+  local branch that tracks it, unless `develop` exists only at origin: then `init` refuses, lists the candidate, and
+  names `git branch develop origin/develop` and `--base`, as `doctor` and `start` do [operator 2026-12-28]. The
+  checked-out branch gets no preference, because every topic branch cut from the trunk tracks the file too. Phase branches (`feature/phase-*`) and `main` are never candidates. Several candidates:
   refuse, list them, name `--base`. No branch tracks the file: refuse and say the project needs GSD set up
   (`/gsd-new-project`) and its `.planning/` committed. `init` runs no GSD command.
 - **D-03 [operator 2026-12-28]:** A repository whose only planning branch is `main` is refused. The message says that

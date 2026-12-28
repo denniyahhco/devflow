@@ -34,8 +34,16 @@
   They ran in the foreground, not under GSD's stall watch, since a one-shot run can end while a background agent works.
 - [auto] `init` picks a base by D-02 as written. In a clone where only origin has `develop` and one local topic branch
   holds the planning files, that topic branch becomes the base, while doctor and start name
-  `git branch develop origin/develop`. The operator may want to change D-02 here.
+  `git branch develop origin/develop`. Superseded by the operator's decision below.
 - [auto] On a project that is already set up, `init` says so and exits 0 even with a live run, a dirty tree or another
   branch checked out (D-08), because it would commit nothing. A different `DEVFLOW_BASE_BRANCH` still refuses (D-07).
 - [auto] A branch the merged-branch sweep keeps because the project's base is gone does not make `cleanup` fail.
 - Accepted: a `start` or a second `init` can race with `init` (T-56-50). The base fast-forward race is #653.
+
+## Hand edit before Code (2026-12-28)
+
+- D-02, decided by the operator: when `develop` exists only at origin and one local branch holds the planning files,
+  `init` refuses, lists that branch and names `git branch develop origin/develop` and `--base`. It no longer picks the
+  branch by itself.
+- Edited by hand in an agent session, outside DevFlow's Plan stage: D-02 in `56-CONTEXT.md`, and plan 14's truths,
+  tests and action. A full replan was out of proportion for one rule. The plan checker was not run again.
