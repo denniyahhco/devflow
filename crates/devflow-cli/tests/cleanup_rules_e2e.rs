@@ -1868,3 +1868,342 @@ fn cleanup_and_discard_use_a_non_default_base() {
         text(&out)
     );
 }
+
+/// The base of the runs below, a branch each of them deletes.
+const GONE_BASE: &str = "trunk";
+
+/// What a run whose base is gone still has of its worktree.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Shape {
+    /// The worktree, on the phase branch.
+    OnTheBranch,
+    /// The worktree, its HEAD detached.
+    Detached,
+    /// No worktree: the state and the branch.
+    StateOnly,
+}
+
+/// A run of `phase` forked from [`GONE_BASE`], with nothing committed since, whose base
+/// was then deleted. Counted from the fork commit it recorded, or against `develop`, its
+/// branch would read as merged.
+fn run_whose_base_is_gone(phase: PhaseId, shape: Shape, finished: bool) -> Case {
+    let case = Case::new(phase);
+    git(&case.root, &["branch", GONE_BASE, "develop"]);
+    case.add_worktree(GONE_BASE);
+    let worktree = case.worktree();
+    match shape {
+        Shape::OnTheBranch => {}
+        Shape::Detached => drop(git(&worktree, &["checkout", "-q", "--detach"])),
+        Shape::StateOnly => {
+            let path = worktree.to_str().unwrap();
+            drop(git(&case.root, &["worktree", "remove", path]));
+        }
+    }
+    let fork = case.tip();
+    case.save_state(|state| {
+        state.base_branch = Some(GONE_BASE.to_string());
+        state.base_fork_commit = Some(fork);
+        if finished {
+            finish(state);
+        } else {
+            state.verification_baseline_captured = false;
+        }
+    });
+    git(&case.root, &["branch", "-q", "-D", GONE_BASE]);
+    case
+}
+
+/// What cleanup must leave of a run it keeps: the branch tip, the state's bytes, and
+/// whether the worktree is there.
+fn remains(case: &Case) -> (Option<String>, Option<Vec<u8>>, bool) {
+    (
+        case.tip_of(&case.branch()),
+        fs::read(case.state_file()).ok(),
+        case.worktree().is_dir(),
+    )
+}
+
+/// The one line cleanup printed, on either stream, that keeps `case`'s run.
+fn keep_line(case: &Case, out: &Output) -> String {
+    let text = text(out);
+    let named = format!("for phase {}", case.phase);
+    let lines: Vec<&str> = text
+        .lines()
+        .filter(|line| line.starts_with("keeping ") && line.contains(&named))
+        .collect();
+    let [line] = lines[..] else {
+        panic!("expected one keep line for {named}, found {lines:?}:\n{text}");
+    };
+    line.to_string()
+}
+
+/// Asserts `out` said that `named`, the base as cleanup calls it, no longer exists, that
+/// the way on is to recreate `base` and run cleanup again, and no word of `discard`.
+fn assert_names_the_gone_base(case: &Case, out: &Output, named: &str, base: &str, why: &str) {
+    let line = keep_line(case, out);
+    for fragment in [
+        &format!("{named} no longer exists"),
+        &format!("`git branch {base} <commit>`"),
+        "run `devflow cleanup` again",
+    ] {
+        assert!(
+            line.contains(fragment),
+            "{why}: the line lacks {fragment:?}: {line}"
+        );
+    }
+    assert!(
+        !text(out).contains("discard"),
+        "{why}: a finished run's cleanup names discard (#643):\n{}",
+        text(out)
+    );
+    assert!(
+        out.status.success(),
+        "{why}: a kept run is not a failure:\n{}",
+        text(out)
+    );
+}
+
+/// Run the `git branch <base> <commit>` the keep line names, with `commit` filled in.
+fn recreate_the_base_as_told(case: &Case, out: &Output, commit: &str) {
+    let line = keep_line(case, out);
+    let command = line
+        .split('`')
+        .find(|part| part.starts_with("git branch "))
+        .unwrap_or_else(|| panic!("the line names no `git branch` command: {line}"));
+    let words = command.replace("<commit>", commit);
+    let args: Vec<&str> = words.split(' ').skip(1).collect();
+    git(&case.root, &args);
+}
+
+/// D-13.5: once the recorded base is deleted, nothing says whether the branch is merged,
+/// so cleanup keeps the branch, the worktree and the state and says why. The branch has
+/// no commit beyond its recorded fork commit, so a count from there would delete it.
+#[test]
+fn cleanup_keeps_a_run_whose_base_branch_is_gone() {
+    for (phase, shape) in [(110, Shape::OnTheBranch), (111, Shape::Detached)] {
+        let case = run_whose_base_is_gone(PhaseId::new(phase), shape, true);
+        let before = remains(&case);
+        assert!(before.2, "premise: the worktree is there");
+
+        let out = case.cleanup();
+        assert_eq!(remains(&case), before, "{shape:?}:\n{}", text(&out));
+        let named = format!("the base branch `{GONE_BASE}`");
+        assert_names_the_gone_base(&case, &out, &named, GONE_BASE, &format!("{shape:?}"));
+    }
+}
+
+/// D-13.5: the same for a finished run with no worktree, which cleanup keeps without
+/// failing, since asking again would not change the answer.
+#[test]
+fn cleanup_keeps_a_finished_state_only_run_whose_base_branch_is_gone() {
+    let case = run_whose_base_is_gone(PhaseId::new(112), Shape::StateOnly, true);
+    let before = remains(&case);
+    assert!(!before.2, "premise: the worktree is gone");
+
+    let out = case.cleanup();
+    assert_eq!(remains(&case), before, "{}", text(&out));
+    let named = format!("the base branch `{GONE_BASE}`");
+    assert_names_the_gone_base(&case, &out, &named, GONE_BASE, "state only");
+}
+
+/// D-13.5: the advice of both keep lines works. With the base recreated by the command
+/// the line names, at a commit that holds the work, cleanup removes the run. Control: a
+/// base recreated one commit behind the branch keeps it, as an unmerged one.
+#[test]
+fn recreating_the_base_as_cleanup_says_lets_cleanup_finish() {
+    for (phase, shape) in [
+        (113, Shape::OnTheBranch),
+        (114, Shape::Detached),
+        (115, Shape::StateOnly),
+    ] {
+        let case = run_whose_base_is_gone(PhaseId::new(phase), shape, true);
+        recreate_the_base_as_told(&case, &case.cleanup(), &case.tip());
+        if shape == Shape::Detached {
+            // The rest of that line's advice.
+            git(&case.worktree(), &["checkout", "-q", &case.branch()]);
+        }
+
+        let out = case.cleanup();
+        assert_eq!(
+            remains(&case),
+            (None, None, false),
+            "{shape:?}: (branch, state, worktree):\n{}",
+            text(&out)
+        );
+        assert!(out.status.success(), "{shape:?}:\n{}", text(&out));
+    }
+
+    for (phase, shape) in [(116, Shape::OnTheBranch), (117, Shape::StateOnly)] {
+        let case = run_whose_base_is_gone(PhaseId::new(phase), shape, true);
+        let fork = case.tip();
+        let tree = format!("{fork}^{{tree}}");
+        let work = git(
+            &case.root,
+            &["commit-tree", "-p", &fork, "-m", "work", &tree],
+        );
+        let branch = format!("refs/heads/{}", case.branch());
+        git(&case.root, &["update-ref", &branch, &work]);
+        let before = remains(&case);
+        recreate_the_base_as_told(&case, &case.cleanup(), &fork);
+
+        let out = case.cleanup();
+        assert_eq!(remains(&case), before, "{shape:?}:\n{}", text(&out));
+        let line = keep_line(&case, &out);
+        assert!(
+            line.contains(&format!("has 1 commit not merged into `{GONE_BASE}`;")),
+            "control, {shape:?}: not today's unmerged text: {line}"
+        );
+    }
+}
+
+/// D-13.5: a run whose state records no base is counted against the project's base, and
+/// the keep line calls it that, both for a count and once that base is deleted.
+#[test]
+fn cleanup_names_the_project_base_when_the_state_records_none() {
+    let case = Case::new(PhaseId::new(118));
+    git(&case.root, &["checkout", "-q", "-b", OTHER_BASE]);
+    git(
+        &case.root,
+        &["commit", "-q", "--allow-empty", "-m", "planning"],
+    );
+    git(&case.root, &["checkout", "-q", "develop"]);
+    phase_on_other_base(&case, case.phase, None);
+    let before = remains(&case);
+    assert!(before.2, "premise: the worktree is there");
+
+    let out = case.cleanup();
+    assert_eq!(remains(&case), before, "{}", text(&out));
+    let line = keep_line(&case, &out);
+    assert!(
+        line.contains("1 commit not merged into `develop`, the project's base"),
+        "the count does not say which base it is against: {line}"
+    );
+
+    git(&case.root, &["checkout", "-q", OTHER_BASE]);
+    git(&case.root, &["branch", "-q", "-D", "develop"]);
+    let out = case.cleanup();
+    assert_eq!(remains(&case), before, "{}", text(&out));
+    let named = "the project's base `develop`";
+    assert_names_the_gone_base(&case, &out, named, "develop", "no recorded base");
+}
+
+/// Review R2: cleanup compares no branch for a worktree no loaded state records, so its
+/// line claims no comparison, whether or not the project's base exists.
+#[test]
+fn cleanup_compares_nothing_for_a_worktree_without_a_state() {
+    let case = Case::new(PhaseId::new(119));
+    case.add_worktree("develop");
+    case.commit_on_branch();
+    git(&case.root, &["checkout", "-q", "main"]);
+    let path = case.worktree().display().to_string();
+    let today = format!(
+        "keeping worktree {path}: no DevFlow run record names it, so cleanup leaves it; run \
+         devflow discard --phase 119 to remove the worktree and its branch"
+    );
+    for develop_exists in [true, false] {
+        if !develop_exists {
+            git(&case.root, &["branch", "-q", "-D", "develop"]);
+        }
+        let before = remains(&case);
+        let out = case.cleanup();
+        assert_eq!(remains(&case), before, "{}", text(&out));
+        assert_eq!(
+            line_naming(&out, &case.worktree()),
+            today,
+            "develop exists: {develop_exists}"
+        );
+        let said = text(&out);
+        assert!(
+            !said.contains("merge") && !said.contains("develop"),
+            "develop exists: {develop_exists}: cleanup claims a comparison:\n{said}"
+        );
+    }
+}
+
+/// Give the phase branch two commits beyond [`GONE_BASE`], recreated at the fork, and
+/// delete the first one's object: the base exists and its commits cannot be counted.
+fn break_the_count(case: &Case) {
+    let fork = case.tip();
+    let tree = format!("{fork}^{{tree}}");
+    let child = |parent: &str| {
+        git(
+            &case.root,
+            &["commit-tree", "-p", parent, "-m", "work", &tree],
+        )
+    };
+    let lost = child(&fork);
+    let branch = format!("refs/heads/{}", case.branch());
+    git(&case.root, &["update-ref", &branch, &child(&lost)]);
+    git(&case.root, &["branch", GONE_BASE, &fork]);
+    let (dir, file) = lost.split_at(2);
+    fs::remove_file(case.root.join(".git/objects").join(dir).join(file)).unwrap();
+}
+
+/// A merge check that fails for another reason keeps today's text: the branch's history
+/// has a hole, or the base is a ref to an object the repository lacks, which git answers
+/// neither "yes" nor "no" for.
+#[test]
+fn cleanup_still_reports_an_unreadable_count() {
+    for (phase, shape) in [(120, Shape::OnTheBranch), (121, Shape::StateOnly)] {
+        for hole_in_the_branch in [true, false] {
+            let case = run_whose_base_is_gone(PhaseId::new(phase), shape, true);
+            if hole_in_the_branch {
+                break_the_count(&case);
+            } else {
+                let base = case.root.join(".git/refs/heads").join(GONE_BASE);
+                fs::write(base, format!("{}\n", "1".repeat(40))).unwrap();
+            }
+            let why = format!("{shape:?}, hole in the branch: {hole_in_the_branch}");
+            let before = remains(&case);
+
+            let out = case.cleanup();
+            assert_eq!(remains(&case), before, "{why}:\n{}", text(&out));
+            let line = keep_line(&case, &out);
+            assert!(
+                line.contains(&format!(
+                    "could not be checked for commits not merged into `{GONE_BASE}` ("
+                )) && !line.contains("no longer exists"),
+                "{why}: {line}"
+            );
+            assert!(!text(&out).contains("discard"), "{}", text(&out));
+        }
+    }
+}
+
+/// D-13.5: a dead start's worktree is `discard`'s to remove, and discard refuses while the
+/// base is gone, so the line says to recreate the base first. Carried out, it works.
+#[test]
+fn cleanup_sends_a_dead_start_to_discard_after_the_base_is_recreated() {
+    for (phase, shape) in [(122, Shape::OnTheBranch), (123, Shape::Detached)] {
+        let case = run_whose_base_is_gone(PhaseId::new(phase), shape, false);
+        let before = remains(&case);
+
+        let out = case.cleanup();
+        assert_eq!(remains(&case), before, "{shape:?}:\n{}", text(&out));
+        let line = keep_line(&case, &out);
+        let recreate = line.find(&format!("`git branch {GONE_BASE} <commit>`"));
+        let discard = line.find(&format!("`devflow discard --phase {phase}`"));
+        assert!(
+            recreate.is_some() && recreate < discard,
+            "{shape:?}: the line does not name the base's recreation before discard: {line}"
+        );
+        assert!(
+            line.contains(&format!("the base branch `{GONE_BASE}` no longer exists"))
+                && !line.contains("unless you name it")
+                && !line.contains("--delete-unmerged-branch"),
+            "{shape:?}: {line}"
+        );
+
+        recreate_the_base_as_told(&case, &out, &case.tip());
+        if shape == Shape::Detached {
+            git(&case.worktree(), &["checkout", "-q", &case.branch()]);
+        }
+        let out = case.discard(&[]);
+        assert_eq!(
+            remains(&case),
+            (None, None, false),
+            "{shape:?}: (branch, state, worktree):\n{}",
+            text(&out)
+        );
+    }
+}
