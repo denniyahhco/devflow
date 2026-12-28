@@ -2897,8 +2897,8 @@ fn clear_run_state(project_root: &Path, phase: PhaseId) -> bool {
 /// Every refusal comes before the first removal: a run that is live or may be
 /// ([`phase_run_liveness`]), whatever [`discard_items`] cannot account for, a gate
 /// whose waiter is live ([`discard_debris`]), a phase with nothing to discard, a
-/// branch another checkout holds, and an unmerged branch that `delete_unmerged_branch`
-/// does not name.
+/// branch another checkout holds, an unmerged branch that `delete_unmerged_branch`
+/// does not name, and, whether it is named or not, a branch whose base is gone (D-13.5).
 pub(crate) fn discard(
     project_root: &Path,
     phase: PhaseId,
@@ -2919,7 +2919,7 @@ pub(crate) fn discard(
     let debris = discard_debris(project_root, phase)?;
     if items.worktree.is_none()
         && items.state.is_none()
-        && items.unmerged.is_none()
+        && items.merge == BranchMerge::NoBranch
         && items.registry.is_none()
         && debris.is_empty()
     {
@@ -2929,8 +2929,15 @@ pub(crate) fn discard(
         )));
     }
     print_discard_listing(phase, &items, &debris);
+    // D-13.5: a base no run state named is the operator's to know about.
+    if items.merge != BranchMerge::NoBranch && uses_the_project_base(&existing) {
+        println!(
+            "no run state of phase {phase} records a base, so discard uses {}",
+            named_base(&existing, &items.base)
+        );
+    }
     refuse_discard_of_a_checked_out_branch(phase, &items)?;
-    refuse_discard_of_branch(phase, &items, delete_unmerged_branch)?;
+    refuse_discard_of_branch(phase, &items, &existing, delete_unmerged_branch)?;
     let recorded = record_run_discarded(project_root, phase, &existing)?;
     if let Some(warning) = finished_discard_warning(phase, &existing) {
         eprintln!("{warning}");
@@ -3323,24 +3330,26 @@ fn discard_waits_out_a_stopping_unit(
     }
 }
 
-/// The base discard counts "merged" against (D-10), and a [`GitFlow`] whose trunk is
+/// The base cleanup and discard count "merged" against (D-10), and a [`GitFlow`] whose trunk is
 /// that base: the base the run recorded when its state loads and records one, else
-/// the project's.
+/// the project's. The project's configuration is read only then, so a bad value in it is
+/// not warned about when the run's own base outranks it.
 fn discard_base(project_root: &Path, existing: &workflow::Existing) -> (String, GitFlow) {
-    let flow = config::git_flow_for_project(project_root);
     let recorded = match existing {
         workflow::Existing::Loaded(state) => state.base_branch.clone(),
         workflow::Existing::Missing | workflow::Existing::Unloadable(_) => None,
     };
-    let base = recorded.unwrap_or_else(|| flow.develop.clone());
-    let git = GitFlow::with_config(
-        project_root,
-        config::GitFlowConfig {
-            develop: base.clone(),
-            ..flow
+    let flow = match recorded {
+        Some(develop) => config::GitFlowConfig {
+            develop,
+            ..config::GitFlowConfig::default()
         },
-    );
-    (base, git)
+        None => config::git_flow_for_project(project_root),
+    };
+    (
+        flow.develop.clone(),
+        GitFlow::with_config(project_root, flow),
+    )
 }
 
 /// How many commits of `branch` are not in `base`, `git`'s trunk; `None` when the local
@@ -4010,6 +4019,18 @@ fn refuse_discard_of_a_live_run(
     Err(CliError::Message(text))
 }
 
+/// Whether the phase's branch is merged into the base, as `discard` read it. Only
+/// [`Self::Unmerged`] is an answer a branch may be deleted on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BranchMerge {
+    /// The branch does not exist.
+    NoBranch,
+    /// The branch's count of commits not merged into the base; 0 is merged.
+    Unmerged(usize),
+    /// The base no longer exists, so the merge cannot be checked (D-13.5).
+    BaseGone,
+}
+
 /// What `devflow discard` found for a phase: the three things it removes, each present
 /// only when it exists, so a partial phase is discarded item by item.
 struct DiscardItems {
@@ -4020,10 +4041,9 @@ struct DiscardItems {
     state: Option<PathBuf>,
     /// The derived `feature/phase-NN`.
     branch: String,
-    /// The branch's count of commits not merged into `base`. `None` when the branch
-    /// does not exist.
-    unmerged: Option<usize>,
-    /// The branch `unmerged` is counted against: the base the run recorded, else the
+    /// Whether `branch` exists and is merged into `base`.
+    merge: BranchMerge,
+    /// The branch `merge` is counted against: the base the run recorded, else the
     /// project's.
     base: String,
     /// A checkout other than the phase worktree that has `branch` checked out, and
@@ -4035,7 +4055,9 @@ struct DiscardItems {
 
 /// Read what discard would remove for `phase`, removing nothing. `git`'s trunk is
 /// `base`. Refuses whatever it cannot account for: see [`discard_worktree`], and a
-/// branch whose merge state does not read, which is never assumed merged.
+/// branch whose merge state does not read, which is never assumed merged. A base that is
+/// gone is an answer here ([`BranchMerge::BaseGone`]), which [`refuse_discard_of_branch`]
+/// refuses after the listing.
 fn discard_items(
     project_root: &Path,
     phase: PhaseId,
@@ -4062,16 +4084,20 @@ fn discard_items(
         .map(|(index, wt)| (wt.path.clone(), index == 0));
     let state = (!matches!(existing, workflow::Existing::Missing))
         .then(|| workflow::state_path(project_root, phase));
-    let unmerged = if git.branch_exists(&branch) {
-        Some(git.commits_not_in_develop(&branch).map_err(|err| {
-            CliError::Message(format!(
-                "discard refused: phase {phase}'s branch {branch} could not be checked for \
-                 commits not merged into `{base}` ({err}); nothing was removed. Make `{base}` \
-                 resolve, then run `devflow discard --phase {phase}` again"
-            ))
-        })?)
+    let merge = if git.branch_exists(&branch) {
+        match unmerged_count(project_root, git, &branch, &base) {
+            Ok(Some(count)) => BranchMerge::Unmerged(count),
+            Ok(None) => BranchMerge::BaseGone,
+            Err(err) => {
+                return Err(CliError::Message(format!(
+                    "discard refused: phase {phase}'s branch {branch} could not be checked for \
+                     commits not merged into `{base}` ({err}); nothing was removed. Make \
+                     `{base}` resolve, then run `devflow discard --phase {phase}` again"
+                )));
+            }
+        }
     } else {
-        None
+        BranchMerge::NoBranch
     };
     // #421, review finding 10: only a NotFound reads as no entry; anything else that
     // keeps the entry from being read is refused here, before any removal.
@@ -4090,7 +4116,7 @@ fn discard_items(
         worktree,
         state,
         branch,
-        unmerged,
+        merge,
         base,
         checked_out_elsewhere,
         registry,
@@ -4163,11 +4189,16 @@ fn print_discard_listing(phase: PhaseId, items: &DiscardItems, debris: &DiscardD
     if let Some(path) = &items.state {
         println!("  run state {}", path.display());
     }
-    if let Some(unmerged) = items.unmerged {
-        let merged = match unmerged {
-            0 => format!("merged into `{}`", items.base),
-            count => unmerged_commits(count, &items.base),
-        };
+    let merged = match items.merge {
+        BranchMerge::NoBranch => None,
+        BranchMerge::Unmerged(0) => Some(format!("merged into `{}`", items.base)),
+        BranchMerge::Unmerged(count) => Some(unmerged_commits(count, &items.base)),
+        BranchMerge::BaseGone => Some(format!(
+            "merge not checked, because `{}` no longer exists",
+            items.base
+        )),
+    };
+    if let Some(merged) = merged {
         println!("  branch {} ({merged})", items.branch);
     }
     for path in &debris.gate_files {
@@ -4192,8 +4223,8 @@ fn print_discard_listing(phase: PhaseId, items: &DiscardItems, debris: &DiscardD
 
 /// D-09.2: a phase branch that a checkout other than the phase worktree holds is not
 /// discard's to delete, and git would refuse it after the worktree and the state were
-/// gone. For the primary checkout (`start --no-worktree`) the refusal names the branch
-/// to switch to; discard never switches a branch itself.
+/// gone. For the primary checkout (`start --no-worktree`) the refusal names the base as the
+/// branch to switch to, unless that base is gone; discard never switches a branch itself.
 fn refuse_discard_of_a_checked_out_branch(
     phase: PhaseId,
     items: &DiscardItems,
@@ -4204,9 +4235,14 @@ fn refuse_discard_of_a_checked_out_branch(
     let (branch, base, path) = (&items.branch, &items.base, path.display());
     let again = format!("then run `devflow discard --phase {phase}` again");
     Err(CliError::Message(if *primary {
+        let switch = if items.merge == BranchMerge::BaseGone {
+            "Switch that checkout to another branch".to_string()
+        } else {
+            format!("Run `git switch {base}` there")
+        };
         format!(
             "discard refused: phase {phase}'s branch {branch} is checked out in the primary \
-             checkout {path}; nothing was removed. Run `git switch {base}` there, {again}"
+             checkout {path}; nothing was removed. {switch}, {again}"
         )
     } else {
         format!(
@@ -4218,10 +4254,13 @@ fn refuse_discard_of_a_checked_out_branch(
 }
 
 /// D-10 / D-23: no unmerged branch is deleted unless `--delete-unmerged-branch` names
-/// it, and the name must be the phase's own branch whatever its merge state.
+/// it, and the name must be the phase's own branch whatever its merge state. While the base
+/// is gone the branch is refused named or not (D-13.5): the name accepts a loss the listing
+/// counted, and here nothing was counted, so the way on is to recreate the base.
 fn refuse_discard_of_branch(
     phase: PhaseId,
     items: &DiscardItems,
+    existing: &workflow::Existing,
     named: Option<&str>,
 ) -> Result<(), CliError> {
     let branch = &items.branch;
@@ -4233,14 +4272,22 @@ fn refuse_discard_of_branch(
              is {branch}; nothing was removed. Name {branch}, or leave the flag out"
         )));
     }
-    match items.unmerged {
-        Some(count) if count > 0 && named.is_none() => Err(CliError::Message(format!(
-            "discard refused: phase {phase}'s branch {branch} has {}; nothing was removed. To \
-             delete it with the rest, run `devflow discard --phase {phase} \
-             --delete-unmerged-branch {branch}`",
-            unmerged_commits(count, &items.base)
+    match items.merge {
+        BranchMerge::BaseGone => Err(CliError::Message(format!(
+            "discard refused: phase {phase}'s branch {branch} {}; nothing was removed. Recreate \
+             `{base}` with `git branch {base} <commit>`, then run the same command again",
+            merge_not_checked(existing, &items.base),
+            base = items.base
         ))),
-        _ => Ok(()),
+        BranchMerge::Unmerged(count) if count > 0 && named.is_none() => {
+            Err(CliError::Message(format!(
+                "discard refused: phase {phase}'s branch {branch} has {}; nothing was removed. \
+                 To delete it with the rest, run `devflow discard --phase {phase} \
+                 --delete-unmerged-branch {branch}`",
+                unmerged_commits(count, &items.base)
+            )))
+        }
+        BranchMerge::Unmerged(_) | BranchMerge::NoBranch => Ok(()),
     }
 }
 
@@ -4300,7 +4347,8 @@ fn remove_discarded(
             path.display()
         );
     }
-    if items.unmerged.is_some() {
+    // A branch whose base is gone was refused above, and is not deleted here either.
+    if matches!(items.merge, BranchMerge::Unmerged(_)) {
         match git.delete_branch(&items.branch, true) {
             Ok(()) => println!("removed branch {}", items.branch),
             Err(err) => {
@@ -23879,6 +23927,59 @@ mod tests {
             config.trim_end(),
             "develop's config changed"
         );
+    }
+
+    /// D-10, D-23, D-13.5: whatever is named, discard passes a branch only on a merge it
+    /// could read: merged, or unmerged and named exactly. A base that is gone passes
+    /// nothing, and its refusal does not name the flag.
+    #[test]
+    fn discard_passes_a_branch_only_on_a_merge_it_could_read() {
+        use proptest::prelude::*;
+        let phase = PhaseId::new(5610);
+        let own = crate::run_ownership::recorded_branch(phase);
+        let merge = prop_oneof![
+            Just(BranchMerge::NoBranch),
+            Just(BranchMerge::BaseGone),
+            Just(BranchMerge::Unmerged(0)),
+            any::<usize>().prop_map(BranchMerge::Unmerged),
+        ];
+        let named = prop_oneof![
+            Just(None),
+            Just(Some(own.clone())),
+            Just(Some("feature/phase-99".to_string())),
+            any::<String>().prop_map(Some),
+        ];
+        let config = proptest::test_runner::Config {
+            failure_persistence: None,
+            ..proptest::test_runner::Config::default()
+        };
+        proptest!(config, |(merge in merge, named in named)| {
+            let items = DiscardItems {
+                worktree: None,
+                state: None,
+                branch: own.clone(),
+                merge,
+                base: "trunk".to_string(),
+                checked_out_elsewhere: None,
+                registry: None,
+            };
+            let answer =
+                refuse_discard_of_branch(phase, &items, &workflow::Existing::Missing, named.as_deref());
+            let is_own = named.as_ref() == Some(&own);
+            let passes = (named.is_none() || is_own)
+                && match merge {
+                    BranchMerge::BaseGone => false,
+                    BranchMerge::NoBranch | BranchMerge::Unmerged(0) => true,
+                    BranchMerge::Unmerged(_) => is_own,
+                };
+            prop_assert_eq!(answer.is_ok(), passes, "{:?} named {:?}", merge, named);
+            if let Err(error) = answer
+                && merge == BranchMerge::BaseGone
+                && (named.is_none() || is_own)
+            {
+                prop_assert!(!error.to_string().contains("--delete-unmerged-branch"), "{}", error);
+            }
+        });
     }
 
     /// Review concern 9 and OD-2: `discard` removes the phase's `devflow_ask`
