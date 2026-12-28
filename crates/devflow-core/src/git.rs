@@ -281,7 +281,10 @@ impl GitFlow {
         let branch = format!("{}phase-{}", self.config.feature_prefix, phase.padded());
         info!("merging feature branch: {branch}");
         self.git(["checkout", &self.config.develop])?;
-        self.git(["merge", "--no-ff", &branch])?;
+        let tip = Revision::local_branch(&branch);
+        // Git's own subject would quote the full ref.
+        let subject = format!("Merge branch '{branch}' into {}", self.config.develop);
+        self.git(["merge", "--no-ff", "-m", &subject, tip.as_str()])?;
         Ok(branch)
     }
 
@@ -289,6 +292,10 @@ impl GitFlow {
     ///
     /// An absent branch is not proof of a merge. Callers must fail closed
     /// rather than treating a deleted or never-created branch as shipped.
+    ///
+    /// Compares the two branches and never a run's recorded fork commit
+    /// (D-13.5): a fork commit is an ancestor of the branch whatever was
+    /// merged.
     pub fn is_merged_into_develop(&self, phase: PhaseId) -> bool {
         let branch = format!("{}phase-{}", self.config.feature_prefix, phase.padded());
         if !self.branch_exists(&branch) {
@@ -296,7 +303,12 @@ impl GitFlow {
         }
 
         git_command(&self.root)
-            .args(["merge-base", "--is-ancestor", &branch, &self.config.develop])
+            .args([
+                "merge-base",
+                "--is-ancestor",
+                Revision::local_branch(&branch).as_str(),
+                Revision::local_branch(&self.config.develop).as_str(),
+            ])
             .output()
             .map(|output| output.status.success())
             .unwrap_or(false)
@@ -310,8 +322,13 @@ impl GitFlow {
     /// [`Self::is_merged_into_develop`], so a caller can ask about the branch a
     /// worktree actually has checked out. An absent branch or trunk is an
     /// error, never `0`: callers deciding whether to delete must fail closed.
+    ///
+    /// Counts from the trunk and never from a run's recorded fork commit
+    /// (D-13.5): a fork commit does not move, so a merge could never bring that
+    /// count to `0`.
     pub fn commits_not_in_develop(&self, branch: &str) -> Result<usize, GitError> {
-        let range = format!("{}..{branch}", self.config.develop);
+        let range =
+            Revision::local_branch(&self.config.develop).range_to(&Revision::local_branch(branch));
         let count = self.git_output(["rev-list", "--count", &range, "--"])?;
         count.trim().parse().map_err(|err| {
             GitError::Command(format!(
@@ -419,7 +436,8 @@ impl GitFlow {
         keep: &[String],
         err: &mut dyn std::io::Write,
     ) -> Result<Vec<String>, GitError> {
-        let output = self.git_output(["branch", "--merged", &self.config.develop])?;
+        let trunk = Revision::local_branch(&self.config.develop);
+        let output = self.git_output(["branch", "--merged", trunk.as_str()])?;
         // CR-01 (45-REVIEW.md): the configured trunk cannot be the SOLE
         // source of the protected set. Once `config.develop` became the
         // project's configured base (45-01), a base such as
@@ -504,7 +522,10 @@ impl GitFlow {
     /// and last commit dates. Protected branches (main, develop) are excluded.
     pub fn list_feature_branches(&self) -> Result<Vec<BranchInfo>, GitError> {
         let prefix = &self.config.feature_prefix;
-        let branches = self.git_output(["branch", "--format=%(refname:short)"])?;
+        let trunk = Revision::local_branch(&self.config.develop);
+        // Not `:short`: git prints a branch that shares its name with a tag as
+        // `heads/<name>`, which fails the prefix test below.
+        let branches = self.git_output(["branch", "--format=%(refname:lstrip=2)"])?;
         let mut result = Vec::new();
         for name in branches.lines().map(|l| l.trim()) {
             if name.is_empty()
@@ -514,14 +535,11 @@ impl GitFlow {
             {
                 continue;
             }
-            let ahead = self
-                .rev_count(&format!("{dev}..{name}", dev = self.config.develop))
-                .unwrap_or(0);
-            let behind = self
-                .rev_count(&format!("{name}..{dev}", dev = self.config.develop))
-                .unwrap_or(0);
+            let tip = Revision::local_branch(name);
+            let ahead = self.rev_count(&trunk.range_to(&tip)).unwrap_or(0);
+            let behind = self.rev_count(&tip.range_to(&trunk)).unwrap_or(0);
             let last_commit = self
-                .git_output(["log", "-1", "--format=%aI", name])
+                .git_output(["log", "-1", "--format=%aI", tip.as_str()])
                 .map(|s| s.trim().to_string())
                 .unwrap_or_default();
             result.push(BranchInfo {
@@ -1908,6 +1926,11 @@ mod tests {
             .expect("merge");
         assert_eq!(current_branch(root), "develop");
         assert!(root.join("from-the-branch.txt").exists());
+        assert_eq!(
+            git_text(root, &["log", "-1", "--format=%s"]),
+            "Merge branch 'feature/phase-08' into develop",
+            "the full ref must not leak into the merge subject"
+        );
         assert!(!root.join("from-the-tag.txt").exists());
     }
 
