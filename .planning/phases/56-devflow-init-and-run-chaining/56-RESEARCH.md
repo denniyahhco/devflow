@@ -500,6 +500,8 @@ three answers:
    the commit, with a notice.
 3. Otherwise: an error naming the deleted base and the fork commit.
 
+**Superseded by 56-01 (plan revision, 2026-12-28):** with no recorded fork commit the start counts as not measured (`Unmeasured`), not as a stop.
+
 A state written by an older binary has no fork commit. When its base is gone it gets answer 3, with text that says no
 fork commit was recorded.
 
@@ -1062,7 +1064,7 @@ Docs that state what changes: OPERATIONS.md 40, 44, 60 (command table), 593-603 
 | A5 | `git fetch origin refs/heads/<base>` updates the tracking ref only where the clone's refspec covers it; single-branch clones were not probed | Pitfall 7 | The currency check reports "undeterminable" there, as it may today |
 | A6 | The wave split above fits the plans' real sizes | Plan order | The planner re-cuts |
 
-## Open Questions
+## Open Questions (RESOLVED)
 
 1. **How does an operator discard a run whose recorded base was deleted?**
    - Known: today the refusal comes before `--delete-unmerged-branch` is considered, so there is no way through. D-13.5 says to keep today's safeguards.
@@ -1070,13 +1072,16 @@ Docs that state what changes: OPERATIONS.md 40, 44, 60 (command table), 593-603 
    - Unclear: whether naming `--delete-unmerged-branch <branch>` should be enough when the merge cannot be checked.
    - Recommendation: yes. Without the flag, keep the branch and say why. With it, delete. This removes no safeguard, since the operator names the branch.
      It changes what a destructive verb does, so the operator should confirm it.
+   - **RESOLVED:** the flag proceeds with a warning. Answered by Jev (auto-answer, `18f4564fbe71fbf7`), not by the operator; planned as 56-10 Task 3.
 2. **Does the runner's own config check also start to require an object?**
    - Known: D-10 describes it as the same test, and it is not.
    - Recommendation: leave the runner's check as it is, and only add the base name and `devflow init` to its message, as D-10 allows. A non-object file cannot
      reach it through a `start` in auto mode any more.
+   - **RESOLVED:** [auto] as recommended (56-11).
 3. **What does `init` do when `devflow.toml` is untracked and not ignored, and the base is checked out?**
    - Known: D-07 exempts untracked files that the new ignore lines cover, and D-05 adds `devflow.toml` to those lines. So it is allowed.
    - Recommendation: add this as an explicit test case, since it is the common "user made the file by hand" path.
+   - **RESOLVED:** [auto] as recommended (56-15).
 
 ## Environment Availability
 

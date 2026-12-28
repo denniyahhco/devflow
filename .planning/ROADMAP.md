@@ -1264,10 +1264,46 @@ phase keeps its name and directory.
 `gaps_found`, added 2026-12-18), #479 (`.gsd/` in the ignore list) and #478 with its duplicate #556 (zero-padded
 ROADMAP headings at `start`), both added by the operator 2026-12-28
 **Depends on:** Phase 55.2
-**Plans:** 0 plans
+**Plans:** 18 plans
 
 Plans:
-- [ ] TBD (run /gsd-plan-phase 56 to break down)
+**Wave 1**
+- [ ] 56-01-PLAN.md — Core revision type, fork-commit field, measuring choice
+- [ ] 56-02-PLAN.md — devflow wait --json with sixteen kinds
+- [ ] 56-03-PLAN.md — Zero-padded ROADMAP headings and the .gsd/ ignore request
+- [ ] 56-04-PLAN.md — Approve clause from the opening evidence, stored short form
+- [ ] 56-18-PLAN.md — Parked-run tests that need no missing planning config
+
+**Wave 2** *(blocked on Wave 1 completion)*
+- [ ] 56-05-PLAN.md — Core commit counts and commit log survive a deleted base
+- [ ] 56-06-PLAN.md — start --base for one run
+
+**Wave 3** *(blocked on Wave 2 completion)*
+- [ ] 56-07-PLAN.md — One commit checked, forked and recorded in both fork modes
+- [ ] 56-08-PLAN.md — Review base, orphan check and counts measured from the fork
+
+**Wave 4** *(blocked on Wave 3 completion)*
+- [ ] 56-09-PLAN.md — Currency check on full refs, refusals that name a working command
+- [ ] 56-10-PLAN.md — cleanup and discard when the base branch is gone
+
+**Wave 5** *(blocked on Wave 4 completion)*
+- [ ] 56-11-PLAN.md — Refuse a base without a planning config, a missing develop, no git
+
+**Wave 6** *(blocked on Wave 5 completion)*
+- [ ] 56-12-PLAN.md — doctor setup section
+
+**Wave 7** *(blocked on Wave 6 completion)*
+- [ ] 56-13-PLAN.md — Clause and gate kind on wait and status, cross-process proof
+- [ ] 56-14-PLAN.md — devflow init: base choice, commit, devflow.toml
+
+**Wave 8** *(blocked on Wave 7 completion)*
+- [ ] 56-15-PLAN.md — init refusals, retry and already-set-up
+
+**Wave 9** *(blocked on Wave 8 completion)*
+- [ ] 56-16-PLAN.md — Bare-revision source scan and collision property
+
+**Wave 10** *(blocked on Wave 9 completion)*
+- [ ] 56-17-PLAN.md — Operator docs and the full gate
 
 ### Phase 57: Multi-phase chaining
 
