@@ -1281,6 +1281,10 @@ fn start_reserved(
     let git = GitFlow::new(project_root);
     let fork_point = git.resolve_local_branch(base)?;
     state.base_fork_commit = Some(fork_point.to_string());
+    #[cfg(test)]
+    if let Some(effect) = AFTER_BASE_RESOLVE.with_borrow_mut(Option::take) {
+        effect();
+    }
 
     // 23f (gap closure, 23-12): refuse before ANY git mutation when phase N
     // is not reachable from the commit the run forks from. Precedes BOTH fork
