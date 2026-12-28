@@ -398,3 +398,54 @@ fn a_run_stacked_on_a_phase_branch_starts_in_both_fork_modes() {
         );
     }
 }
+
+/// D-14, T-56-22: the remote's `trunk` moved and the remote has a tag of that name on the
+/// old commit. The start fetches the branch, fast-forwards the local base, and forks from
+/// and records the remote branch's tip. Control: `git fetch origin trunk` brings the tag
+/// and leaves the remote-tracking ref on the old commit.
+#[test]
+fn a_stale_base_is_fast_forwarded_and_the_run_forks_from_its_new_tip() {
+    let home = common::HermeticHome::new();
+    let remote = tempfile::tempdir().unwrap();
+    let remote = remote.path();
+    init_repo(remote);
+    git(remote, &["checkout", "-q", "-b", "trunk"]);
+    let old = commit_files(remote, "old trunk", &[]);
+    git(remote, &["checkout", "-q", "develop"]);
+
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    git(root, &["clone", "-q", remote.to_str().unwrap(), "."]);
+    git(root, &["config", "user.email", "devflow@example.com"]);
+    git(root, &["config", "user.name", "DevFlow Tests"]);
+    git(root, &["config", "commit.gpgsign", "false"]);
+    git(root, &["config", "core.hooksPath", "/dev/null"]);
+    git(root, &["branch", "-q", "trunk", "origin/trunk"]);
+
+    git(remote, &["update-ref", "refs/tags/trunk", &old]);
+    git(remote, &["checkout", "-q", "trunk", "--"]);
+    let new = commit_files(remote, "new trunk", &[("new.txt", Some("new\n"))]);
+    git(root, &["fetch", "-q", "origin", "trunk"]);
+    assert_eq!(
+        (
+            tip(root, "refs/remotes/origin/trunk"),
+            tip(remote, "refs/heads/trunk")
+        ),
+        (Some(old), Some(new.clone())),
+        "control: fetching the bare name moved the remote-tracking ref"
+    );
+
+    let (out, _reaper) = start(&home, root, &["--base", "trunk"]);
+    let text = combined(&out);
+    assert!(out.status.success(), "refused: {text}");
+    let expected = Some(new);
+    assert_eq!(
+        (
+            forked_at(root),
+            recorded_fork(root),
+            tip(root, "refs/heads/trunk")
+        ),
+        (expected.clone(), expected.clone(), expected),
+        "(forked at, recorded, the local base): {text}"
+    );
+}
