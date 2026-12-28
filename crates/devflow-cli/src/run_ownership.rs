@@ -31,6 +31,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use crate::CliError;
+use crate::commands::{local_branch_exists, merge_not_checked, recreate_base};
 use crate::phase_worktree::unmerged_commits;
 use crate::staleness::run_git_stdout;
 
@@ -95,7 +96,8 @@ pub(crate) fn recorded_branch(phase: PhaseId) -> String {
 
 /// What [`sweep_recorded_merged_branches`] did, for cleanup's summary line and exit
 /// code (#561). A branch it passed over without taking the phase's guard (absent,
-/// checked out, unmerged, or of a phase the per-phase pass kept) is in none of them.
+/// checked out, unmerged, or of a phase the per-phase pass kept) is in none of them,
+/// except one it could not compare ([`Self::kept_base_gone`]).
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct SweepReport {
     /// Merged branches deleted.
@@ -106,12 +108,13 @@ pub(crate) struct SweepReport {
     /// claimed, the checkouts did not read, or the delete failed: cleanup exits
     /// non-zero for each.
     pub(crate) failed: usize,
-    /// Branches kept because the project's base is gone, so their merge cannot be checked.
+    /// Branches kept because the project's base is gone, so their merge cannot be checked
+    /// (D-13.5): a keep, not a failure, since asking again would not change the answer.
     pub(crate) kept_base_gone: usize,
 }
 
 impl SweepReport {
-    /// Every merged branch the sweep kept and named on stderr.
+    /// Every branch the sweep kept and named on stderr.
     pub(crate) fn kept(&self) -> usize {
         self.kept_live + self.failed + self.kept_base_gone
     }
@@ -121,35 +124,54 @@ impl SweepReport {
 /// after `cleanup`'s per-phase pass (#177, D-05). A branch is skipped when it does not
 /// exist, when any checkout has it checked out, or when it has a commit not in `git`'s
 /// trunk (or that count does not read); otherwise it is deleted, having just measured
-/// zero commits beyond the trunk. No other branch is considered, whatever its name or
-/// merge state. A phase in `kept` (one cleanup's per-phase pass kept) is passed over,
-/// and every other phase is deleted only under `guard` (its foreground holder, after a
-/// liveness check, #553): a live run is passed over, and a guard that cannot settle
-/// liveness or claim the holder keeps the branch as a failure. Returns what it did
-/// ([`SweepReport`]): each kept branch is named on stderr, and cleanup exits non-zero
-/// for the failed ones (#552).
+/// zero commits beyond the trunk, and the line names that trunk: `base`, the project's
+/// base, since no state is left to name the run's own. Once `base` no longer exists there
+/// is nothing to compare with, so a branch no checkout holds is kept and named, with the
+/// base's recreation as the way on, and no guard is taken for it (D-13.5). No other
+/// branch is considered, whatever its name or merge state. A phase in `kept` (one
+/// cleanup's per-phase pass kept) is passed over, and every other phase is deleted only
+/// under `guard` (its foreground holder, after a liveness check, #553): a live run is
+/// passed over, and a guard that cannot settle liveness or claim the holder keeps the
+/// branch as a failure. Returns what it did ([`SweepReport`]): each kept branch is named
+/// on stderr, and cleanup exits non-zero for the failed ones (#552).
 pub(crate) fn sweep_recorded_merged_branches<H>(
     project_root: &Path,
     git: &GitFlow,
-    _base: &str,
+    base: &str,
     recorded: &BTreeSet<PhaseId>,
     kept: &BTreeSet<PhaseId>,
     guard: impl Fn(PhaseId) -> Result<H, LivenessKeep>,
 ) -> Result<SweepReport, CliError> {
     let mut report = SweepReport::default();
     let checkouts = worktree::list(project_root)?;
+    // An answer git could not give is left to the count below, which then keeps the branch.
+    let base_gone = matches!(local_branch_exists(project_root, base), Ok(false));
     for &phase in recorded {
         if kept.contains(&phase) || workflow::state_path(project_root, phase).exists() {
             continue;
         }
         let branch = recorded_branch(phase);
-        let eligible = |checkouts: &[worktree::WorktreeInfo]| {
+        let unheld = |checkouts: &[worktree::WorktreeInfo]| {
             !workflow::state_path(project_root, phase).exists()
                 && git.branch_exists(&branch)
                 && !checkouts
                     .iter()
                     .any(|wt| wt.branch.as_deref() == Some(branch.as_str()))
-                && matches!(git.commits_not_in_develop(&branch), Ok(0))
+        };
+        if base_gone {
+            if unheld(&checkouts) {
+                eprintln!(
+                    "keeping branch {branch} of phase {phase}: it {}; {}, then run `devflow \
+                     cleanup` again",
+                    merge_not_checked(&workflow::Existing::Missing, base),
+                    recreate_base(base)
+                );
+                report.kept_base_gone += 1;
+            }
+            continue;
+        }
+        let eligible = |checkouts: &[worktree::WorktreeInfo]| {
+            unheld(checkouts) && matches!(git.commits_not_in_develop(&branch), Ok(0))
         };
         // Judged once before the guard, so a phase with nothing to sweep takes no holder,
         // and again under it, so nothing that changed in between is deleted.
@@ -186,7 +208,9 @@ pub(crate) fn sweep_recorded_merged_branches<H>(
         }
         match git.delete_branch(&branch, true) {
             Ok(()) => {
-                println!("deleted merged branch {branch}");
+                println!(
+                    "deleted merged branch {branch} (merged into `{base}`, the project's base)"
+                );
                 report.deleted += 1;
             }
             Err(err) => {
