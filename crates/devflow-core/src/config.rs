@@ -110,9 +110,10 @@ pub struct DevflowConfig {
 
 /// Where a resolved base branch value came from.
 ///
-/// Not decoration: `commands::start` names the source in its operator note,
-/// and the local-branch existence check is scoped to the two non-`Default`
-/// arms so the default path's existing fall-open behaviour is untouched.
+/// Not decoration: `commands::start` names the source in its operator note and
+/// its refusals. Every source's branch must exist locally, `Default` included
+/// (56 D-11); a missing default gets a refusal of its own, since no one named
+/// it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BaseBranchSource {
     /// Supplied by the `DEVFLOW_BASE_BRANCH` environment variable.
