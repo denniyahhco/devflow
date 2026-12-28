@@ -609,6 +609,12 @@ fn base_ref_currency_within(
     }
 }
 
+/// `text` as one word for `sh`.
+#[cfg(test)]
+fn shell_word(text: &str) -> String {
+    text.to_string()
+}
+
 /// Builds the operator-facing refusal message for a `Behind` result that
 /// could not be safely fast-forwarded — modelled on `unreachable_message`:
 /// self-contained, actionable, naming the exact repair command, and
@@ -3206,6 +3212,13 @@ mod tests {
             base_ref_currency(root, "develop"),
             BaseRefCurrency::Undeterminable
         );
+
+        // A local tag named `origin/develop` is not the remote's branch.
+        run_git(root, &["update-ref", "refs/tags/origin/develop", "HEAD"]);
+        assert_eq!(
+            base_ref_currency(root, "develop"),
+            BaseRefCurrency::Undeterminable
+        );
     }
 
     #[test]
@@ -3877,17 +3890,201 @@ mod tests {
         );
     }
 
+    /// [`currency_fixture`] with `develop` checked out in a worktree at `holder` and the
+    /// clone's own checkout on another branch. The remote's `develop` moved by one commit;
+    /// with `diverged` the holder's did too.
+    fn held_base_fixture(
+        holder: impl FnOnce(&Path) -> PathBuf,
+        diverged: bool,
+    ) -> (tempfile::TempDir, tempfile::TempDir, PathBuf) {
+        let (remote, local) = currency_fixture();
+        advance_remote(remote.path(), "remote.txt");
+        run_git(local.path(), &["checkout", "-q", "-b", "other"]);
+        let holder = holder(local.path());
+        let holder_arg = holder.to_str().unwrap();
+        run_git(
+            local.path(),
+            &["worktree", "add", "-q", holder_arg, "develop"],
+        );
+        if diverged {
+            advance_remote(&holder, "local.txt");
+        }
+        (remote, local, holder)
+    }
+
+    /// The refusal for `develop` in the repository at `root`.
+    fn refusal(root: &Path) -> String {
+        ensure_base_ref_current(root, "develop")
+            .expect_err("a stale or diverged base that is checked out must refuse")
+            .to_string()
+    }
+
+    /// The first command `message` names between backticks.
+    fn named_command(message: &str) -> &str {
+        message
+            .split('`')
+            .skip(1)
+            .step_by(2)
+            .find(|quoted| quoted.starts_with("git "))
+            .unwrap_or_else(|| panic!("no git command in the message: {message}"))
+    }
+
+    /// Run `command` in `dir` through a shell, as an operator who copied it does.
+    fn run_copied(dir: &Path, command: &str) -> std::process::Output {
+        devflow_core::git::hermetic_command("sh", dir)
+            .args(["-c", command])
+            .output()
+            .unwrap()
+    }
+
+    /// Control for the refusals: git does not check `develop` out in the clone's own
+    /// checkout while a worktree holds it.
+    fn assert_checkout_is_refused(root: &Path) {
+        let out = run_copied(root, "git checkout develop");
+        assert!(
+            !out.status.success()
+                && String::from_utf8_lossy(&out.stderr).contains("already used by worktree"),
+            "control: `git checkout develop` was not refused for the worktree: {out:?}"
+        );
+    }
+
+    /// D-13.3: the command in the stale-base refusal, run from the project root, moves the
+    /// base to the remote's tip while a worktree holds it, and the check then passes. The
+    /// second path needs quoting. For a holder outside the project the command runs in the
+    /// holder. Control: `git checkout develop` fails there.
     #[test]
-    fn currency_message_contains_no_absolute_path() {
+    fn the_stale_refusal_command_works_while_a_worktree_holds_the_base() {
+        let outside = tempfile::tempdir().unwrap();
+        for inside in [Some(".worktrees/phase-07"), Some("it's $HOME"), None] {
+            let (remote, local, holder) = held_base_fixture(
+                |root| match inside {
+                    Some(path) => root.join(path),
+                    None => outside.path().join("elsewhere"),
+                },
+                false,
+            );
+            let root = local.path();
+            assert_checkout_is_refused(root);
+
+            let message = refusal(root);
+            let command = named_command(&message);
+            let out = run_copied(if inside.is_some() { root } else { &holder }, command);
+            assert!(out.status.success(), "{command}: {out:?}");
+            assert_eq!(
+                commit_of(root, "refs/heads/develop"),
+                commit_of(remote.path(), "refs/heads/develop"),
+                "the base is not at the remote's tip after: {command}"
+            );
+            assert!(
+                ensure_base_ref_current(root, "develop").is_ok(),
+                "{command}"
+            );
+        }
+    }
+
+    /// D-13.3: the same for the diverged refusal. Its command merges the remote's commits
+    /// into the base where it is checked out, and the check then passes.
+    #[test]
+    fn the_diverged_refusal_command_works_while_a_worktree_holds_the_base() {
+        let outside = tempfile::tempdir().unwrap();
+        for inside in [Some(".worktrees/phase-07"), Some("it's $HOME"), None] {
+            let (_remote, local, holder) = held_base_fixture(
+                |root| match inside {
+                    Some(path) => root.join(path),
+                    None => outside.path().join("elsewhere"),
+                },
+                true,
+            );
+            let root = local.path();
+            assert_checkout_is_refused(root);
+            let before = commit_of(root, "refs/heads/develop");
+
+            let message = refusal(root);
+            assert!(message.contains("have diverged"), "{message}");
+            let command = named_command(&message);
+            let out = run_copied(if inside.is_some() { root } else { &holder }, command);
+            assert!(out.status.success(), "{command}: {out:?}");
+            assert_eq!(
+                commit_of(root, "refs/heads/develop^1"),
+                before,
+                "the base's own commits are not kept by: {command}"
+            );
+            assert!(
+                ensure_base_ref_current(root, "develop").is_ok(),
+                "{command}"
+            );
+            assert!(message.contains("through a pull request"), "{message}");
+        }
+    }
+
+    /// D-13.3: the primary checkout is named as `.`, also when the project root is given
+    /// through a symlink, since git lists real paths.
+    #[test]
+    fn refusals_name_the_primary_checkout_when_it_holds_the_base() {
+        for (diverged, command) in [
+            (false, "git -C . merge --ff-only origin/develop"),
+            (true, "git -C . merge origin/develop"),
+        ] {
+            let (remote, local) = currency_fixture();
+            advance_remote(remote.path(), "remote.txt");
+            if diverged {
+                advance_remote(local.path(), "local.txt");
+            }
+            let links = tempfile::tempdir().unwrap();
+            let link = links.path().join("project");
+            std::os::unix::fs::symlink(local.path(), &link).unwrap();
+            for root in [local.path(), &link] {
+                assert_eq!(named_command(&refusal(root)), command);
+            }
+            let out = run_copied(local.path(), command);
+            assert!(out.status.success(), "{command}: {out:?}");
+        }
+    }
+
+    /// WR-02, T-56-23: neither refusal holds an absolute path, with the holder under the
+    /// project root and outside it. The outside one is described instead of named.
+    #[test]
+    fn currency_messages_contain_no_absolute_path() {
+        let outside = tempfile::tempdir().unwrap();
+        for diverged in [false, true] {
+            for (inside, names_the_holder) in [
+                (true, "git -C .worktrees/phase-07 merge "),
+                (false, "in the worktree that has `develop` checked out"),
+            ] {
+                let (_remote, local, holder) = held_base_fixture(
+                    |root| match inside {
+                        true => root.join(".worktrees/phase-07"),
+                        false => outside.path().join(format!("diverged-{diverged}")),
+                    },
+                    diverged,
+                );
+                let message = refusal(local.path());
+                assert!(message.contains(names_the_holder), "{message}");
+                for path in [local.path(), &holder, outside.path()] {
+                    for path in [path.to_path_buf(), path.canonicalize().unwrap()] {
+                        assert!(!message.contains(path.to_str().unwrap()), "{message}");
+                    }
+                }
+                let words = message.split([' ', '`', '\'', '(']);
+                let absolute: Vec<&str> = words.filter(|word| word.starts_with('/')).collect();
+                assert!(absolute.is_empty(), "{absolute:?} in: {message}");
+            }
+        }
+    }
+
+    /// Every word [`shell_word`] writes is read back by `sh` as the one word it was given.
+    #[test]
+    fn shell_word_reads_back_as_the_same_word() {
+        use proptest::prelude::*;
         let dir = tempfile::tempdir().unwrap();
-        let fixture_root = dir.path().to_string_lossy().into_owned();
-        let msg = stale_base_message("develop", "origin/develop", 3);
-        assert!(!msg.contains(&fixture_root));
-        assert!(!msg.contains("/home/"));
-        assert!(!msg.contains("/Users/"));
-        assert!(msg.contains("develop"));
-        assert!(msg.contains("origin/develop"));
-        assert!(msg.contains('3'));
+        let config = proptest::test_runner::Config {
+            failure_persistence: None,
+            ..proptest::test_runner::Config::with_cases(128)
+        };
+        proptest!(config, |(word in prop_oneof!["[ -~]{0,12}", "[^\0]{0,12}"])| {
+            let out = run_copied(dir.path(), &format!("printf '<%s>' {}", shell_word(&word)));
+            prop_assert_eq!(String::from_utf8_lossy(&out.stdout), format!("<{word}>"));
+        });
     }
 
     // -----------------------------------------------------------------
