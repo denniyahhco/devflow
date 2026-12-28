@@ -60,10 +60,11 @@ fn git(root: &Path, args: &[&str]) {
     );
 }
 
-/// A `develop`-only repo whose ROADMAP names `phase`. With `context` it also carries
-/// the phase's CONTEXT.md and no `.planning/config.json`, so `start --mode auto` parks
-/// at its Plan preflight gate (gate_notify_persist_e2e.rs `init_start_repo`); without
-/// it, it is stop_e2e.rs's supervised-run repo.
+/// A `develop`-only repo whose ROADMAP names `phase`. With `context` it is otherwise a
+/// valid project too: it carries the phase's CONTEXT.md, a planning config and a plan
+/// that needs a human, which no mode approves, so `start --mode auto` parks at its Plan
+/// preflight gate (gate_notify_persist_e2e.rs `init_start_repo`); without it, it is
+/// stop_e2e.rs's supervised-run repo.
 fn init_repo(root: &Path, phase: PhaseId, context: bool) {
     git(root, &["init", "-q"]);
     git(root, &["config", "user.email", "devflow@example.com"]);
@@ -81,7 +82,8 @@ fn init_repo(root: &Path, phase: PhaseId, context: bool) {
     git(root, &["add", "README.md", ".planning/ROADMAP.md"]);
     if context {
         let context = common::write_phase_context(root, phase);
-        git(root, &["add", &context]);
+        let [config, plan] = common::write_plan_needing_a_human(root, phase);
+        git(root, &["add", &context, &config, &plan]);
     }
     git(root, &["commit", "-q", "-m", "base"]);
 }
@@ -116,9 +118,9 @@ struct Run {
 }
 
 impl Run {
-    /// A run parked at its Plan preflight gate, whose notify hook appends the hook's
-    /// context to the marker and then runs `tail`. Returns once the gate's file is
-    /// there.
+    /// A run parked at its Plan preflight gate because a plan needs a human, whose
+    /// notify hook appends the hook's context to the marker and then runs `tail`.
+    /// Returns once the gate's file is there and names that reason.
     fn at_its_plan_gate(phase: u32, tail: &str) -> Self {
         Self::parked_at_plan_gate(phase, "sleep 60", tail)
     }
@@ -140,6 +142,7 @@ impl Run {
             REACH_WAIT,
             "the runner's Plan gate",
         );
+        common::assert_parked_on_a_human_only_plan(&run.root, run.phase);
         run
     }
 
@@ -416,6 +419,7 @@ fn a_stop_at_an_open_gate_then_resume_refuses_the_old_gate_id() {
         REACH_WAIT,
         "the resumed run's new Plan gate",
     );
+    common::assert_parked_on_a_human_only_plan(&run.root, run.phase);
     let new = run
         .gate_id(Stage::Plan)
         .expect("the resumed run's Plan gate id");
