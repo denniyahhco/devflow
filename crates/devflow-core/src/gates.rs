@@ -708,6 +708,21 @@ impl Gates {
         )
     }
 
+    /// [`open_registered`](Self::open_registered), the gate file also carrying
+    /// `approve_clause`, what an approve of this gate does in a few words, under
+    /// a top-level key of that name, published in the same atomic write (Phase
+    /// 56 D-22). [`approve_clause_from_gate_text`] reads it back.
+    pub fn open_registered_with_approve_clause(
+        project_root: &Path,
+        phase: PhaseId,
+        stage: Stage,
+        label: impl Into<GateLabel>,
+        context: &str,
+        _approve_clause: Option<&str>,
+    ) -> Result<(OpenedGate, WaiterRegistration), GateError> {
+        Self::open_registered(project_root, phase, stage, label, context)
+    }
+
     /// [`open_registered`](Self::open_registered)'s whole sequence, so the tests run
     /// the order a release build ships. The hooks run outside the gate lock. A failed
     /// publish finishes the registration, leaving neither file.
@@ -2735,6 +2750,16 @@ struct AutoAnswerSnapshot {
     auto_answer: Option<serde_json::Value>,
 }
 
+/// What an approve of a gate does in a few words, from `text`, the content of
+/// its gate file: the `approve_clause` key
+/// [`Gates::open_registered_with_approve_clause`] writes. `None` for a gate
+/// without the key, an older binary's included, and for text that does not
+/// parse. It takes the text so a caller that already read the file gets the gate
+/// and its clause from one read (Phase 56 D-22).
+pub fn approve_clause_from_gate_text(_text: &str) -> Option<String> {
+    None
+}
+
 /// The `question` key of a gate file, read on its own.
 #[derive(Deserialize)]
 struct QuestionKey {
@@ -2903,6 +2928,68 @@ mod tests {
         assert_eq!(read(plain.gate_id.as_str()), None, "{text}");
         assert!(!text.contains("auto_answer"), "{text}");
         registration.finish();
+    }
+
+    /// Phase 56 D-22: the short approve clause is published in the gate file's
+    /// own write, under its own key, and read back from the file's text. A file
+    /// with the key still parses as a `GateFile`. Controls: a gate opened without
+    /// one carries no key, and a file as an older binary wrote it, or one that
+    /// does not parse, reads as `None`.
+    #[test]
+    fn approve_clause_is_stored_beside_the_gate_and_read_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, phase, stage) = (dir.path(), PhaseId::new(5604), Stage::Validate);
+        let label = GateLabel {
+            kind: GateKind::GapsFound,
+            gsd_status: Some(crate::gsd_reader::GsdStatus::GapsFound),
+            not_before: None,
+        };
+        let clause = "approve does \"this\"; it does not do that";
+
+        let (opened, registration) = Gates::open_registered_with_approve_clause(
+            root,
+            phase,
+            stage,
+            label,
+            "the context",
+            Some(clause),
+        )
+        .unwrap();
+        let text = std::fs::read_to_string(&opened.path).unwrap();
+        assert_eq!(
+            approve_clause_from_gate_text(&text).as_deref(),
+            Some(clause),
+            "{text}"
+        );
+        let raw: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            raw["approve_clause"], clause,
+            "its own top-level key: {text}"
+        );
+        let gate: GateFile = serde_json::from_str(&text).unwrap();
+        assert_eq!(gate.gate_id, opened.gate_id.as_str(), "{text}");
+        assert_eq!(gate.context, "the context", "{text}");
+        assert_eq!(gate.gate_kind, Some(GateKind::GapsFound), "{text}");
+        registration.finish();
+
+        for through_plain_open in [true, false] {
+            let (opened, registration) = if through_plain_open {
+                Gates::open_registered(root, phase, stage, label, "the context")
+            } else {
+                let context = "the context";
+                Gates::open_registered_with_approve_clause(root, phase, stage, label, context, None)
+            }
+            .unwrap();
+            let text = std::fs::read_to_string(&opened.path).unwrap();
+            assert!(!text.contains("approve_clause"), "{text}");
+            assert_eq!(approve_clause_from_gate_text(&text), None, "{text}");
+            registration.finish();
+        }
+
+        let older = r#"{"phase":5604,"stage":"validate","context":"c","timestamp":"1","gate_id":"g","gate_kind":"gaps_found"}"#;
+        serde_json::from_str::<GateFile>(older).expect("control: an older gate file parses");
+        assert_eq!(approve_clause_from_gate_text(older), None);
+        assert_eq!(approve_clause_from_gate_text("{ torn"), None);
     }
 
     /// Phase 53: a question gate publishes its spec under the `question` key,

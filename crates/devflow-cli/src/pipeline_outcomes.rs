@@ -2762,6 +2762,7 @@ pub(crate) fn handle_validate_outcome(
                     context: &opening.context,
                     event_context: &opening.event_context,
                     retry_review: opening.retry_review,
+                    approve_clause: None,
                 },
                 opening.ceiling_gate,
             )
@@ -3122,6 +3123,7 @@ fn run_review_step(
                     context: &opening.context,
                     event_context: &opening.event_context,
                     retry_review: opening.retry_review,
+                    approve_clause: None,
                 },
                 opening.ceiling_gate,
             )
@@ -11893,6 +11895,47 @@ exec '{}' "$@"
         let gaps = gsd_says(GsdStatus::GapsFound);
         let gsd = validate_evidence(root, phase, &[gaps, gaps, gaps, gaps]);
         (validate_state(root, phase, Mode::Supervise), gsd)
+    }
+
+    /// #541 (Phase 56 D-20, D-21, D-22): a Validate gate opened over
+    /// `gaps_found` says approve runs a gap-closure pass and does not finish the
+    /// run, ends that clause with the note that a changed status decides, and no
+    /// longer states the generic rule, which read as accepting the result. The
+    /// short form is in the same gate file.
+    #[test]
+    fn a_gaps_found_gate_says_approve_runs_gap_closure() {
+        if !in_bounded_child(
+            "pipeline_outcomes::tests::a_gaps_found_gate_says_approve_runs_gap_closure",
+        ) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        init_repo(root);
+        let phase = PhaseId::new(5606);
+        let (mut state, _gsd) = supervise_gaps_state(root, phase);
+        let (gate, _) = at_the_validate_gate(root, phase, &abort_answer(), || {
+            let _ = handle_validate_outcome(root, &mut state, ValidateOutcome::Passed);
+        });
+        assert_eq!(gate["gate_kind"], "gaps_found", "{gate}");
+        let context = gate["context"].as_str().expect("a gate context");
+        assert!(
+            !context.contains("finishes the run only on `passed`"),
+            "the generic rule is gone at gaps_found: {context}"
+        );
+        assert!(
+            context.starts_with(
+                "Answers — approve: GSD's status is `gaps_found` (gaps remain), so approve runs \
+                 a gap-closure pass (Plan `--gaps`, Code `--gaps-only`, then Validate) and does \
+                 not finish the run (approve reads GSD's status again; if it has changed, the \
+                 new status decides); reject with a note: "
+            ),
+            "{context}"
+        );
+        assert_eq!(
+            gate["approve_clause"], "approve runs a gap-closure pass; it does not finish the run",
+            "{gate}"
+        );
     }
 
     /// D-36 / D-45 rule 2 (interim arm): approving a supervise gate whose
