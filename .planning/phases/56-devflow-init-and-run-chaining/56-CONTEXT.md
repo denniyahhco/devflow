@@ -1,7 +1,7 @@
 # Phase 56: devflow init and run chaining - Context
 
 **Gathered:** 2026-12-27 (revised the same day after review round 1, see `56-CONTEXT-REVIEW.md`)
-**Status:** Ready for planning, once the operator has answered "For the operator to confirm" below
+**Status:** Ready for planning. The operator confirmed the open picks on 2026-12-28 (see "Confirmed by the operator")
 
 <domain>
 ## Phase Boundary
@@ -12,6 +12,8 @@ Four things, each from a GitHub issue:
    branch of that name, at the fork and in every later git call (#207).
 3. `devflow wait --json` says which kind of stop it reached (#423 part 1).
 4. A Validate gate says in plain words what `approve` does (#541, #459).
+5. Two small fixes on the first-start path: the ignore list no longer names `.gsd/` (#479), and `start` accepts a
+   zero-padded ROADMAP heading (#478, #556).
 
 Out of scope: `--through` multi-phase chaining (#423 part 2, Phase 57), despite this phase's name; the life of a run
 stacked on an unmerged phase branch beyond D-13 (Phase 57); updating the settings of a project already set up (#635);
@@ -29,25 +31,21 @@ round 1 (codex, claude and agy lanes; each change was checked against the source
 run on 2026-12-27 with devflow 4.0.0-alpha.4 (766562f) and git 2.56.1 in a throwaway repository; the rest were read
 in the source.
 
-### For the operator to confirm
-These picks shape the CLI or the operator's repository, so they need the operator's word before Code (operator rule
-2026-12-07):
-- **D-03:** `init` never pushes; it prints the push command. #261's 2026-12-04 comment suggested publishing the branch.
-  `--create-base` stays, tightened. The alternative from review: drop the flag and have `init` print
-  `git switch -c develop` for the operator to run first (one flag less, two commands instead of one).
+### Confirmed by the operator (2026-12-28)
+The operator agreed to these in the discuss session, after review round 1:
+- **D-03:** `init` never pushes, and has no `--create-base` flag. A `main`-only repository is refused with the git
+  command to run first.
 - **D-05:** `init` makes one local commit, holding only its `.gitignore` lines.
-- **D-06:** `devflow.toml` is ignored, not committed. Comments in `config.rs` (near lines 499 and 589) call a tracked
-  project file the only standing source for fallback agents, so a new project set up this way keeps that setting per
-  checkout too.
+- **D-06:** `devflow.toml` is ignored, not committed. Known cost: project-wide settings in that file (fallback agents,
+  review settings) are per checkout too. Splitting personal from project settings belongs to #635 and #616.
 - **D-09:** `doctor` still exits 0 when a setup check fails.
 - **D-12:** `--base` exists on `start` only.
-- **D-13:** Phase 56 makes a run forked from an unmerged phase branch start and measure correctly. What happens to it
-  at close-out (the PR base in `scripts/close-phase.sh` is fixed to `develop`) is left to Phase 57.
+- **D-13:** this phase makes a run forked from an unmerged phase branch start and measure correctly. Its close-out and
+  cleanup protection are Phase 57's. If the phase must be trimmed, D-13 is the part to narrow to "fork from a named
+  branch", moving the rest to Phase 57; that needs the operator's word.
 - **D-15:** `wait --json` with a `kind` field; the exit codes stay as they are. #423 asked that exit 0 alone no longer
   stand for every stop; this meets it for `--json` callers only.
-- **Scope:** two small open issues touch the same code and the same first-start path, and are proposed, not folded:
-  #479 (`.gsd/` is wrongly in the ignore list `init` would write) and #478 with its duplicate #556 (`start` refuses a
-  zero-padded ROADMAP heading such as `### Phase 07:`).
+- **Scope:** #479 and #478 with its duplicate #556 are added (D-27, D-28).
 
 ### devflow init (#261)
 - **D-01 [operator 2026-09-18, #261]:** `devflow init` finds the local branch that tracks `.planning/config.json` and
@@ -58,40 +56,40 @@ These picks shape the CLI or the operator's repository, so they need the operato
   trunk tracks the file too. Phase branches (`feature/phase-*`) and `main` are never candidates. Several candidates:
   refuse, list them, name `--base`. No branch tracks the file: refuse and say the project needs GSD set up
   (`/gsd-new-project`) and its `.planning/` committed. `init` runs no GSD command.
-- **D-03 [auto, tightened by review]:** A repository whose only planning branch is `main` is refused, naming
-  `devflow init --create-base <branch>`. That flag requires `main` to be the checked-out branch, creates the new branch
-  from it, switches to it, and says it changes the repository's branching model. It refuses a branch that already
-  exists, and cannot be combined with `--base`. `init` never pushes: it prints the `git push -u` line when a remote
-  exists. A start does not need the push when the remote has no branch of that name (`ensure_base_ref_current` returns
-  `Undeterminable` and warns); remote currency stays `start`'s own check.
+- **D-03 [operator 2026-12-28]:** A repository whose only planning branch is `main` is refused. The message says that
+  DevFlow needs an integration branch other than `main`, that creating one changes the repository's branching model,
+  and names the commands: `git switch -c develop`, then `devflow init`. `init` creates no branch and switches none;
+  there is no `--create-base` flag (dropped after review: most of `init`'s failure cases came from it, and it made a
+  setup verb change the branching model). `init` never pushes: it prints the `git push -u` line when a remote exists
+  and the base has no upstream. A start does not need the push when the remote has no branch of that name
+  (`ensure_base_ref_current` returns `Undeterminable` and warns); remote currency stays `start`'s own check.
 - **D-04 [review]:** `base_branch` is written even when it is `develop`. An existing untracked `devflow.toml` keeps
   every byte: after parsing it and finding no `base_branch` key, the line is prepended at byte 0 (after a BOM), which is
   valid for any TOML document without that key and needs no scanner. A key already set to the chosen branch is left
   alone; one set to another branch is refused, naming both values; a file that does not parse is refused. A
   `devflow.toml` that git tracks and that lacks the key is refused, naming the line to add and commit, because `init`
   would otherwise leave a tracked edit behind.
-- **D-05 [auto]:** `init` adds the missing `.gitignore` lines and commits that file alone, on the base branch, so phase
+- **D-05 [auto; operator 2026-12-28]:** `init` adds the missing `.gitignore` lines and commits that file alone, on the base branch, so phase
   worktrees get them and the tree ends clean. The lines are the GSD derived files `start` already warns about
-  (`GSD_DERIVED_PATHS`), `.worktrees/` (without it a phase worktree shows as untracked, *probed*), and `devflow.toml`
+  (`GSD_DERIVED_PATHS`, without `.gsd/` per D-27), `.worktrees/` (without it a phase worktree shows as untracked, *probed*), and `devflow.toml`
   per D-06. When git already tracks a derived file, `init` refuses before changing anything and names the
   `git rm --cached` line; it does not run it.
-- **D-06 [auto]:** `devflow.toml` is per checkout: `init` ignores it unless git already tracks it. This is what
+- **D-06 [auto; operator 2026-12-28]:** `devflow.toml` is per checkout: `init` ignores it unless git already tracks it. This is what
   `develop` does in this repository, and it keeps one person's branch name from redirecting other checkouts. A second
   clone runs `devflow init` itself. The run reads the file from the project root, so phase worktrees need no copy.
 - **D-07 [review]:** `init` checks everything before it writes, and refuses, changing nothing, when:
   - it is not at the top level of the main work tree (a subdirectory, a linked worktree, a bare repository);
   - HEAD is detached or has no commit yet;
-  - a DevFlow run is live in the project (`--create-base` switches the primary checkout);
+  - a DevFlow run is live in the project (`init` commits on the primary checkout);
   - the tree has uncommitted or untracked files, naming them. Two exceptions: untracked files that the new ignore lines
     cover, and a `.gitignore` whose only change is `init`'s own lines (a retry after a failed commit);
-  - the base is not the checked-out branch and `.gitignore` needs lines, naming `git switch <base>` (not applied to
-    `--create-base`, which creates and switches);
+  - the base is not the checked-out branch and `.gitignore` needs lines, naming `git switch <base>`;
   - `DEVFLOW_BASE_BRANCH` is set to a different value, naming `unset DEVFLOW_BASE_BRANCH`, since it would outrank the
     file `init` writes.
-- **D-08 [auto, order added by review]:** One verb, one job. Order of changes: create and switch the branch
-  (`--create-base` only), commit `.gitignore`, write `devflow.toml` last. A failed commit (a hook, no identity, a
-  signing prompt) is reported with git's error and the exact line to run again; a plain `devflow init` then finishes
-  the job, by D-02's sole-candidate rule and D-07's `.gitignore` exception. Run again on a project that is set up, it
+- **D-08 [auto, order added by review]:** One verb, one job. Order of changes: commit `.gitignore`, then write
+  `devflow.toml` last. A failed commit (a hook, no identity, a
+  signing prompt) is reported with git's error and the exact line to run again; running `devflow init` again then
+  finishes the job, by D-07's `.gitignore` exception. Run again on a project that is set up, it
   says so, changes nothing and exits 0. It has no `--force`, never updates other settings and asks no interactive
   question. #217's wider list (scaffolding, hooks, branch protection, memory registration) is out.
 
@@ -125,14 +123,14 @@ These picks shape the CLI or the operator's repository, so they need the operato
   new message does not say "merges phase work back into it".
 
 ### start --base (#186, #207)
-- **D-12 [auto, widened by review]:** `devflow start --base <branch>` applies to that run only. Order: flag,
+- **D-12 [auto, widened by review; operator 2026-12-28]:** `devflow start --base <branch>` applies to that run only. Order: flag,
   `DEVFLOW_BASE_BRANCH`, `devflow.toml`, `develop`. The base is resolved once, with the flag, and that one value is
   used everywhere in `start`, including `gather_guard_facts`, which today calls `config::base_branch` by itself when a
   leftover branch or worktree exists (`commands.rs` near line 1641). A valid flag is not refused because of a bad
   environment or file value it outranks. It passes the same checks as a configured base (`main` stays refused), is
   honoured by `--dry-run` and `--no-worktree`, and is never written to `devflow.toml`. `resume` has no `--base`. Default
   behaviour never follows the checked-out branch.
-- **D-13 [review]:** The run records the base name in `State::base_branch` and also the commit it forked from, in a new
+- **D-13 [review; operator 2026-12-28]:** The run records the base name in `State::base_branch` and also the commit it forked from, in a new
   additive state field. Later steps that measure the phase's own commits (commit counts, review base, orphan check,
   discard, cleanup) use `refs/heads/<base>` while that branch exists and the recorded fork commit, with a printed
   notice, once it is gone. None falls back to `develop` silently, and none fails for good because a predecessor branch
@@ -156,7 +154,7 @@ These picks shape the CLI or the operator's repository, so they need the operato
   that says this gap is open (R-01) is updated.
 
 ### devflow wait --json (#423 part 1)
-- **D-15 [auto]:** `devflow wait --json` prints exactly one JSON object on stdout with a `kind`. The exit codes do not
+- **D-15 [auto; operator 2026-12-28]:** `devflow wait --json` prints exactly one JSON object on stdout with a `kind`. The exit codes do not
   change: 0, 1 and 75 are the operator's map (54.3 D-03; Q1 = A, 2026-12-02), and agents loop on them. The plain line
   changes only as D-22 says. Errors before the wait starts (bad arguments, no project) stay plain text on stderr with
   nothing on stdout. — **Reversibility:** costly — callers' scripts will depend on the field names and kind values.
@@ -199,12 +197,14 @@ These picks shape the CLI or the operator's repository, so they need the operato
 ### Proof
 - **D-24 [review]:** Each part has a case that must fail for the right reason, asserted on the message or on an
   outcome a wrong implementation cannot produce:
-  - init: a `main`-only GSD fixture is refused by `start --mode auto --dry-run` with D-10's message before `init` and
-    accepted after `devflow init --create-base develop`; `doctor`'s setup section passes; a real fork with the agent
+  - init: a `main`-only GSD fixture is refused by `devflow init` with D-03's message and by
+    `start --mode auto --dry-run`; after `git switch -c develop` and `devflow init` the dry run is accepted, and a
+    fixture whose base lacks `.planning/config.json` is refused with D-10's message; `doctor`'s setup section passes; a real fork with the agent
     stubbed passes the runner's own unattended check, and fails it when the base's committed config is removed while
     the primary checkout's copy stays. Refusals (several candidates with none preferred, `main` only, a dirty tree, a
     conflicting `base_branch`, a tracked derived file, a differing `DEVFLOW_BASE_BRANCH`) each leave HEAD, the index,
-    the tree and `devflow.toml` unchanged. A rejecting commit hook followed by a plain `devflow init` ends set up.
+    the tree and `devflow.toml` unchanged. A rejecting commit hook followed by a second `devflow init` ends set up.
+  - small fixes: D-27 and D-28 carry their own cases.
   - base: with the branch, HEAD and a same-named tag on three different commits, the fork's HEAD and the review base
     are the branch's commit, for `@` and for the tag case, in both fork modes. A run stacked on a phase branch that is
     checked out in its own worktree starts in both fork modes and records the fork commit; after that branch is
@@ -219,6 +219,16 @@ These picks shape the CLI or the operator's repository, so they need the operato
   the chosen branch and every original byte follows the inserted line unchanged; and for generated collisions of a
   branch name with tags and remote branches, the fork's HEAD equals `refs/heads/<name>` (bounded cases, one shared
   repository fixture).
+
+### Small fixes on the first-start path (#479, #478, #556)
+- **D-27 [operator 2026-12-28, #479]:** `.gsd/` leaves `GSD_DERIVED_PATHS`: GSD writes its own `.gsd/.gitignore`, so
+  the project needs no rule, and `init` must not write one. The check that names files git already tracks under
+  `.gsd/` stays, since an ignore rule does not untrack a committed file. Proof: a fresh worktree with no `.gsd/`
+  prints no `.gsd/` warning; a repository with a committed file under `.gsd/` still gets the `git rm --cached` line.
+- **D-28 [operator 2026-12-28, #478, #556]:** `start`'s reachability check accepts a ROADMAP heading in either form,
+  `### Phase 7:` or `### Phase 07:`, and `### Phase 7.1:` or `### Phase 07.1:`, matching the phase id up to the colon.
+  Proof: 7 and 07 both pass for phase 7; 07.1 passes for phase 7.1; a roadmap holding only `### Phase 70:` is still
+  refused for phase 7. #550 (GSD workstreams) is not part of this.
 
 ### Process steps
 - **D-26 [informational]:** The run goes through DevFlow (`devflow start --phase 56 --agent claude --mode supervise
@@ -240,7 +250,8 @@ These picks shape the CLI or the operator's repository, so they need the operato
 
 ### Scope
 - `.planning/ROADMAP.md` § Phase 56 and § Phase 57 — the goal, and what moved to Phase 57
-- GitHub issues #261 (with its 2026-12-04 comment), #423 (part 1), #186, #207, #541, #459 — read with `gh issue view`
+- GitHub issues #261 (with its 2026-12-04 comment), #423 (part 1), #186, #207, #541, #459, #479, #478, #556 — read
+  with `gh issue view`
 - `.planning/phases/56-devflow-init-and-run-chaining/56-CONTEXT-REVIEW.md` — review round 1: what changed and why
 
 ### Rules and earlier decisions
@@ -294,7 +305,7 @@ These picks shape the CLI or the operator's repository, so they need the operato
 ## Specific Ideas
 
 - The case to satisfy is #261's 2026-12-04 comment: `/gsd-new-project` done, roadmap committed, only `main` exists. After
-  one `devflow init --create-base develop`, `devflow start --phase 1 --mode auto` gets past its setup checks.
+  `git switch -c develop` and one `devflow init`, `devflow start --phase 1 --mode auto` gets past its setup checks.
 - #423's incident: a script read exit 0 at a question gate as "phase done" and started five dependent phases.
 
 </specifics>
@@ -322,4 +333,4 @@ These picks shape the CLI or the operator's repository, so they need the operato
 ---
 
 *Phase: 56-devflow-init-and-run-chaining*
-*Context gathered: 2026-12-27; revised after review round 1 the same day*
+*Context gathered: 2026-12-27; revised after review round 1 the same day; operator decisions recorded 2026-12-28*

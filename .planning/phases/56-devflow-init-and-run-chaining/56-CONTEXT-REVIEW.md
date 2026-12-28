@@ -65,3 +65,13 @@ D. **Scope additions** from the backlog check: #479, and #478 with #556.
 ## Snapshot
 Compared with a fresh `git archive` of `3d983d5` after the lanes ended (`diff -rq`): the only difference is the
 `REVIEW-INPUT/` directory added for the reviewers. No lane changed a tracked file.
+
+## Disposition (2026-12-28)
+The operator decided the four open items in the discuss session:
+- A: `--create-base` is dropped. `init` refuses a `main`-only repository and names `git switch -c develop`. That also
+  retires item 8 and the branch-creation half of item 6.
+- B: accepted as written in D-13. If the phase must be trimmed, D-13 is the part to narrow.
+- C: `devflow.toml` stays ignored; the split of personal and project settings is left to #635 and #616.
+- D: #479 and #478 with #556 are added (D-27, D-28).
+
+The revised CONTEXT has not had its own review round.

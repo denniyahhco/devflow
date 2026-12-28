@@ -1261,7 +1261,8 @@ Scope set by the operator 2026-12-05 and narrowed 2026-12-18: `--through` multi-
 phase keeps its name and directory.
 **Requirements**: GitHub issues #261 (devflow init + doctor), #423 part 1 only (typed stop kinds in `devflow wait`),
 #186 (`--base` override), #207 (base_branch validator vs the raw start point), #541 and #459 (Validate gate text at
-`gaps_found`, added 2026-12-18)
+`gaps_found`, added 2026-12-18), #479 (`.gsd/` in the ignore list) and #478 with its duplicate #556 (zero-padded
+ROADMAP headings at `start`), both added by the operator 2026-12-28
 **Depends on:** Phase 55.2
 **Plans:** 0 plans
 
