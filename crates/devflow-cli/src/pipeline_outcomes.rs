@@ -1527,7 +1527,7 @@ fn approve_text(kind: GateKind, evidence: &Evidence) -> ApproveText {
 }
 
 /// [`approve_text`]'s short form, for a gate file's `approve_clause` key.
-fn approve_short_form(kind: GateKind, evidence: &Evidence) -> String {
+pub(crate) fn approve_short_form(kind: GateKind, evidence: &Evidence) -> String {
     approve_text(kind, evidence).short
 }
 
@@ -2572,7 +2572,7 @@ struct GateOpening {
     /// Whether the gate offered a review retry.
     retry_review: bool,
     /// The short approve clause the gate file holds (Phase 56 D-22).
-    approve_clause: Option<String>,
+    approve_clause: String,
     /// The caller's ceiling read, as the answer's reset takes it (F-6).
     ceiling_gate: bool,
 }
@@ -2608,7 +2608,7 @@ fn validate_gate_opening(
             context,
             event_context,
             retry_review: matches!(evidence.review, ReviewFact::Failed { .. }),
-            approve_clause: Some(approve_short_form(kind, evidence)),
+            approve_clause: approve_short_form(kind, evidence),
             ceiling_gate: false,
         };
     }
@@ -2628,7 +2628,7 @@ fn validate_gate_opening(
         context,
         event_context,
         retry_review: false,
-        approve_clause: Some(approve_short_form(kind, evidence)),
+        approve_clause: approve_short_form(kind, evidence),
         // An ambiguous verdict spends no budget, so answering its gate resets
         // none.
         ceiling_gate: ceiling_gate && verdict != AgentVerdict::Ambiguous,
@@ -2887,7 +2887,7 @@ pub(crate) fn handle_validate_outcome(
                     context: &opening.context,
                     event_context: &opening.event_context,
                     retry_review: opening.retry_review,
-                    approve_clause: opening.approve_clause,
+                    approve_clause: Some(opening.approve_clause),
                 },
                 opening.ceiling_gate,
             )
@@ -3248,7 +3248,7 @@ fn run_review_step(
                     context: &opening.context,
                     event_context: &opening.event_context,
                     retry_review: opening.retry_review,
-                    approve_clause: opening.approve_clause,
+                    approve_clause: Some(opening.approve_clause),
                 },
                 opening.ceiling_gate,
             )
@@ -3318,7 +3318,13 @@ pub(crate) fn reopen_verification_gate(
     // GATE-04 (C2): the way on leads, rendered from the routers.
     let canary_refusal = recorded_canary_refusal(state);
     let lead = |cause: &str| {
-        lead_with_way_on(kind, (state.phase, stage), canary_refusal.as_deref(), cause)
+        lead_with_way_on_over(
+            kind,
+            (state.phase, stage),
+            canary_refusal.as_deref(),
+            evidence,
+            cause,
+        )
     };
     let (context, event_context) = (lead(&context), lead(&event_context));
     let label = GateLabel {
@@ -3330,7 +3336,12 @@ pub(crate) fn reopen_verification_gate(
         project_root,
         state,
         (stage, label),
-        (context.as_str(), event_context.as_str()).into(),
+        GatePrompt {
+            context: &context,
+            event_context: &event_context,
+            retry_review: false,
+            approve_clause: Some(approve_short_form(kind, evidence)),
+        },
         false,
     )
 }
@@ -3580,7 +3591,12 @@ pub(crate) fn handle_gaps_plan_outcome(
                         not_before: None,
                     },
                 ),
-                (context.as_str(), context.as_str()).into(),
+                GatePrompt {
+                    context: &context,
+                    event_context: &context,
+                    retry_review: false,
+                    approve_clause: Some(VERIFICATION_APPROVE_RULE_SHORT.to_string()),
+                },
                 ceiling_gate,
             )
         }
@@ -3612,7 +3628,12 @@ pub(crate) fn handle_gaps_plan_outcome(
                 project_root,
                 state,
                 (Stage::Plan, GateKind::ReaderFailure.into()),
-                (context.as_str(), event_context.as_str()).into(),
+                GatePrompt {
+                    context: &context,
+                    event_context: &event_context,
+                    retry_review: false,
+                    approve_clause: Some(VERIFICATION_APPROVE_RULE_SHORT.to_string()),
+                },
                 false,
             )
         }
@@ -14124,15 +14145,15 @@ exec '{}' "$@"
             capped.context
         );
         assert_eq!(
-            capped.approve_clause.as_deref(),
-            Some("approve opens a new gate that lists the changed reviewer files")
+            capped.approve_clause,
+            "approve opens a new gate that lists the changed reviewer files"
         );
 
         let (step, disclosed) = step_after(GateKind::CleanPass, false);
         assert_eq!(step, "review", "control: the disclosing gate");
         assert_eq!(
-            disclosed.approve_clause.as_deref(),
-            Some("approve runs the external review round with the changed files acknowledged")
+            disclosed.approve_clause,
+            "approve runs the external review round with the changed files acknowledged"
         );
     }
 
@@ -14376,7 +14397,6 @@ exec '{}' "$@"
         sites
             .iter()
             .filter(|(_, arguments)| !arguments.contains("approve_clause: Some("))
-            .filter(|(_, arguments)| !arguments.contains("approve_clause: opening.approve_clause"))
             .filter(|(function, arguments)| {
                 !exceptions
                     .iter()
