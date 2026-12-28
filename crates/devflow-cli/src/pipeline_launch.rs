@@ -11517,6 +11517,161 @@ mod tests {
         );
     }
 
+    /// D-13.4: with the run's base deleted, a handoff whose count has no start says why
+    /// on stderr, records `commit_count: null` and hands off all the same: once after a
+    /// rebase, once with no fork commit recorded. Control: with the base present the
+    /// same run records a number, and with the fork commit still an ancestor it does so
+    /// with a notice.
+    #[test]
+    fn a_hand_off_records_null_when_the_start_cannot_be_chosen() {
+        const NAME: &str =
+            "pipeline_launch::tests::a_hand_off_records_null_when_the_start_cannot_be_chosen";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            let path_dir = agent_free_dir_with_agent_stub("codex");
+            let output = crate::test_support::run_hermetic_test_in_child(
+                NAME,
+                path_dir.path(),
+                &[("RUST_TEST_NOCAPTURE", std::ffi::OsStr::new("1"))],
+            );
+            devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            for (said, text) in [
+                ("the refusal", "is not an ancestor of `feature/phase-5490`"),
+                (
+                    "the reason",
+                    "`trunk` no longer exists and no fork commit was recorded",
+                ),
+                (
+                    "the notice",
+                    "note: the base branch `trunk` no longer exists; measuring",
+                ),
+            ] {
+                assert_eq!(stderr.matches(text).count(), 1, "{said}: {stderr}");
+            }
+            return;
+        }
+        let count_handed_over = |delete_base: bool, record_fork: bool, rebuild: bool| {
+            let repo = orphan_repo(Some("trunk"), "the phase's own");
+            let root = repo.path();
+            let mut state = State::new(
+                ORPHAN_PHASE,
+                AgentKind::Claude,
+                Mode::Supervise,
+                root.to_path_buf(),
+            );
+            state.stage = Stage::Code;
+            state.base_branch = Some("trunk".to_owned());
+            state.base_fork_commit =
+                record_fork.then(|| git_out(root, &["rev-parse", "refs/heads/trunk"]));
+            workflow::save_state(&state).unwrap();
+            if delete_base {
+                git_out(root, &["branch", "-D", "trunk"]);
+            }
+            if rebuild {
+                rebuild_the_checked_out_branch(root);
+            }
+
+            let outcome = hand_off_agent(
+                root,
+                &mut state,
+                AgentKind::Codex,
+                HandoffReason::RateLimited,
+                HandoffExtras::default(),
+                &mut std::io::stdout(),
+            )
+            .unwrap();
+            assert_eq!(
+                outcome,
+                HandoffOutcome::HandedOff {
+                    from: AgentKind::Claude
+                }
+            );
+            assert_eq!(
+                workflow::load_state(root, ORPHAN_PHASE).unwrap().agent,
+                AgentKind::Codex
+            );
+            let handoffs = events_named(root, "agent_handoff");
+            assert_eq!(handoffs.len(), 1, "{handoffs:?}");
+            handoffs[0]["commit_count"].clone()
+        };
+
+        assert_eq!(
+            count_handed_over(true, true, true),
+            serde_json::Value::Null,
+            "after a rebase"
+        );
+        assert_eq!(
+            count_handed_over(true, false, false),
+            serde_json::Value::Null,
+            "with no fork commit recorded"
+        );
+        assert_eq!(
+            count_handed_over(false, true, false),
+            1,
+            "control: the base exists"
+        );
+        assert_eq!(
+            count_handed_over(true, true, false),
+            1,
+            "control: the fork commit is still an ancestor"
+        );
+    }
+
+    /// D-13.4: a finished Code agent without a marker is judged by the phase's commits.
+    /// With the base deleted and the phase rebuilt elsewhere the advance fails, and the
+    /// operator reads the core's message, not a failed read of the agent's output, which
+    /// is the wording of the variant that carries it. Nothing moves.
+    #[test]
+    fn an_agent_result_after_a_deleted_base_names_the_base() {
+        const NAME: &str =
+            "pipeline_launch::tests::an_agent_result_after_a_deleted_base_names_the_base";
+        enter_agent_free_child!(NAME, "claude");
+        let repo = orphan_repo(Some("trunk"), "feat(5490-01): x");
+        let root = repo.path();
+        let fork = git_out(root, &["rev-parse", "refs/heads/trunk"]);
+        git_out(root, &["branch", "-D", "trunk"]);
+        rebuild_the_checked_out_branch(root);
+        let mut state = State::new(
+            ORPHAN_PHASE,
+            AgentKind::Claude,
+            Mode::Auto,
+            root.to_path_buf(),
+        );
+        state.stage = Stage::Code;
+        state.base_branch = Some("trunk".to_owned());
+        state.base_fork_commit = Some(fork.clone());
+        workflow::save_state(&state).unwrap();
+        write_success_capture(root, ORPHAN_PHASE);
+        std::fs::write(
+            devflow_core::agent_result::stdout_path(root, ORPHAN_PHASE),
+            "work done, no marker\n",
+        )
+        .unwrap();
+
+        let error = advance_with(root, ORPHAN_PHASE, Some(Stage::Code))
+            .expect_err("a rebased phase stops")
+            .to_string();
+        assert!(
+            error.starts_with(
+                "could not evaluate agent result: the base branch `trunk` no longer exists"
+            ),
+            "{error}"
+        );
+        assert!(
+            error.contains(&fork),
+            "the fork commit is named too: {error}"
+        );
+        assert_eq!(
+            workflow::load_state(root, ORPHAN_PHASE).unwrap().stage,
+            Stage::Code
+        );
+        let (event, payload, reason) =
+            failed_advance(ORPHAN_PHASE, Stage::Code, AgentKind::Claude, &error);
+        assert_eq!(event, "runner_advance_failed");
+        assert_eq!(payload["error"], error);
+        assert!(reason.ends_with(&error), "the infra gate's text: {reason}");
+    }
+
     /// D-13 (#299), the control: the rate-limit failover's handoff passes no re-arm, so
     /// its one commit records the agent it leaves as spent and pops its target from the
     /// rotation, leaving the rest of the rotation as it was.

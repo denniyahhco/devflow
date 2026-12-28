@@ -7922,6 +7922,136 @@ mod tests {
         assert_eq!(on_disk.phase_validate_failures, 2);
     }
 
+    /// `git args` in `root`, its trimmed stdout.
+    fn git_stdout_of(root: &Path, args: &[&str]) -> String {
+        let output = devflow_core::test_support::git_command(root)
+            .args(args)
+            .output()
+            .expect("spawn git");
+        assert!(output.status.success(), "git {args:?}: {output:?}");
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    }
+
+    /// A run at Validate whose recorded base `trunk` is deleted, saved with one
+    /// failure counted against a baseline of 1. Its phase branch has two source
+    /// commits. Returns the state and the commit the run forked from, which the
+    /// state records only with `record_fork`.
+    fn failed_run_without_its_base(
+        root: &Path,
+        phase: PhaseId,
+        record_fork: bool,
+    ) -> (State, String) {
+        repo_with_a_phase_branch_off(root, phase, "trunk");
+        commit_on_feature_branch(root, phase, "second");
+        let fork = git_stdout_of(root, &["rev-parse", "refs/heads/trunk"]);
+        git_stdout_of(root, &["branch", "-D", "trunk"]);
+        let mut state = State::new(
+            phase,
+            AgentKind::Claude,
+            Mode::Supervise,
+            root.to_path_buf(),
+        );
+        state.stage = Stage::Validate;
+        state.base_branch = Some("trunk".to_string());
+        state.base_fork_commit = record_fork.then(|| fork.clone());
+        state.consecutive_failures = 1;
+        state.phase_validate_failures = 1;
+        state.last_validate_failure_commit_count = Some(1);
+        workflow::save_state(&state).unwrap();
+        (state, fork)
+    }
+
+    /// The counters a Validate failure moves: `(per-phase total, streak, baseline)`.
+    fn failure_counters(root: &Path, phase: PhaseId) -> (u32, u32, Option<u32>) {
+        let state = workflow::load_state(root, phase).unwrap();
+        (
+            state.phase_validate_failures,
+            state.consecutive_failures,
+            state.last_validate_failure_commit_count,
+        )
+    }
+
+    /// D-13.4: with the base deleted, a Validate failure counts the phase's commits
+    /// from the commit the run forked from. Two commits against a baseline of 1 are
+    /// progress, so the streak restarts; stderr says that the base is gone.
+    #[test]
+    fn a_validate_failure_counts_from_the_fork_commit_when_the_base_is_gone() {
+        const NAME: &str = "pipeline_outcomes::tests::\
+                            a_validate_failure_counts_from_the_fork_commit_when_the_base_is_gone";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            let path_dir = agent_free_git_only_path_dir();
+            let out = crate::test_support::run_hermetic_test_in_child(
+                NAME,
+                path_dir.path(),
+                &[("RUST_TEST_NOCAPTURE", std::ffi::OsStr::new("1"))],
+            );
+            devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&out, NAME);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(
+                stderr
+                    .matches("note: the base branch `trunk` no longer exists")
+                    .count(),
+                1,
+                "{stderr}"
+            );
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5823);
+        let (mut state, _) = failed_run_without_its_base(root, phase, true);
+
+        record_validate_failure(root, &mut state).unwrap();
+
+        assert_eq!(failure_counters(root, phase), (2, 1, Some(2)));
+    }
+
+    /// D-13.4 (T-56-40): with the base deleted and no fork commit recorded, as in a
+    /// state an older binary wrote, nothing can be counted, and the failure still
+    /// is: the total and the streak go up and the baseline stays (999.77).
+    #[test]
+    fn a_validate_failure_with_a_deleted_base_and_no_fork_commit_is_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5824);
+        let (mut state, _) = failed_run_without_its_base(root, phase, false);
+
+        record_validate_failure(root, &mut state).expect("an unmeasured start is no error");
+
+        assert_eq!(failure_counters(root, phase), (2, 2, Some(1)));
+    }
+
+    /// D-13.4: with the base deleted and the phase branch rebuilt elsewhere, the
+    /// failure stops before anything is written, naming the base and the fork
+    /// commit. Control: the same state is counted before the rebuild.
+    #[test]
+    fn a_validate_failure_stops_before_its_state_commit_after_a_rebase() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5825);
+        let (mut state, fork) = failed_run_without_its_base(root, phase, true);
+        record_validate_failure(root, &mut state).expect("control: still an ancestor");
+        assert_eq!(failure_counters(root, phase).0, 2, "control: it is counted");
+
+        let rebuilt = git_stdout_of(root, &["commit-tree", "HEAD^{tree}", "-m", "rebuilt"]);
+        git_stdout_of(root, &["reset", "-q", "--soft", &rebuilt]);
+        let state_file = workflow::state_path(root, phase);
+        let before = std::fs::read(&state_file).unwrap();
+        let error = record_validate_failure(root, &mut state)
+            .expect_err("a rebased phase stops")
+            .to_string();
+
+        assert!(
+            error.contains("`trunk`") && error.contains(&fork),
+            "the base and the fork commit are named: {error}"
+        );
+        assert_eq!(
+            std::fs::read(&state_file).unwrap(),
+            before,
+            "nothing was written"
+        );
+    }
+
     /// D-08: an infra outcome increments the counter on disk, not the caller's copy.
     #[test]
     fn an_infra_outcome_increments_the_on_disk_counter() {
