@@ -19,7 +19,7 @@ use crate::log_collapse::{Collapsing, HeartbeatCollapse, WaitEnd};
 use crate::phase_worktree::{ensure_phase_worktree, leftover_refusal, unmerged_commits};
 use crate::pipeline_gate::print_dry_run;
 use crate::pipeline_launch::single_active_phase;
-use crate::pipeline_outcomes::render_gate_context;
+use crate::pipeline_outcomes::{AnswerFamily, answer_family, render_gate_context};
 use crate::preflight::{
     RotationSource, agent_program, ensure_agent_binary, ensure_base_ref_current,
     ensure_phase_reachable_on_base, print_rotation_notice_to, validate_fallback_rotation,
@@ -36,7 +36,7 @@ use devflow_core::config::{self, DEVELOP, FEATURE_PREFIX, MAIN};
 use devflow_core::events;
 use devflow_core::gates::{
     AnswerRead, GateError, GateFile, GateId, GateKind, GateResponse, Gates, OpenGate,
-    QuarantinedAnswer, WaiterStatus, is_gate_id,
+    QuarantinedAnswer, WaiterStatus, approve_clause_from_gate_text, is_gate_id,
 };
 use devflow_core::git::{GitFlow, Revision, git_command};
 use devflow_core::history;
@@ -3729,7 +3729,7 @@ fn pending_gate_from_read(
                 stage,
                 kind: gate.gate_kind,
                 gate_id: gate.gate_id,
-                approve_clause: None,
+                approve_clause: approve_clause_from_gate_text(&text),
             },
             None => PendingGate::Unreadable,
         },
@@ -5047,26 +5047,37 @@ fn run_look(row: &RunStatus) -> crate::render::RunLook {
     }
 }
 
-/// What a pending approval gate is, as a headline names what the run waits on.
+/// What a pending approval gate is, as a headline names what the run waits on. A
+/// verification gate reads as `gate: ` and its kind (#459).
 fn pending_gate_word(gate: &PendingGate) -> String {
-    let word = match gate {
-        PendingGate::Read {
-            kind: Some(GateKind::RateLimit),
-            ..
-        } => "usage limit",
-        PendingGate::Read {
-            kind: Some(GateKind::StageFailure),
-            ..
-        } => "stage failed",
-        PendingGate::Read {
-            kind: Some(GateKind::Question),
-            ..
-        } => "question",
-        PendingGate::Read { .. } | PendingGate::StageUnknown => "gate",
-        PendingGate::Unreadable => "unreadable gate",
-        PendingGate::NotWritten => "gate opening",
-    };
-    word.to_string()
+    match gate {
+        PendingGate::Read { kind, .. } => match kind.and_then(gate_kind_words) {
+            Some(words) if answer_family(*kind) == AnswerFamily::Verification => {
+                format!("gate: {words}")
+            }
+            Some(words) => words,
+            None => "gate".to_string(),
+        },
+        PendingGate::StageUnknown => "gate".to_string(),
+        PendingGate::Unreadable => "unreadable gate".to_string(),
+        PendingGate::NotWritten => "gate opening".to_string(),
+    }
+}
+
+/// `kind` in the plain words both forms of `status` print: a verification kind's
+/// recorded name without its underscores; `None` for a preflight gate, which `status`
+/// calls only a gate.
+fn gate_kind_words(kind: GateKind) -> Option<String> {
+    match answer_family(Some(kind)) {
+        AnswerFamily::Verification => {
+            let name = serde_json::to_value(kind).ok()?;
+            Some(name.as_str()?.replace('_', " "))
+        }
+        AnswerFamily::RateLimit => Some("usage limit".to_string()),
+        AnswerFamily::StageFailure => Some("stage failed".to_string()),
+        AnswerFamily::Question => Some("question".to_string()),
+        AnswerFamily::Preflight | AnswerFamily::Unclassified => None,
+    }
 }
 
 /// [auto] Research open question 4: `reviewing, round n of cap` for a `review_started`
@@ -5667,7 +5678,16 @@ fn status_state_lines(
     summary: Option<events::PhaseEventSummary>,
 ) -> Vec<String> {
     let gate = match (state.gate_pending, &question) {
-        (true, _) => "pending".to_string(),
+        // `pending` stays the first word, so a match on `gate: pending` holds (#459).
+        (true, _) => match read_pending_gate(project_root, state.phase, Some(state.stage)) {
+            PendingGate::Read {
+                kind: Some(kind), ..
+            } => gate_kind_words(kind).map_or_else(
+                || "pending".to_string(),
+                |words| format!("pending ({words})"),
+            ),
+            _ => "pending".to_string(),
+        },
         (false, Some(gate_id)) => format!("question {gate_id}"),
         (false, None) => "none".to_string(),
     };

@@ -888,8 +888,9 @@ fn live_stop(
     Ok(Some(gate_outcome(stop, phase, stage, &gate)))
 }
 
-/// The outcome of a gate stop: what the gate is, then the answers its kind accepts, with
-/// the id and kind `gate` holds; an unreadable gate file gives neither.
+/// The outcome of a gate stop: what the gate is, what approve does when its file says so,
+/// then the answers its kind accepts, with the id and kind `gate` holds; an unreadable gate
+/// file gives none of these.
 fn gate_outcome(stop: StopKind, phase: PhaseId, stage: Stage, gate: &PendingGate) -> WaitOutcome {
     let what = match stop {
         StopKind::StageFailureGate => format!("its {stage} stage failed and waits at its gate"),
@@ -901,14 +902,26 @@ fn gate_outcome(stop: StopKind, phase: PhaseId, stage: Stage, gate: &PendingGate
         }
         _ => format!("waiting at its {stage} gate"),
     };
-    let (gate_id, gate_kind) = match gate {
-        PendingGate::Read { kind, gate_id, .. } => (Some(gate_id.clone()), *kind),
+    let (gate_id, gate_kind, approve_clause) = match gate {
+        PendingGate::Read {
+            kind,
+            gate_id,
+            approve_clause,
+            ..
+        } => (Some(gate_id.clone()), *kind, approve_clause.as_deref()),
         PendingGate::Unreadable | PendingGate::NotWritten | PendingGate::StageUnknown => {
-            (None, None)
+            (None, None, None)
         }
     };
+    // 56 D-22: what approve does, as the gate file stores it, sanitised as every other
+    // gate text is; a gate without it keeps its line.
+    let approve = approve_clause
+        .map(|clause| render_gate_context(clause, REASON_CHARS))
+        .filter(|clause| !clause.trim().is_empty())
+        .map(|clause| format!("{clause}; "))
+        .unwrap_or_default();
     let line = format!(
-        "phase {phase}: {what} — {}",
+        "phase {phase}: {what} — {approve}{}",
         commands::gate_answer_clause(gate, phase)
     );
     WaitOutcome {
