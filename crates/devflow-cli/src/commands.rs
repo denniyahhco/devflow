@@ -2305,19 +2305,30 @@ fn cleanup_phase_worktree(
     if !held.is_empty() {
         // #643: a finished run is cleanup's to remove once that is safe. `discard` would
         // drop its results from the recalibration trigger, so its keep line never names it.
+        let (base, _) = discard_base(project_root, existing);
+        // D-13.5: while the base is gone nothing can be merged into it and discard refuses,
+        // so the way on starts with its recreation. A detached HEAD's reason names no base.
+        let recreate = match local_branch_exists(project_root, &base) {
+            Ok(false) if wt.branch.is_some() => format!("{}; ", recreate_base(&base)),
+            Ok(false) => format!(
+                "{} no longer exists: {}; ",
+                named_base(existing, &base),
+                recreate_base(&base)
+            ),
+            Ok(true) | Err(_) => String::new(),
+        };
         let way_on = if finished_run(existing) {
-            let (base, _) = discard_base(project_root, existing);
             match wt.branch {
                 // Nothing to check out in a directory that is gone.
                 None if matches!(wt.path.symlink_metadata(), Err(err) if err.kind() == std::io::ErrorKind::NotFound) => {
                     "run `devflow cleanup` again then".to_string()
                 }
                 Some(_) => format!(
-                    "cleanup removes it once its branch is merged into `{base}` and the \
+                    "{recreate}cleanup removes it once its branch is merged into `{base}` and the \
                      worktree is clean: run `devflow cleanup` again then"
                 ),
                 None => format!(
-                    "put any commit made on the detached HEAD on a branch of its own first, \
+                    "{recreate}put any commit made on the detached HEAD on a branch of its own first, \
                      since nothing else keeps it; cleanup removes the worktree once it has its \
                      branch {} checked out, that branch is merged into `{base}` and the \
                      worktree is clean: run `devflow cleanup` again then",
@@ -2325,10 +2336,16 @@ fn cleanup_phase_worktree(
                 ),
             }
         } else {
+            // Naming the branch does not get discard past a base that is gone.
+            let unless_named = if recreate.is_empty() {
+                " unless you name it"
+            } else {
+                ""
+            };
             format!(
-                "run `devflow discard --phase {phase}` to remove the worktree, the run's state \
-                 and the branch (discard refuses a branch with commits not merged into the base \
-                 unless you name it)"
+                "{recreate}run `devflow discard --phase {phase}` to remove the worktree, the \
+                 run's state and the branch (discard refuses a branch with commits not merged \
+                 into the base{unless_named})"
             )
         };
         println!(
@@ -2415,8 +2432,8 @@ fn cleanup_phase_worktree(
 }
 
 /// Why the worktree `wt` of a run that is not live is not yet safe to remove: its branch
-/// has commits outside the run's base (or its merge state, or its HEAD, does not read),
-/// or it holds uncommitted changes. Empty when it is safe.
+/// has commits outside the run's base (or that base is gone, D-13.5, or its merge state, or
+/// its HEAD, does not read), or it holds uncommitted changes. Empty when it is safe.
 fn cleanup_worktree_holds(
     project_root: &Path,
     wt: &worktree::WorktreeInfo,
@@ -2429,11 +2446,15 @@ fn cleanup_worktree_holds(
             "it has a detached HEAD, so cleanup cannot tell what removing it would lose"
                 .to_string(),
         ),
-        Some(branch) => match git.commits_not_in_develop(branch) {
-            Ok(0) => {}
-            Ok(count) => held.push(format!(
+        Some(branch) => match unmerged_count(project_root, &git, branch, &base) {
+            Ok(Some(0)) => {}
+            Ok(Some(count)) => held.push(format!(
                 "its branch {branch} has {}",
-                unmerged_commits(count, &base)
+                unmerged_commits_named(count, existing, &base)
+            )),
+            Ok(None) => held.push(format!(
+                "its branch {branch} {}",
+                merge_not_checked(existing, &base)
             )),
             Err(err) => held.push(format!(
                 "its branch {branch} could not be checked for commits not merged into `{base}` \
@@ -2537,8 +2558,10 @@ fn finished_run(existing: &workflow::Existing) -> bool {
 /// deleted and then the state is removed, so `cleanup` is enough to close out every
 /// finished, merged run. The branch goes first, counted against the base the state
 /// records (#552): a state removed ahead of it would lose that base. Otherwise the state
-/// is kept, naming what holds it and `devflow cleanup` again, never `discard`. A read
-/// that fails keeps everything and is unsettled.
+/// is kept, naming what holds it and `devflow cleanup` again, never `discard`. A recorded
+/// base that was deleted keeps it too (D-13.5): the line says that the merge cannot be
+/// checked and to recreate the base, and it is a keep, since asking again would not change
+/// the answer. A read that fails keeps everything and is unsettled.
 fn cleanup_finished_state(
     project_root: &Path,
     phase: PhaseId,
@@ -2662,12 +2685,19 @@ fn cleanup_finished_state(
         }
         Ok(false) => false,
         Ok(true) => {
-            match git.commits_not_in_develop(&branch) {
-                Ok(0) => {}
-                Ok(count) => {
+            match unmerged_count(project_root, &git, &branch, &base) {
+                Ok(Some(0)) => {}
+                Ok(Some(count)) => {
                     return keep(format!(
                         "its branch {branch} has {}; merge it into `{base}`",
-                        unmerged_commits(count, &base)
+                        unmerged_commits_named(count, existing, &base)
+                    ));
+                }
+                Ok(None) => {
+                    return keep(format!(
+                        "its branch {branch} {}; {}",
+                        merge_not_checked(existing, &base),
+                        recreate_base(&base)
                     ));
                 }
                 Err(err) => {
@@ -3311,6 +3341,65 @@ fn discard_base(project_root: &Path, existing: &workflow::Existing) -> (String, 
         },
     );
     (base, git)
+}
+
+/// How many commits of `branch` are not in `base`, `git`'s trunk; `None` when the local
+/// branch `base` no longer exists, so nothing says whether `branch` is merged (D-13.5). It
+/// is never counted from the run's fork commit: that never moves, so a branch merged since
+/// would not read as merged, and one with no commit of its own always would.
+fn unmerged_count(
+    project_root: &Path,
+    git: &GitFlow,
+    branch: &str,
+    base: &str,
+) -> Result<Option<usize>, String> {
+    if !local_branch_exists(project_root, base)? {
+        return Ok(None);
+    }
+    git.commits_not_in_develop(branch)
+        .map(Some)
+        .map_err(|err| err.to_string())
+}
+
+/// Whether [`discard_base`] answers the project's base for `existing`, which records none.
+fn uses_the_project_base(existing: &workflow::Existing) -> bool {
+    !matches!(existing, workflow::Existing::Loaded(state) if state.base_branch.is_some())
+}
+
+/// `base`, [`discard_base`]'s answer for `existing`, as its lines call it (D-13.5).
+fn named_base(existing: &workflow::Existing, base: &str) -> String {
+    let whose = if uses_the_project_base(existing) {
+        "the project's base"
+    } else {
+        "the base branch"
+    };
+    format!("{whose} `{base}`")
+}
+
+/// [`unmerged_commits`], saying so when `base` is the project's and not the run's own.
+fn unmerged_commits_named(count: usize, existing: &workflow::Existing, base: &str) -> String {
+    let unmerged = unmerged_commits(count, base);
+    if uses_the_project_base(existing) {
+        format!("{unmerged}, the project's base")
+    } else {
+        unmerged
+    }
+}
+
+/// D-13.5: why a branch is kept while `base` is gone, said of that branch.
+fn merge_not_checked(existing: &workflow::Existing, base: &str) -> String {
+    format!(
+        "cannot be checked for a merge, because {} no longer exists",
+        named_base(existing, base)
+    )
+}
+
+/// D-13.5: the way on while `base` is gone. Only the operator knows the commit: the run's
+/// fork commit is not where its work was merged, so it is not offered as one.
+fn recreate_base(base: &str) -> String {
+    format!(
+        "recreate `{base}` where this phase's work was merged, with `git branch {base} <commit>`"
+    )
 }
 
 /// Whether a phase's run is live, may be live, or is not, for `discard`, which removes
