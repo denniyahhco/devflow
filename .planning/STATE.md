@@ -5,16 +5,16 @@ milestone_name: milestone (ACTIVE — Session Continuity)
 current_phase: 56
 current_phase_name: devflow init and run chaining
 status: executing
-stopped_at: Completed 56-04-PLAN.md
-last_updated: "2026-12-28T18:34:09.846Z"
+stopped_at: Completed 56-18-PLAN.md
+last_updated: "2026-12-28T19:09:40.185Z"
 last_activity: 2026-12-28
 last_activity_desc: Phase 56 execution started
-state_head: 3ff990fca50517bdd548bad820cfca4ddf8ca9b5
+state_head: 4a3d65a8dc9272d9c01ac6fc63a405bb9eb8050a
 progress:
   total_phases: 20
   completed_phases: 1
   total_plans: 328
-  completed_plans: 314
+  completed_plans: 315
   percent: 91
 last_gate_trip: 54.8-43/1
 ---
@@ -180,7 +180,7 @@ change earns 2.0.
 ## Current Position
 
 Phase: 56 (devflow init and run chaining) — EXECUTING
-Plan: 5 of 18
+Plan: 6 of 18
 Status: In progress
 Last activity: 2026-12-28 — Phase 56 execution started
 ## Recently Shipped
@@ -1452,6 +1452,7 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 56]: [auto] The ROADMAP heading property test sits in preflight.rs's test module, as wait.rs's does: the devflow package is binary-only, so a tests/*_properties.rs file cannot call the private match (56-03)
 - [Phase 56]: [auto] At a failure_cap gate over a changed reviewer the approve clause says approve opens a new gate that lists the files, because that gate lists none and approve_route reopens it; the planned words would have been false there (56-04)
 - [Phase 56]: [auto] The short approve clause says 'does not finish the run' only for the gap-closure pass; a review round or a new Validate can end in a finish in auto mode (56-04)
+- [Phase 56]: [auto] Resumes that park again at Plan are checked for their reason too, not only starts: each opens a new gate, which could name another cause (56-18)
 
 ## Roadmap Evolution
 
@@ -1870,11 +1871,12 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 56 P02 | 39 min | 3 tasks | 4 files |
 | Phase 56 P03 | 28 min | 2 tasks | 6 files |
 | Phase 56 P04 | 40min | 3 tasks | 5 files |
+| Phase 56 P18 | 31 min | 2 tasks | 4 files |
 
 ## Session
 
-**Last session:** 2026-12-28T18:33:39.499Z
-**Stopped at:** Completed 56-04-PLAN.md
+**Last session:** 2026-12-28T19:09:17.689Z
+**Stopped at:** Completed 56-18-PLAN.md
 **Resume file:** None
 
 ## Operator Next Steps
