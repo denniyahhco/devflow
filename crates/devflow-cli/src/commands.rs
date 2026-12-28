@@ -4430,10 +4430,12 @@ fn remove_discarded(
 }
 
 /// How many uncommitted changes the worktree at `path` holds: the lines of
-/// `git status --porcelain --untracked-files=all`. Ignored files are not counted.
-fn uncommitted_changes(path: &Path) -> Result<usize, String> {
+/// `git status --porcelain --untracked-files=all`. Ignored files are not counted. Git may
+/// not refresh the index for it, because `doctor` reads only.
+pub(crate) fn uncommitted_changes(path: &Path) -> Result<usize, String> {
     let output = git_command(path)
-        .args(["status", "--porcelain", "--untracked-files=all"])
+        .args(["--no-optional-locks", "status", "--porcelain"])
+        .arg("--untracked-files=all")
         .output()
         .map_err(|err| err.to_string())?;
     if !output.status.success() {

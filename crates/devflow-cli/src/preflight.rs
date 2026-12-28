@@ -131,6 +131,17 @@ impl StartBaseSource {
     }
 }
 
+impl From<devflow_core::config::BaseBranchSource> for StartBaseSource {
+    fn from(source: devflow_core::config::BaseBranchSource) -> Self {
+        use devflow_core::config::BaseBranchSource;
+        match source {
+            BaseBranchSource::Env => StartBaseSource::Environment,
+            BaseBranchSource::ConfigFile => StartBaseSource::File,
+            BaseBranchSource::Default => StartBaseSource::Default,
+        }
+    }
+}
+
 /// The branch a `start` forks from and is measured against, and where its name came from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct StartBase {
@@ -156,7 +167,7 @@ pub(crate) fn resolve_start_base(
     project_root: &Path,
     flag: Option<&str>,
 ) -> Result<StartBase, CliError> {
-    use devflow_core::config::{self, BaseBranchSource};
+    use devflow_core::config;
     let base = match flag {
         Some(value) => {
             config::validate_base_branch(value).map_err(|reason| {
@@ -171,11 +182,7 @@ pub(crate) fn resolve_start_base(
             let resolved = config::base_branch(project_root).map_err(CliError::Message)?;
             StartBase {
                 value: resolved.value,
-                source: match resolved.source {
-                    BaseBranchSource::Env => StartBaseSource::Environment,
-                    BaseBranchSource::ConfigFile => StartBaseSource::File,
-                    BaseBranchSource::Default => StartBaseSource::Default,
-                },
+                source: resolved.source.into(),
             }
         }
     };
@@ -184,7 +191,7 @@ pub(crate) fn resolve_start_base(
             // Nobody named this base, so the advice for a wrong name does not fit it.
             StartBaseSource::Default => CliError::Message(missing_default_base_message(
                 &base.value,
-                origin_branch_exists(project_root, &base.value),
+                crate::setup::ref_exists(project_root, &Revision::origin_branch(&base.value)),
             )),
             _ => refusal,
         })?;
@@ -211,15 +218,6 @@ fn missing_default_base_message(base: &str, at_origin: bool) -> String {
         "this repository has no local branch `{base}`{elsewhere}, and no other base is \
          configured. {way_on}, then run `devflow start` again."
     )
-}
-
-/// Whether this clone has a remote-tracking `origin/<base>`.
-fn origin_branch_exists(project_root: &Path, base: &str) -> bool {
-    git_command(project_root)
-        .args(["show-ref", "--verify", "--quiet"])
-        .arg(Revision::origin_branch(base).as_str())
-        .output()
-        .is_ok_and(|out| out.status.success())
 }
 
 // ---------------------------------------------------------------------------
