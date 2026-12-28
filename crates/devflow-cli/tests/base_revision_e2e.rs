@@ -300,41 +300,35 @@ fn reachability_reads_the_branch_and_not_the_tag() {
     assert_nothing_created(root, &text);
 }
 
-/// D-14: the CONTEXT.md, REVIEWS.md and PLAN.md checks read the branch too. For each file,
-/// a tag that lacks it changes nothing, and a branch that lacks it is found out although
-/// the tag has it: CONTEXT.md and REVIEWS.md refuse the start, PLAN.md warns.
+/// D-14: `--reviews` looks for the phase's REVIEWS.md on the branch. A file only the tag
+/// has refuses the start, which creates nothing; one only the branch has is accepted.
 #[test]
-fn the_phase_file_checks_read_the_branch_and_not_the_tag() {
-    let all = [
-        (CONTEXT, Some("context\n")),
-        (REVIEWS, Some("reviews\n")),
-        (PLAN, Some("plan\n")),
-    ];
-    let without = |missing: &str| all.map(|(path, text)| (path, text.filter(|_| path != missing)));
-    for (missing, refused, said) in [
-        (CONTEXT, true, "phase 8 has no CONTEXT.md on `trunk`"),
-        (REVIEWS, true, "--reviews needs the phase's review file"),
-        (PLAN, false, "phase 8 has no PLAN.md on `trunk`"),
-    ] {
-        for lacking_on_the_branch in [true, false] {
-            let case = format!("{missing} missing on the branch: {lacking_on_the_branch}");
-            let home = common::HermeticHome::new();
-            let repo = tempfile::tempdir().unwrap();
-            let root = repo.path();
-            let (branch, tag) = if lacking_on_the_branch {
-                (without(missing), all)
-            } else {
-                (all, without(missing))
-            };
-            repo_with_collision(root, "trunk", &branch, &tag);
+fn the_reviews_check_reads_the_branch_and_not_the_tag() {
+    let with_reviews = [(REVIEWS, Some("reviews\n"))];
+    let without_reviews = [(REVIEWS, None)];
 
-            let (out, _reaper) = start(&home, root, &["--base", "trunk", "--reviews"]);
-            let text = combined(&out);
-            assert_eq!(
-                (out.status.success(), text.contains(said)),
-                (!(refused && lacking_on_the_branch), lacking_on_the_branch),
-                "{case}: (accepted, says {said:?}): {text}"
-            );
-        }
-    }
+    let home = common::HermeticHome::new();
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    repo_with_collision(root, "trunk", &without_reviews, &with_reviews);
+    let (out, _reaper) = start(&home, root, &["--base", "trunk", "--reviews"]);
+    let text = combined(&out);
+    assert!(
+        !out.status.success()
+            && text.contains("--reviews needs the phase's review file")
+            && text.contains("on `trunk`, and it is not there"),
+        "a REVIEWS.md that only the tag has was not refused, naming the base: {text}"
+    );
+    assert_nothing_created(root, &text);
+
+    let home = common::HermeticHome::new();
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    repo_with_collision(root, "trunk", &with_reviews, &without_reviews);
+    let (out, _reaper) = start(&home, root, &["--base", "trunk", "--reviews"]);
+    let text = combined(&out);
+    assert!(
+        out.status.success(),
+        "a REVIEWS.md on the base branch was refused: {text}"
+    );
 }

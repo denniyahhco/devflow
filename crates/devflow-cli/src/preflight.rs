@@ -1944,6 +1944,56 @@ mod tests {
         assert!(preflight_interactivity_check_with(root, &state, &PlanNeedsContext).is_ok());
     }
 
+    /// D-14 (#207): the runner's own CONTEXT.md check reads the recorded base branch, not a
+    /// tag that shares its name. The tag has the file and the branch does not: refused. The
+    /// two swapped: accepted. Control: git reads the bare name as the tag's commit.
+    #[test]
+    fn preflight_interactivity_check_reads_the_branch_and_not_the_tag() {
+        for on_the_branch in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            init_repo(root);
+            run_git(root, &["branch", "bare"]);
+            let context = root.join(".planning/phases/60-widget/60-CONTEXT.md");
+            std::fs::create_dir_all(context.parent().unwrap()).unwrap();
+            std::fs::write(&context, "ctx").unwrap();
+            run_git(root, &["add", "-A"]);
+            run_git(root, &["commit", "-q", "-m", "context"]);
+            run_git(root, &["branch", "carrier"]);
+            let (branch, tag) = if on_the_branch {
+                ("carrier", "bare")
+            } else {
+                ("bare", "carrier")
+            };
+            run_git(root, &["branch", "trunk", branch]);
+            run_git(root, &["tag", "trunk", tag]);
+            let id = |name: &str| {
+                let out = devflow_core::test_support::git_command(root)
+                    .args(["rev-parse", name])
+                    .output()
+                    .unwrap();
+                String::from_utf8_lossy(&out.stdout).trim().to_string()
+            };
+            assert_eq!(id("trunk"), id(tag), "control: the bare name is the tag");
+            assert_ne!(id(branch), id(tag), "premise: two commits");
+
+            let mut state = State::new(
+                PhaseId::new(60),
+                AgentKind::Codex,
+                Mode::Auto,
+                root.to_path_buf(),
+            );
+            state.stage = Stage::Plan;
+            state.base_branch = Some("trunk".into());
+            let checked = preflight_interactivity_check_with(root, &state, &PlanNeedsContext);
+            assert_eq!(
+                checked.is_ok(),
+                on_the_branch,
+                "CONTEXT.md on the branch: {on_the_branch}: {checked:?}"
+            );
+        }
+    }
+
     /// codex (external review, 2026-09-02, CR-45-01): this check re-resolved
     /// the base from AMBIENT configuration while holding the `State` that
     /// records the run's OWN base. `DEVFLOW_BASE_BRANCH` lives in the
