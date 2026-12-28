@@ -851,7 +851,7 @@ fn live_stop(
     }
     reads.begin(ReadPhase::Gate)?;
     let gate = commands::read_pending_gate(project_root, phase, Some(state.stage));
-    let (stage, kind, gate_id) = match &gate {
+    let (stage, kind, gate_id, approve_clause) = match &gate {
         PendingGate::NotWritten | PendingGate::StageUnknown => return Ok(None),
         PendingGate::Unreadable => {
             return Ok(Some(gate_outcome(
@@ -865,7 +865,8 @@ fn live_stop(
             stage,
             kind,
             gate_id,
-        } => (*stage, *kind, gate_id),
+            approve_clause,
+        } => (*stage, *kind, gate_id, approve_clause),
     };
     if answered(project_root, phase, stage, gate_id) || is_held(held, gate_id) {
         return Ok(None);
@@ -882,6 +883,7 @@ fn live_stop(
         stage,
         kind,
         gate_id: gate_id.clone(),
+        approve_clause: approve_clause.clone(),
     };
     Ok(Some(gate_outcome(stop, phase, stage, &gate)))
 }
@@ -1848,6 +1850,7 @@ mod tests {
                 stage: Stage::Code,
                 kind: None,
                 gate_id: id.to_string(),
+                approve_clause: None,
             },
             phase,
         );
@@ -3731,6 +3734,104 @@ mod tests {
             "control: {line}"
         );
     }
+
+    /// The whole `wait` line at `phase`'s Validate gate `id`: `said` before the answers a
+    /// verification gate takes, written by hand.
+    fn validate_gate_line(phase: PhaseId, id: &str, said: &str) -> String {
+        format!(
+            "phase {phase}: waiting at its validate gate \u{2014} {said}answer it with `devflow \
+             gate approve {phase} --stage validate --gate-id {id}` or `devflow gate reject \
+             {phase} --stage validate --gate-id {id} --note <reason>`; end it with `devflow gate \
+             abort {phase} --stage validate --gate-id {id}` or `devflow stop --phase {phase}`"
+        )
+    }
+
+    /// #541 (56 D-22): at a verification gate the line says what approve does, in the
+    /// short form its gate file stores, beside the approve command and with the id the
+    /// same file holds. `--json` carries that line as its message.
+    #[test]
+    fn the_wait_line_shows_the_stored_approve_clause() {
+        const SHORT_FORM: &str = "approve runs a gap-closure pass; it does not finish the run";
+        let dir = tempfile::tempdir().unwrap();
+        let (root, phase) = (dir.path(), PhaseId::new(5411));
+        let _hold = live_run(root, phase, Stage::Validate, |s| s.gate_pending = true);
+        let (gate, registration) = Gates::open_registered_with_approve_clause(
+            root,
+            phase,
+            Stage::Validate,
+            GateKind::GapsFound,
+            "a gate",
+            Some(SHORT_FORM),
+        )
+        .unwrap();
+        let outcome = wait_short(root, phase);
+        let line = validate_gate_line(
+            phase,
+            gate.gate_id.as_str(),
+            "approve runs a gap-closure pass; it does not finish the run; ",
+        );
+        assert_eq!(outcome.line, line);
+        assert_eq!(outcome.json(phase)["message"], line);
+        registration.finish();
+    }
+
+    /// 56 D-22: a gate file without the key, as an older binary writes it, or with a
+    /// blank one, leaves the line exactly as it was.
+    #[test]
+    fn a_gate_without_the_key_leaves_the_wait_line_as_it_was() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, phase) = (dir.path(), PhaseId::new(5412));
+        let _hold = live_run(root, phase, Stage::Validate, |s| s.gate_pending = true);
+        let id = gate_of(root, phase, Stage::Validate, GateKind::GapsFound);
+        let path = Gates::gate_path(root, phase, Stage::Validate);
+        let mut file: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(file.get("approve_clause").is_none(), "premise: {file}");
+        let line = validate_gate_line(phase, id.as_str(), "");
+        assert_eq!(wait_short(root, phase).line, line);
+        file["approve_clause"] = " \n".into();
+        std::fs::write(&path, file.to_string()).unwrap();
+        assert_eq!(wait_short(root, phase).line, line, "a blank clause");
+    }
+
+    /// T-56-31: whatever text a gate file's `approve_clause` holds, the line stays one
+    /// line without control characters, bounded, and ends with the gate's own answers.
+    #[test]
+    fn any_stored_approve_clause_prints_as_one_bounded_line() {
+        use proptest::prelude::*;
+        let phase = PhaseId::new(7);
+        let outcome = |approve_clause: Option<String>| {
+            let gate = PendingGate::Read {
+                stage: Stage::Validate,
+                kind: Some(GateKind::GapsFound),
+                gate_id: "g1".to_string(),
+                approve_clause,
+            };
+            gate_outcome(StopKind::GateOpen, phase, Stage::Validate, &gate)
+        };
+        let plain = validate_gate_line(phase, "g1", "");
+        let (lead, answers) = plain.split_once(" \u{2014} ").unwrap();
+        let config = proptest::test_runner::Config {
+            failure_persistence: None,
+            ..proptest::test_runner::Config::default()
+        };
+        proptest!(config, |(
+            head in "[a-z]{1,8}",
+            text in proptest::collection::vec(any::<char>(), 0..400),
+        )| {
+            let stored: String = head.chars().chain(['\u{1b}', '\n']).chain(text).collect();
+            let outcome = outcome(Some(stored));
+            let line = &outcome.line;
+            prop_assert!(!line.contains(char::is_control), "{line:?}");
+            let lead = format!("{lead} \u{2014} {head} ");
+            prop_assert!(line.starts_with(&lead), "{line:?}");
+            prop_assert!(line.ends_with(&format!("; {answers}")), "{line:?}");
+            let added = line.chars().count() - plain.chars().count();
+            prop_assert!(added <= REASON_CHARS + 2, "{added} characters added");
+            prop_assert_eq!(outcome.gate_id.as_deref(), Some("g1"));
+        });
+    }
+
     /// Item 2 (operator, 2026-12-16): a rate-limit-kind gate also holds a utilization
     /// stop, so `wait` words it as a usage-limit gate, never "rate-limited"; the exit
     /// code is unchanged.
@@ -3740,6 +3841,7 @@ mod tests {
             stage: Stage::Code,
             kind: Some(GateKind::RateLimit),
             gate_id: "g1".to_string(),
+            approve_clause: None,
         };
         let outcome = gate_outcome(StopKind::RateLimitGate, PhaseId::new(7), Stage::Code, &gate);
         assert!(

@@ -3683,6 +3683,9 @@ pub(crate) enum PendingGate {
         kind: Option<GateKind>,
         /// The gate's id as its file records it.
         gate_id: String,
+        /// What an approve does in a few words, from the same read as the id (56 D-22);
+        /// `None` for a gate that stores none. File text, so escape it to print it.
+        approve_clause: Option<String>,
     },
     /// The one read of the gate file found it and it does not parse, or the read
     /// failed other than as not found, so no answer can be written to it.
@@ -3726,6 +3729,7 @@ fn pending_gate_from_read(
                 stage,
                 kind: gate.gate_kind,
                 gate_id: gate.gate_id,
+                approve_clause: None,
             },
             None => PendingGate::Unreadable,
         },
@@ -3745,6 +3749,7 @@ pub(crate) fn gate_answer_clause(gate: &PendingGate, phase: PhaseId) -> String {
             stage,
             kind,
             gate_id,
+            ..
         } => (stage, *kind, gate_id),
         PendingGate::Unreadable => {
             return format!(
@@ -5043,8 +5048,8 @@ fn run_look(row: &RunStatus) -> crate::render::RunLook {
 }
 
 /// What a pending approval gate is, as a headline names what the run waits on.
-fn pending_gate_word(gate: &PendingGate) -> &'static str {
-    match gate {
+fn pending_gate_word(gate: &PendingGate) -> String {
+    let word = match gate {
         PendingGate::Read {
             kind: Some(GateKind::RateLimit),
             ..
@@ -5060,7 +5065,8 @@ fn pending_gate_word(gate: &PendingGate) -> &'static str {
         PendingGate::Read { .. } | PendingGate::StageUnknown => "gate",
         PendingGate::Unreadable => "unreadable gate",
         PendingGate::NotWritten => "gate opening",
-    }
+    };
+    word.to_string()
 }
 
 /// [auto] Research open question 4: `reviewing, round n of cap` for a `review_started`
@@ -10554,6 +10560,7 @@ mod tests {
                 stage,
                 kind: Some(GateKind::StageFailure),
                 gate_id: "g414".to_owned(),
+                approve_clause: None,
             }
         );
     }
@@ -10570,6 +10577,7 @@ mod tests {
                     stage: Stage::Validate,
                     kind: Some(kind),
                     gate_id: "g484".to_owned(),
+                    approve_clause: None,
                 },
                 phase,
             )
@@ -28245,7 +28253,180 @@ recalibration: the run ended after 20 answers and Jev resumed on the thresholds 
             stage: Stage::Code,
             kind: Some(GateKind::RateLimit),
             gate_id: "g1".to_string(),
+            approve_clause: None,
         };
         assert_eq!(pending_gate_word(&gate), "usage limit");
+    }
+
+    /// #459 (56 D-22): the default headline and `--verbose` both name the kind of a
+    /// verification gate, in words written here by hand; `--verbose` keeps
+    /// `gate: pending` before it. Controls: every other kind, and a file without one,
+    /// keeps the word it had.
+    #[test]
+    fn status_names_the_kind_of_every_verification_gate() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (phase, stage) = (PhaseId::new(459), Stage::Validate);
+        let mut state = State::new(phase, AgentKind::Claude, Mode::Supervise, root.into());
+        state.stage = stage;
+        state.gate_pending = true;
+        let verification = [
+            (GateKind::CleanPass, "clean pass"),
+            (GateKind::GapsFound, "gaps found"),
+            (GateKind::ReverifyNeeded, "reverify needed"),
+            (GateKind::HumanNeeded, "human needed"),
+            (GateKind::DisagreementOverPassed, "disagreement over passed"),
+            (
+                GateKind::DisagreementOverHumanNeeded,
+                "disagreement over human needed",
+            ),
+            (GateKind::ReaderFailure, "reader failure"),
+            (GateKind::AmbiguousVerdict, "ambiguous verdict"),
+            (GateKind::FailureCap, "failure cap"),
+            (GateKind::NoGapClosurePlan, "no gap closure plan"),
+        ]
+        .map(|(kind, words)| {
+            (
+                Some(kind),
+                format!("gate: {words}"),
+                format!("gate: pending ({words})"),
+            )
+        });
+        let others = [
+            (Some(GateKind::StageFailure), "stage failed", true),
+            (Some(GateKind::RateLimit), "usage limit", true),
+            (Some(GateKind::Question), "question", true),
+            (Some(GateKind::Preflight), "gate", false),
+            (None, "gate", false),
+        ]
+        .map(|(kind, word, named)| {
+            let pending = if named {
+                format!("gate: pending ({word})")
+            } else {
+                "gate: pending".to_string()
+            };
+            (kind, word.to_string(), pending)
+        });
+        let rows: Vec<_> = verification.into_iter().chain(others).collect();
+        assert_eq!(
+            rows.len(),
+            crate::test_support::every_gate_kind().len(),
+            "a row for every kind"
+        );
+        for (kind, headline_words, verbose_words) in rows {
+            let registration = registered_gate_of(root, phase, stage, kind, "a gate");
+            let gate = read_pending_gate(root, phase, Some(stage));
+            assert!(
+                matches!(gate, PendingGate::Read { .. }),
+                "premise: {gate:?}"
+            );
+            let row = RunStatus::Live {
+                pid: Some(42),
+                stage: Some(stage),
+                gate_pending: true,
+                gate: Some(gate),
+                question: None,
+            };
+            let (headline, _) = status_headline(phase, &row, Some(&state), &[], None, None, 0);
+            assert!(
+                headline.contains(&format!(" · waiting for you: {headline_words} · ")),
+                "{kind:?}: {headline}"
+            );
+            let verbose = status_state_lines(root, &state, None, None);
+            assert_eq!(
+                verbose[0],
+                format!("  stage: validate | mode: supervise | {verbose_words}"),
+                "{kind:?}"
+            );
+            registration.finish();
+        }
+    }
+
+    /// 56 D-22: the short form is for the `wait` line alone. `status` in both forms, the
+    /// row line the refusals print and the `pause` refusal keep the text they had.
+    /// Control: `wait` prints it for the same gate.
+    #[test]
+    fn the_status_and_refusal_lines_do_not_carry_the_short_form() {
+        const NAME: &str =
+            "commands::tests::the_status_and_refusal_lines_do_not_carry_the_short_form";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            run_runner_liveness_child(NAME, &[]);
+            return;
+        }
+        const SHORT: &str = "approve runs a gap-closure pass; it does not finish the run";
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (phase, stage) = (PhaseId::new(5413), Stage::Validate);
+        let _hold = live_run(root, phase, stage, |state| state.gate_pending = true);
+        let (opened, registration) = Gates::open_registered_with_approve_clause(
+            root,
+            phase,
+            stage,
+            GateKind::GapsFound,
+            "a gate",
+            Some(SHORT),
+        )
+        .unwrap();
+        let id = &opened.gate_id;
+        let answers = format!(
+            "answer it with `devflow gate approve {phase} --stage validate --gate-id {id}` or \
+             `devflow gate reject {phase} --stage validate --gate-id {id} --note <reason>`; end \
+             it with `devflow gate abort {phase} --stage validate --gate-id {id}` or `devflow \
+             stop --phase {phase}`"
+        );
+
+        let waited = crate::wait::wait(
+            root,
+            phase,
+            &crate::wait::WaitFrom::Now,
+            std::time::Instant::now() + std::time::Duration::from_secs(2),
+        );
+        assert!(waited.line.contains(SHORT), "control: {}", waited.line);
+
+        let row = run_status(root, phase, &existing_state(root, phase)).expect("a live row");
+        for line in [row.line(phase), row.line_reviewing(phase, None)] {
+            assert!(
+                line.ends_with(&format!(
+                    ", waiting at its validate gate \u{2014} {answers}"
+                )),
+                "{line}"
+            );
+        }
+        let pause = pause_report(root, phase)
+            .expect_err("a pause at a gate is refused")
+            .to_string();
+        assert!(pause.contains(&answers), "{pause}");
+        for text in [
+            pause,
+            status_report(root, false, false).unwrap(),
+            status_report(root, true, false).unwrap(),
+        ] {
+            assert!(!text.contains(SHORT), "{text}");
+        }
+        registration.finish();
+    }
+
+    /// 56 D-22: the short form comes from the text that gave the gate's id. The path
+    /// holds no file, so a second read could not find it.
+    #[test]
+    fn the_short_form_comes_from_the_read_that_gave_the_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut file: serde_json::Value =
+            serde_json::from_str(&gate_file_text(Stage::Validate, "g541")).unwrap();
+        file["approve_clause"] = "approve finishes the run".into();
+        let pending = pending_gate_from_read(
+            &dir.path().join("gate.json"),
+            Stage::Validate,
+            |_: &Path| Ok(file.to_string()),
+        );
+        assert_eq!(
+            pending,
+            PendingGate::Read {
+                stage: Stage::Validate,
+                kind: Some(GateKind::StageFailure),
+                gate_id: "g541".to_owned(),
+                approve_clause: Some("approve finishes the run".to_owned()),
+            }
+        );
     }
 }
