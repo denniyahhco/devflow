@@ -105,21 +105,81 @@ pub(crate) fn ensure_ask_registration(agent: AgentKind) -> Result<(), CliError> 
         .map_err(|why| CliError::Message(format!("refusing to launch `{agent}`: {why}")))
 }
 
-/// The integration trunk `start` forks from (45-01 / D-01), resolved once: the resolver
-/// is fail-hard on an explicitly supplied value, and a configured base must also be a
-/// local branch ([`ensure_base_is_a_local_branch`]). The default path keeps its
-/// fall-open for a clone with no local `develop`. Shared by `start` and its dry run
-/// (52.1 D-27), so both refuse the same base the same way.
+/// Where the base of a `start` came from (D-12). Core's `BaseBranchSource` is public and
+/// exhaustive and knows no flag, so `--base` is a source here only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StartBaseSource {
+    /// `--base`, which applies to one run.
+    Flag,
+    /// `DEVFLOW_BASE_BRANCH`.
+    Environment,
+    /// `devflow.toml`'s `base_branch`.
+    File,
+    /// No source names a base: `develop`.
+    Default,
+}
+
+impl StartBaseSource {
+    /// The source as the operator knows it.
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            StartBaseSource::Flag => "--base",
+            StartBaseSource::Environment => "DEVFLOW_BASE_BRANCH",
+            StartBaseSource::File => "devflow.toml (base_branch)",
+            StartBaseSource::Default => "built-in default",
+        }
+    }
+}
+
+/// The branch a `start` forks from and is measured against, and where its name came from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StartBase {
+    /// The branch name.
+    pub(crate) value: String,
+    /// Where the name came from.
+    pub(crate) source: StartBaseSource,
+}
+
+/// The base `start` forks from (45-01 / D-01), resolved once, in the order of D-12:
+/// `flag` (`--base`), `DEVFLOW_BASE_BRANCH`, `devflow.toml`, `develop`. An explicitly
+/// supplied value is refused rather than replaced, and it must also be a local branch
+/// ([`ensure_base_is_a_local_branch`]). The default path keeps its fall-open for a clone
+/// with no local `develop`. Shared by `start` and its dry run (52.1 D-27), so both refuse
+/// the same base the same way.
+///
+/// With `flag` the configured base is never read: the resolver returns an error for a bad
+/// value, which the flag outranks.
 ///
 /// [`ensure_base_is_a_local_branch`]: crate::commands::ensure_base_is_a_local_branch
 pub(crate) fn resolve_start_base(
     project_root: &Path,
-) -> Result<devflow_core::config::ResolvedBaseBranch, CliError> {
-    let resolved = devflow_core::config::base_branch(project_root).map_err(CliError::Message)?;
-    if resolved.source != devflow_core::config::BaseBranchSource::Default {
-        crate::commands::ensure_base_is_a_local_branch(project_root, &resolved.value)?;
+    flag: Option<&str>,
+) -> Result<StartBase, CliError> {
+    use devflow_core::config::{self, BaseBranchSource};
+    let base = match flag {
+        Some(value) => {
+            config::validate_base_branch(value).map_err(CliError::Message)?;
+            StartBase {
+                value: value.to_string(),
+                source: StartBaseSource::Flag,
+            }
+        }
+        None => {
+            let resolved = config::base_branch(project_root).map_err(CliError::Message)?;
+            StartBase {
+                value: resolved.value,
+                source: match resolved.source {
+                    BaseBranchSource::Env => StartBaseSource::Environment,
+                    BaseBranchSource::ConfigFile => StartBaseSource::File,
+                    BaseBranchSource::Default => StartBaseSource::Default,
+                },
+            }
+        }
+    };
+    if base.source != StartBaseSource::Default {
+        crate::commands::ensure_base_is_a_local_branch(project_root, &base.value)?;
     }
-    Ok(resolved)
+    Ok(base)
 }
 
 // ---------------------------------------------------------------------------
