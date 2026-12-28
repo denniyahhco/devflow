@@ -20642,10 +20642,11 @@ mod tests {
         .map_err(|err| err.to_string())
     }
 
-    /// 56 D-13.1 (T-56-18): the base gets a commit between the resolve and the fork, one
-    /// whose ROADMAP no longer names the phase. In both fork modes the start checks, forks
-    /// from and records the earlier commit. Controls: the base's tip is another commit at
-    /// the end, and the reachability check refuses that one.
+    /// 56 D-13.1, D-10 (T-56-18, T-56-26): the base gets a commit between the resolve and
+    /// the fork, one whose ROADMAP no longer names the phase and which drops the planning
+    /// config. In both fork modes an auto start checks, forks from and records the earlier
+    /// commit. Controls: the base's tip is another commit at the end, and both checks refuse
+    /// that one.
     #[test]
     fn a_base_that_moves_after_the_resolve_changes_nothing() {
         const NAME: &str = "commands::tests::a_base_that_moves_after_the_resolve_changes_nothing";
@@ -20665,8 +20666,9 @@ mod tests {
             let moved_root = root.to_path_buf();
             set_after_base_resolve(move || {
                 std::fs::write(moved_root.join(".planning/ROADMAP.md"), "# Roadmap\n").unwrap();
+                std::fs::remove_file(moved_root.join(".planning/config.json")).unwrap();
                 for args in [
-                    &["add", ".planning/ROADMAP.md"][..],
+                    &["add", "-A", ".planning"][..],
                     &["commit", "-q", "-m", "the base moves"][..],
                 ] {
                     let status = devflow_core::test_support::git_command(&moved_root)
@@ -20681,7 +20683,7 @@ mod tests {
                 root,
                 phase,
                 AgentKind::Codex,
-                Mode::Supervise,
+                Mode::Auto,
                 worktree,
                 false,
                 None,
@@ -20701,6 +20703,11 @@ mod tests {
             assert!(
                 ensure_phase_reachable_on_base(root, phase, DEVELOP, &base).is_err(),
                 "{case}: control: the moved base still has the phase"
+            );
+            assert_eq!(
+                crate::setup::base_config(root, &base),
+                Ok(crate::setup::BaseConfig::Missing),
+                "{case}: control: the moved base still has a planning config"
             );
             let branch = format!("{FEATURE_PREFIX}phase-{}", phase.padded());
             assert_eq!(
