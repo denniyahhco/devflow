@@ -1072,7 +1072,8 @@ Docs that state what changes: OPERATIONS.md 40, 44, 60 (command table), 593-603 
    - Unclear: whether naming `--delete-unmerged-branch <branch>` should be enough when the merge cannot be checked.
    - Recommendation: yes. Without the flag, keep the branch and say why. With it, delete. This removes no safeguard, since the operator names the branch.
      It changes what a destructive verb does, so the operator should confirm it.
-   - **RESOLVED:** the flag proceeds with a warning. Answered by Jev (auto-answer, `18f4564fbe71fbf7`), not by the operator; planned as 56-10 Task 3.
+   - **RESOLVED:** D-13.5 governs: discard refuses while the base is gone, with the flag or without it, and the way on is to recreate the base (56-10 Task 2).
+     Jev's auto-answer (`18f4564fbe71fbf7`: the flag proceeds with a warning) contradicted D-13.5 and was dropped in the replan (`56-REVIEWS.md` R1).
 2. **Does the runner's own config check also start to require an object?**
    - Known: D-10 describes it as the same test, and it is not.
    - Recommendation: leave the runner's check as it is, and only add the base name and `devflow init` to its message, as D-10 allows. A non-object file cannot

@@ -22,3 +22,20 @@
 - Plan review (2026-12-28): one challenge round on Codex and Antigravity against a94d90c, in `56-REVIEWS.md`. [auto] The
   directions R1 to R9 go to a replan through `devflow resume --phase 56 --reviews`. One finding predates the phase and is
   filed as devflow#653.
+
+## Replan from the review (`/gsd-plan-phase 56 --reviews`, 2026-12-28)
+
+- R1 to R9 of `56-REVIEWS.md` are in the plans; each changed plan has a Review Dispositions Ledger. Still 18 plans in 10
+  waves. Plans 03, 07, 13, 16 and 18 did not change. No question was asked in this run.
+- Jev's discard answer (`18f4564fbe71fbf7`) is dropped: discard refuses while the recorded base is gone, with
+  `--delete-unmerged-branch` too (D-13.5). Research Open Question 1 now says so.
+- Plan check: three passes: 3 warnings, then 2 warnings, then passed with 1 note. Static only; nothing was built.
+- [auto] Two planners worked at once on separate plans, because one planner reading everything has died in this project.
+  They ran in the foreground, not under GSD's stall watch, since a one-shot run can end while a background agent works.
+- [auto] `init` picks a base by D-02 as written. In a clone where only origin has `develop` and one local topic branch
+  holds the planning files, that topic branch becomes the base, while doctor and start name
+  `git branch develop origin/develop`. The operator may want to change D-02 here.
+- [auto] On a project that is already set up, `init` says so and exits 0 even with a live run, a dirty tree or another
+  branch checked out (D-08), because it would commit nothing. A different `DEVFLOW_BASE_BRANCH` still refuses (D-07).
+- [auto] A branch the merged-branch sweep keeps because the project's base is gone does not make `cleanup` fail.
+- Accepted: a `start` or a second `init` can race with `init` (T-56-50). The base fast-forward race is #653.

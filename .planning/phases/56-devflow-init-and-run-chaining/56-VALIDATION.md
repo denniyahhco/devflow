@@ -44,7 +44,7 @@ The commands live in each task's `<verify>` block, each with its `<fails_when>`;
 |---------|------|------|-------------|------------|-----------|-------------------|--------|
 | 56-01-01 | 01 | 1 | #207, #186 | T-56-01, T-56-02, T-56-03 (plan) | unit | 1 command(s) in 56-01-PLAN.md Task 1 | ⬜ pending |
 | 56-01-02 | 01 | 1 | #207, #186 | T-56-01, T-56-02, T-56-03 (plan) | unit | 1 command(s) in 56-01-PLAN.md Task 2 | ⬜ pending |
-| 56-01-03 | 01 | 1 | #207, #186 | T-56-01, T-56-02, T-56-03 (plan) | unit, semver | 2 command(s) in 56-01-PLAN.md Task 3 | ⬜ pending |
+| 56-01-03 | 01 | 1 | #207, #186 | T-56-01, T-56-02, T-56-03, T-56-44 (plan) | unit, semver | 2 command(s) in 56-01-PLAN.md Task 3 | ⬜ pending |
 | 56-02-01 | 02 | 1 | #423 | T-56-04, T-56-05, T-56-06 (plan) | e2e / integration | 1 command(s) in 56-02-PLAN.md Task 1 | ⬜ pending |
 | 56-02-02 | 02 | 1 | #423 | T-56-04, T-56-05, T-56-06 (plan) | unit | 1 command(s) in 56-02-PLAN.md Task 2 | ⬜ pending |
 | 56-02-03 | 02 | 1 | #423 | T-56-04, T-56-05, T-56-06 (plan) | e2e / integration | 2 command(s) in 56-02-PLAN.md Task 3 | ⬜ pending |
@@ -62,13 +62,13 @@ The commands live in each task's `<verify>` block, each with its `<fails_when>`;
 | 56-07-01 | 07 | 3 | #207, #186 | T-56-17, T-56-18, T-56-19 (plan) | unit, e2e / integration | 1 command(s) in 56-07-PLAN.md Task 1 | ⬜ pending |
 | 56-07-02 | 07 | 3 | #207, #186 | T-56-17, T-56-18, T-56-19 (plan) | unit, e2e / integration | 1 command(s) in 56-07-PLAN.md Task 2 | ⬜ pending |
 | 56-07-03 | 07 | 3 | #207, #186 | T-56-17, T-56-18, T-56-19 (plan) | unit, e2e / integration | 2 command(s) in 56-07-PLAN.md Task 3 | ⬜ pending |
-| 56-08-01 | 08 | 3 | #186, #207 | T-56-20, T-56-21, T-56-40 (plan) | unit | 1 command(s) in 56-08-PLAN.md Task 1 | ⬜ pending |
+| 56-08-01 | 08 | 3 | #186, #207 | T-56-20, T-56-21, T-56-40, T-56-45 (plan) | unit | 1 command(s) in 56-08-PLAN.md Task 1 | ⬜ pending |
 | 56-08-02 | 08 | 3 | #186, #207 | T-56-20, T-56-21, T-56-40 (plan) | unit | 2 command(s) in 56-08-PLAN.md Task 2 | ⬜ pending |
 | 56-09-01 | 09 | 4 | #207, #186 | T-56-22, T-56-23 (plan) | unit, e2e / integration | 1 command(s) in 56-09-PLAN.md Task 1 | ⬜ pending |
 | 56-09-02 | 09 | 4 | #207, #186 | T-56-22, T-56-23 (plan) | unit, e2e / integration | 2 command(s) in 56-09-PLAN.md Task 2 | ⬜ pending |
-| 56-10-01 | 10 | 4 | #186 | T-56-24, T-56-25 (plan) | e2e / integration | 1 command(s) in 56-10-PLAN.md Task 1 | ⬜ pending |
-| 56-10-02 | 10 | 4 | #186 | T-56-24, T-56-25 (plan) | e2e / integration | 1 command(s) in 56-10-PLAN.md Task 2 | ⬜ pending |
-| 56-10-03 | 10 | 4 | #186 | T-56-24, T-56-25 (plan) | unit, e2e / integration | 2 command(s) in 56-10-PLAN.md Task 3 | ⬜ pending |
+| 56-10-01 | 10 | 4 | #186 | T-56-24, T-56-42 (plan) | e2e / integration | 1 command(s) in 56-10-PLAN.md Task 1 | ⬜ pending |
+| 56-10-02 | 10 | 4 | #186 | T-56-24, T-56-42 (plan) | e2e / integration | 1 command(s) in 56-10-PLAN.md Task 2 | ⬜ pending |
+| 56-10-03 | 10 | 4 | #186 | T-56-24, T-56-43 (plan) | unit, e2e / integration | 2 command(s) in 56-10-PLAN.md Task 3 | ⬜ pending |
 | 56-11-01 | 11 | 5 | #261 | T-56-26, T-56-27, T-56-28 (plan) | unit, e2e / integration | 1 command(s) in 56-11-PLAN.md Task 1 | ⬜ pending |
 | 56-11-02 | 11 | 5 | #261 | T-56-26, T-56-27, T-56-28 (plan) | unit, e2e / integration | 1 command(s) in 56-11-PLAN.md Task 2 | ⬜ pending |
 | 56-11-03 | 11 | 5 | #261 | T-56-26, T-56-27, T-56-28 (plan) | unit | 2 command(s) in 56-11-PLAN.md Task 3 | ⬜ pending |
@@ -76,11 +76,11 @@ The commands live in each task's `<verify>` block, each with its `<fails_when>`;
 | 56-12-02 | 12 | 6 | #261 | T-56-29, T-56-30 (plan) | unit, e2e / integration | 2 command(s) in 56-12-PLAN.md Task 2 | ⬜ pending |
 | 56-13-01 | 13 | 7 | #541, #459 | T-56-31, T-56-32 (plan) | unit | 1 command(s) in 56-13-PLAN.md Task 1 | ⬜ pending |
 | 56-13-02 | 13 | 7 | #541, #459 | T-56-31, T-56-32 (plan) | unit, e2e / integration | 2 command(s) in 56-13-PLAN.md Task 2 | ⬜ pending |
-| 56-14-01 | 14 | 7 | #261 | T-56-33, T-56-34, T-56-35 (plan) | unit, e2e / integration | 1 command(s) in 56-14-PLAN.md Task 1 | ⬜ pending |
-| 56-14-02 | 14 | 7 | #261 | T-56-33, T-56-34, T-56-35 (plan) | unit, e2e / integration | 1 command(s) in 56-14-PLAN.md Task 2 | ⬜ pending |
-| 56-14-03 | 14 | 7 | #261 | T-56-33, T-56-34, T-56-35 (plan) | unit | 1 command(s) in 56-14-PLAN.md Task 3 | ⬜ pending |
-| 56-15-01 | 15 | 8 | #261 | T-56-36, T-56-37 (plan) | unit, e2e / integration | 1 command(s) in 56-15-PLAN.md Task 1 | ⬜ pending |
-| 56-15-02 | 15 | 8 | #261 | T-56-36, T-56-37 (plan) | unit, e2e / integration | 2 command(s) in 56-15-PLAN.md Task 2 | ⬜ pending |
+| 56-14-01 | 14 | 7 | #261 | T-56-33, T-56-34, T-56-35, T-56-51, T-56-52, T-56-53 (plan) | unit, e2e / integration | 1 command(s) in 56-14-PLAN.md Task 1 | ⬜ pending |
+| 56-14-02 | 14 | 7 | #261 | T-56-33, T-56-34, T-56-35, T-56-51, T-56-52, T-56-53 (plan) | unit, e2e / integration | 1 command(s) in 56-14-PLAN.md Task 2 | ⬜ pending |
+| 56-14-03 | 14 | 7 | #261 | T-56-33, T-56-34, T-56-35, T-56-51, T-56-52, T-56-53 (plan) | unit, property, e2e / integration | 1 command(s) in 56-14-PLAN.md Task 3 | ⬜ pending |
+| 56-15-01 | 15 | 8 | #261 | T-56-36, T-56-37, T-56-50 (plan) | unit, e2e / integration | 1 command(s) in 56-15-PLAN.md Task 1 | ⬜ pending |
+| 56-15-02 | 15 | 8 | #261 | T-56-36, T-56-37, T-56-50 (plan) | unit, e2e / integration | 2 command(s) in 56-15-PLAN.md Task 2 | ⬜ pending |
 | 56-16-01 | 16 | 9 | #207 | T-56-38 (plan) | e2e / integration | 1 command(s) in 56-16-PLAN.md Task 1 | ⬜ pending |
 | 56-16-02 | 16 | 9 | #207 | T-56-38 (plan) | unit | 1 command(s) in 56-16-PLAN.md Task 2 | ⬜ pending |
 | 56-17-01 | 17 | 10 | #261, #423, #186, #207, #541, #459, #479, #478, #556 | T-56-39 (plan) | unit, e2e / integration | 1 command(s) in 56-17-PLAN.md Task 1 | ⬜ pending |
@@ -94,20 +94,20 @@ Test names are proposals. "New" means the file or test does not exist yet.
 
 | Req | Behavior | Type | Where | Exists? |
 |-----|----------|------|-------|---------|
-| #261 D-01..D-04 | base choice, key insertion, refusals leave HEAD, index, tree and `devflow.toml` unchanged | e2e and unit | `tests/init_e2e.rs`, `init::tests` | New |
-| #261 D-05..D-08 | commit of `.gitignore` only; hook rejection then retry; second run says set up | e2e | `tests/init_e2e.rs` | New |
-| #261 D-09 | setup section: each failed check and its fix; none failed after `init`; topic checkout not reported as set up | unit and e2e | `setup::tests`, `tests/doctor_json_e2e.rs` | Extend |
-| #261 D-10, D-11 | missing, unparsable and non-object config; no `develop`; not a work tree; nothing left behind | e2e | `tests/start_refusals_e2e.rs` | Extend |
+| #261 D-01..D-04 | base choice, key insertion, refusals leave HEAD, index, tree and `devflow.toml` unchanged; a base with a broken planning config refused before "already set up" and before a retry, and a `devflow.toml` with a wrong-typed key before "already set up"; doctor, start and init name the same way out, for a base that only origin has too (56-14, 56-15) | e2e and unit | `tests/init_e2e.rs`, `init::tests` | New |
+| #261 D-05..D-08 | commit of `.gitignore` only; hook rejection then retry, each added line once; second run says set up; staged, deleted, unmerged, symlinked, mode-changed and hidden `.gitignore` edits refused; a nested `!` rule refused before any write; a failure after the commit names it; a topic checkout with a set-up base gets devflow.toml only; a differing `DEVFLOW_BASE_BRANCH` refused on a set-up project too | e2e and unit | `tests/init_e2e.rs`, `init::tests`, `setup::tests` | New |
+| #261 D-09 | setup section: each failed check and a fix that works, chosen by finding and by where the base came from; none failed after `init`; topic checkout not reported as set up | unit and e2e | `setup::tests`, `tests/doctor_json_e2e.rs` | Extend |
+| #261 D-10, D-11 | missing, unparsable and non-object config; no `develop`; not a work tree, with no `.devflow/` left there; no branch, worktree or state left behind | e2e | `tests/start_refusals_e2e.rs` | Extend |
 | #261 D-25 | any accepted `devflow.toml` and any legal name round-trips; bytes come back | property | `init::tests` | New |
 | #186 D-12 | flag order; no warning about a value it outranks; `--dry-run`, `--no-worktree` | e2e | `tests/start_refusals_e2e.rs` | Extend |
 | #186 D-13.1-3 | base moved between resolution and fork; base held by another worktree; working advice in refusals | unit and e2e | `commands::tests`, `preflight::tests` | Extend |
-| #186 D-13.4 | base deleted: counts, review base, orphan check, idle-timeout log use the fork commit with a notice; stop after a rebase | unit | `git::tests`, `agent_result::tests`, `monitor::tests`, `review::tests` | Extend |
-| #186 D-13.5 | `cleanup` and `discard` keep the branch and say the merge cannot be checked | e2e | `tests/cleanup_rules_e2e.rs`, `tests/discard_debris_e2e.rs` | Extend |
+| #186 D-13.4 | base deleted: counts, review base, orphan check, idle-timeout log use the fork commit with a notice; stop after a rebase, also with a review base recorded; a base deleted after the choice changes no count | unit | `git::tests`, `agent_result::tests`, `monitor::tests`, `review::tests` | Extend |
+| #186 D-13.5 | `cleanup` and `discard` keep the branch and say the merge cannot be checked, `discard` with `--delete-unmerged-branch` too; the merged-branch sweep names the project's base and says when it is gone | e2e and unit | `tests/cleanup_rules_e2e.rs`, `tests/discard_debris_e2e.rs`, `run_ownership::tests` | Extend |
 | #207 D-14 | branch, HEAD and tag on three commits, for `@` and a tag, both fork modes; tag named like the phase branch | e2e and unit | new `tests/base_revision_e2e.rs` | New |
 | #207 D-25 | generated collisions | property | `commands::tests` or `setup::tests` | New |
 | #207 D-14 | no bare revision in production code, with a planted control | source scan | new `tests/bare_revision_scan.rs` | New |
 | #423 D-15..D-17 | table over all sixteen kinds: code, key set, types, `runner_exiting` | unit | `wait::tests` | Extend |
-| #423 D-24 | one history, five kinds, one JSON object each, empty stderr contract | e2e | `tests/wait_e2e.rs` | Extend |
+| #423 D-24 | one history, five kinds, one JSON object each, empty stderr contract; a directory without a project is `no_run`, a missing path an error | e2e | `tests/wait_e2e.rs` | Extend |
 | #541 D-20, D-21 | hand-written clause per status, pass-on-HEAD and review fact; old rule absent at `gaps_found` | unit | `pipeline_outcomes::tests` | Rewrite one test, add one |
 | #541 D-22 | short form stored, read with the id, kept across a refused answer; older gate file leaves the line as today | unit | `gates::tests`, `wait::tests`, `pipeline_gate::tests` | Extend |
 | #541 D-24 | evidence changes after opening: four surfaces keep the clause, approve routes on fresh evidence | e2e | `tests/supervisor_e2e.rs` | Extend |
@@ -116,7 +116,8 @@ Test names are proposals. "New" means the file or test does not exist yet.
 | #478, #556 D-28 | four heading forms found; three near misses refused | unit | `preflight::tests` | Extend |
 
 Failing controls: write each new case first and watch it fail on its message. For D-14 the control is the tag on a different commit: with a tag on the
-branch's own commit the test passes with the bug in place.
+branch's own commit the test passes with the bug in place. For the nested ignore file the control is the same file without its `!` rule, and for the
+retry it is the count of each line, not the count of commits.
 
 ---
 
