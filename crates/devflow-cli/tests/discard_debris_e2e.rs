@@ -779,3 +779,352 @@ fn a_discard_that_cannot_clear_the_state_keeps_the_registry_entry() {
         entry.display()
     );
 }
+
+/// The base the runs below record, a branch most of them delete.
+const TRUNK: &str = "trunk";
+
+/// The uncommitted file each run below leaves in its worktree.
+const UNSAVED: &str = "unsaved.txt";
+
+/// Run git in `dir`, asserting it succeeds; its stdout, trimmed.
+fn git_out(dir: &Path, args: &[&str]) -> String {
+    let output = devflow_core::test_support::git_command(dir)
+        .args(args)
+        .output()
+        .expect("spawn git");
+    assert!(
+        output.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
+
+/// A [`Case`] whose run forked from [`TRUNK`] and has work to lose: a commit that only the
+/// phase branch holds, and [`UNSAVED`] in its worktree. The state records `base`, and the
+/// run finished or stopped. Returns the fork commit too.
+fn case_with_work(phase: PhaseId, base: Option<&str>, finished: bool) -> (Case, String) {
+    let case = Case::new(phase);
+    let branch = case.branch();
+    git(&case.root, &["branch", TRUNK, "develop"]);
+    git(&case.root, &["branch", &branch, TRUNK]);
+    let worktree = devflow_core::worktree::phase_path(&case.root, phase);
+    devflow_core::worktree::add(&case.root, &worktree, &branch, &branch, false).unwrap();
+    git(
+        &worktree,
+        &["commit", "-q", "--allow-empty", "-m", "the run's work"],
+    );
+    fs::write(worktree.join(UNSAVED), "not committed\n").unwrap();
+    let fork = git_out(&case.root, &["rev-parse", "refs/heads/trunk"]);
+    let mut state = devflow_core::state::State::new(
+        phase,
+        devflow_core::state::AgentKind::Claude,
+        devflow_core::mode::Mode::Auto,
+        case.root.clone(),
+    );
+    state.worktree_path = Some(worktree);
+    state.base_branch = base.map(str::to_string);
+    state.base_fork_commit = Some(fork.clone());
+    state.stopped = true;
+    state.finished = finished;
+    devflow_core::workflow::save_state(&state).unwrap();
+    (case, fork)
+}
+
+impl Case {
+    /// The phase's derived branch.
+    fn branch(&self) -> String {
+        format!("feature/phase-{}", self.phase.padded())
+    }
+
+    /// `devflow discard --phase N`, with `--delete-unmerged-branch <named>` when given.
+    fn discard_naming(&self, named: Option<&str>) -> Output {
+        let mut command = self.discard_command();
+        if let Some(named) = named {
+            command.args(["--delete-unmerged-branch", named]);
+        }
+        command.output().expect("run devflow discard")
+    }
+
+    /// A `devflow discard --phase N` child on the repository.
+    fn discard_command(&self) -> std::process::Command {
+        let mut command = common::hermetic_devflow(&self.home);
+        command
+            .args(["discard", "--phase", &self.phase.to_string()])
+            .arg(&self.root)
+            .current_dir(&self.root);
+        command
+    }
+
+    /// What a discard could take: the branch's tip, [`UNSAVED`]'s bytes, the state's.
+    fn work(&self) -> (Option<String>, Option<Vec<u8>>, Option<Vec<u8>>) {
+        let worktree = devflow_core::worktree::phase_path(&self.root, self.phase);
+        let tip = devflow_core::test_support::git_command(&self.root)
+            .args(["rev-parse", "--verify", "--quiet"])
+            .arg(format!("refs/heads/{}", self.branch()))
+            .output()
+            .expect("spawn git rev-parse");
+        (
+            tip.status
+                .success()
+                .then(|| String::from_utf8_lossy(&tip.stdout).trim().to_string()),
+            fs::read(worktree.join(UNSAVED)).ok(),
+            fs::read(devflow_core::workflow::state_path(&self.root, self.phase)).ok(),
+        )
+    }
+
+    /// Asserts `out` refused with everything in `before` still there and no discard
+    /// recorded.
+    fn assert_kept(
+        &self,
+        out: &Output,
+        before: &(Option<String>, Option<Vec<u8>>, Option<Vec<u8>>),
+        why: &str,
+    ) {
+        assert_eq!(&self.work(), before, "{why}: work was lost:\n{}", text(out));
+        assert!(!out.status.success(), "{why}: not refused:\n{}", text(out));
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("nothing was removed"),
+            "{why}:\n{}",
+            text(out)
+        );
+        let log = fs::read_to_string(devflow_core::events::events_path(&self.root));
+        assert!(
+            run_discarded_events(&log.unwrap_or_default()).is_empty(),
+            "{why}: a refused discard is recorded"
+        );
+    }
+}
+
+/// D-13.5: with the recorded base deleted, nothing says whether the branch is merged, and
+/// naming the branch does not change that: discard refuses with the flag and without it,
+/// for a finished run and for one that stopped, and says to recreate the base. The run has
+/// a commit and an uncommitted file to lose.
+#[test]
+fn discard_refuses_when_the_base_branch_is_gone_even_with_the_branch_named() {
+    for finished in [true, false] {
+        let (case, _) = case_with_work(PhaseId::new(80), Some(TRUNK), finished);
+        git(&case.root, &["branch", "-q", "-D", TRUNK]);
+        let before = case.work();
+        assert!(
+            before.0.is_some() && before.1.is_some() && before.2.is_some(),
+            "premise: a branch, an uncommitted file and a state"
+        );
+        for named in [None, Some(case.branch())] {
+            let why = format!("finished: {finished}, named: {named:?}");
+            let out = case.discard_naming(named.as_deref());
+            case.assert_kept(&out, &before, &why);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            for fragment in [
+                "cannot be checked for a merge, because the base branch `trunk` no longer exists",
+                "`git branch trunk <commit>`",
+                "run the same command again",
+            ] {
+                assert!(
+                    stderr.contains(fragment),
+                    "{why}: the refusal lacks {fragment:?}:\n{}",
+                    text(&out)
+                );
+            }
+            assert!(
+                String::from_utf8_lossy(&out.stdout).contains(&format!(
+                    "  branch {} (merge not checked, because `trunk` no longer exists)",
+                    case.branch()
+                )),
+                "{why}: the listing does not say the merge was not checked:\n{}",
+                text(&out)
+            );
+            for absent in ["--delete-unmerged-branch", "Make `trunk` resolve"] {
+                assert!(
+                    !text(&out).contains(absent),
+                    "{why}: the output names {absent:?}:\n{}",
+                    text(&out)
+                );
+            }
+        }
+        // The check of the name itself still comes first.
+        let out = case.discard_naming(Some("feature/phase-99"));
+        case.assert_kept(&out, &before, "another phase's branch named");
+        assert!(
+            String::from_utf8_lossy(&out.stderr)
+                .contains("--delete-unmerged-branch names feature/phase-99"),
+            "{}",
+            text(&out)
+        );
+    }
+}
+
+/// D-13.5: the refusal's advice works. With the base recreated by the command it names, at
+/// the fork commit, the same command goes on: with the branch named it removes the run,
+/// and without it (control) it is refused over the unmerged branch, as today.
+#[test]
+fn recreating_the_base_as_discard_says_lets_discard_go_on() {
+    let (case, fork) = case_with_work(PhaseId::new(81), Some(TRUNK), true);
+    git(&case.root, &["branch", "-q", "-D", TRUNK]);
+    let before = case.work();
+    let branch = case.branch();
+    let refused = case.discard_naming(Some(&branch));
+    case.assert_kept(&refused, &before, "the base is gone");
+    let stderr = String::from_utf8_lossy(&refused.stderr).into_owned();
+    let command = stderr
+        .split('`')
+        .find(|part| part.starts_with("git branch "))
+        .unwrap_or_else(|| panic!("no `git branch` command:\n{}", text(&refused)))
+        .replace("<commit>", &fork);
+    let args: Vec<&str> = command.split(' ').skip(1).collect();
+    git(&case.root, &args);
+
+    let out = case.discard_naming(None);
+    case.assert_kept(&out, &before, "control: the branch is not named");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("1 commit not merged into `trunk`"),
+        "control: not today's refusal over an unmerged branch:\n{}",
+        text(&out)
+    );
+
+    let out = case.discard_naming(Some(&branch));
+    assert_eq!(
+        case.work(),
+        (None, None, None),
+        "(branch, uncommitted file, state):\n{}",
+        text(&out)
+    );
+    assert!(out.status.success(), "{}", text(&out));
+}
+
+/// D-13.5: a refusal over a phase branch the primary checkout holds names a switch that
+/// can be made: not to a base that is gone. Control: with the base there it names it.
+#[test]
+fn discard_of_a_checked_out_branch_names_a_possible_switch_when_the_base_is_gone() {
+    for base_gone in [true, false] {
+        let case = Case::new(PhaseId::new(82));
+        git(&case.root, &["branch", TRUNK, "develop"]);
+        git(&case.root, &["checkout", "-q", "-b", &case.branch(), TRUNK]);
+        let mut state = devflow_core::state::State::new(
+            case.phase,
+            devflow_core::state::AgentKind::Claude,
+            devflow_core::mode::Mode::Auto,
+            case.root.clone(),
+        );
+        state.stopped = true;
+        state.base_branch = Some(TRUNK.to_string());
+        devflow_core::workflow::save_state(&state).unwrap();
+        if base_gone {
+            git(&case.root, &["branch", "-q", "-D", TRUNK]);
+        }
+        let before = case.work();
+
+        let out = case.discard_naming(None);
+        case.assert_kept(&out, &before, &format!("base gone: {base_gone}"));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("is checked out in the primary checkout"),
+            "{}",
+            text(&out)
+        );
+        assert_eq!(
+            (
+                stderr.contains("`git switch trunk`"),
+                stderr.contains("Switch that checkout to another branch"),
+            ),
+            (!base_gone, base_gone),
+            "base gone: {base_gone}: (names the base, names any other branch):\n{}",
+            text(&out)
+        );
+    }
+}
+
+/// D-13.5: with the run's state gone, discard compares against the project's base and
+/// names it on a line of its own; once that base is gone too, the refusal names it.
+/// Control: a base the run recorded is not called the project's.
+#[test]
+fn discard_prints_the_project_base_when_the_state_is_gone() {
+    let line = "no run state of phase 83 records a base, so discard uses the project's base \
+                `develop`";
+    let (case, _) = case_with_work(PhaseId::new(83), Some(TRUNK), false);
+    let out = case.discard_naming(None);
+    assert!(
+        !text(&out).contains("project's base"),
+        "control:\n{}",
+        text(&out)
+    );
+
+    fs::remove_file(devflow_core::workflow::state_path(&case.root, case.phase)).unwrap();
+    git(&case.root, &["checkout", "-q", TRUNK]);
+    let before = case.work();
+    let out = case.discard_naming(None);
+    case.assert_kept(&out, &before, "unmerged");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.lines().any(|said| said == line),
+        "no line names the project's base:\n{}",
+        text(&out)
+    );
+
+    git(&case.root, &["branch", "-q", "-D", "develop"]);
+    let out = case.discard_naming(Some(&case.branch()));
+    case.assert_kept(&out, &before, "the project's base is gone");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("because the project's base `develop` no longer exists")
+            && stderr.contains("`git branch develop <commit>`"),
+        "{}",
+        text(&out)
+    );
+}
+
+/// A run's recorded base outranks the project's, so discard says nothing about a bad
+/// project base it does not use. Control: with no recorded base it still warns.
+#[test]
+fn discard_does_not_warn_about_a_bad_project_base_the_run_outranks() {
+    for (recorded, warns) in [(Some(TRUNK), false), (None, true)] {
+        let (case, _) = case_with_work(PhaseId::new(84), recorded, false);
+        let before = case.work();
+        let out = case
+            .discard_command()
+            .env("DEVFLOW_BASE_BRANCH", "main")
+            .output()
+            .expect("run devflow discard");
+        case.assert_kept(&out, &before, "the branch is unmerged");
+        assert_eq!(
+            text(&out).contains("the base branch configuration is invalid"),
+            warns,
+            "recorded base {recorded:?}:\n{}",
+            text(&out)
+        );
+    }
+}
+
+/// A merge check that fails for another reason keeps today's refusal, with the branch
+/// named too: the branch's history has a hole, or the base is a ref to an object the
+/// repository lacks, which git answers neither "yes" nor "no" for.
+#[test]
+fn discard_still_refuses_on_an_unreadable_count() {
+    for hole_in_the_branch in [true, false] {
+        let (case, _) = case_with_work(PhaseId::new(85), Some(TRUNK), false);
+        let worktree = devflow_core::worktree::phase_path(&case.root, case.phase);
+        if hole_in_the_branch {
+            let lost = git_out(&worktree, &["rev-parse", "HEAD"]);
+            git(&worktree, &["commit", "-q", "--allow-empty", "-m", "more"]);
+            let (dir, file) = lost.split_at(2);
+            fs::remove_file(case.root.join(".git/objects").join(dir).join(file)).unwrap();
+        } else {
+            let base = case.root.join(".git/refs/heads").join(TRUNK);
+            fs::write(base, format!("{}\n", "1".repeat(40))).unwrap();
+        }
+        let before = case.work();
+        for named in [None, Some(case.branch())] {
+            let why = format!("hole in the branch: {hole_in_the_branch}, named: {named:?}");
+            let out = case.discard_naming(named.as_deref());
+            case.assert_kept(&out, &before, &why);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                stderr.contains("could not be checked for commits not merged into `trunk` (")
+                    && stderr.contains("Make `trunk` resolve")
+                    && !stderr.contains("no longer exists"),
+                "{why}: not today's refusal:\n{}",
+                text(&out)
+            );
+        }
+    }
+}
