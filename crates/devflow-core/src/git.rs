@@ -226,19 +226,41 @@ impl GitFlow {
         let branch = format!("{}phase-{}", self.config.feature_prefix, phase.padded());
         info!("creating feature branch: {branch}");
         self.git(["checkout", &self.config.develop])?;
-        self.git(["checkout", "-b", &branch])?;
+        let base = Revision::local_branch(&self.config.develop);
+        self.git(["checkout", "-b", &branch, base.as_str()])?;
         Ok(branch)
     }
 
-    /// STUB (56-01 RED): forks as `feature_start` does and ignores `start`.
-    pub fn feature_start_at(&self, phase: PhaseId, _start: &Revision) -> Result<String, GitError> {
-        self.feature_start(phase)
+    /// Create a feature branch at `start` and check it out, in one step.
+    ///
+    /// Unlike [`Self::feature_start`] this never checks the base out, so it
+    /// works while a linked worktree holds the base (D-13.2). Returns an error
+    /// if the branch already exists.
+    pub fn feature_start_at(&self, phase: PhaseId, start: &Revision) -> Result<String, GitError> {
+        let branch = format!("{}phase-{}", self.config.feature_prefix, phase.padded());
+        info!("creating feature branch: {branch} at {start}");
+        self.git(["checkout", "-b", &branch, start.as_str()])?;
+        Ok(branch)
     }
 
-    /// STUB (56-01 RED): resolves the bare name.
+    /// The commit the local branch `name` points to now (D-13.1).
+    ///
+    /// A run resolves its base once and uses this one commit from then on, so a
+    /// base that moves meanwhile changes nothing. A name that is no local branch
+    /// is an error naming it, also when a tag has that name.
     pub fn resolve_local_branch(&self, name: &str) -> Result<Revision, GitError> {
-        let id = self.git_output(["rev-parse", name])?;
-        Ok(Revision::commit(id.trim()))
+        let commit = format!("{}^{{commit}}", Revision::local_branch(name));
+        let output = git_command(&self.root)
+            .args(["rev-parse", "--verify", "--quiet", &commit])
+            .output()?;
+        let id = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if !output.status.success() || id.is_empty() {
+            return Err(GitError::Command(format!(
+                "cannot resolve the local branch `{name}` to a commit: {}",
+                stderr_or_status(&output)
+            )));
+        }
+        Ok(Revision::commit(&id))
     }
 
     /// Create or reset a feature branch, overwriting it if it already exists.
@@ -246,7 +268,8 @@ impl GitFlow {
         let branch = format!("{}phase-{}", self.config.feature_prefix, phase.padded());
         warn!("force-creating feature branch: {branch}");
         self.git(["checkout", &self.config.develop])?;
-        self.git(["checkout", "-B", &branch])?;
+        let base = Revision::local_branch(&self.config.develop);
+        self.git(["checkout", "-B", &branch, base.as_str()])?;
         Ok(branch)
     }
 
