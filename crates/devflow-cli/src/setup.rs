@@ -5,12 +5,17 @@
 //! branch's commit whatever the primary checkout holds. A check git could not answer is
 //! an `Err`, never a "no", and no text here holds an absolute path.
 
-use crate::commands::{GSD_IGNORE_LINES, Severity};
+use crate::commands::{GSD_IGNORE_LINES, GSD_TRACKED_PATHS, Severity};
 use devflow_core::git::{Revision, git_command};
-use std::path::Path;
+use std::os::unix::fs::DirBuilderExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Where GSD keeps a project's planning config, from the repository's root.
 const CONFIG_PATH: &str = ".planning/config.json";
+
+/// The checkout's DevFlow settings, in the project root.
+const DEVFLOW_TOML: &str = "devflow.toml";
 
 /// The ignore rules a set-up base has in its committed tree (D-05), as (a path the rule
 /// must ignore, the `.gitignore` line that does it): [`GSD_IGNORE_LINES`], then the phase
@@ -24,7 +29,7 @@ pub(crate) const SETUP_IGNORE_LINES: [(&str, &str); GSD_IGNORE_LINES.len() + 3] 
     }
     lines[at] = (".worktrees/x", ".worktrees/");
     lines[at + 1] = (".devflow/x", ".devflow/");
-    lines[at + 2] = ("devflow.toml", "devflow.toml");
+    lines[at + 2] = (DEVFLOW_TOML, DEVFLOW_TOML);
     lines
 };
 
@@ -75,21 +80,12 @@ pub(crate) fn is_work_tree(project_root: &Path) -> Result<bool, String> {
 /// Its own test and not the runner's: `gsd_config::auto_chain_active` accepts any JSON
 /// value, `[]` included (D-10).
 pub(crate) fn base_config(project_root: &Path, at: &Revision) -> Result<BaseConfig, String> {
-    let read = |args: &[&str]| {
-        let out = git_command(project_root)
-            .args(args)
-            .output()
-            .map_err(|err| format!("git {}: {err}", args[0]))?;
-        if out.status.success() {
-            return Ok(out.stdout);
-        }
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        Err(format!("git {}: {stderr} ({})", args[0], out.status))
-    };
-    if read(&["ls-tree", "--full-tree", at.as_str(), "--", CONFIG_PATH])?.is_empty() {
+    let entry = ["ls-tree", "--full-tree", at.as_str(), "--", CONFIG_PATH];
+    if git_read(project_root, &entry)?.is_empty() {
         return Ok(BaseConfig::Missing);
     }
-    read(&["show", &format!("{at}:{CONFIG_PATH}")]).map(|bytes| classify_config(&bytes))
+    git_read(project_root, &["show", &format!("{at}:{CONFIG_PATH}")])
+        .map(|bytes| classify_config(&bytes))
 }
 
 /// [`base_config`] over the file's bytes.
@@ -119,40 +115,319 @@ pub(crate) fn base_config_problem(base: &str, source: &str, config: &BaseConfig)
     ))
 }
 
-/// Stub, replaced when the tests below are made to pass.
+/// The output of a read-only `git <args>` at `project_root`, or git's error.
+fn git_read(project_root: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
+    let out = git_command(project_root)
+        .args(args)
+        .output()
+        .map_err(|err| format!("git {}: {err}", args[0]))?;
+    if out.status.success() {
+        return Ok(out.stdout);
+    }
+    Err(git_failure(args[0], &out))
+}
+
+/// What a `git <verb>` that failed said, without the absolute paths in it (T-56-30).
+fn git_failure(verb: &str, out: &std::process::Output) -> String {
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let stderr = without_absolute_paths(stderr.trim());
+    format!("git {verb}: {stderr} ({})", out.status)
+}
+
+/// `text` with `<path>` for each absolute path. One in quotes ends at the closing quote,
+/// any other at the next space.
+fn without_absolute_paths(text: &str) -> String {
+    let mut shown = String::with_capacity(text.len());
+    let mut before = ' ';
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        let quoted = matches!(before, '\'' | '"' | '`');
+        if c != '/' || !(quoted || before.is_whitespace() || "=:(,<".contains(before)) {
+            shown.push(c);
+            before = c;
+            continue;
+        }
+        shown.push_str("<path>");
+        let ends = |c: &char| {
+            if quoted {
+                *c == before
+            } else {
+                c.is_whitespace()
+            }
+        };
+        if let Some(end) = chars.find(ends) {
+            shown.push(end);
+            before = end;
+        }
+    }
+    shown
+}
+
+/// A `.gitignore` in a revision's tree.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CommittedIgnoreFile {
+    /// From the repository's root.
     pub(crate) path: String,
+    /// The mode as git prints it, `100644` for a plain file.
     pub(crate) mode: String,
+    /// The blob's id.
     pub(crate) blob: String,
+    /// The rules. `None` unless this is a regular file, because git reads no rules through
+    /// a symbolic link.
     pub(crate) bytes: Option<Vec<u8>>,
 }
+
+/// The repository's root `.gitignore`, as [`CommittedIgnoreFile::path`] spells it.
+const ROOT_IGNORE: &str = ".gitignore";
+
+/// The `.gitignore` files at `at` that can decide one of [`SETUP_IGNORE_LINES`]: the root
+/// one and one in each directory above a probe. Git consults no other for these paths.
 pub(crate) fn committed_ignore_files(
-    _: &Path,
-    _: &Revision,
+    root: &Path,
+    at: &Revision,
 ) -> Result<Vec<CommittedIgnoreFile>, String> {
-    Ok(Vec::new())
+    let mut args = vec!["ls-tree", "-z", "--full-tree", at.as_str(), "--"];
+    let paths: std::collections::BTreeSet<String> = SETUP_IGNORE_LINES
+        .iter()
+        .flat_map(|(probe, _)| Path::new(probe).ancestors().skip(1))
+        .map(|dir| dir.join(ROOT_IGNORE).display().to_string())
+        .collect();
+    args.extend(paths.iter().map(String::as_str));
+    let mut files = Vec::new();
+    for entry in nul_separated(&git_read(root, &args)?) {
+        // `<mode> SP <type> SP <id> TAB <path>`
+        let parsed = entry.split_once('\t').and_then(|(meta, path)| {
+            let mut fields = meta.split(' ');
+            Some((fields.next()?, fields.next()?, fields.next()?, path))
+        });
+        let Some((mode, kind, blob, path)) = parsed else {
+            return Err(format!("git ls-tree: unexpected entry {entry:?}"));
+        };
+        let bytes = if kind == "blob" && mode.starts_with("100") {
+            Some(git_read(root, &["cat-file", "blob", blob])?)
+        } else {
+            None
+        };
+        files.push(CommittedIgnoreFile {
+            path: path.to_string(),
+            mode: mode.to_string(),
+            blob: blob.to_string(),
+            bytes,
+        });
+    }
+    Ok(files)
 }
+
+/// The entries of git's `-z` output.
+fn nul_separated(output: &[u8]) -> Vec<String> {
+    output
+        .split(|byte| *byte == 0)
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| String::from_utf8_lossy(entry).into_owned())
+        .collect()
+}
+
+/// The [`SETUP_IGNORE_LINES`] whose path nothing in `at`'s committed tree ignores (D-05).
+/// Git judges the rules, so a line spelled another way counts, and one a later or nested
+/// `!` rule takes back does not. Rules in the working tree, in `.git/info/exclude` or in a
+/// global ignore file do not count, because a phase worktree on another machine or branch
+/// has only what the base tracks. A `devflow.toml` the base tracks needs no line (D-06).
+///
+/// With `proposed_root` those bytes stand in for the root `.gitignore` at `at`, and the
+/// nested files stay as committed: `init` asks this before it writes.
 pub(crate) fn missing_ignore_lines(
-    _: &Path,
-    _: &Revision,
-    _: Option<&[u8]>,
+    root: &Path,
+    at: &Revision,
+    proposed_root: Option<&[u8]>,
 ) -> Result<Vec<&'static str>, String> {
-    Ok(Vec::new())
+    let mut files: Vec<(String, Vec<u8>)> = committed_ignore_files(root, at)?
+        .into_iter()
+        .filter(|file| proposed_root.is_none() || file.path != ROOT_IGNORE)
+        .filter_map(|file| Some((file.path, file.bytes?)))
+        .collect();
+    if let Some(bytes) = proposed_root {
+        files.push((ROOT_IGNORE.to_string(), bytes.to_vec()));
+    }
+    let settings = ["ls-tree", "--full-tree", at.as_str(), "--", DEVFLOW_TOML];
+    let settings_tracked = !git_read(root, &settings)?.is_empty();
+    let lines: Vec<_> = SETUP_IGNORE_LINES
+        .into_iter()
+        .filter(|(probe, _)| !(settings_tracked && *probe == DEVFLOW_TOML))
+        .collect();
+    missing_in_scratch(&std::env::temp_dir(), &files, &lines)
 }
+
+/// The `lines` whose probe no rule in `files` ignores, asked of git in a repository of its
+/// own below `parent` that holds only those files and is removed again.
 fn missing_in_scratch(
     parent: &Path,
-    _: &[(String, Vec<u8>)],
-    _: &[(&'static str, &'static str)],
+    files: &[(String, Vec<u8>)],
+    lines: &[(&str, &'static str)],
 ) -> Result<Vec<&'static str>, String> {
-    std::fs::create_dir(parent.join("left")).unwrap();
-    Ok(Vec::new())
+    let unwritten = |err: std::io::Error| {
+        format!("could not write a scratch repository in the temp directory: {err}")
+    };
+    let scratch = ScratchDir::create(parent).map_err(unwritten)?;
+    for (path, bytes) in files {
+        let path = scratch.0.join(path);
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(unwritten)?;
+        }
+        std::fs::write(path, bytes).map_err(unwritten)?;
+    }
+    // No template, so no `info/exclude` and no hooks from this machine.
+    git_read(&scratch.0, &["init", "-q", "--template="])?;
+    let mut missing = Vec::new();
+    for (probe, line) in lines {
+        let out = git_command(&scratch.0)
+            .args(["-c", "core.excludesFile=/dev/null", "check-ignore", "-q"])
+            .args(["--no-index", "--", probe])
+            .output()
+            .map_err(|err| format!("git check-ignore: {err}"))?;
+        match out.status.code() {
+            Some(0) => {}
+            Some(1) => missing.push(*line),
+            _ => return Err(git_failure("check-ignore", &out)),
+        }
+    }
+    Ok(missing)
 }
-pub(crate) fn tracked_derived_files(_: &Path, _: &Revision) -> Result<Vec<String>, String> {
-    Ok(Vec::new())
+
+/// A directory of this process alone, removed with everything in it on drop.
+struct ScratchDir(PathBuf);
+
+impl ScratchDir {
+    /// Make one below `parent`. The temp directory is shared, so a name that exists is
+    /// never used (T-56-29), and nobody else may look in.
+    fn create(parent: &Path) -> std::io::Result<Self> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let since_epoch = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        let dir = parent.join(format!(
+            "devflow-ignore-{}-{}-{}",
+            std::process::id(),
+            since_epoch.as_nanos(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        Ok(Self(dir))
+    }
 }
-fn without_absolute_paths(text: &str) -> String {
-    text.to_string()
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The paths a base must not track: [`GSD_TRACKED_PATHS`] and DevFlow's run files, without
+/// the closing slash, which would hide a symbolic link of that name.
+fn derived_paths() -> impl Iterator<Item = &'static str> {
+    GSD_TRACKED_PATHS
+        .iter()
+        .chain(&[".devflow/"])
+        .map(|path| path.trim_end_matches('/'))
+}
+
+/// Every file of GSD's or DevFlow's own that `at` tracks (D-05): an ignore rule does
+/// nothing for it.
+pub(crate) fn tracked_derived_files(root: &Path, at: &Revision) -> Result<Vec<String>, String> {
+    let mut args = vec!["ls-tree", "-r", "-z", "--name-only", "--full-tree"];
+    args.extend([at.as_str(), "--"]);
+    for path in derived_paths() {
+        args.push(path);
+    }
+    git_read(root, &args).map(|out| nul_separated(&out))
+}
+
+/// The command that makes git forget `files`, which [`tracked_derived_files`] gave. It
+/// names the directory and not each file below it, so no file name needs quoting.
+fn untrack_command(files: &[String]) -> String {
+    let below = |file: &str, dir: &str| {
+        file.strip_prefix(dir)
+            .is_some_and(|rest| rest.starts_with('/'))
+    };
+    let tracked: Vec<_> = derived_paths()
+        .filter(|path| files.iter().any(|file| file == path || below(file, path)))
+        .collect();
+    let recursive = files.iter().any(|file| !tracked.contains(&file.as_str()));
+    let flag = if recursive { "-r " } else { "" };
+    format!("git rm {flag}--cached {}", tracked.join(" "))
+}
+
+/// The setup section of `doctor` (#261, D-09). `None` outside a git work tree. It reads
+/// only: the one thing it writes is a scratch repository in the temp directory.
+pub(crate) fn setup_findings(root: &Path) -> Option<Vec<SetupFinding>> {
+    if !is_work_tree(root).unwrap_or(false) {
+        return None;
+    }
+    let base = devflow_core::config::base_branch(root).ok()?.value;
+    Some(vec![check_ignore_rules(root, &base)])
+}
+
+/// D-09.3: the base's committed tree ignores GSD's and DevFlow's own files and the
+/// checkout's settings, and tracks none of the first two.
+fn check_ignore_rules(root: &Path, base: &str) -> SetupFinding {
+    let at = Revision::local_branch(base);
+    let finding = |severity, detail, repair| SetupFinding {
+        check: "ignore rules",
+        read_from: format!("branch `{base}`"),
+        severity,
+        detail,
+        repair,
+    };
+    let read = missing_ignore_lines(root, &at, None)
+        .and_then(|missing| Ok((missing, tracked_derived_files(root, &at)?)));
+    let (missing, tracked) = match read {
+        Ok(read) => read,
+        Err(why) => {
+            let detail = format!("could not be checked: {why}");
+            return finding(Severity::Problem, detail, None);
+        }
+    };
+    let mut wrong = Vec::new();
+    let mut steps = Vec::new();
+    if !tracked.is_empty() {
+        wrong.push(format!(
+            "it tracks files that GSD or DevFlow writes: {}",
+            quoted_list(&tracked)
+        ));
+        steps.push(format!(
+            "on `{base}`, run `{}` and commit",
+            untrack_command(&tracked)
+        ));
+    }
+    if !missing.is_empty() {
+        wrong.push(format!(
+            "its committed `.gitignore` files do not ignore {}",
+            quoted_list(&missing)
+        ));
+        steps.push("run `devflow init`".to_string());
+    }
+    if wrong.is_empty() {
+        let detail = "GSD's and DevFlow's own files are ignored and untracked".to_string();
+        return finding(Severity::Ok, detail, None);
+    }
+    finding(
+        Severity::Problem,
+        wrong.join(", and "),
+        Some(steps.join(", then ")),
+    )
+}
+
+/// The first five of `items` in backquotes, and how many more there are.
+fn quoted_list<T: std::fmt::Display>(items: &[T]) -> String {
+    const SHOWN: usize = 5;
+    let mut list: Vec<_> = items
+        .iter()
+        .take(SHOWN)
+        .map(|item| format!("`{item}`"))
+        .collect();
+    if items.len() > SHOWN {
+        list.push(format!("and {} more", items.len() - SHOWN));
+    }
+    list.join(", ")
 }
 
 #[cfg(test)]
