@@ -177,7 +177,11 @@ pub(crate) fn resolve_start_base(
         }
     };
     if base.source != StartBaseSource::Default {
-        crate::commands::ensure_base_is_a_local_branch(project_root, &base.value)?;
+        crate::commands::ensure_base_is_a_local_branch(
+            project_root,
+            &base.value,
+            base.source.label(),
+        )?;
     }
     Ok(base)
 }
@@ -1722,6 +1726,109 @@ mod tests {
                 return;
             }
         };
+    }
+
+    /// Local branches `named-by-flag`, `named-by-env` and `named-by-file` beside
+    /// `develop` and `main`.
+    fn init_repo_with_bases(root: &Path) {
+        init_repo(root);
+        for branch in ["named-by-flag", "named-by-env", "named-by-file"] {
+            let made = devflow_core::test_support::git_command(root)
+                .args(["branch", branch])
+                .output()
+                .unwrap();
+            assert!(made.status.success(), "git branch {branch} failed");
+        }
+    }
+
+    /// D-12: the order is `--base`, `DEVFLOW_BASE_BRANCH`, `devflow.toml`, `develop`; each
+    /// source wins over every lower one, set here to another existing branch. The variable
+    /// is set on a child process: one child has it, the other has it empty, which reads as
+    /// unset.
+    #[test]
+    fn start_base_outranks_the_environment_and_the_file() {
+        const NAME: &str = "preflight::tests::start_base_outranks_the_environment_and_the_file";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            for value in ["named-by-env", ""] {
+                let output = run_hermetic_test_in_child(
+                    NAME,
+                    agent_free_git_only_path_dir().path(),
+                    &[("DEVFLOW_BASE_BRANCH", std::ffi::OsStr::new(value))],
+                );
+                devflow_core::test_support::assert_child_ran_exactly_one_passing_test(
+                    &output, NAME,
+                );
+            }
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        init_repo_with_bases(root);
+        let toml = root.join("devflow.toml");
+        std::fs::write(&toml, "base_branch = \"named-by-file\"\n").unwrap();
+        let base = |flag: Option<&str>| {
+            let base = resolve_start_base(root, flag).expect("every named branch exists");
+            (base.value, base.source, base.source.label())
+        };
+        let expected = |value: &str, source, label| (value.to_string(), source, label);
+
+        let flag = expected("named-by-flag", StartBaseSource::Flag, "--base");
+        if std::env::var_os("DEVFLOW_BASE_BRANCH").is_some_and(|value| !value.is_empty()) {
+            assert_eq!(base(Some("named-by-flag")), flag);
+            assert_eq!(
+                base(None),
+                expected(
+                    "named-by-env",
+                    StartBaseSource::Environment,
+                    "DEVFLOW_BASE_BRANCH"
+                )
+            );
+            return;
+        }
+        assert_eq!(base(Some("named-by-flag")), flag);
+        assert_eq!(
+            base(None),
+            expected(
+                "named-by-file",
+                StartBaseSource::File,
+                "devflow.toml (base_branch)"
+            )
+        );
+        std::fs::remove_file(&toml).unwrap();
+        assert_eq!(
+            base(None),
+            expected("develop", StartBaseSource::Default, "built-in default")
+        );
+        assert_eq!(base(Some("named-by-flag")), flag);
+    }
+
+    /// D-12, T-56-14, T-56-15: over any text, `--base` is accepted only when it is exactly
+    /// the name of a local branch other than `main`, and then it is the base as given,
+    /// whatever `devflow.toml` names.
+    #[test]
+    fn start_base_accepts_only_the_exact_name_of_a_local_branch() {
+        use proptest::prelude::*;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        init_repo_with_bases(root);
+        std::fs::write(root.join("devflow.toml"), "base_branch = \"main\"\n").unwrap();
+        let name = proptest::sample::select(vec!["develop", "named-by-flag", "main", "HEAD"]);
+        let before = proptest::sample::select(vec!["", "", "refs/heads/", "heads/", "-", " ", "^"]);
+        let after = proptest::sample::select(vec!["", "", "~0", "^{}", "@{0}", " ", "/", "\n"]);
+        let spelled = (before, name, after)
+            .prop_map(|(before, name, after)| format!("{before}{name}{after}"));
+        let config = proptest::test_runner::Config {
+            failure_persistence: None,
+            ..proptest::test_runner::Config::with_cases(128)
+        };
+        proptest!(config, |(flag in prop_oneof![3 => spelled, 1 => any::<String>()])| {
+            let accepted = resolve_start_base(root, Some(&flag)).ok();
+            let expected = ["develop", "named-by-flag"].contains(&flag.as_str()).then(|| StartBase {
+                value: flag.clone(),
+                source: StartBaseSource::Flag,
+            });
+            prop_assert_eq!(accepted, expected, "--base {:?}", flag);
+        });
     }
 
     /// 14-CR-05: a missing agent binary must fail fast with the actionable
