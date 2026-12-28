@@ -675,20 +675,24 @@ pub(crate) fn start_with_review(
     }
 }
 
-/// #285: files GSD writes on every step, as (a path `git check-ignore --no-index`
-/// probes, the `.gitignore` line that ignores it, which `git ls-files` lists tracked
-/// files under). `.gsd/` is probed through a file GSD writes there.
-const GSD_DERIVED_PATHS: &[(&str, &str)] = &[
+/// #285: files GSD writes on every step and leaves the project to ignore, as (a path
+/// `git check-ignore --no-index` probes, the `.gitignore` line that ignores it). `.gsd/`
+/// is not here: GSD writes its own `.gsd/.gitignore` (56 D-27, #479).
+pub(crate) const GSD_IGNORE_LINES: &[(&str, &str)] = &[
     (".planning/state.json", ".planning/state.json"),
     (".planning/milestone.lock", ".planning/milestone.lock"),
-    (".gsd/dispatch-isolation-sentinel.json", ".gsd/"),
 ];
 
+/// The paths GSD writes to, which `git ls-files` lists tracked files under. `.gsd/` is
+/// here because no ignore rule, GSD's own included, untracks a committed file (56 D-27).
+pub(crate) const GSD_TRACKED_PATHS: &[&str] =
+    &[".planning/state.json", ".planning/milestone.lock", ".gsd/"];
+
 /// #285 (D-13): the warning naming the `.gitignore` lines to add for each of
-/// [`GSD_DERIVED_PATHS`] no ignore rule covers at `project_root` (`check-ignore
+/// [`GSD_IGNORE_LINES`] no ignore rule covers at `project_root` (`check-ignore
 /// --no-index`, so a tracked file is judged by the rules alone), and, under its own
-/// header, `git rm --cached` for each file git tracks under the line (#338 WR-02, F04: every
-/// file under `.gsd/`, not only the probe), since an ignore rule does not apply to a
+/// header, `git rm --cached` for each file git tracks under [`GSD_TRACKED_PATHS`] (#338
+/// WR-02, F04: every file under `.gsd/`), since an ignore rule does not apply to a
 /// tracked file. `None` when all are ignored and untracked or `project_root` is not a git
 /// work tree (start refuses such a root itself). A check git could not answer is named with
 /// its error, never read as a no.
@@ -703,7 +707,7 @@ fn gsd_derived_paths_warning(project_root: &Path) -> Option<String> {
     let mut to_add = Vec::new();
     let mut unchecked = Vec::new();
     let mut untrack = Vec::new();
-    for (probe, line) in GSD_DERIVED_PATHS {
+    for (probe, line) in GSD_IGNORE_LINES {
         match git_command(project_root)
             .args(["check-ignore", "-q", "--no-index", probe])
             .output()
@@ -717,8 +721,10 @@ fn gsd_derived_paths_warning(project_root: &Path) -> Option<String> {
             )),
             Err(err) => unchecked.push(format!("could not check {probe}: {err}")),
         }
+    }
+    for tracked in GSD_TRACKED_PATHS {
         match git_command(project_root)
-            .args(["ls-files", "-z", "--", line])
+            .args(["ls-files", "-z", "--", tracked])
             .output()
         {
             Ok(out) if out.status.success() => {
@@ -734,12 +740,14 @@ fn gsd_derived_paths_warning(project_root: &Path) -> Option<String> {
                 }
             }
             Ok(out) => unchecked.push(format!(
-                "could not check whether git tracks {line}: {} ({})",
+                "could not check whether git tracks {tracked}: {} ({})",
                 String::from_utf8_lossy(&out.stderr).trim(),
                 out.status
             )),
             Err(err) => {
-                unchecked.push(format!("could not check whether git tracks {line}: {err}"));
+                unchecked.push(format!(
+                    "could not check whether git tracks {tracked}: {err}"
+                ));
             }
         }
     }
