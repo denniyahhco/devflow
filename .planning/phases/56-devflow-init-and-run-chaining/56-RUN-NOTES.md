@@ -47,3 +47,11 @@
   branch by itself.
 - Edited by hand in an agent session, outside DevFlow's Plan stage: D-02 in `56-CONTEXT.md`, and plan 14's truths,
   tests and action. A full replan was out of proportion for one rule. The plan checker was not run again.
+
+## Before Code (2026-12-28, decided by the operator)
+
+- PR #646 (8 GB memory cap for local container checks) was merged first and `develop` merged into this branch, so the
+  phase's own checks run under the cap.
+- Code runs with `--no-auto-answer`: this phase changes `discard` and `cleanup`, and Jev may still decide questions
+  about destructive behaviour (#652). #652 is to be fixed right after this phase.
+- #653 stays out of this phase and gets its own small branch afterwards.
