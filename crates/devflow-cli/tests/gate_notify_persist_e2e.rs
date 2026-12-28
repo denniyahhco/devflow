@@ -59,9 +59,10 @@ fn base_repo(root: &Path) {
     git(root, &["checkout", "-q", "-b", "develop"]);
 }
 
-/// A `develop`-only repo whose ROADMAP names `phase` and which has no
-/// `.planning/config.json`, so `start --mode auto` parks at its Plan
-/// preflight gate. Same shape as gate_wedge_e2e.rs `init_start_repo`.
+/// A `develop`-only repo that is a valid project for `phase` (ROADMAP, CONTEXT.md and
+/// planning config) and whose plan needs a human, which no mode approves, so
+/// `start --mode auto` parks at its Plan preflight gate. Same shape as
+/// gate_wedge_e2e.rs `init_start_repo`.
 fn init_start_repo(root: &Path, phase: PhaseId) {
     base_repo(root);
     fs::create_dir_all(root.join(".planning")).unwrap();
@@ -72,9 +73,17 @@ fn init_start_repo(root: &Path, phase: PhaseId) {
     )
     .unwrap();
     let context = common::write_phase_context(root, phase);
+    let [config, plan] = common::write_plan_needing_a_human(root, phase);
     git(
         root,
-        &["add", "README.md", ".planning/ROADMAP.md", &context],
+        &[
+            "add",
+            "README.md",
+            ".planning/ROADMAP.md",
+            &context,
+            &config,
+            &plan,
+        ],
     );
     git(root, &["commit", "-q", "-m", "base"]);
 }
@@ -180,7 +189,8 @@ fn wait_for_notify_fired(root: &Path) {
 
 /// Runs `start`, which launches the runner unit through the fake `systemd-run`
 /// and follows it to its Plan preflight gate (exit 0), then waits for that gate's
-/// file. The caller binds a [`common::LaunchedRunReaper`] first.
+/// file and checks that it names a plan that needs a human. The caller binds a
+/// [`common::LaunchedRunReaper`] first.
 fn spawn_parked_start(
     home: &common::HermeticHome,
     root: &Path,
@@ -232,6 +242,7 @@ fn spawn_parked_start_with(
         Duration::from_secs(20),
         "the runner's Plan gate",
     );
+    common::assert_parked_on_a_human_only_plan(root, phase);
 }
 
 /// Saves a run stopped at Code with `persisted` in its state file's
@@ -386,6 +397,7 @@ fn resume_without_the_variable_runs_no_hook() {
         "{line}"
     );
     wait_for_notify_fired_count(root, 3);
+    common::assert_parked_on_a_human_only_plan(root, phase);
 
     assert!(!sentinel.exists(), "the resumed run must run no hook");
 }
@@ -517,7 +529,7 @@ fn an_empty_variable_runs_no_hook() {
 /// its launched run and every marked process are still owned, and its result
 /// is returned once they are reaped.
 ///
-/// In `Mode::Auto` this fixture (no `.planning/config.json`, capture launch)
+/// In `Mode::Auto` this fixture (a plan that needs a human, capture launch)
 /// parks at the Plan preflight gate (D-07) before any stage is launched; in
 /// `Mode::Supervise` the same preflight reports and proceeds (D-08), so the
 /// stage launches and `stage_launched` is emitted.
