@@ -24,6 +24,11 @@ pub(crate) enum BaseConfig {
     NotAnObject,
 }
 
+/// Whether `project_root` is inside a git work tree (D-11).
+pub(crate) fn is_work_tree(_project_root: &Path) -> Result<bool, String> {
+    Ok(true)
+}
+
 /// The planning config at `at`, in the repository at `project_root`. Read from the
 /// repository's root, where a phase worktree has it, whatever directory below it
 /// `project_root` is.
@@ -94,6 +99,27 @@ mod tests {
         std::fs::write(root.join(CONFIG_PATH), text).unwrap();
         git(root, &["add", CONFIG_PATH]);
         git(root, &["commit", "-q", "-m", "config"]);
+    }
+
+    /// D-11: a repository's work tree and a directory below it are; a plain directory, a
+    /// bare repository and the `.git` directory are not. None of them is an error, since
+    /// git answered.
+    #[test]
+    fn only_a_work_tree_is_a_work_tree() {
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        crate::test_support::init_repo(root);
+        let below = root.join("below");
+        std::fs::create_dir(&below).unwrap();
+        assert_eq!(is_work_tree(root), Ok(true));
+        assert_eq!(is_work_tree(&below), Ok(true));
+
+        let bare = tempfile::tempdir().unwrap();
+        git(bare.path(), &["init", "-q", "--bare"]);
+        let plain = tempfile::tempdir().unwrap();
+        for path in [plain.path(), bare.path(), &root.join(".git")] {
+            assert_eq!(is_work_tree(path), Ok(false), "{}", path.display());
+        }
     }
 
     /// D-10: only a JSON object is a config; `[]`, `1`, `null` and `"x"`, which the

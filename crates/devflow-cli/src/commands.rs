@@ -13101,6 +13101,7 @@ mod tests {
         use crate::service::{ManagerUnavailableKind, double};
         let repo = tempfile::tempdir().unwrap();
         let root = repo.path();
+        crate::test_support::init_repo(root);
         let phase = PhaseId::new(4406);
         let start_once = || {
             start(
@@ -13143,6 +13144,26 @@ mod tests {
             double::launched_units().is_empty(),
             "start launched a runner: {:?}",
             double::launched_units()
+        );
+    }
+
+    /// 56 D-11: outside a git work tree `start` says that before it asks for the user
+    /// manager, which is absent here, and writes nothing there.
+    #[test]
+    fn start_refuses_a_plain_directory_before_the_user_manager_probe() {
+        use crate::service::{ManagerUnavailableKind, double};
+        let plain = tempfile::tempdir().unwrap();
+        double::set_manager(Some(ManagerUnavailableKind::Absent));
+        let refusal = start_for_test(plain.path(), PhaseId::new(5611))
+            .expect_err("start launched outside a repository");
+        assert!(
+            refusal.contains("not a git work tree") && !refusal.contains("user manager"),
+            "another refusal came first: {refusal}"
+        );
+        assert_eq!(
+            std::fs::read_dir(plain.path()).unwrap().count(),
+            0,
+            "the refused start wrote in the directory"
         );
     }
 
