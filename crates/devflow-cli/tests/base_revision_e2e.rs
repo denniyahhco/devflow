@@ -332,3 +332,69 @@ fn the_reviews_check_reads_the_branch_and_not_the_tag() {
         "a REVIEWS.md on the base branch was refused: {text}"
     );
 }
+
+/// D-13, D-13.2: a run stacked on a phase branch that is checked out in its own worktree
+/// starts in both fork modes, forks at that branch's tip and records it, and leaves the
+/// other worktree as it was. The note says what the run is measured against and nothing
+/// about merging back. Control: git refuses to check that branch out a second time.
+#[test]
+fn a_run_stacked_on_a_phase_branch_starts_in_both_fork_modes() {
+    const BASE: &str = "feature/phase-07";
+    for mode in [&[][..], &["--no-worktree"][..]] {
+        let home = common::HermeticHome::new();
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        init_repo(root);
+        let holder = root.join(".worktrees/phase-07");
+        let holder_arg = holder.to_str().unwrap();
+        git(root, &["worktree", "add", "-q", "-b", BASE, holder_arg]);
+        let base_tip = commit_files(&holder, "phase 7", &[("phase-07.txt", Some("work\n"))]);
+        assert_ne!(
+            tip(root, "refs/heads/develop").as_ref(),
+            Some(&base_tip),
+            "premise: phase 7 has work of its own"
+        );
+        let second = devflow_core::test_support::git_command(root)
+            .args(["checkout", "-q", BASE])
+            .output()
+            .expect("spawn git checkout");
+        assert!(
+            !second.status.success(),
+            "control: git checked `{BASE}` out while a worktree holds it"
+        );
+
+        let (out, _reaper) = start(&home, root, &[&["--base", BASE], mode].concat());
+        let text = combined(&out);
+        assert!(out.status.success(), "{mode:?}: refused: {text}");
+        assert_eq!(
+            (forked_at(root), recorded_fork(root)),
+            (Some(base_tip.clone()), Some(base_tip.clone())),
+            "{mode:?}: (forked at, recorded): {text}"
+        );
+        let notes: Vec<&str> = text
+            .lines()
+            .filter(|line| line.starts_with("note: the run forks from"))
+            .collect();
+        assert_eq!(
+            notes,
+            [
+                "note: the run forks from `feature/phase-07` and is measured against it \
+              (source: `--base`)"
+            ],
+            "{mode:?}"
+        );
+        assert!(
+            !text.contains("merge") && !text.contains("back into"),
+            "{mode:?}: start says that work merges back: {text}"
+        );
+        assert_eq!(
+            (
+                git(&holder, &["symbolic-ref", "HEAD"]),
+                git(&holder, &["rev-parse", "HEAD"]),
+                git(&holder, &["status", "--porcelain"]),
+            ),
+            (format!("refs/heads/{BASE}"), base_tip, String::new()),
+            "{mode:?}: the worktree that holds the base changed"
+        );
+    }
+}

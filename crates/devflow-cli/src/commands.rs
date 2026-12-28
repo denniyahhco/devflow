@@ -1195,6 +1195,20 @@ pub(crate) fn warn_if_lingering_is_off() {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static AFTER_BASE_RESOLVE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Run `effect` once, in the next [`start_reserved`] on this thread, right after it has
+/// resolved the base to a commit and before the checks and the fork: where a base that
+/// moves during a start would move (56 D-13.1).
+#[cfg(test)]
+fn set_after_base_resolve(effect: impl FnOnce() + 'static) {
+    AFTER_BASE_RESOLVE.with_borrow_mut(|slot| *slot = Some(Box::new(effect)));
+}
+
 /// [`start`] after its guards: everything that can fail or return without launching,
 /// so `start` gives the phase back whichever way this ends ([`abandon_reservation`]).
 /// `created` goes `false` once the state file holds this run, not only what the
@@ -20402,6 +20416,80 @@ mod tests {
         )
         .map(|_| ())
         .map_err(|err| err.to_string())
+    }
+
+    /// 56 D-13.1 (T-56-18): the base gets a commit between the resolve and the fork, one
+    /// whose ROADMAP no longer names the phase. In both fork modes the start checks, forks
+    /// from and records the earlier commit. Controls: the base's tip is another commit at
+    /// the end, and the reachability check refuses that one.
+    #[test]
+    fn a_base_that_moves_after_the_resolve_changes_nothing() {
+        const NAME: &str = "commands::tests::a_base_that_moves_after_the_resolve_changes_nothing";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            let path_dir = crate::test_support::go_waiting_agent_dir("codex");
+            let output =
+                crate::test_support::run_hermetic_test_in_child(NAME, path_dir.path(), &[]);
+            devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
+            return;
+        }
+        for (phase, worktree) in [(PhaseId::new(5601), true), (PhaseId::new(5602), false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            init_start_repo(root, phase);
+            let base = Revision::local_branch(DEVELOP);
+            let resolved = GitFlow::new(root).resolve_local_branch(DEVELOP).unwrap();
+            let moved_root = root.to_path_buf();
+            set_after_base_resolve(move || {
+                std::fs::write(moved_root.join(".planning/ROADMAP.md"), "# Roadmap\n").unwrap();
+                for args in [
+                    &["add", ".planning/ROADMAP.md"][..],
+                    &["commit", "-q", "-m", "the base moves"][..],
+                ] {
+                    let status = devflow_core::test_support::git_command(&moved_root)
+                        .args(args)
+                        .status()
+                        .unwrap();
+                    assert!(status.success(), "git {args:?} failed");
+                }
+            });
+
+            let result = start(
+                root,
+                phase,
+                AgentKind::Codex,
+                Mode::Supervise,
+                worktree,
+                false,
+                None,
+                false,
+                FallbackSource::FlagOrConfig(vec![]),
+                false,
+            );
+            let _runners = crate::service::double::LaunchedRunners;
+            let case = format!("worktree: {worktree}");
+            if let Err(error) = result {
+                panic!("{case}: start read the base again: {error}");
+            }
+
+            let git = GitFlow::new(root);
+            let tip = git.resolve_local_branch(DEVELOP).unwrap();
+            assert_ne!(tip, resolved, "{case}: control: the base did not move");
+            assert!(
+                ensure_phase_reachable_on_base(root, phase, DEVELOP, &base).is_err(),
+                "{case}: control: the moved base still has the phase"
+            );
+            let branch = format!("{FEATURE_PREFIX}phase-{}", phase.padded());
+            assert_eq!(
+                git.resolve_local_branch(&branch).unwrap(),
+                resolved,
+                "{case}: forked at another commit than the one checked"
+            );
+            assert_eq!(
+                workflow::load_state(root, phase).unwrap().base_fork_commit,
+                Some(resolved.to_string()),
+                "{case}: recorded another commit than the one checked"
+            );
+        }
     }
 
     /// The names of `root`'s liveness files.
