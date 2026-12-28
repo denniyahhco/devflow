@@ -23,7 +23,7 @@ use crate::pipeline_outcomes::read_plan_progress;
 use crate::pipeline_outcomes::truncate_reason;
 use crate::pipeline_outcomes::{Answer, ApproveRoute, StatusLessStep};
 use devflow_core::gates::GateKind;
-use devflow_core::git::git_command;
+use devflow_core::git::{Revision, git_command};
 use devflow_core::gsd_config::{self, GsdConfigError};
 use devflow_core::mode::{self, Mode};
 use devflow_core::phase_id::PhaseId;
@@ -143,9 +143,10 @@ pub(crate) struct StartBase {
 /// The base `start` forks from (45-01 / D-01), resolved once, in the order of D-12:
 /// `flag` (`--base`), `DEVFLOW_BASE_BRANCH`, `devflow.toml`, `develop`. An explicitly
 /// supplied value is refused rather than replaced, and it must also be a local branch
-/// ([`ensure_base_is_a_local_branch`]). The default path keeps its fall-open for a clone
-/// with no local `develop`. Shared by `start` and its dry run (52.1 D-27), so both refuse
-/// the same base the same way.
+/// ([`ensure_base_is_a_local_branch`]). The default path does not check a clone with no
+/// local `develop`; a real `start` then stops where it resolves the base to a commit, a
+/// dry run does not. Shared by `start` and its dry run (52.1 D-27), so both refuse
+/// a base that any source names the same way.
 ///
 /// With `flag` the configured base is never read: the resolver returns an error for a bad
 /// value, which the flag outranks.
@@ -253,21 +254,18 @@ fn roadmap_names_phase(roadmap: &str, phase: PhaseId) -> bool {
 /// fail-open-where-blind contract this project's `phase_artifact_on_base`
 /// (`commands.rs`) already establishes.
 ///
-/// `base` is the project-resolved integration trunk from
-/// `devflow_core::config::base_branch` (45-01 / D-01), not a constant: a
-/// project whose planning artifacts live on a branch other than `develop`
-/// configures it via `base_branch` in `devflow.toml` or
-/// `DEVFLOW_BASE_BRANCH`. Callers must pass the same resolved value the run
-/// actually forks from. The REMOTE name remains non-configurable — see the
+/// `base` is the commit the run forks from, resolved once from the branch
+/// [`resolve_start_base`] names (45-01 / D-01, 56 D-13.1), so what is checked
+/// is what is forked. The REMOTE name remains non-configurable — see the
 /// [`ORIGIN`] constant's own note for why.
 pub(crate) fn phase_reachability_on_base(
     project_root: &Path,
     phase: PhaseId,
-    base: &str,
+    base: &Revision,
 ) -> PhaseReachability {
     // Step 1: does the base branch even exist here?
     let verify = git_command(project_root)
-        .args(["rev-parse", "--verify", "--quiet", base])
+        .args(["rev-parse", "--verify", "--quiet", base.as_str()])
         .output();
     match verify {
         Ok(out) if out.status.success() => {}
@@ -300,7 +298,7 @@ pub(crate) fn phase_reachability_on_base(
             "ls-tree",
             "-r",
             "--name-only",
-            base,
+            base.as_str(),
             "--",
             ".planning/phases/",
         ])
@@ -395,12 +393,15 @@ pub(crate) fn unreachable_message(
 /// `phase_reachability_on_base` is deliberately left alone: it stays a pure
 /// two-field probe, so 27-05's hostile-`GIT_DIR` test keeps discriminating on
 /// the directory half.
+///
+/// `tree` is the base as git reads it, `base` its name for the refusal.
 pub(crate) fn ensure_phase_reachable_on_base(
     project_root: &Path,
     phase: PhaseId,
     base: &str,
+    tree: &Revision,
 ) -> Result<(), CliError> {
-    match phase_reachability_on_base(project_root, phase, base) {
+    match phase_reachability_on_base(project_root, phase, tree) {
         PhaseReachability::Reachable | PhaseReachability::Undeterminable => Ok(()),
         // The directory half alone must never refuse — see the doc comment.
         PhaseReachability::Unreachable {
@@ -880,7 +881,12 @@ pub(crate) fn preflight_interactivity_check_with(
             });
             if state.mode == Mode::Auto
                 && state.stage == Stage::Plan
-                && !phase_artifact_on_base(project_root, state.phase, "-CONTEXT.md", &base)
+                && !phase_artifact_on_base(
+                    project_root,
+                    state.phase,
+                    "-CONTEXT.md",
+                    &Revision::local_branch(&base),
+                )
             {
                 return Err(format!(
                     "phase {} has no -CONTEXT.md on `{base}` — {} cannot run the {} \
@@ -2549,6 +2555,11 @@ mod tests {
         dir
     }
 
+    /// The fixtures' base branch as `start` hands it to git.
+    fn develop() -> Revision {
+        Revision::local_branch("develop")
+    }
+
     #[test]
     fn reachability_is_reachable_when_roadmap_entry_and_phase_dir_are_both_on_base() {
         let dir = reachability_fixture(
@@ -2557,10 +2568,12 @@ mod tests {
         );
         let root = dir.path();
         assert_eq!(
-            phase_reachability_on_base(root, PhaseId::new(24), "develop"),
+            phase_reachability_on_base(root, PhaseId::new(24), &develop()),
             PhaseReachability::Reachable
         );
-        assert!(ensure_phase_reachable_on_base(root, PhaseId::new(24), "develop").is_ok());
+        assert!(
+            ensure_phase_reachable_on_base(root, PhaseId::new(24), "develop", &develop()).is_ok()
+        );
     }
 
     #[test]
@@ -2568,7 +2581,7 @@ mod tests {
         let dir = reachability_fixture("### Phase 24: Something\n", None);
         let root = dir.path();
         assert_eq!(
-            phase_reachability_on_base(root, PhaseId::new(24), "develop"),
+            phase_reachability_on_base(root, PhaseId::new(24), &develop()),
             PhaseReachability::Unreachable {
                 roadmap_entry_found: true,
                 phase_dir_found: false,
@@ -2593,7 +2606,7 @@ mod tests {
         // Precondition: this is genuinely the dir-only-missing shape, not a
         // fixture that accidentally satisfies the guard some other way.
         assert_eq!(
-            phase_reachability_on_base(root, PhaseId::new(24), "develop"),
+            phase_reachability_on_base(root, PhaseId::new(24), &develop()),
             PhaseReachability::Unreachable {
                 roadmap_entry_found: true,
                 phase_dir_found: false,
@@ -2601,7 +2614,7 @@ mod tests {
         );
 
         assert!(
-            ensure_phase_reachable_on_base(root, PhaseId::new(24), "develop").is_ok(),
+            ensure_phase_reachable_on_base(root, PhaseId::new(24), "develop", &develop()).is_ok(),
             "a present ROADMAP heading with no phase directory is the legitimate \
              bootstrap state — `/gsd-discuss-phase` has not run yet, and running it \
              is what creates that directory. The guard must not refuse it (999.63)."
@@ -2618,7 +2631,7 @@ mod tests {
             Some((PhaseId::new(24), "something")),
         );
         let root = dir.path();
-        let err = ensure_phase_reachable_on_base(root, PhaseId::new(24), "develop")
+        let err = ensure_phase_reachable_on_base(root, PhaseId::new(24), "develop", &develop())
             .expect_err("a missing ROADMAP heading must still refuse (23-12's failure class)");
         assert!(
             err.to_string().contains("### Phase 24:"),
@@ -2634,7 +2647,7 @@ mod tests {
         );
         let root = dir.path();
         assert_eq!(
-            phase_reachability_on_base(root, PhaseId::new(24), "develop"),
+            phase_reachability_on_base(root, PhaseId::new(24), &develop()),
             PhaseReachability::Unreachable {
                 roadmap_entry_found: false,
                 phase_dir_found: true,
@@ -2648,11 +2661,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         assert_eq!(
-            phase_reachability_on_base(root, PhaseId::new(24), "develop"),
+            phase_reachability_on_base(root, PhaseId::new(24), &develop()),
             PhaseReachability::Undeterminable
         );
         assert!(
-            ensure_phase_reachable_on_base(root, PhaseId::new(24), "develop").is_ok(),
+            ensure_phase_reachable_on_base(root, PhaseId::new(24), "develop", &develop()).is_ok(),
             "a probe that cannot see must never refuse (fail-open contract)"
         );
     }
@@ -2686,10 +2699,12 @@ mod tests {
         run(&["commit", "-q", "-m", "no roadmap"]);
 
         assert_eq!(
-            phase_reachability_on_base(root, PhaseId::new(24), "develop"),
+            phase_reachability_on_base(root, PhaseId::new(24), &develop()),
             PhaseReachability::Undeterminable
         );
-        assert!(ensure_phase_reachable_on_base(root, PhaseId::new(24), "develop").is_ok());
+        assert!(
+            ensure_phase_reachable_on_base(root, PhaseId::new(24), "develop", &develop()).is_ok()
+        );
     }
 
     /// Pins the trailing colon's job: it stops a probe for phase 24 from
@@ -2703,7 +2718,7 @@ mod tests {
         );
         let root = dir.path();
         assert_eq!(
-            phase_reachability_on_base(root, PhaseId::new(24), "develop"),
+            phase_reachability_on_base(root, PhaseId::new(24), &develop()),
             PhaseReachability::Unreachable {
                 roadmap_entry_found: false,
                 phase_dir_found: true,
@@ -2727,7 +2742,7 @@ mod tests {
                 Some((phase, "something")),
             );
             assert_eq!(
-                phase_reachability_on_base(dir.path(), phase, "develop"),
+                phase_reachability_on_base(dir.path(), phase, &develop()),
                 PhaseReachability::Reachable,
                 "phase {phase} was not found under `{heading}`"
             );
@@ -2748,7 +2763,7 @@ mod tests {
                 Some((phase, "something")),
             );
             assert_eq!(
-                phase_reachability_on_base(dir.path(), phase, "develop"),
+                phase_reachability_on_base(dir.path(), phase, &develop()),
                 PhaseReachability::Unreachable {
                     roadmap_entry_found: false,
                     phase_dir_found: true,
@@ -2955,7 +2970,7 @@ mod tests {
         // doc comment above for how this becomes RED-before/GREEN-after when
         // run under this plan's hostile-GIT_DIR-wrapped `<verify>` command.
         assert_eq!(
-            phase_reachability_on_base(real_root, PhaseId::new(500), "develop"),
+            phase_reachability_on_base(real_root, PhaseId::new(500), &develop()),
             PhaseReachability::Unreachable {
                 roadmap_entry_found: true,
                 phase_dir_found: false,

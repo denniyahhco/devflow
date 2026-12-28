@@ -44,10 +44,10 @@ pub(crate) struct StartCreated {
     pub(crate) base: String,
     /// The phase worktree `ensure_phase_worktree` added.
     pub(crate) worktree: Option<PathBuf>,
-    /// The phase branch this call created (in the worktree, or by `feature_start`).
+    /// The phase branch this call created (in the worktree, or by `feature_start_at`).
     pub(crate) branch: Option<String>,
     /// What the primary checkout had checked out before a `--no-worktree` start's
-    /// `feature_start` switched it: a branch name, or a commit when HEAD was detached.
+    /// `feature_start_at` switched it: a branch name, or a commit when HEAD was detached.
     pub(crate) prior_checkout: Option<String>,
 }
 
@@ -363,7 +363,7 @@ pub(crate) fn undo_refused_start(
 }
 
 /// The `--no-worktree` half of [`undo_refused_start`]: check `prior` out again, then
-/// delete the branch `feature_start` created under the no-commits rule. A failed
+/// delete the branch `feature_start_at` created under the no-commits rule. A failed
 /// checkout keeps the branch, since it may still be the one checked out.
 fn undo_checkout_start(
     project_root: &Path,
@@ -430,6 +430,7 @@ fn delete_created_branch(git: &GitFlow, phase: PhaseId, branch: &str) -> String 
 mod tests {
     use super::*;
     use crate::phase_worktree::ensure_phase_worktree;
+    use devflow_core::git::Revision;
 
     /// `git` in `root`, asserting success, returning its trimmed stdout.
     fn git_out(root: &Path, args: &[&str]) -> String {
@@ -456,7 +457,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (root, phase) = (dir.path(), PhaseId::new(5804));
         crate::test_support::init_repo(root);
-        let wt = ensure_phase_worktree(root, phase, "develop").unwrap();
+        let wt = ensure_phase_worktree(root, phase, "develop", &Revision::local_branch("develop"))
+            .unwrap();
         let branch = phase_branch(phase);
         let tip = git_out(root, &["rev-parse", &branch]);
 
@@ -478,7 +480,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (root, phase) = (dir.path(), PhaseId::new(5805));
         crate::test_support::init_repo(root);
-        let wt = ensure_phase_worktree(root, phase, "develop").unwrap();
+        let wt = ensure_phase_worktree(root, phase, "develop", &Revision::local_branch("develop"))
+            .unwrap();
         std::fs::write(wt.join("work.txt"), "work\n").unwrap();
         git_out(&wt, &["add", "work.txt"]);
         git_out(&wt, &["commit", "-q", "-m", "work on the phase"]);

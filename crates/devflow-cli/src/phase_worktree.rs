@@ -3,7 +3,7 @@
 //! unchanged in behaviour.
 
 use devflow_core::config::{FEATURE_PREFIX, GitFlowConfig};
-use devflow_core::git::GitFlow;
+use devflow_core::git::{GitFlow, Revision};
 use devflow_core::phase_id::PhaseId;
 use devflow_core::worktree;
 use std::path::{Path, PathBuf};
@@ -11,18 +11,19 @@ use std::path::{Path, PathBuf};
 use crate::CliError;
 
 /// Create the phase worktree at `.worktrees/phase-NN/` on `feature/phase-NN`,
-/// forked from `base`.
+/// forked from `start_point`.
 ///
-/// `base` is the project-resolved value from `config::base_branch` (D-01 /
-/// AUTO-01), not the built-in trunk: a project whose `.planning/` lives on a
-/// planning branch needs the worktree to carry it, or
+/// `start_point` is the commit `start` resolved its base to and checked (56
+/// D-13.1), so what was checked and what is forked can never disagree. The base
+/// is the run's own (D-01 / AUTO-01), not the built-in trunk: a project whose
+/// `.planning/` lives on a planning branch needs the worktree to carry it, or
 /// `preflight_unattended_launch_check` refuses every unattended launch.
-/// Callers must pass the same value the reachability and currency guards
-/// inspected, so the branch checked and the branch forked can never disagree.
+/// `base` is that base's name, for the leftover refusal.
 pub(crate) fn ensure_phase_worktree(
     project_root: &Path,
     phase: PhaseId,
     base: &str,
+    start_point: &Revision,
 ) -> Result<PathBuf, CliError> {
     let wt = worktree::phase_path(project_root, phase);
     let branch = format!("{FEATURE_PREFIX}phase-{padded}", padded = phase.padded());
@@ -39,7 +40,7 @@ pub(crate) fn ensure_phase_worktree(
         return Err(leftover_refusal(phase, &format!("branch `{branch}`"), base));
     }
 
-    match worktree::add(project_root, &wt, &branch, base, true) {
+    match worktree::add(project_root, &wt, &branch, start_point.as_str(), true) {
         Ok(()) => Ok(wt),
         Err(devflow_core::worktree::WorktreeError::Exists(path)) => Err(leftover_refusal(
             phase,
@@ -111,17 +112,26 @@ mod tests {
         git(&["commit", "-q", "-m", "planning"]);
         git(&["checkout", "-q", "develop"]);
 
-        let wt = ensure_phase_worktree(root, PhaseId::new(45), "workspace/example")
-            .expect("worktree off the configured base");
+        let wt = ensure_phase_worktree(
+            root,
+            PhaseId::new(45),
+            "workspace/example",
+            &Revision::local_branch("workspace/example"),
+        )
+        .expect("worktree off the configured base");
         assert!(
             wt.join(".planning/config.json").exists(),
             "a worktree forked from the configured base must carry its files"
         );
 
         // NEGATIVE CONTROL: the same call against `develop` must NOT see it.
-        let wt_default =
-            ensure_phase_worktree(root, PhaseId::new(46), devflow_core::config::DEVELOP)
-                .expect("worktree off develop");
+        let wt_default = ensure_phase_worktree(
+            root,
+            PhaseId::new(46),
+            devflow_core::config::DEVELOP,
+            &Revision::local_branch(devflow_core::config::DEVELOP),
+        )
+        .expect("worktree off develop");
         assert!(
             !wt_default.join(".planning/config.json").exists(),
             "a worktree forked from develop must not carry the planning branch's files"
