@@ -97,17 +97,23 @@ fn classify_config(bytes: &[u8]) -> BaseConfig {
     }
 }
 
-/// What to tell the operator about `config` on `base`, whose name came from `source`.
-/// `None` when it is usable.
-pub(crate) fn base_config_problem(base: &str, source: &str, config: &BaseConfig) -> Option<String> {
-    let what = match config {
+/// What is wrong with a branch whose planning config is `config`, to follow the branch's
+/// name. `None` when it is usable.
+fn config_fault(config: &BaseConfig) -> Option<String> {
+    Some(match config {
         BaseConfig::Object => return None,
         BaseConfig::Missing => format!("has no `{CONFIG_PATH}`"),
         BaseConfig::Unparsable(why) => {
             format!("has a `{CONFIG_PATH}` that does not parse as JSON ({why})")
         }
         BaseConfig::NotAnObject => format!("has a `{CONFIG_PATH}` that is not a JSON object"),
-    };
+    })
+}
+
+/// What `start` tells the operator about `config` on `base`, whose name came from `source`.
+/// `None` when it is usable.
+pub(crate) fn base_config_problem(base: &str, source: &str, config: &BaseConfig) -> Option<String> {
+    let what = config_fault(config)?;
     Some(format!(
         "base branch `{base}` (from {source}) {what}, and an unattended run needs GSD's config \
          there. Commit it on `{base}`, or run `devflow init` to set DevFlow up on the branch that \
@@ -356,25 +362,273 @@ fn untrack_command(files: &[String]) -> String {
     format!("git rm {flag}--cached {}", tracked.join(" "))
 }
 
-/// Stub, replaced when the tests below are made to pass.
-pub(crate) fn commits_ahead_of_origin(_: &Path, _: &str) -> Result<Option<usize>, String> {
-    Ok(None)
-}
-
-/// Stub, replaced when the tests below are made to pass.
-fn check_unpushed(root: &Path, base: &str) -> SetupFinding {
-    let _ = commits_ahead_of_origin(root, base);
-    check_ignore_rules(root, base)
-}
-
-/// The setup section of `doctor` (#261, D-09). `None` outside a git work tree. It reads
-/// only: the one thing it writes is a scratch repository in the temp directory.
-pub(crate) fn setup_findings(root: &Path) -> Option<Vec<SetupFinding>> {
-    if !is_work_tree(root).unwrap_or(false) {
-        return None;
+/// How many commits the local branch `base` has that `origin/base` has not, by the last
+/// fetched state: this asks no remote. `None` when either branch is not in this clone.
+pub(crate) fn commits_ahead_of_origin(root: &Path, base: &str) -> Result<Option<usize>, String> {
+    let (local, origin) = (Revision::local_branch(base), Revision::origin_branch(base));
+    if !ref_exists(root, &origin) || !ref_exists(root, &local) {
+        return Ok(None);
     }
-    let base = devflow_core::config::base_branch(root).ok()?.value;
-    Some(vec![check_ignore_rules(root, &base)])
+    let count = git_read(root, &["rev-list", "--count", &origin.range_to(&local)])?;
+    let count = String::from_utf8_lossy(&count);
+    let count = count.trim().parse();
+    count
+        .map(Some)
+        .map_err(|err| format!("git rev-list: {err}"))
+}
+
+/// Whether the branch `at` names exists in this clone. A git that cannot run reads as a no.
+pub(crate) fn ref_exists(root: &Path, at: &Revision) -> bool {
+    git_command(root)
+        .args(["show-ref", "--verify", "--quiet", at.as_str()])
+        .output()
+        .is_ok_and(|out| out.status.success())
+}
+
+/// What to do about a base branch whose planning config is missing or unusable and that
+/// `devflow init` would not replace. `init` prints the same text.
+pub(crate) fn config_repair(base: &str) -> String {
+    format!(
+        "correct `{CONFIG_PATH}` on `{base}`, which must hold a JSON object, and commit it there"
+    )
+}
+
+/// What to do about a `devflow.toml` the resolver cannot read.
+const CORRECT_SETTINGS: &str = "correct devflow.toml";
+
+/// The setup section of `doctor` (#261, D-09): five checks, in the order of D-09. `None`
+/// outside a git work tree. It reads only: the one thing it writes is a scratch repository
+/// in the temp directory.
+pub(crate) fn setup_findings(root: &Path) -> Option<Vec<SetupFinding>> {
+    match is_work_tree(root) {
+        Ok(true) => {}
+        Ok(false) => return None,
+        Err(why) => {
+            return Some(vec![SetupFinding {
+                check: BASE_CHECK,
+                read_from: PRIMARY_CHECKOUT.to_string(),
+                severity: Severity::Problem,
+                detail: format!("no setup check could run: {why}"),
+                repair: Some("install git and put it on PATH".to_string()),
+            }]);
+        }
+    }
+    let settings = check_settings(root);
+    let (base_finding, base) = check_base(root, settings.severity == Severity::Ok);
+    let (rules, unpushed) = match base {
+        Some(base) => (check_ignore_rules(root, &base), check_unpushed(root, &base)),
+        None => {
+            let not_checked = |check| SetupFinding {
+                check,
+                read_from: base_finding.read_from.clone(),
+                severity: Severity::Info,
+                detail: "not checked, because there is no base branch to read".to_string(),
+                repair: None,
+            };
+            (not_checked(IGNORE_CHECK), not_checked(UNPUSHED_CHECK))
+        }
+    };
+    let checkout = check_checkout(root);
+    Some(vec![base_finding, settings, rules, unpushed, checkout])
+}
+
+/// The names of the setup checks, in `doctor`'s text and in its JSON.
+const BASE_CHECK: &str = "base branch";
+const SETTINGS_CHECK: &str = "devflow.toml";
+const IGNORE_CHECK: &str = "ignore rules";
+const UNPUSHED_CHECK: &str = "unpushed commits";
+const CHECKOUT_CHECK: &str = "clean checkout";
+
+/// The checkout `doctor` runs on, in a [`SetupFinding::read_from`].
+const PRIMARY_CHECKOUT: &str = "the primary checkout";
+
+/// D-09.1: the base is a local branch with a usable planning config. Also gives the base's
+/// name when that branch exists, for the checks that read it. `settings_ok` is what
+/// [`check_settings`] found.
+fn check_base(root: &Path, settings_ok: bool) -> (SetupFinding, Option<String>) {
+    use crate::preflight::StartBaseSource as Source;
+    let finding = |read_from: String, severity, detail, repair| SetupFinding {
+        check: BASE_CHECK,
+        read_from,
+        severity,
+        detail,
+        repair,
+    };
+    // The resolver reads the variable the same way: empty is unset.
+    let from_env = std::env::var("DEVFLOW_BASE_BRANCH").is_ok_and(|value| !value.is_empty());
+    // With the variable set the resolver does not open the file.
+    let settings_broken = !settings_ok && !from_env;
+    let resolved = match devflow_core::config::base_branch(root) {
+        Ok(resolved) => resolved,
+        Err(why) => {
+            let (read_from, source) = if from_env {
+                ("the environment", Source::Environment)
+            } else {
+                (PRIMARY_CHECKOUT, Source::File)
+            };
+            let (detail, repair) = if settings_broken {
+                let detail = "the base is not known, because devflow.toml cannot be read";
+                (detail.to_string(), CORRECT_SETTINGS.to_string())
+            } else {
+                (why, another_base_repair(source))
+            };
+            let read_from = read_from.to_string();
+            let finding = finding(read_from, Severity::Problem, detail, Some(repair));
+            return (finding, None);
+        }
+    };
+    let (base, source) = (resolved.value, Source::from(resolved.source));
+    let at = Revision::local_branch(&base);
+    let named = format!("the base `{base}` (from {})", source.label());
+    let read_from = format!("branch `{base}`");
+
+    if !ref_exists(root, &at) {
+        let detail = format!("{named} is not a local branch");
+        let repair = if settings_broken {
+            CORRECT_SETTINGS.to_string()
+        } else {
+            match branch_from_origin(root, &base) {
+                Some(command) => format!("run `{command}`"),
+                None => another_base_repair(source),
+            }
+        };
+        let finding = finding(read_from, Severity::Problem, detail, Some(repair));
+        return (finding, None);
+    }
+    let config = match base_config(root, &at) {
+        Ok(config) => config,
+        Err(why) => {
+            let detail = format!("{named} could not be checked: {why}");
+            return (
+                finding(read_from, Severity::Problem, detail, None),
+                Some(base),
+            );
+        }
+    };
+    let Some(fault) = config_fault(&config) else {
+        let detail = format!("{named} has a usable `{CONFIG_PATH}`");
+        return (finding(read_from, Severity::Ok, detail, None), Some(base));
+    };
+    let repair = match (&config, source) {
+        _ if settings_broken => CORRECT_SETTINGS.to_string(),
+        (BaseConfig::Missing, Source::Default) => another_base_repair(source),
+        (BaseConfig::Missing, Source::Environment) => {
+            let alternative = config_repair(&base);
+            format!("{}, or {alternative}", another_base_repair(source))
+        }
+        _ => config_repair(&base),
+    };
+    let detail = format!("{named} {fault}");
+    let finding = finding(read_from, Severity::Problem, detail, Some(repair));
+    (finding, Some(base))
+}
+
+/// The way to another base than the one `source` names, or, for the default, to any.
+fn another_base_repair(source: crate::preflight::StartBaseSource) -> String {
+    use crate::preflight::StartBaseSource as Source;
+    match source {
+        Source::Default => "run `devflow init`",
+        Source::Environment => "run `unset DEVFLOW_BASE_BRANCH`",
+        // `doctor` has no `--base`; the flag is `start`'s alone.
+        Source::File | Source::Flag => {
+            "set `base_branch` in devflow.toml to the branch that holds the planning files, or \
+             remove that line and run `devflow init`"
+        }
+    }
+    .to_string()
+}
+
+/// The command that makes the local branch `base` from the one at origin, when that is the
+/// way out (D-11): there is no such local branch and this clone has `origin/<base>`.
+fn branch_from_origin(root: &Path, base: &str) -> Option<String> {
+    // A clone has `origin/HEAD`, and git makes no branch of that name.
+    let waiting = base != "HEAD"
+        && !ref_exists(root, &Revision::local_branch(base))
+        && ref_exists(root, &Revision::origin_branch(base));
+    waiting.then(|| format!("git branch {base} origin/{base}"))
+}
+
+/// D-09.2: `devflow.toml` parses as the settings the base resolver reads. A `toml::Table`
+/// would accept a wrong-typed key that the resolver refuses.
+fn check_settings(root: &Path) -> SetupFinding {
+    let finding = |severity, detail: String, repair: Option<&str>| SetupFinding {
+        check: SETTINGS_CHECK,
+        read_from: PRIMARY_CHECKOUT.to_string(),
+        severity,
+        detail,
+        repair: repair.map(str::to_string),
+    };
+    let broken = |detail| finding(Severity::Problem, detail, Some(CORRECT_SETTINGS));
+    let text = match std::fs::read_to_string(root.join(DEVFLOW_TOML)) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let detail = "there is none, so the defaults apply".to_string();
+            return finding(Severity::Ok, detail, None);
+        }
+        Err(err) => return broken(format!("cannot be read as text: {err}")),
+    };
+    match toml::from_str::<devflow_core::config::DevflowConfig>(&text) {
+        Ok(_) => finding(Severity::Ok, "parses".to_string(), None),
+        Err(err) => {
+            // One line, without the excerpt of the file that `Display` adds.
+            let why: Vec<_> = err.message().split_whitespace().collect();
+            broken(format!("does not parse: {}", why.join(" ")))
+        }
+    }
+}
+
+/// D-09.4: the base has no commit `origin` lacks. A run forks from the local base and is
+/// refused once the two have diverged (D-03).
+fn check_unpushed(root: &Path, base: &str) -> SetupFinding {
+    let finding = |severity, detail, repair| SetupFinding {
+        check: UNPUSHED_CHECK,
+        read_from: format!("branch `{base}`"),
+        severity,
+        detail,
+        repair,
+    };
+    match commits_ahead_of_origin(root, base) {
+        Ok(None) => {
+            let detail = format!("this clone has no `origin/{base}` to compare with");
+            finding(Severity::Ok, detail, None)
+        }
+        Ok(Some(0)) => {
+            let detail = format!("none, by the last fetched `origin/{base}`");
+            finding(Severity::Ok, detail, None)
+        }
+        Ok(Some(ahead)) => finding(
+            Severity::Warn,
+            format!(
+                "{ahead} not on the last fetched `origin/{base}`; once `origin` moves on too, \
+                 `devflow start` refuses the base as diverged"
+            ),
+            Some(format!("run `git push origin {base}`")),
+        ),
+        Err(why) => finding(Severity::Warn, format!("could not be checked: {why}"), None),
+    }
+}
+
+/// D-09.5: nothing is uncommitted. Only a warning, since that is normal between runs.
+fn check_checkout(root: &Path) -> SetupFinding {
+    let (severity, detail, repair) = match crate::commands::uncommitted_changes(root) {
+        Ok(0) => (Severity::Ok, "nothing is uncommitted".to_string(), None),
+        Ok(count) => (
+            Severity::Warn,
+            format!("{count} uncommitted or untracked file(s)"),
+            Some("commit or remove the changes".to_string()),
+        ),
+        Err(why) => {
+            let why = without_absolute_paths(&why);
+            (Severity::Warn, format!("could not be checked: {why}"), None)
+        }
+    };
+    SetupFinding {
+        check: CHECKOUT_CHECK,
+        read_from: PRIMARY_CHECKOUT.to_string(),
+        severity,
+        detail,
+        repair,
+    }
 }
 
 /// D-09.3: the base's committed tree ignores GSD's and DevFlow's own files and the
@@ -382,7 +636,7 @@ pub(crate) fn setup_findings(root: &Path) -> Option<Vec<SetupFinding>> {
 fn check_ignore_rules(root: &Path, base: &str) -> SetupFinding {
     let at = Revision::local_branch(base);
     let finding = |severity, detail, repair| SetupFinding {
-        check: "ignore rules",
+        check: IGNORE_CHECK,
         read_from: format!("branch `{base}`"),
         severity,
         detail,
@@ -863,6 +1117,13 @@ mod tests {
             ]),
             "the index does not count"
         );
+        commit_only(root, &[]);
+        std::os::unix::fs::symlink("elsewhere", root.join(".devflow")).unwrap();
+        git(root, &["add", "-f", ".devflow"]);
+        git(root, &["commit", "-q", "-m", "a symbolic link"]);
+        let tracked = tracked_derived_files(root, &develop);
+        assert_eq!(tracked, Ok(vec![".devflow".to_string()]));
+
         let gone = tracked_derived_files(root, &Revision::local_branch("gone"));
         assert!(gone.is_err(), "a missing revision was read as {gone:?}");
     }
@@ -1179,6 +1440,8 @@ mod tests {
         // A file that is no text: the resolver falls back to `develop`, which is not here.
         std::fs::write(root.join(DEVFLOW_TOML), b"\xff\xfe").unwrap();
         assert_eq!(repair_of(SETTINGS, root), "correct devflow.toml");
+        drop_config(root);
+        assert_eq!(repair_of(BASE, root), "correct devflow.toml");
         drop_develop(root);
         assert_eq!(repair_of(BASE, root), "correct devflow.toml");
 
@@ -1216,8 +1479,9 @@ mod tests {
         assert_eq!(check_unpushed(root, "develop").severity, Severity::Ok);
 
         level_with_origin(root);
-        let gone = commits_ahead_of_origin(root, "gone");
-        assert_eq!(gone, Ok(None), "no such branch at origin");
+        git(root, &["update-ref", "refs/remotes/origin/trunk", "main"]);
+        let trunk = commits_ahead_of_origin(root, "trunk");
+        assert_eq!(trunk, Ok(None), "only origin has it");
     }
 
     /// Outside a repository there is no setup section. A git that cannot run is not that
