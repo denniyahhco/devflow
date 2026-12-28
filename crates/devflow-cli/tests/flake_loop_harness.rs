@@ -1281,7 +1281,7 @@ fn container_gate_caps_memory_and_swap_in_both_modes() {
             "{args:?}: {line}"
         );
         assert!(
-            line.contains(" scripts/run-noting-oom.sh taskset "),
+            line.contains(" scripts/run-noting-oom.sh bash -c "),
             "{args:?}: {line}"
         );
     }
@@ -1329,6 +1329,37 @@ fn a_failure_after_a_memory_kill_names_the_memory_cap() {
             describe(&out)
         );
     }
+}
+
+#[test]
+fn a_memory_kill_in_either_count_is_reported_with_neutral_advice() {
+    let files = [
+        ("memory.events", "oom_kill 2\n"),
+        ("memory/memory.oom_control", "oom_kill 0\n"),
+    ];
+    let out = run_noting_oom("exit 101", &files);
+    let err = stderr(&out);
+    assert!(err.contains("OUT OF MEMORY"), "{}", describe(&out));
+    assert!(
+        err.contains("set DEVFLOW_CI_MEMORY to a higher value"),
+        "{}",
+        describe(&out)
+    );
+}
+
+#[test]
+fn the_wrapped_command_keeps_its_stdin() {
+    let stub = Stub::new("exit 0");
+    let input = stub.path().join("input");
+    fs::write(&input, "hello\n").expect("write stdin file");
+    let out = stub
+        .command("scripts/run-noting-oom.sh")
+        .args(["sh", "-c", "read line && [ \"$line\" = hello ]"])
+        .env("NOTE_OOM_CGROUP", stub.path())
+        .stdin(fs::File::open(&input).expect("open stdin file"))
+        .output()
+        .expect("spawn run-noting-oom.sh");
+    assert_eq!(out.status.code(), Some(0), "{}", describe(&out));
 }
 
 #[test]

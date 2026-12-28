@@ -16,7 +16,7 @@ set -uo pipefail
 CGROUP="${NOTE_OOM_CGROUP:-/sys/fs/cgroup}"
 oom_kills() {
     cat "$CGROUP/memory.events" "$CGROUP/memory/memory.oom_control" 2>/dev/null \
-        | awk '$1 == "oom_kill" { n = $2 } END { print n + 0 }'
+        | awk '$1 == "oom_kill" && $2 + 0 > n { n = $2 + 0 } END { print n + 0 }'
 }
 
 child=
@@ -29,8 +29,9 @@ pass_on() {
 trap 'pass_on TERM' TERM
 trap 'pass_on INT' INT
 trap 'pass_on HUP' HUP
-# bash starts background commands with INT and QUIT ignored; undo that.
-env --default-signal=INT,QUIT "$@" &
+# bash starts background commands with INT and QUIT ignored and stdin on
+# /dev/null; undo both.
+env --default-signal=INT,QUIT "$@" <&0 &
 child=$!
 # A signal that came before the child was known.
 [ -z "$signal" ] || pass_on "$signal"
@@ -48,9 +49,9 @@ kills="$(oom_kills)"
 
 memory="${DEVFLOW_CI_MEMORY:-none}"
 if [ "$memory" = none ]; then
-    advice="It has no memory cap, so the host itself ran out."
+    advice="The container has no memory cap of its own (DEVFLOW_CI_MEMORY=none)."
 else
-    advice="Its memory cap is $memory; DEVFLOW_CI_MEMORY=12g raises it."
+    advice="Its memory cap is $memory; set DEVFLOW_CI_MEMORY to a higher value to raise it."
 fi
 note="OUT OF MEMORY: the kernel killed $kills process(es) in this container. $advice"
 if [ -n "${FLAKE_CONTAINER_NAME:-}" ]; then
