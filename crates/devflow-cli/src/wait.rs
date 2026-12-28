@@ -3746,4 +3746,490 @@ mod tests {
             StopKind::RateLimitGate.outcome(String::new()).code
         );
     }
+
+    /// What one wait must report through `--json`, written by hand (56 D-24).
+    struct Expected {
+        kind: &'static str,
+        exit_code: i64,
+        stage: Option<&'static str>,
+        gate_id: Option<String>,
+        gate_kind: Option<&'static str>,
+        runner_exiting: bool,
+    }
+
+    /// An outcome at `stage` and at no gate, its runner gone.
+    fn expected(kind: &'static str, exit_code: i64, stage: Option<&'static str>) -> Expected {
+        Expected {
+            kind,
+            exit_code,
+            stage,
+            gate_id: None,
+            gate_kind: None,
+            runner_exiting: false,
+        }
+    }
+
+    /// Assert that `outcome` prints exactly the eight keys of 56 D-17, each of its type,
+    /// holding what `expected` says.
+    fn assert_wait_object(phase: PhaseId, outcome: &WaitOutcome, expected: &Expected) {
+        let kind = expected.kind;
+        let object = outcome.json(phase);
+        let mut keys: Vec<&str> = object
+            .as_object()
+            .unwrap_or_else(|| panic!("{kind}: not an object: {object}"))
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "exit_code",
+                "gate_id",
+                "gate_kind",
+                "kind",
+                "message",
+                "phase",
+                "runner_exiting",
+                "stage",
+            ],
+            "{kind}: {object}"
+        );
+        assert_eq!(object["kind"].as_str(), Some(kind), "{object}");
+        assert_eq!(object["phase"], phase.to_string(), "{kind}: {object}");
+        assert!(object["phase"].is_string(), "{kind}: {object}");
+        assert_eq!(
+            object["exit_code"].as_i64(),
+            Some(expected.exit_code),
+            "{kind}: {object}"
+        );
+        assert_eq!(
+            outcome.code.to_string(),
+            expected.exit_code.to_string(),
+            "{kind}: the process exits with another code"
+        );
+        let message = object["message"].as_str().expect("message is a string");
+        assert_eq!(message, outcome.line, "{kind}: {object}");
+        for (key, value) in [
+            ("stage", expected.stage),
+            ("gate_id", expected.gate_id.as_deref()),
+            ("gate_kind", expected.gate_kind),
+        ] {
+            assert!(
+                object[key].is_string() || object[key].is_null(),
+                "{kind}: `{key}` is neither a string nor null: {object}"
+            );
+            assert_eq!(object[key].as_str(), value, "{kind}: `{key}`: {object}");
+        }
+        assert_eq!(
+            object["runner_exiting"].as_bool(),
+            Some(expected.runner_exiting),
+            "{kind}: {object}"
+        );
+        assert_eq!(
+            message.ends_with(" (its runner is still exiting)"),
+            expected.runner_exiting,
+            "{kind}: {object}"
+        );
+    }
+
+    /// What a wait from now whose every poll reads `liveness` reports at its deadline.
+    fn wait_reading(
+        root: &Path,
+        phase: PhaseId,
+        liveness: &Result<RunnerLiveness, LivenessError>,
+    ) -> WaitOutcome {
+        let mut on_read = |_: ReadPhase| {};
+        let mut reads = Reads {
+            deadline: Instant::now() + Duration::from_secs(60),
+            first_poll: true,
+            on_read: &mut on_read,
+        };
+        let mut carried = Carried::default();
+        match observe(root, phase, &WaitFrom::Now, liveness, &mut reads) {
+            Observation::Stop(outcome) => return outcome,
+            Observation::Exiting(outcome) => carried.exiting = Some(outcome),
+            Observation::Running { stage, .. } => carried.last_stage = stage,
+            Observation::Unloadable(error) => panic!("the state does not load: {error}"),
+            Observation::Late => panic!("the first poll is never late"),
+        }
+        carried.at_deadline(phase)
+    }
+
+    /// The liveness of a unit that let go of its lock and is still stopping.
+    fn unit_stopping() -> Result<RunnerLiveness, LivenessError> {
+        Ok(RunnerLiveness::Stopping {
+            unit: "devflow-0-1.service".to_string(),
+            state: "deactivating".to_string(),
+        })
+    }
+
+    /// The liveness of a user manager that answered with an error.
+    fn liveness_failed() -> Result<RunnerLiveness, LivenessError> {
+        Err(LivenessError::Failed("no bus".to_string()))
+    }
+
+    /// 56 D-16, D-17, D-24: every kind a `wait` can print, each reached through the reads
+    /// that produce it, with its exit code, its keys and their types. Kinds, codes and
+    /// stages are literals; none is taken from the code under test.
+    #[test]
+    fn every_wait_outcome_reports_its_kind_and_exit_code() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let at = PhaseId::new;
+        let mut rows: Vec<(PhaseId, WaitOutcome, Expected)> = Vec::new();
+
+        // The gates a live run waits at.
+        for (n, stage, kind, stop, code, stage_name, kind_name) in [
+            (
+                9301,
+                Stage::Validate,
+                GateKind::HumanNeeded,
+                "gate_open",
+                0,
+                "validate",
+                "human_needed",
+            ),
+            (
+                9302,
+                Stage::Code,
+                GateKind::StageFailure,
+                "stage_failure_gate",
+                1,
+                "code",
+                "stage_failure",
+            ),
+            (
+                9303,
+                Stage::Plan,
+                GateKind::RateLimit,
+                "rate_limit_gate",
+                1,
+                "plan",
+                "rate_limit",
+            ),
+        ] {
+            let _hold = live_run(root, at(n), stage, |s| s.gate_pending = true);
+            let id = gate_of(root, at(n), stage, kind);
+            rows.push((
+                at(n),
+                wait_short(root, at(n)),
+                Expected {
+                    gate_id: Some(id.to_string()),
+                    gate_kind: Some(kind_name),
+                    ..expected(stop, code, Some(stage_name))
+                },
+            ));
+        }
+        {
+            let _hold = live_run(root, at(9304), Stage::Code, |_| {});
+            let (question, registration) = open_question(root, at(9304), Stage::Code);
+            rows.push((
+                at(9304),
+                wait_short(root, at(9304)),
+                Expected {
+                    gate_id: Some(question.gate_id.to_string()),
+                    gate_kind: Some("question"),
+                    ..expected("question_open", 0, Some("code"))
+                },
+            ));
+            registration.finish();
+        }
+        {
+            let _hold = live_run(root, at(9305), Stage::Code, |s| s.gate_pending = true);
+            let path = Gates::gate_path(root, at(9305), Stage::Code);
+            std::fs::write(&path, "{ not json").unwrap();
+            rows.push((
+                at(9305),
+                wait_short(root, at(9305)),
+                expected("unknown_gate", 1, Some("code")),
+            ));
+        }
+
+        // The stops a state records, its runner gone.
+        save_run(root, at(9306), Stage::Validate, |s| s.finished = true);
+        save_run(root, at(9307), Stage::Plan, |s| {
+            s.stopped = true;
+            s.stop_until = Some(Stage::Plan);
+            s.stop_reason = Some(until_halt_reason(Stage::Plan));
+        });
+        // Auto mode's loop-back: Validate completed, the state already names Code.
+        save_run(root, at(9308), Stage::Code, |s| {
+            s.stopped = true;
+            s.stop_reason = Some(pause_halt_reason(Stage::Validate));
+        });
+        save_run(root, at(9309), Stage::Code, |s| {
+            s.stopped = true;
+            s.stop_reason = Some(operator_stop_reason());
+        });
+        save_run(root, at(9310), Stage::Plan, |s| {
+            s.stopped = true;
+            s.stop_reason = Some("the stage failed".to_string());
+        });
+        save_run(root, at(9311), Stage::Code, |_| {});
+        events::emit(
+            root,
+            at(9312),
+            "workflow_aborted",
+            serde_json::json!({ "reason": "operator said no" }),
+        );
+        for (n, row) in [
+            (9306, expected("finished", 0, Some("validate"))),
+            (9307, expected("until_cap", 0, Some("plan"))),
+            (9308, expected("paused", 0, Some("validate"))),
+            (9309, expected("stopped", 0, Some("code"))),
+            (9310, expected("failed", 1, Some("plan"))),
+            (9311, expected("runner_dead", 1, Some("code"))),
+            (9312, expected("aborted", 1, None)),
+            (9313, expected("no_run", 1, None)),
+        ] {
+            rows.push((at(n), wait_short(root, at(n)), row));
+        }
+
+        // The answers that are no stop.
+        {
+            let _hold = live_run(root, at(9314), Stage::Code, |_| {});
+            rows.push((
+                at(9314),
+                wait_short(root, at(9314)),
+                expected("running", 75, Some("code")),
+            ));
+        }
+        std::fs::write(workflow::state_path(root, at(9315)), "{ not json").unwrap();
+        rows.push((
+            at(9315),
+            wait_short(root, at(9315)),
+            expected("state_unreadable", 1, None),
+        ));
+        save_run(root, at(9316), Stage::Code, |_| {});
+        rows.push((
+            at(9316),
+            wait_reading(root, at(9316), &liveness_failed()),
+            expected("liveness_unreadable", 1, Some("code")),
+        ));
+
+        for (phase, outcome, row) in &rows {
+            assert_wait_object(*phase, outcome, row);
+        }
+        let kinds: std::collections::BTreeSet<&str> =
+            rows.iter().map(|(_, _, row)| row.kind).collect();
+        assert_eq!((rows.len(), kinds.len()), (16, 16), "{kinds:?}");
+    }
+
+    /// 56 D-17: a stop found while the runner is still exiting keeps its kind, code and
+    /// stage and sets `runner_exiting`, for a held lock and for a unit still stopping; it
+    /// never reads as running. A run that records no stop does, with `runner_exiting`
+    /// false, whatever its unit does.
+    #[test]
+    fn a_stop_whose_runner_is_still_exiting_keeps_its_kind() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (finished, stopped, aborted, live) = (
+            PhaseId::new(9321),
+            PhaseId::new(9322),
+            PhaseId::new(9323),
+            PhaseId::new(9324),
+        );
+        save_run(root, finished, Stage::Validate, |s| s.finished = true);
+        save_run(root, stopped, Stage::Code, |s| {
+            s.stopped = true;
+            s.stop_reason = Some(operator_stop_reason());
+        });
+        abort_started(root, aborted, "operator ended it");
+        save_run(root, live, Stage::Code, |_| {});
+        let exiting = |row: Expected| Expected {
+            runner_exiting: true,
+            ..row
+        };
+
+        let held: Vec<liveness::Hold> = [finished, stopped, aborted]
+            .into_iter()
+            .map(|phase| liveness::claim_runner_lock(root, phase).expect("hold the lock"))
+            .collect();
+        let with_the_lock: Vec<WaitOutcome> = [finished, stopped, aborted]
+            .into_iter()
+            .map(|phase| wait_short(root, phase))
+            .collect();
+        drop(held);
+        let with_the_unit: Vec<WaitOutcome> = [finished, stopped, aborted]
+            .into_iter()
+            .map(|phase| wait_reading(root, phase, &unit_stopping()))
+            .collect();
+        for outcomes in [with_the_lock, with_the_unit] {
+            for ((phase, outcome), row) in [finished, stopped, aborted]
+                .into_iter()
+                .zip(&outcomes)
+                .zip([
+                    exiting(expected("finished", 0, Some("validate"))),
+                    exiting(expected("stopped", 0, Some("code"))),
+                    exiting(expected("aborted", 1, Some("code"))),
+                ])
+            {
+                assert_wait_object(phase, outcome, &row);
+            }
+        }
+        assert_wait_object(
+            live,
+            &wait_reading(root, live, &unit_stopping()),
+            &expected("running", 75, Some("code")),
+        );
+    }
+
+    /// 56 D-17: what is not known is `null`. A gate file without a kind takes it from its
+    /// `gate_fired` and is `null` with none; a run whose state is gone has the stage its
+    /// terminal event records, and no stage when that names none; a liveness read that
+    /// failed with no state has none.
+    #[test]
+    fn a_wait_object_never_guesses_an_absent_value() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for (n, recorded, kind, code, gate_kind) in [
+            (9331, true, "gate_open", 0, Some("clean_pass")),
+            (9332, false, "unknown_gate", 1, None),
+        ] {
+            let phase = PhaseId::new(n);
+            let _hold = live_run(root, phase, Stage::Validate, |s| s.gate_pending = true);
+            let id = kindless_gate(root, phase, Stage::Validate);
+            if recorded {
+                gate_fired(root, phase, Stage::Validate, id.as_str(), "clean_pass");
+            }
+            assert_wait_object(
+                phase,
+                &wait_short(root, phase),
+                &Expected {
+                    gate_id: Some(id.to_string()),
+                    gate_kind,
+                    ..expected(kind, code, Some("validate"))
+                },
+            );
+        }
+        for (n, event, fields, row) in [
+            (
+                9333,
+                "workflow_finished",
+                serde_json::json!({ "reason": "stopped_at", "stage": "plan" }),
+                expected("until_cap", 0, Some("plan")),
+            ),
+            (
+                9334,
+                "workflow_finished",
+                serde_json::json!({ "reason": "paused", "stage": "validate" }),
+                expected("paused", 0, Some("validate")),
+            ),
+            (
+                9335,
+                "workflow_finished",
+                serde_json::json!({}),
+                expected("finished", 0, None),
+            ),
+            (
+                9336,
+                "gate_relaunch_refused",
+                serde_json::json!({ "stage": "code" }),
+                expected("failed", 1, Some("code")),
+            ),
+            (
+                9337,
+                "runner_stopped",
+                serde_json::json!({ "stage": "not a stage" }),
+                expected("stopped", 0, None),
+            ),
+        ] {
+            let phase = PhaseId::new(n);
+            events::emit(root, phase, event, fields);
+            assert_wait_object(phase, &wait_short(root, phase), &row);
+        }
+        let phase = PhaseId::new(9338);
+        assert_wait_object(
+            phase,
+            &wait_reading(root, phase, &liveness_failed()),
+            &expected("liveness_unreadable", 1, None),
+        );
+    }
+
+    /// 56 D-17: `phase` is a JSON string for a decimal and for a whole phase, unlike
+    /// `PhaseId`'s own number-or-string form.
+    #[test]
+    fn a_phase_like_7_1_and_a_whole_phase_are_both_json_strings() {
+        let dir = tempfile::tempdir().unwrap();
+        for text in ["7.1", "7"] {
+            let phase: PhaseId = text.parse().unwrap();
+            let object = wait_short(dir.path(), phase).json(phase);
+            assert_eq!(object["phase"].as_str(), Some(text), "{object}");
+        }
+        assert!(
+            serde_json::to_value("7".parse::<PhaseId>().unwrap())
+                .unwrap()
+                .is_number(),
+            "control: PhaseId's own form of a whole phase is a number"
+        );
+    }
+
+    /// `superseded` is a follow's answer, which `wait --json` never reaches (56 D-16); the
+    /// type allows it, so its object must still print, under its own name.
+    #[test]
+    fn superseded_prints_its_own_name() {
+        let phase = PhaseId::new(9341);
+        assert_wait_object(phase, &superseded(phase), &expected("superseded", 1, None));
+    }
+
+    /// Property (56 D-17, T-56-04): whatever text an agent puts into a line or a gate id,
+    /// the object prints on one line, parses as one JSON document and gives back the eight
+    /// keys with that text unchanged.
+    #[test]
+    fn a_wait_object_carries_any_text_unchanged() {
+        use proptest::prelude::*;
+        let kinds = proptest::sample::select(vec![
+            (WaitKind::Stop(StopKind::QuestionOpen), "question_open"),
+            (WaitKind::Stop(StopKind::Aborted), "aborted"),
+            (WaitKind::Running, "running"),
+            (WaitKind::NoRun, "no_run"),
+        ]);
+        let stages = proptest::option::of(proptest::sample::select(vec![
+            (Stage::Plan, "plan"),
+            (Stage::Validate, "validate"),
+        ]));
+        let gates = proptest::option::of((
+            any::<String>(),
+            proptest::sample::select(vec![
+                (GateKind::Question, "question"),
+                (GateKind::HumanNeeded, "human_needed"),
+            ]),
+        ));
+        let config = proptest::test_runner::Config {
+            failure_persistence: None,
+            ..proptest::test_runner::Config::default()
+        };
+        proptest!(config, |(
+            line in any::<String>(),
+            code in any::<i32>(),
+            kind in kinds,
+            stage in stages,
+            gate in gates,
+            runner_exiting in any::<bool>(),
+        )| {
+            let outcome = WaitOutcome {
+                code,
+                line: line.clone(),
+                kind: kind.0,
+                stage: stage.map(|stage| stage.0),
+                gate_id: gate.as_ref().map(|(id, _)| id.clone()),
+                gate_kind: gate.as_ref().map(|(_, kind)| kind.0),
+                runner_exiting,
+            };
+            let text = outcome.json(PhaseId::new(7)).to_string();
+            prop_assert!(!text.contains(['\n', '\r']), "{text}");
+            let object: serde_json::Value = serde_json::from_str(&text)?;
+            prop_assert_eq!(object, serde_json::json!({
+                "kind": kind.1,
+                "phase": "7",
+                "stage": stage.map(|stage| stage.1),
+                "exit_code": code,
+                "message": line,
+                "gate_id": gate.as_ref().map(|(id, _)| id),
+                "gate_kind": gate.as_ref().map(|(_, kind)| kind.1),
+                "runner_exiting": runner_exiting,
+            }));
+        });
+    }
 }
