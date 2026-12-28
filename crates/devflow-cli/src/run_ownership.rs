@@ -514,6 +514,101 @@ mod tests {
         );
     }
 
+    /// D-14 (T-56-19): with a tag of the checked-out branch's name, the checkout is read as
+    /// that branch, and the undo of a refused `--no-worktree` start puts HEAD back on it.
+    /// Control: `--short` prints `heads/topic`, and checking that out detaches HEAD.
+    #[test]
+    fn current_checkout_names_the_branch_when_a_tag_shares_its_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, phase) = (dir.path(), PhaseId::new(5601));
+        crate::test_support::init_repo(root);
+        git_out(root, &["tag", "topic", "develop"]);
+        git_out(root, &["checkout", "-q", "-b", "topic"]);
+        git_out(root, &["commit", "-q", "--allow-empty", "-m", "on topic"]);
+        assert_eq!(
+            git_out(root, &["symbolic-ref", "--short", "HEAD"]),
+            "heads/topic",
+            "control: git shortens the branch's name another way"
+        );
+
+        let prior = current_checkout(root);
+        assert_eq!(prior.as_deref(), Some("topic"));
+
+        let git = GitFlow::new(root);
+        let start = git.resolve_local_branch("develop").unwrap();
+        let created = StartCreated {
+            base: "develop".to_string(),
+            worktree: None,
+            branch: Some(git.feature_start_at(phase, &start).unwrap()),
+            prior_checkout: prior,
+        };
+        let lines = undo_refused_start(root, phase, &created);
+        assert_eq!(
+            git_out(root, &["rev-parse", "--symbolic-full-name", "HEAD"]),
+            "refs/heads/topic",
+            "the checkout is not back on its branch: {lines:?}"
+        );
+        assert!(!git.branch_exists(&phase_branch(phase)), "{lines:?}");
+
+        git_out(root, &["checkout", "-q", "heads/topic"]);
+        assert_eq!(
+            git_out(root, &["rev-parse", "--symbolic-full-name", "HEAD"]),
+            "HEAD",
+            "control: checking the shortened name out detaches HEAD"
+        );
+    }
+
+    /// A detached HEAD is read as its commit, so the undo can put it back there.
+    #[test]
+    fn current_checkout_keeps_the_commit_on_a_detached_head() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        crate::test_support::init_repo(root);
+        let commit = git_out(root, &["rev-parse", "develop"]);
+        git_out(root, &["checkout", "-q", "--detach", "develop"]);
+        assert_eq!(current_checkout(root), Some(commit));
+    }
+
+    /// D-14: a created branch with a commit beyond its base is kept when a tag of the base's
+    /// name sits on the branch's own tip. Control: counted from the bare name, git finds no
+    /// commit beyond it, and the branch would be deleted as holding none.
+    #[test]
+    fn a_branch_with_commits_is_kept_when_a_tag_shares_the_base_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, phase) = (dir.path(), PhaseId::new(5602));
+        crate::test_support::init_repo(root);
+        let branch = phase_branch(phase);
+        git_out(root, &["branch", "trunk", "develop"]);
+        git_out(root, &["checkout", "-q", "-b", &branch, "trunk"]);
+        git_out(root, &["commit", "-q", "--allow-empty", "-m", "work"]);
+        git_out(root, &["tag", "trunk", &branch]);
+        assert_eq!(
+            git_out(root, &["rev-list", "--count", &format!("trunk..{branch}")]),
+            "0",
+            "control: git reads the bare base name as the tag"
+        );
+
+        let git = GitFlow::with_config(
+            root,
+            GitFlowConfig {
+                develop: "trunk".to_string(),
+                ..GitFlowConfig::default()
+            },
+        );
+        assert_eq!(
+            no_commits_beyond_base(&git, &branch, "trunk"),
+            Err(unmerged_commits(1, "trunk"))
+        );
+        let created = StartCreated {
+            base: "trunk".to_string(),
+            worktree: None,
+            branch: Some(branch.clone()),
+            prior_checkout: Some("develop".to_string()),
+        };
+        let lines = undo_refused_start(root, phase, &created);
+        assert!(git.branch_exists(&branch), "the work is gone: {lines:?}");
+    }
+
     /// #560: the sweep reads the checkouts once before a phase's guard and again under
     /// it. A branch another checkout takes in between (here, while the guard runs) is
     /// passed over: not deleted, and not a failure, since nothing was attempted.
