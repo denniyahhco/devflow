@@ -1823,3 +1823,156 @@ fn start_auto_refuses_a_config_git_cannot_read() {
     }
     assert_eq!(start_snapshot(root), before, "the refused start wrote");
 }
+
+/// A repository on `main` with phase 12 and a config, and no local `develop`.
+fn init_repo_without_develop(root: &Path) {
+    init_repo(root);
+    git(root, &["branch", "-q", "-m", "develop", "main"]);
+}
+
+/// D-11: with no local `develop` and no other base named, `start` and its dry run refuse
+/// before the currency check, naming `devflow init`, and leave nothing. The remote does
+/// have a `develop` this clone never fetched, so a fetch would show.
+#[test]
+fn start_refuses_a_missing_develop_before_anything_else() {
+    let home = common::HermeticHome::new();
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    let remote = tempfile::tempdir().unwrap();
+    git(remote.path(), &["init", "-q", "--bare"]);
+    init_repo_without_develop(root);
+    git(
+        root,
+        &[
+            "push",
+            "-q",
+            remote.path().to_str().unwrap(),
+            "main:develop",
+        ],
+    );
+    git(
+        root,
+        &["remote", "add", "origin", remote.path().to_str().unwrap()],
+    );
+
+    let before = repo_snapshot(root);
+    let (dry, _dry_reaper) = start_phase(&home, root, &["--dry-run"]);
+    assert_eq!(
+        repo_snapshot(root),
+        before,
+        "the refused dry run wrote: {}",
+        combined(&dry)
+    );
+    let before = start_snapshot(root);
+    let (real, _reaper) = start_phase(&home, root, &[]);
+    assert_same_refusal("missing develop", &real, &dry);
+    let refusal = error_line(&real);
+    assert!(
+        refusal.contains("`develop`") && refusal.contains("`devflow init`"),
+        "the refusal does not name the base and the fix: {refusal}"
+    );
+    let after = start_snapshot(root);
+    assert_eq!(after, before, "the refused start wrote");
+    assert_eq!(after.2, None, "the refused start left a state");
+    assert!(
+        !root.join(".worktrees").exists() && !root.join(".git/FETCH_HEAD").exists(),
+        "the refused start left a worktree directory or fetched"
+    );
+}
+
+/// D-11: in a clone where only origin has `develop`, both refusals name the command that
+/// makes it, and once that command has run the dry run passes.
+#[test]
+fn start_names_the_remote_develop_when_it_exists() {
+    let home = common::HermeticHome::new();
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = dir.path().join("upstream");
+    fs::create_dir(&upstream).unwrap();
+    init_repo(&upstream);
+    git(&upstream, &["checkout", "-q", "-b", "main"]);
+    git(dir.path(), &["clone", "-q", "upstream", "clone"]);
+    let root = &dir.path().join("clone");
+    assert_eq!(
+        branch_tip(root, "develop"),
+        None,
+        "premise: a local develop"
+    );
+
+    let before = start_snapshot(root);
+    let (dry, _dry_reaper) = start_phase(&home, root, &["--dry-run"]);
+    let (real, _reaper) = start_phase(&home, root, &[]);
+    assert_same_refusal("missing develop", &real, &dry);
+    assert_eq!(start_snapshot(root), before, "the refused start wrote");
+    let refusal = error_line(&real);
+    let command = refusal
+        .split('`')
+        .find(|part| part.starts_with("git branch "))
+        .unwrap_or_else(|| panic!("the refusal names no git branch command: {refusal}"));
+    assert_eq!(command, "git branch develop origin/develop");
+
+    git(root, &command.split(' ').skip(1).collect::<Vec<_>>());
+    let (dry, _dry_reaper) = start_phase(&home, root, &["--dry-run"]);
+    assert!(
+        dry.status.success(),
+        "the dry run refuses after the command it named: {}",
+        combined(&dry)
+    );
+}
+
+/// D-11: a directory that is not a git work tree gets its own refusal, not the base's, from
+/// a real start and a dry run, and neither leaves a `.devflow/` there. Control: a real
+/// start refused in a repository does leave one, so its absence says the check came first.
+#[test]
+fn start_refuses_a_directory_that_is_not_a_work_tree() {
+    let home = common::HermeticHome::new();
+    let plain = tempfile::tempdir().unwrap();
+    let root = plain.path();
+    for extra in [&[][..], &["--dry-run"][..]] {
+        let (out, _reaper) = start_phase(&home, root, extra);
+        let text = combined(&out);
+        assert!(
+            !out.status.success() && text.contains("not a git work tree"),
+            "{extra:?}: no work-tree refusal: {text}"
+        );
+        assert!(
+            !text.contains("`develop`"),
+            "{extra:?}: the base was judged outside a repository: {text}"
+        );
+        assert!(
+            !root.join(".devflow").exists(),
+            "{extra:?}: the refused start left a .devflow/: {text}"
+        );
+    }
+
+    let repo = tempfile::tempdir().unwrap();
+    init_repo_without_develop(repo.path());
+    let (out, _reaper) = start_phase(&home, repo.path(), &[]);
+    assert!(
+        !out.status.success() && repo.path().join(".devflow").exists(),
+        "control: a start refused in a repository left no .devflow/: {}",
+        combined(&out)
+    );
+}
+
+/// D-11: a git that cannot run is not read as a directory without git: `start` and its dry
+/// run say that they could not tell, and leave nothing.
+#[test]
+fn start_says_when_git_cannot_be_run() {
+    let home = common::HermeticHome::new();
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    init_repo(root);
+    let no_git = fake_codex();
+    for extra in [&[][..], &["--dry-run"][..]] {
+        let (out, _reaper) = start_phase_on_path(&home, root, extra, no_git.path.as_os_str(), &[]);
+        let refusal = error_line(&out);
+        assert!(
+            refusal.contains("could not tell whether") && !refusal.contains("is not a git"),
+            "{extra:?}: {refusal}"
+        );
+        assert!(
+            !root.join(".devflow").exists(),
+            "{extra:?}: the refused start left a .devflow/: {refusal}"
+        );
+    }
+}

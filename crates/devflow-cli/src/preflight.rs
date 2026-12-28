@@ -189,6 +189,11 @@ pub(crate) fn resolve_start_base(
     Ok(base)
 }
 
+/// The refusal of a default base with no local branch (56 D-11).
+fn missing_default_base_message(_base: &str, _at_origin: bool) -> String {
+    String::new()
+}
+
 // ---------------------------------------------------------------------------
 // 23f (gap closure, 23-12): phase-reachability guard. `devflow start` forks
 // a worktree (or, in `--no-worktree` mode, a feature branch) from `develop`
@@ -1911,6 +1916,26 @@ mod tests {
             expected("develop", StartBaseSource::Default, "built-in default")
         );
         assert_eq!(base(Some("named-by-flag")), flag);
+    }
+
+    /// 56 D-11: a missing local `develop` is refused with one way on, the remote branch when
+    /// it exists and `devflow init` otherwise, and with no claim that phase work is merged
+    /// back into it.
+    #[test]
+    fn the_missing_develop_message_makes_no_merge_claim() {
+        const FROM_ORIGIN: &str = "`git branch develop origin/develop`";
+        const INIT: &str = "`devflow init`";
+        for (at_origin, way_on, other) in [(true, FROM_ORIGIN, INIT), (false, INIT, FROM_ORIGIN)] {
+            let text = missing_default_base_message("develop", at_origin);
+            assert!(
+                text.contains("`develop`") && text.contains(way_on) && !text.contains(other),
+                "at origin {at_origin}: {text}"
+            );
+            assert!(
+                !text.contains("merge"),
+                "the refusal claims a merge: {text}"
+            );
+        }
     }
 
     /// D-12, T-56-14, T-56-15: over any text, `--base` is accepted only when it is exactly
