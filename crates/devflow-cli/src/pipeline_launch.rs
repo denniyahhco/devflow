@@ -13552,6 +13552,16 @@ mod tests {
         dir
     }
 
+    /// Point the checked-out branch at a commit with no parent, as a rebase away
+    /// from its base would: the commit it forked from is no ancestor of it.
+    fn rebuild_the_checked_out_branch(root: &Path) {
+        let rebuilt = git_out(
+            root,
+            &["commit-tree", "HEAD^{tree}", "-m", "feat(5490-01): x"],
+        );
+        git_out(root, &["reset", "-q", "--soft", &rebuilt]);
+    }
+
     /// What a Code success left after [`advance_code_success`] ran its advance.
     struct CodeSuccessAdvance {
         dir: tempfile::TempDir,
@@ -13598,6 +13608,16 @@ mod tests {
         base_branch: Option<&str>,
         init_reply: &str,
     ) -> CodeSuccessAdvance {
+        advance_code_success_forked_from(dir, (base_branch, None), init_reply)
+    }
+
+    /// [`advance_code_success`] for a run that recorded `(base branch, fork
+    /// commit)`.
+    fn advance_code_success_forked_from(
+        dir: tempfile::TempDir,
+        (base_branch, fork_commit): (Option<&str>, Option<&str>),
+        init_reply: &str,
+    ) -> CodeSuccessAdvance {
         let root = dir.path();
         write_success_capture(root, ORPHAN_PHASE);
         let gsd = crate::test_support::GsdStub::answering(root, &[]);
@@ -13611,6 +13631,7 @@ mod tests {
         state.stage = Stage::Code;
         state.stop_until = Some(Stage::Code);
         state.base_branch = base_branch.map(str::to_owned);
+        state.base_fork_commit = fork_commit.map(str::to_owned);
         workflow::save_state(&state).unwrap();
         preanswer_gate(
             root,
@@ -13717,6 +13738,111 @@ mod tests {
         assert!(
             !context.contains("commit refs"),
             "the git read failed against the persisted base: {context}"
+        );
+    }
+
+    /// D-13.4: with the run's base deleted, the orphan check reads commits from
+    /// the recorded fork commit, so an orphaned plan is still found, and stderr
+    /// says that the base is gone.
+    #[test]
+    fn the_orphan_check_uses_the_fork_commit_when_the_base_is_gone() {
+        const NAME: &str =
+            "pipeline_launch::tests::the_orphan_check_uses_the_fork_commit_when_the_base_is_gone";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            let path_dir = agent_free_dir_with_agent_stub("claude");
+            let output = crate::test_support::run_hermetic_test_in_child(
+                NAME,
+                path_dir.path(),
+                &[("RUST_TEST_NOCAPTURE", std::ffi::OsStr::new("1"))],
+            );
+            devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(
+                stderr
+                    .matches("note: the base branch `trunk` no longer exists")
+                    .count(),
+                1,
+                "{stderr}"
+            );
+            return;
+        }
+        let repo = orphan_repo(Some("trunk"), "feat(5490-01): x");
+        let fork = git_out(repo.path(), &["rev-parse", "refs/heads/trunk"]);
+        git_out(repo.path(), &["branch", "-D", "trunk"]);
+        let run = advance_code_success_forked_from(
+            repo,
+            (Some("trunk"), Some(&fork)),
+            &orphan_init_reply(&[ORPHAN_PLAN]),
+        );
+
+        let context = run.stage_failure_context();
+        assert!(
+            context.contains(ORPHAN_PLAN) && context.contains(ORPHAN_BRANCH),
+            "the plan and the branch are named: {context}"
+        );
+        assert!(
+            !context.contains("commit refs"),
+            "the git read failed without the base: {context}"
+        );
+    }
+
+    /// D-13.4: with the base deleted and the phase branch rebuilt elsewhere, the
+    /// orphan check cannot tell the phase's commits apart. It opens its gate with
+    /// the read it could not do, the base and the fork commit, and never reads as
+    /// "nothing orphaned".
+    #[test]
+    fn the_orphan_check_opens_its_gate_after_a_rebase_with_a_deleted_base() {
+        const NAME: &str = "pipeline_launch::tests::the_orphan_check_opens_its_gate_after_a_rebase_with_a_deleted_base";
+        enter_agent_free_child!(NAME, "claude");
+        let repo = orphan_repo(Some("trunk"), "feat(5490-01): x");
+        let root = repo.path();
+        let fork = git_out(root, &["rev-parse", "refs/heads/trunk"]);
+        git_out(root, &["branch", "-D", "trunk"]);
+        rebuild_the_checked_out_branch(root);
+        let run = advance_code_success_forked_from(
+            repo,
+            (Some("trunk"), Some(&fork)),
+            &orphan_init_reply(&[ORPHAN_PLAN]),
+        );
+
+        let context = run.stage_failure_context();
+        assert!(
+            context.contains("the orphan check could not read `git commit refs against trunk`"),
+            "the read is named: {context}"
+        );
+        assert!(
+            context.contains("the base branch `trunk` no longer exists") && context.contains(&fork),
+            "the base and the fork commit are named: {context}"
+        );
+        assert!(!run.moved_to_validate(), "the stop moved to Validate");
+    }
+
+    /// D-14 (#207): a tag named like the run's base, here on the phase's last commit,
+    /// does not hide the phase's commits from the orphan check. Control: git itself
+    /// finds no commit after the bare name.
+    #[test]
+    fn the_orphan_check_ignores_a_tag_named_like_the_base() {
+        const NAME: &str =
+            "pipeline_launch::tests::the_orphan_check_ignores_a_tag_named_like_the_base";
+        enter_agent_free_child!(NAME, "claude");
+        let repo = orphan_repo(Some("trunk"), "feat(5490-01): x");
+        let root = repo.path();
+        git_out(root, &["update-ref", "refs/tags/trunk", "HEAD"]);
+        assert_eq!(
+            git_out(root, &["rev-list", "--count", "trunk..HEAD"]),
+            "0",
+            "control: the bare name is the tag"
+        );
+        let run = advance_code_success(repo, Some("trunk"), &orphan_init_reply(&[ORPHAN_PLAN]));
+
+        assert!(
+            !run.moved_to_validate(),
+            "the orphaned plan was hidden by the tag"
+        );
+        let context = run.stage_failure_context();
+        assert!(
+            context.contains(ORPHAN_PLAN),
+            "the plan is named: {context}"
         );
     }
 
