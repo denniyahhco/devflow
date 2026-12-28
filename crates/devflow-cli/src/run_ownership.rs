@@ -306,15 +306,15 @@ pub(crate) fn kept_state_keep_reason(
 }
 
 /// The primary checkout's current branch name, or its HEAD commit when HEAD is
-/// detached; `None` when neither reads.
+/// detached; `None` when neither reads. The name is cut from the full ref, not taken from
+/// `--short`: beside a tag of that name git shortens it to `heads/<name>`, and checking
+/// that out detaches HEAD (56 D-14).
 pub(crate) fn current_checkout(project_root: &Path) -> Option<String> {
-    run_git_stdout(
-        project_root,
-        &["symbolic-ref", "--quiet", "--short", "HEAD"],
-    )
-    .or_else(|| run_git_stdout(project_root, &["rev-parse", "HEAD"]))
-    .map(|out| out.trim().to_string())
-    .filter(|out| !out.is_empty())
+    run_git_stdout(project_root, &["symbolic-ref", "--quiet", "HEAD"])
+        .and_then(|full| full.trim().strip_prefix("refs/heads/").map(str::to_string))
+        .or_else(|| run_git_stdout(project_root, &["rev-parse", "HEAD"]))
+        .map(|out| out.trim().to_string())
+        .filter(|out| !out.is_empty())
 }
 
 /// Undo what `created` records, for a `start` of `phase` that returned an error. Returns
