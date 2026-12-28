@@ -1159,6 +1159,9 @@ pub(crate) struct GatePrompt<'a> {
     pub(crate) context: &'a str,
     pub(crate) event_context: &'a str,
     pub(crate) retry_review: bool,
+    /// What an approve does, in a few words, for the gate file's own key (Phase
+    /// 56 D-22). `None` for a gate whose site states none.
+    pub(crate) approve_clause: Option<String>,
 }
 
 impl<'a> From<(&'a str, &'a str)> for GatePrompt<'a> {
@@ -1167,6 +1170,7 @@ impl<'a> From<(&'a str, &'a str)> for GatePrompt<'a> {
             context,
             event_context,
             retry_review: false,
+            approve_clause: None,
         }
     }
 }
@@ -3144,6 +3148,71 @@ mod tests {
         let fired = events_named(root, "notify_fired");
         assert_eq!(fired.len(), 1, "{fired:?}");
         fired[0].clone()
+    }
+
+    /// Phase 56 D-22: a refused answer reopens the gate under a new id, and the
+    /// reopened gate's file holds the same short approve clause as the first one's.
+    #[test]
+    fn the_short_form_survives_a_refused_answer() {
+        const SHORT: &str = "approve does the planted thing";
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        init_repo(root);
+        let (phase, stage) = (PhaseId::new(5605), Stage::Validate);
+        let mut state = State::new(phase, AgentKind::Claude, Mode::Auto, root.to_path_buf());
+        state.stage = stage;
+        workflow::save_state(&state).unwrap();
+        let root_owned = root.to_path_buf();
+        let handle = std::thread::spawn(move || {
+            let prompt = GatePrompt {
+                context: "the question",
+                event_context: "the question",
+                retry_review: false,
+                approve_clause: Some(SHORT.to_string()),
+            };
+            open_and_await(
+                &root_owned,
+                &mut state,
+                stage,
+                GateKind::GapsFound.into(),
+                prompt,
+                30,
+            )
+        });
+        let gate_path = Gates::gate_path(root, phase, stage);
+        let gate_other_than = |seen: Option<&str>| {
+            let read = || std::fs::read_to_string(&gate_path).unwrap_or_default();
+            wait_until("the gate was never written", || {
+                serde_json::from_str::<GateFile>(&read())
+                    .is_ok_and(|gate| Some(gate.gate_id.as_str()) != seen)
+            });
+            let text = read();
+            let gate: GateFile = serde_json::from_str(&text).unwrap();
+            (gate, gates::approve_clause_from_gate_text(&text))
+        };
+        let answer = |abort: bool| GateResponse {
+            approved: false,
+            abort,
+            note: None,
+            responded_by: Some("test".into()),
+        };
+
+        let (first, first_short) = gate_other_than(None);
+        // A reject without a note is refused at a verification gate.
+        answer_open_gate(root, phase, stage, &answer(false)).unwrap();
+        let (reopened, reopened_short) = gate_other_than(Some(&first.gate_id));
+        answer_open_gate(root, phase, stage, &answer(true)).unwrap();
+        handle.join().unwrap().expect("the abort resolves the gate");
+
+        assert_eq!(events_named(root, "gate_answer_refused").len(), 1);
+        assert_ne!(first.gate_id, reopened.gate_id, "control: a new gate");
+        assert!(
+            reopened.context.contains("was refused"),
+            "control: the context was rebuilt: {}",
+            reopened.context
+        );
+        assert_eq!(first_short.as_deref(), Some(SHORT));
+        assert_eq!(reopened_short.as_deref(), Some(SHORT));
     }
 
     /// D-10: a stage-failure gate notifies as `stage_failure_gate`; control: a
