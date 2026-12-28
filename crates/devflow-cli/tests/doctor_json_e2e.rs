@@ -85,6 +85,9 @@ fn init_repo(root: &Path) {
         ("user.name", "DevFlow Tests"),
         ("commit.gpgsign", "false"),
         ("core.hooksPath", "/dev/null"),
+        // A commit starts it in the background, where it writes below `.git` while the
+        // test compares the files.
+        ("maintenance.auto", "false"),
     ] {
         git(root, &["config", key, value]);
     }
@@ -109,6 +112,18 @@ fn all_files(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
     files
 }
 
+/// Assert that every file below `root` is as [`all_files`] found it, naming those that are
+/// not.
+fn assert_unchanged(before: &BTreeMap<PathBuf, Vec<u8>>, root: &Path) {
+    let after = all_files(root);
+    let changed: Vec<_> = before
+        .keys()
+        .chain(after.keys())
+        .filter(|path| before.get(*path) != after.get(*path))
+        .collect();
+    assert!(changed.is_empty(), "doctor changed {changed:?}");
+}
+
 /// D-09: the rules must be on the base, which phase worktrees get; the checked-out branch
 /// says nothing about them. Both directions on one repository, and `doctor` writes neither
 /// in the project nor leaves anything in the temp directory.
@@ -126,7 +141,7 @@ fn doctor_judges_the_base_and_not_the_topic_checkout() {
         let mut command = doctor(&home, root, &["--json"]);
         command.env("TMPDIR", scratch.path());
         let document = json(command);
-        assert!(all_files(root) == before, "doctor wrote in the project");
+        assert_unchanged(&before, root);
         assert_eq!(std::fs::read_dir(scratch.path()).unwrap().count(), 0);
         setup_check(&document, "ignore rules").clone()
     };
