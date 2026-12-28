@@ -747,6 +747,17 @@ mod tests {
             "the base is gone: (guards taken, report, branch exists)"
         );
 
+        // A base git cannot answer for is not called gone; the count, which then fails too,
+        // keeps the branch as it always has.
+        let broken = root.join(".git/refs/heads/trunk");
+        std::fs::write(&broken, format!("{}\n", "1".repeat(40))).unwrap();
+        assert_eq!(
+            sweep(),
+            (0, SweepReport::default(), true),
+            "the base does not read: (guards taken, report, branch exists)"
+        );
+        std::fs::remove_file(&broken).unwrap();
+
         git_out(root, &["branch", "trunk", "develop"]);
         let deleted_one = SweepReport {
             deleted: 1,

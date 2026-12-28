@@ -1071,6 +1071,19 @@ fn discard_prints_the_project_base_when_the_state_is_gone() {
         "{}",
         text(&out)
     );
+
+    // A branch is all that is left: it is still something, and still kept.
+    let worktree = devflow_core::worktree::phase_path(&case.root, case.phase);
+    let path = worktree.to_str().unwrap();
+    git(&case.root, &["worktree", "remove", "--force", path]);
+    let before = case.work();
+    let out = case.discard_naming(None);
+    case.assert_kept(&out, &before, "only the branch is left");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("`develop` no longer exists"),
+        "{}",
+        text(&out)
+    );
 }
 
 /// A run's recorded base outranks the project's, so discard says nothing about a bad
