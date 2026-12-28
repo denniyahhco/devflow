@@ -676,43 +676,133 @@ pub fn ref_is_ancestor(project_root: &Path, ancestor: &str, descendant: &str) ->
     }
 }
 
-/// STUB (56-01 RED).
+/// What a run's own commits are measured from, as [`measure_start`] found it
+/// (D-13.4). A consumer has to answer all three.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MeasureStart {
-    /// Measure from `revision`.
+    /// Measure from `revision`. Print `notice` when there is one: it says the
+    /// base branch is gone and the run's fork commit stands in for it.
     At {
-        /// Where the count starts.
+        /// The commit the count starts from; the base's full ref only where
+        /// git could not say whether the branch exists.
         revision: Revision,
-        /// What to tell the operator.
+        /// What the operator should be told, if anything.
         notice: Option<String>,
     },
-    /// The question could not be answered.
+    /// Git could not answer, or there is nothing to compare. Treat it as a
+    /// count that could not be taken (`None`), never as zero and never as the
+    /// stop.
     Unmeasured {
-        /// Why.
+        /// Why, naming the base.
         reason: String,
     },
-    /// D-13.4's stop.
+    /// D-13.4's stop: the base is deleted, and git says the recorded fork
+    /// commit is no ancestor of the phase branch.
     Refused {
-        /// What to tell the operator.
+        /// What the operator should be told, naming the base and the commit.
         message: String,
     },
 }
 
-/// STUB (56-01 RED): the base by name when nothing says otherwise.
+/// Choose the revision a run's own commits are measured from (D-13.4).
+///
+/// While the branch `base` exists, that is the commit it points to now. Once it
+/// is deleted, it is `fork_commit`, the value of
+/// [`State::base_fork_commit`](crate::state::State::base_fork_commit), as long
+/// as that commit is still an ancestor of `phase_branch`. Both names are plain
+/// branch names.
+///
+/// What a consumer does with the answer: [`MeasureStart::At`] is measured from,
+/// [`MeasureStart::Unmeasured`] is a count that could not be taken (`None`),
+/// and [`MeasureStart::Refused`] stops with its message. As in
+/// `phase_commit_count` (A-06), a git command that could not run answers
+/// nothing, and one that ran and said no does.
+///
+/// This answers only "which commits are the phase's own". It must not decide
+/// whether a branch is merged (D-13.5): a fork commit never moves, so a merge
+/// could not bring that count to zero.
+///
+/// Call it at the point where a count is needed, not earlier: a verdict that
+/// never reads the count must not be stopped by a deleted base.
+///
+/// The revision is a commit id, so a branch deleted after the choice cannot
+/// turn the run's commits into zero. A caller whose text should name the base
+/// names the branch itself.
 pub fn measure_start(
-    _project_root: &Path,
+    project_root: &Path,
     base: &str,
     fork_commit: Option<&str>,
-    _phase_branch: &str,
+    phase_branch: &str,
 ) -> MeasureStart {
-    match fork_commit {
-        None => MeasureStart::At {
-            revision: Revision::local_branch(base),
-            notice: Some(String::new()),
-        },
-        Some(_) => MeasureStart::At {
-            revision: Revision::local_branch(base),
-            notice: None,
+    let base_ref = Revision::local_branch(base);
+    let shown = git_command(project_root)
+        .args(["show-ref", "--verify", "--quiet", base_ref.as_str()])
+        .output();
+    match shown.map(|output| output.status.code()) {
+        Err(err) => {
+            return MeasureStart::Unmeasured {
+                reason: format!("git could not be run to look for the base branch `{base}`: {err}"),
+            };
+        }
+        Ok(Some(0)) => {
+            return match GitFlow::new(project_root).resolve_local_branch(base) {
+                Ok(revision) => MeasureStart::At {
+                    revision,
+                    notice: None,
+                },
+                Err(err) => MeasureStart::Unmeasured {
+                    reason: format!("the base branch `{base}` could not be read: {err}"),
+                },
+            };
+        }
+        Ok(Some(1)) => {}
+        // Git ran and did not say the branch is gone (128 outside a
+        // repository): the caller's own read reports what it finds.
+        Ok(_) => {
+            return MeasureStart::At {
+                revision: base_ref,
+                notice: None,
+            };
+        }
+    }
+
+    let Some(fork) = fork_commit else {
+        return MeasureStart::Unmeasured {
+            reason: format!(
+                "the base branch `{base}` no longer exists and no fork commit was recorded for \
+                 this run"
+            ),
+        };
+    };
+    let unread = |why: String| MeasureStart::Unmeasured {
+        reason: format!(
+            "the base branch `{base}` no longer exists, and whether the recorded fork commit \
+             {fork} is an ancestor of `{phase_branch}` could not be read: {why}"
+        ),
+    };
+    let tip = Revision::local_branch(phase_branch);
+    match git_command(project_root)
+        .args(["merge-base", "--is-ancestor", fork, tip.as_str()])
+        .output()
+    {
+        Err(err) => unread(err.to_string()),
+        Ok(output) => match output.status.code() {
+            Some(0) => MeasureStart::At {
+                revision: Revision::commit(fork),
+                notice: Some(format!(
+                    "the base branch `{base}` no longer exists; measuring this run's work from \
+                     the commit it forked from, {}",
+                    fork.get(..7).unwrap_or(fork)
+                )),
+            },
+            Some(1) => MeasureStart::Refused {
+                message: format!(
+                    "the base branch `{base}` no longer exists, and the commit this run forked \
+                     from, {fork}, is not an ancestor of `{phase_branch}`, so the phase's own \
+                     commits cannot be told apart; restore the branch `{base}` to go on"
+                ),
+            },
+            _ => unread(stderr_or_status(&output)),
         },
     }
 }
