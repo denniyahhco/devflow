@@ -3045,6 +3045,159 @@ mod tests {
         assert!(ensure_base_ref_current(root, "develop").is_ok());
     }
 
+    /// The commit `rev` names in the repository at `root`.
+    fn commit_of(root: &Path, rev: &str) -> String {
+        let out = devflow_core::test_support::git_command(root)
+            .args(["rev-parse", "--verify", rev])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "rev-parse {rev} failed");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    /// D-14, T-56-22: the remote has a tag with the base's name, and its branch moved. The
+    /// check fetches the branch, so the base reads as behind. Control: in a second clone,
+    /// `git fetch origin develop` succeeds and leaves the remote-tracking ref where it was.
+    #[test]
+    fn currency_sees_a_moved_remote_branch_behind_a_remote_tag() {
+        let (remote, local) = currency_fixture();
+        let second = tempfile::tempdir().unwrap();
+        run_git(
+            second.path(),
+            &["clone", "-q", remote.path().to_str().unwrap(), "."],
+        );
+        run_git(
+            remote.path(),
+            &["update-ref", "refs/tags/develop", "refs/heads/develop"],
+        );
+        advance_remote(remote.path(), "f2.txt");
+        advance_remote(remote.path(), "f3.txt");
+
+        const TRACKING: &str = "refs/remotes/origin/develop";
+        let before = commit_of(second.path(), TRACKING);
+        run_git(second.path(), &["fetch", "-q", "origin", "develop"]);
+        assert_eq!(
+            commit_of(second.path(), TRACKING),
+            before,
+            "control: fetching the bare name moved the remote-tracking ref"
+        );
+        assert_ne!(
+            commit_of(remote.path(), "refs/heads/develop"),
+            before,
+            "premise: the remote branch moved"
+        );
+
+        assert_eq!(
+            base_ref_currency(local.path(), "develop"),
+            BaseRefCurrency::Behind { count: 2 }
+        );
+    }
+
+    /// D-14: a local tag with the base's name on an old commit does not make a current base
+    /// read as behind. Control: git reads the bare name as the tag's commit.
+    #[test]
+    fn currency_ignores_a_local_tag_named_like_the_base() {
+        let (remote, local) = currency_fixture();
+        let root = local.path();
+        let old = commit_of(root, "refs/heads/develop");
+        advance_remote(remote.path(), "f2.txt");
+        run_git(root, &["pull", "-q", "--ff-only"]);
+        run_git(root, &["update-ref", "refs/tags/develop", &old]);
+        assert_eq!(
+            commit_of(root, "develop"),
+            old,
+            "control: git reads the bare name as the tag"
+        );
+        assert_ne!(
+            commit_of(root, "refs/heads/develop"),
+            old,
+            "premise: the branch is ahead of the tag"
+        );
+
+        assert_eq!(base_ref_currency(root, "develop"), BaseRefCurrency::Current);
+    }
+
+    /// The rule behind the two tests above, over its whole domain: for each of the four
+    /// answers, a colliding ref on any of the commits involved leaves the answer as it is
+    /// without one. The collisions are a tag at the remote, and in the clone a tag or a ref
+    /// directly under `refs/`, named like the base or like `origin/<base>`.
+    #[test]
+    fn no_colliding_ref_changes_the_currency_answer() {
+        const TRACKING: &str = "refs/remotes/origin/develop";
+        let mut wrong = Vec::new();
+        for (remote_moves, local_moves, expected) in [
+            (false, false, BaseRefCurrency::Current),
+            (false, true, BaseRefCurrency::Ahead),
+            (true, false, BaseRefCurrency::Behind { count: 1 }),
+            (true, true, BaseRefCurrency::Diverged),
+        ] {
+            let (remote, local) = currency_fixture();
+            let (remote, local) = (remote.path(), local.path());
+            let old = commit_of(local, "refs/heads/develop");
+            advance_remote(remote, "shared.txt");
+            run_git(local, &["pull", "-q", "--ff-only"]);
+            let fetched = commit_of(local, TRACKING);
+            if remote_moves {
+                advance_remote(remote, "remote.txt");
+            }
+            if local_moves {
+                advance_remote(local, "local.txt");
+            }
+            let local_tip = commit_of(local, "refs/heads/develop");
+            let remote_tip = commit_of(remote, "refs/heads/develop");
+            assert_eq!(base_ref_currency(local, "develop"), expected, "no tag");
+
+            for (repo, name, commits) in [
+                (remote, "refs/tags/develop", vec![&old, &remote_tip]),
+                (
+                    local,
+                    "refs/tags/develop",
+                    vec![&old, &local_tip, &remote_tip],
+                ),
+                (local, "refs/develop", vec![&old, &local_tip, &remote_tip]),
+                (local, "refs/tags/origin/develop", vec![&old, &local_tip]),
+            ] {
+                for commit in commits {
+                    // As before the remote moved, so the fetch has something to do.
+                    run_git(local, &["update-ref", TRACKING, &fetched]);
+                    run_git(repo, &["update-ref", name, commit]);
+                    let got = base_ref_currency(local, "develop");
+                    if got != expected {
+                        wrong.push(format!(
+                            "{name} in the {}: {got:?}, not {expected:?}",
+                            if repo == remote { "remote" } else { "clone" }
+                        ));
+                    }
+                    for repo in [remote, local] {
+                        run_git(repo, &["update-ref", "-d", name]);
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// A clone of another branch only: no refspec covers the base, so the fetch updates no
+    /// remote-tracking ref and the answer stays "cannot be determined".
+    #[test]
+    fn currency_is_undeterminable_in_a_single_branch_clone_of_another_branch() {
+        let (remote, _local) = currency_fixture();
+        run_git(remote.path(), &["branch", "other"]);
+        let single = tempfile::tempdir().unwrap();
+        let root = single.path();
+        let url = format!("file://{}", remote.path().display());
+        run_git(
+            root,
+            &["clone", "-q", "--single-branch", "-b", "other", &url, "."],
+        );
+        run_git(root, &["branch", "develop"]);
+        advance_remote(remote.path(), "f2.txt");
+        assert_eq!(
+            base_ref_currency(root, "develop"),
+            BaseRefCurrency::Undeterminable
+        );
+    }
+
     #[test]
     fn currency_behind_and_not_checked_out_fast_forwards_and_proceeds() {
         let (remote, local) = currency_fixture();
