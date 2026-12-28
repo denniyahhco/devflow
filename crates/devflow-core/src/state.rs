@@ -233,22 +233,31 @@ pub struct State {
     /// this field" — both behave identically.
     #[serde(default)]
     pub finished: bool,
-    /// The integration trunk this run resolved at `start` (45-01/D-01),
-    /// persisted rather than re-resolved: the value comes
-    /// from `DEVFLOW_BASE_BRANCH` or `devflow.toml`, but every later entry
-    /// point (`advance`, `resume`, and the checkout hooks that merge the
-    /// phase branch) runs in a SEPARATE process whose environment need not
-    /// carry the export. Re-resolving from ambient configuration there let a
-    /// `devflow resume` from a fresh shell merge phase work into `develop`
-    /// while reporting success (CR-02, 45-REVIEW.md).
+    /// The branch this run forks from and is measured against, by its plain
+    /// name, resolved at `start` (45-01/D-01, D-13) and persisted rather than
+    /// re-resolved: the value comes from `DEVFLOW_BASE_BRANCH` or
+    /// `devflow.toml`, but every later entry point (`advance`, `resume`) runs
+    /// in a SEPARATE process whose environment need not carry the export.
+    /// Re-resolving from ambient configuration there let a `devflow resume`
+    /// from a fresh shell use `develop` instead while reporting success
+    /// (CR-02, 45-REVIEW.md).
     ///
     /// `None` means EITHER "written by a binary predating this field" OR
     /// "nothing was configured" — both fall back to the resolver, which is
     /// the pre-existing behaviour.
     #[serde(default)]
     pub base_branch: Option<String>,
-    /// STUB (56-01 RED): written as `null` when unset.
-    #[serde(default)]
+    /// The commit this run's phase branch was forked from: what
+    /// [`Self::base_branch`] pointed to when `start` resolved it (D-13.1).
+    /// The commits the phase made are measured from it once the base branch
+    /// is gone (D-13.4). It never answers whether a branch is merged (D-13.5).
+    ///
+    /// Lifecycle: set once by `start`, before the fork; fixed for the rest of
+    /// the run.
+    ///
+    /// `None` means the state was written by a binary predating this field.
+    /// Such a run has nothing to fall back to once its base branch is deleted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_fork_commit: Option<String>,
     /// What this run's delivery canary established (D-13/D-15, 31-03),
     /// recorded by the first stage launch that routes through the Claude
