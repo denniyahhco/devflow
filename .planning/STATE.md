@@ -5,17 +5,17 @@ milestone_name: milestone (ACTIVE — Session Continuity)
 current_phase: 56
 current_phase_name: devflow init and run chaining
 status: executing
-stopped_at: Completed 56-11-PLAN.md
-last_updated: "2026-12-28T22:48:14.944Z"
+stopped_at: Completed 56-12-PLAN.md
+last_updated: "2026-12-28T23:38:45.556Z"
 last_activity: 2026-12-28
 last_activity_desc: Phase 56 execution started
-state_head: ed4f90a43c0055bd961935e38f2744a0b38d5a49
+state_head: 3188d3777f02a0897289e4f7564a6eb9010c2774
 progress:
   total_phases: 20
   completed_phases: 1
   total_plans: 328
-  completed_plans: 322
-  percent: 93
+  completed_plans: 323
+  percent: 94
 last_gate_trip: 54.8-43/1
 ---
 
@@ -180,7 +180,7 @@ change earns 2.0.
 ## Current Position
 
 Phase: 56 (devflow init and run chaining) — EXECUTING
-Plan: 13 of 18
+Plan: 14 of 18
 Status: In progress
 Last activity: 2026-12-28 — Phase 56 execution started
 ## Recently Shipped
@@ -1467,6 +1467,10 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 56]: [auto] 56-10: discard's line about the project's base claims no comparison, so it is also true when that base is gone, and it is left out when there is no branch
 - [Phase 56]: [auto] 56-11: the planning config is read from the repository's root, also when the project root is below it, because a phase worktree has it there
 - [Phase 56]: [auto] 56-11: the runner's config refusal names no base when the state records none
+- [Phase 56]: [auto] 56-12: a setup check that cannot run for want of a base branch is info and starts with 'not checked'; one git could not answer has no repair
+- [Phase 56]: [auto] 56-12: a base with no origin branch in this clone counts as not ahead, and doctor says there is nothing to compare with
+- [Phase 56]: [auto] 56-12: doctor's git rm --cached line names the directory and not each file, so no file name needs quoting
+- [Phase 56]: [auto] 56-12: no 'git branch HEAD origin/HEAD' repair, because git makes no branch of that name
 
 ## Roadmap Evolution
 
@@ -1893,11 +1897,12 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 56 P09 | 12min | 2 tasks | 2 files |
 | Phase 56 P10 | 25min | 3 tasks | 5 files |
 | Phase 56 P11 | 40min | 3 tasks | 6 files |
+| Phase 56 P12 | 40min | 2 tasks | 5 files |
 
 ## Session
 
-**Last session:** 2026-12-28T22:48:06.893Z
-**Stopped at:** Completed 56-11-PLAN.md
+**Last session:** 2026-12-28T23:38:37.513Z
+**Stopped at:** Completed 56-12-PLAN.md
 **Resume file:** None
 
 ## Operator Next Steps

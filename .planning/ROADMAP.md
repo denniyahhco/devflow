@@ -1264,7 +1264,7 @@ phase keeps its name and directory.
 `gaps_found`, added 2026-12-18), #479 (`.gsd/` in the ignore list) and #478 with its duplicate #556 (zero-padded
 ROADMAP headings at `start`), both added by the operator 2026-12-28
 **Depends on:** Phase 55.2
-**Plans:** 12/18 plans executed
+**Plans:** 13/18 plans executed
 
 Plans:
 **Wave 1**
@@ -1290,7 +1290,7 @@ Plans:
 - [x] 56-11-PLAN.md — Refuse a base without a planning config, a missing develop, no git
 
 **Wave 6** *(blocked on Wave 5 completion)*
-- [ ] 56-12-PLAN.md — doctor setup section
+- [x] 56-12-PLAN.md — doctor setup section
 
 **Wave 7** *(blocked on Wave 6 completion)*
 - [ ] 56-13-PLAN.md — Clause and gate kind on wait and status, cross-process proof
@@ -1491,7 +1491,7 @@ exists to fix, only the (unused-by-HYGIENE-03) plans-total figure.
 | 54.8. Stop, state and recovery integrity | 51/51 | Complete    | 2026-12-13 |
 | 55.1. Review loop before a run finishes | 11/11 | Complete    | 2026-12-20 |
 | 55.2. Auto-answer reach and calibration on evidence | 12/12 | Complete    | 2026-12-22 |
-| 56. devflow init and run chaining | 12/18 | In Progress | - |
+| 56. devflow init and run chaining | 13/18 | In Progress | - |
 | 57. Multi-phase chaining | 0/0 | Not started | - |
 
 ## v2.4.0 milestone (CLOSED 2026-08-06 — Resume Unattended Dogfooding)
