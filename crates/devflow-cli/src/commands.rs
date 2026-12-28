@@ -99,7 +99,8 @@ pub(crate) fn phase_artifact_on_base(
     })
 }
 
-/// Verify that `base` names an existing LOCAL BRANCH in `project_root`.
+/// Verify that `base` names an existing LOCAL BRANCH in `project_root`. `source` says
+/// where the name came from, for the refusal (56 D-12).
 ///
 /// Closes a bypass the pure string check in `config::validate_base_branch`
 /// cannot: `preflight::phase_reachability_on_base` probes the base with
@@ -112,9 +113,9 @@ pub(crate) fn phase_artifact_on_base(
 /// bypassable by spelling. Anchoring on `refs/heads/{base}` rejects all four
 /// at once: none exists as a local branch under that spelling.
 ///
-/// It is also the correct requirement independently of the bypass: D-01 makes
-/// the base a MERGE TARGET as well as a fork point, and a merge target must
-/// be a branch.
+/// It is also the correct requirement independently of the bypass: a run is
+/// measured against its base as well as forked from it, and what it is measured
+/// against must be a branch.
 ///
 /// **Scoped by the caller to a non-`Default` base**, deliberately: a fresh
 /// clone can legitimately have `develop` only as `origin/develop` with no
@@ -146,7 +147,7 @@ pub(crate) fn phase_artifact_on_base(
 pub(crate) fn ensure_base_is_a_local_branch(
     project_root: &Path,
     base: &str,
-    _source: &str,
+    source: &str,
 ) -> Result<(), CliError> {
     // Bound ONCE and shared by both calls, so the two can never diverge. The
     // raw `base` is passed to neither: it is option-shaped for a value
@@ -181,17 +182,17 @@ pub(crate) fn ensure_base_is_a_local_branch(
 
     if well_formed {
         return Err(CliError::Message(format!(
-            "configured base branch `{base}` is not a local branch in this repository. \
-             DevFlow forks phase worktrees from it and merges phase work back into it, so it \
-             must be a branch — not a remote-tracking name, a `refs/heads/` path, `HEAD`, or a \
+            "base branch `{base}` (from {source}) is not a local branch in this repository. \
+             DevFlow forks the run from it and measures the run against it, so it must be a \
+             branch — not a remote-tracking name, a `refs/heads/` path, `HEAD`, or a \
              commit SHA. Create it locally (e.g. `git branch {base} origin/{base}`) and re-run."
         )));
     }
 
     Err(CliError::Message(format!(
-        "configured base branch `{base}` is not a well-formed branch name — git rejects \
-         `{qualified}` as a ref. DevFlow forks phase worktrees from the base and merges phase \
-         work back into it, so it must name a branch, not a revision expression such as \
+        "base branch `{base}` (from {source}) is not a well-formed branch name — git rejects \
+         `{qualified}` as a ref. DevFlow forks the run from the base and measures the run \
+         against it, so it must name a branch, not a revision expression such as \
          `~1`, `@{{0}}` or `^{{}}`. Set the base to the branch itself and re-run."
     )))
 }
@@ -1225,7 +1226,7 @@ fn start_reserved(
     // here, and use the SAME value for every guard and both fork paths below.
     // Resolved before anything is spawned or mutated. A `main`, blank or
     // flag-shaped base is refused rather than silently falling back to
-    // `develop`, and a configured base must be a local branch: a commit-ish
+    // `develop`, and a base any source names must be a local branch: a commit-ish
     // that is not one would be forwarded raw to `git worktree add` (46-02, D-07).
     let resolved_base = crate::preflight::resolve_start_base(project_root, base_flag)?;
     let base = resolved_base.value.as_str();
