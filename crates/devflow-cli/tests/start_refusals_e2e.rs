@@ -1148,7 +1148,7 @@ fn start_warns_about_gsd_derived_files_from_the_run_checkout() {
     init_repo(root);
     fs::write(
         root.join(".gitignore"),
-        ".planning/state.json\n.planning/milestone.lock\n.gsd/\n",
+        ".planning/state.json\n.planning/milestone.lock\n",
     )
     .unwrap();
 
@@ -1168,7 +1168,7 @@ fn start_warns_about_gsd_derived_files_from_the_run_checkout() {
         .collect();
     assert_eq!(
         to_add,
-        [".planning/state.json", ".planning/milestone.lock", ".gsd/"],
+        [".planning/state.json", ".planning/milestone.lock"],
         "start read the primary checkout's .gitignore, not the run's tree: {text}"
     );
 }

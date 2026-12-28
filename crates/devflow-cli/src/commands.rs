@@ -25384,6 +25384,50 @@ mod tests {
         assert!(nested.contains("it is not there"), "{nested}");
     }
 
+    /// D-27 (#479): GSD writes its own `.gsd/.gitignore`, so a checkout with no rules is
+    /// asked for the two `.planning/` lines only. The whole text is compared, so a path
+    /// added to either list fails this.
+    #[test]
+    fn a_checkout_without_rules_is_asked_for_two_lines_and_not_gsd() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        crate::test_support::init_repo(root);
+        git_out(root, &["config", "core.excludesFile", "/dev/null"]);
+        assert_eq!(
+            gsd_derived_paths_warning(root).as_deref(),
+            Some(
+                "warning: GSD writes derived files that git does not ignore here; add these \
+                 lines to .gitignore:\n  .planning/state.json\n  .planning/milestone.lock"
+            )
+        );
+    }
+
+    /// D-27 (T-56-08): an ignore rule does not untrack a committed file, so one under
+    /// `.gsd/` is still named, with no request to ignore `.gsd/`.
+    #[test]
+    fn a_tracked_gsd_file_is_named_without_an_ignore_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        crate::test_support::init_repo(root);
+        git_out(root, &["config", "core.excludesFile", "/dev/null"]);
+        std::fs::write(
+            root.join(".gitignore"),
+            ".planning/state.json\n.planning/milestone.lock\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join(".gsd")).unwrap();
+        std::fs::write(root.join(".gsd/other.json"), "{}").unwrap();
+        git_out(root, &["add", ".gitignore", ".gsd/other.json"]);
+        git_out(root, &["commit", "-q", "-m", "commit a file under .gsd"]);
+        assert_eq!(
+            gsd_derived_paths_warning(root).as_deref(),
+            Some(
+                "warning: git tracks GSD derived files here, and an ignore rule does not apply \
+                 to a tracked file:\n  untrack it: git rm --cached .gsd/other.json"
+            )
+        );
+    }
+
     /// F04: a check git could not answer is listed under its own header, never under
     /// `add these lines to .gitignore`. Control: a line to add still gets that header.
     #[test]
@@ -25399,9 +25443,10 @@ mod tests {
             !text.contains("add these lines to .gitignore"),
             "an unchecked probe was listed as a line to add: {text}"
         );
-        let with_line = derived_paths_warning_text(&[".gsd/"], &[], &[]).expect("a warning");
+        let with_line =
+            derived_paths_warning_text(&[".planning/state.json"], &[], &[]).expect("a warning");
         assert!(
-            with_line.contains("add these lines to .gitignore:\n  .gsd/"),
+            with_line.contains("add these lines to .gitignore:\n  .planning/state.json"),
             "{with_line}"
         );
     }
