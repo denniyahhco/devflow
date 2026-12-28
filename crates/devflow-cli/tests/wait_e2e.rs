@@ -1181,3 +1181,85 @@ fn gate_answer_prints_exactly_one_stdout_line() {
     assert!(lines[0].contains("still running"), "{}", describe(&output));
     registration.finish();
 }
+
+/// Open a question gate at `stage` of `phase`, its waiter registered in this process.
+fn open_question(
+    root: &Path,
+    phase: PhaseId,
+    stage: Stage,
+) -> (
+    devflow_core::gates::OpenedGate,
+    devflow_core::gates::WaiterRegistration,
+) {
+    use devflow_core::question::{QuestionKind, QuestionOption, QuestionSpec};
+    let spec = QuestionSpec {
+        question_id: devflow_core::question::new_question_id(),
+        question: "Pick a \"budget\"\nfor the run".to_string(),
+        options: vec![QuestionOption {
+            id: "budget-30".to_string(),
+            label: "30 \"minutes\"".to_string(),
+            description: None,
+        }],
+        context: None,
+        kind: QuestionKind::Decision,
+        recommended: None,
+    };
+    Gates::open_question_registered(root, phase, stage, &spec).unwrap()
+}
+
+/// The one JSON object `output`'s stdout is, whole.
+fn only_json_object(output: &std::process::Output) -> serde_json::Value {
+    let parsed = serde_json::from_slice::<serde_json::Value>(&output.stdout);
+    let value = parsed.unwrap_or_else(|error| {
+        panic!(
+            "stdout is not one JSON document ({error}): {}",
+            describe(output)
+        )
+    });
+    assert!(value.is_object(), "{}", describe(output));
+    value
+}
+
+/// #423, D-15 to D-17: `wait --json` at an open question gate prints one JSON object that
+/// names the stop, the gate and the process's own exit code, with the plain line as its
+/// message. Control: the plain call's stdout is not JSON.
+#[test]
+fn wait_json_names_an_open_question_gate() {
+    let home = common::HermeticHome::new();
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path().canonicalize().unwrap();
+    let phase = PhaseId::new(423);
+    save_run(&root, phase, Stage::Code, |_| {});
+    let (_opened, registration) = open_question(&root, phase, Stage::Code);
+    let _hold = devflow_core::liveness::claim_runner_lock(&root, phase).expect("hold the lock");
+    let gate: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(Gates::gate_path(&root, phase, Stage::Code)).unwrap(),
+    )
+    .unwrap();
+
+    let (plain, _) = wait_over(&home, &root, phase);
+    let plain_line = String::from_utf8(plain.stdout.clone()).unwrap();
+    assert!(
+        serde_json::from_str::<serde_json::Value>(&plain_line).is_err(),
+        "control: the plain line parses as JSON: {plain_line}"
+    );
+
+    let (output, _) = wait_with_args(&home, &root, phase, &["--json"], &String::new);
+    let object = only_json_object(&output);
+    assert_eq!(object["kind"], "question_open", "{object}");
+    assert_eq!(object["exit_code"], 0, "{object}");
+    assert_eq!(
+        object["exit_code"].as_i64(),
+        output.status.code().map(i64::from),
+        "{}",
+        describe(&output)
+    );
+    assert_eq!(object["phase"], "423", "{object}");
+    assert_eq!(object["stage"], "code", "{object}");
+    assert_eq!(object["gate_id"], gate["gate_id"], "{object}");
+    assert!(object["gate_id"].is_string(), "{object}");
+    assert_eq!(object["gate_kind"], gate["gate_kind"], "{object}");
+    assert_eq!(object["gate_kind"], "question", "{object}");
+    assert_eq!(object["message"], plain_line.trim_end(), "{object}");
+    registration.finish();
+}
