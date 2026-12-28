@@ -1223,6 +1223,19 @@ fn init_repo_with_other(root: &Path) {
     );
 }
 
+/// [`start_phase`] with `envs` set over it.
+fn start_phase_with_env(
+    home: &common::HermeticHome,
+    root: &Path,
+    extra: &[&str],
+    envs: &[(&str, &str)],
+) -> (Output, common::LaunchedRunReaper) {
+    let fake_bin = fake_codex();
+    let parent = std::env::var_os("PATH").unwrap_or_default();
+    let path = format!("{}:{}", fake_bin.path.display(), parent.to_string_lossy());
+    start_phase_on_path(home, root, extra, path.as_ref(), envs)
+}
+
 /// The base note's lines on `out`'s stderr.
 fn base_notes(out: &Output) -> Vec<String> {
     String::from_utf8_lossy(&out.stderr)
@@ -1356,5 +1369,192 @@ fn dry_run_with_base_names_the_flags_branch() {
     assert!(
         !root.join(".worktrees").exists(),
         "the dry run created a worktree: {text}"
+    );
+}
+
+/// D-12: a valid `--base` is neither refused nor warned about over a bad base in the
+/// environment or in `devflow.toml`, with a leftover phase worktree too, where the guards
+/// name a base. Control: without the flag each setup is refused over that value. A
+/// `devflow.toml` that does not parse is a broken file, not a bad base, and is refused
+/// whatever the flag says.
+#[test]
+fn start_base_is_silent_about_bad_values_it_outranks() {
+    let home = common::HermeticHome::new();
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    init_repo_with_other(root);
+    fs::write(root.join("devflow.toml"), "base_branch = \"main\"\n").unwrap();
+    let both: &[(&str, &str)] = &[("DEVFLOW_BASE_BRANCH", "main")];
+    let file_only: &[(&str, &str)] = &[("DEVFLOW_BASE_BRANCH", "")];
+    let assert_silent = |case: &str, out: &Output| {
+        let text = combined(out);
+        for bad in ["main`", "DEVFLOW_BASE_BRANCH", "base_branch", "invalid"] {
+            assert!(!text.contains(bad), "{case}: start names {bad:?}: {text}");
+        }
+    };
+    let assert_refused_over_main = |case: &str, out: &Output, source: &str| {
+        let text = combined(out);
+        assert!(
+            !out.status.success()
+                && text.contains(&format!("{source}: base branch `main` is the production")),
+            "control, {case}: start did not refuse the bad base: {text}"
+        );
+    };
+
+    for (case, envs, source) in [
+        ("environment and file", both, "DEVFLOW_BASE_BRANCH"),
+        ("file only", file_only, "devflow.toml `base_branch`"),
+    ] {
+        let (out, _reaper) = start_phase_with_env(&home, root, &[], envs);
+        assert_refused_over_main(case, &out, source);
+        let (dry, _reaper) =
+            start_phase_with_env(&home, root, &["--dry-run", "--base", "other"], envs);
+        assert!(dry.status.success(), "{case}: {}", combined(&dry));
+        assert_silent(case, &dry);
+    }
+
+    let wt = root.join(".worktrees/phase-12");
+    devflow_core::worktree::add(root, &wt, &phase_branch(), "develop", true).unwrap();
+    for (case, envs, source) in [
+        ("leftover, both", both, "DEVFLOW_BASE_BRANCH"),
+        (
+            "leftover, file only",
+            file_only,
+            "devflow.toml `base_branch`",
+        ),
+    ] {
+        let (out, _reaper) = start_phase_with_env(&home, root, &[], envs);
+        assert_refused_over_main(case, &out, source);
+        let (out, _reaper) = start_phase_with_env(&home, root, &["--base", "other"], envs);
+        assert_refused_naming_discard(root, &out);
+        assert!(
+            combined(&out).contains("not merged into `other`"),
+            "{case}: the refusal does not name the flag's base: {}",
+            combined(&out)
+        );
+        assert_silent(case, &out);
+    }
+    git(
+        root,
+        &["worktree", "remove", "--force", wt.to_str().unwrap()],
+    );
+    git(root, &["branch", "-q", "-D", &phase_branch()]);
+
+    fs::write(root.join("devflow.toml"), "base_branch = \"main\n").unwrap();
+    let (out, _reaper) = start_phase(&home, root, &["--base", "other"]);
+    let text = combined(&out);
+    assert!(
+        !out.status.success() && text.contains("devflow.toml"),
+        "start accepted a devflow.toml that does not parse: {text}"
+    );
+    assert_eq!(branch_tip(root, &phase_branch()), None, "{text}");
+
+    fs::write(root.join("devflow.toml"), "base_branch = \"main\"\n").unwrap();
+    let (out, _reaper) = start_phase_with_env(&home, root, &["--base", "other"], both);
+    assert_forked_from(root, &out, "other");
+    assert_silent("a real start", &out);
+    wait_for_settled(root);
+}
+
+/// D-12, T-56-14, T-56-15: `--base` passes the checks of a configured base. Production
+/// under any spelling, an empty or flag-shaped name, a revision and a missing branch are
+/// refused, each with its own text naming `--base`, by the start and its dry run alike,
+/// with every ref, worktree and state as it was.
+#[test]
+fn start_base_refuses_what_a_configured_base_refuses() {
+    let home = common::HermeticHome::new();
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    init_repo_with_other(root);
+    git(root, &["branch", "main"]);
+    let commit = branch_tip(root, "other").expect("premise: other exists");
+    let snapshot = || {
+        (
+            git_stdout(root, &["for-each-ref"]),
+            git_stdout(root, &["worktree", "list", "--porcelain"]),
+            devflow_core::workflow::state_path(root, PhaseId::new(PHASE)).exists(),
+        )
+    };
+    let before = snapshot();
+    let not_local =
+        |name: &str| format!("base branch `{name}` (from --base) is not a local branch");
+
+    for (value, expected) in [
+        (
+            "main",
+            "--base: base branch `main` is the production branch".to_string(),
+        ),
+        ("", "--base: base branch is empty".to_string()),
+        ("-x", "--base: base branch `-x` begins with `-`".to_string()),
+        (commit.as_str(), not_local(&commit)),
+        ("refs/heads/main", not_local("refs/heads/main")),
+        ("missing", not_local("missing")),
+        (
+            "other~1",
+            "base branch `other~1` (from --base) is not a well-formed branch name".to_string(),
+        ),
+    ] {
+        let flag = format!("--base={value}");
+        let (real, _reaper) = start_phase(&home, root, &[&flag]);
+        let text = combined(&real);
+        assert!(!real.status.success(), "{flag} was accepted: {text}");
+        assert!(
+            text.contains(&expected),
+            "{flag}: the refusal does not say {expected:?}: {text}"
+        );
+        let (dry, _reaper) = start_phase(&home, root, &["--dry-run", &flag]);
+        assert_same_refusal("--base check", &real, &dry);
+        assert_eq!(snapshot(), before, "{flag}: a refused start wrote: {text}");
+    }
+}
+
+/// D-12: `start`'s refusals keep their order: the run guards answer before the check that
+/// the base is a local branch, for a finished phase and for a leftover branch.
+#[test]
+fn run_guards_refuse_before_the_base_check() {
+    let home = common::HermeticHome::new();
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    init_repo(root);
+    seed_unmerged_phase_branch(root);
+    let (out, _reaper) = start_phase(&home, root, &["--base", "missing"]);
+    assert_refused_naming_discard(root, &out);
+    assert!(
+        !combined(&out).contains("is not a local branch"),
+        "the base check answered before the leftover guard: {}",
+        combined(&out)
+    );
+
+    save_phase_state(root, |state| {
+        state.verification_baseline_captured = true;
+        state.finished = true;
+    });
+    let before = state_bytes(root);
+    let (out, _reaper) = start_phase(&home, root, &["--base", "missing"]);
+    let text = assert_refused_leaving_the_state(root, &out, &before);
+    assert!(
+        !out.status.success() && text.contains("phase 12 finished"),
+        "the finished phase was not the refusal: {text}"
+    );
+    assert!(
+        !text.contains("missing"),
+        "the base check answered before the finished guard: {text}"
+    );
+}
+
+/// D-12: `resume` keeps the recorded base and has no `--base`; clap rejects it.
+#[test]
+fn resume_has_no_base_flag() {
+    let home = common::HermeticHome::new();
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    init_repo(root);
+
+    let (out, _reaper) = resume_phase(&home, root, &["--base", "develop"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success() && stderr.contains("unexpected argument '--base'"),
+        "resume accepted --base: {}",
+        combined(&out)
     );
 }

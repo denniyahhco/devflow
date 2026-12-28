@@ -146,6 +146,7 @@ pub(crate) fn phase_artifact_on_base(
 pub(crate) fn ensure_base_is_a_local_branch(
     project_root: &Path,
     base: &str,
+    _source: &str,
 ) -> Result<(), CliError> {
     // Bound ONCE and shared by both calls, so the two can never diverge. The
     // raw `base` is passed to neither: it is option-shaped for a value
@@ -17858,13 +17859,26 @@ mod tests {
         let root = dir.path();
         base_branch_fixture(root);
 
+        // 56 D-12, D-13: a refusal says where the name came from and does not say that
+        // DevFlow merges the phase's work back.
+        let assert_source_and_no_merge = |msg: &str| {
+            assert!(
+                msg.contains("(from --base)") && !msg.contains("configured"),
+                "the refusal does not name the base's source: {msg}"
+            );
+            assert!(
+                !msg.contains("merge"),
+                "the refusal speaks of a merge: {msg}"
+            );
+        };
+
         // NEGATIVE CONTROL: without this, every `Err` assertion below would
         // pass against a helper that returned `Err` unconditionally.
         assert!(
-            ensure_base_is_a_local_branch(root, "workspace/example").is_ok(),
+            ensure_base_is_a_local_branch(root, "workspace/example", "--base").is_ok(),
             "a real local branch must be accepted"
         );
-        assert!(ensure_base_is_a_local_branch(root, "develop").is_ok());
+        assert!(ensure_base_is_a_local_branch(root, "develop", "--base").is_ok());
 
         let head_sha = devflow_core::test_support::git_command(root)
             .args(["rev-parse", "HEAD"])
@@ -17885,7 +17899,7 @@ mod tests {
                 "fixture is wrong: `{spelling}` must resolve as a commit-ish"
             );
             assert!(
-                ensure_base_is_a_local_branch(root, spelling).is_err(),
+                ensure_base_is_a_local_branch(root, spelling, "--base").is_err(),
                 "`{spelling}` is not a local branch and must be refused"
             );
         }
@@ -17905,7 +17919,7 @@ mod tests {
                 bare.status.success(),
                 "fixture is wrong: `{qualified}` must resolve as a commit-ish today"
             );
-            let refusal = ensure_base_is_a_local_branch(root, spelling);
+            let refusal = ensure_base_is_a_local_branch(root, spelling, "--base");
             assert!(
                 refusal.is_err(),
                 "`{spelling}` is revision syntax surviving the `refs/heads/` \
@@ -17916,6 +17930,7 @@ mod tests {
                 msg.contains(spelling),
                 "the refusal must name the offending value `{spelling}`: {msg}"
             );
+            assert_source_and_no_merge(&msg);
             // D-08, first half of the discriminator.
             assert!(
                 !msg.contains("git branch"),
@@ -17930,7 +17945,7 @@ mod tests {
         // AND `check-ref-format` also exits 1 (trailing slash). It therefore
         // lands in the MALFORMED arm. Asserting `contains("")` would be
         // trivially true and prove nothing, so the arm is asserted only.
-        let empty_refusal = ensure_base_is_a_local_branch(root, "");
+        let empty_refusal = ensure_base_is_a_local_branch(root, "", "--base");
         assert!(empty_refusal.is_err(), "an empty base must be refused");
         let empty_msg = empty_refusal.unwrap_err().to_string();
         assert!(
@@ -17943,7 +17958,7 @@ mod tests {
         // well-formed but merely MISSING branch keeps today's message with its
         // advice intact. Without this arm every `!contains` above would pass
         // against an implementation that emitted ONE generic message.
-        let missing_refusal = ensure_base_is_a_local_branch(root, "nonexistent-xyz");
+        let missing_refusal = ensure_base_is_a_local_branch(root, "nonexistent-xyz", "--base");
         assert!(
             missing_refusal.is_err(),
             "`nonexistent-xyz` does not exist and must be refused"
@@ -17954,6 +17969,7 @@ mod tests {
             "a well-formed but missing branch must keep the create-a-branch \
              advice verbatim: {missing_msg}"
         );
+        assert_source_and_no_merge(&missing_msg);
     }
 
     /// Review round 2 (F4): the artifact-presence probe carried the trunk as
