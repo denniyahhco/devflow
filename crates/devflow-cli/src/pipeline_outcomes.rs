@@ -346,6 +346,7 @@ fn rate_limit_gate_context_with(
         None,
         &stage_failure_context(phase, stage, &lead, reason),
         reset_at.is_some(),
+        None,
     )
 }
 
@@ -1438,6 +1439,35 @@ const VERIFICATION_APPROVE_RULE: &str = "reads GSD's verification status again a
      the run only on `passed` with a Validate pass on this commit over a clean tree, otherwise \
      taking the route the fresh read names";
 
+/// The approve clause of a verification gate opened over `evidence` (#541,
+/// Phase 56 D-20): GSD's status in plain words, then what [`next_step`] runs for
+/// an approve over that evidence, never read from the gate's kind. It ends with
+/// D-21's note, because the approve is routed on a fresh read (D-45 rule 2).
+fn approve_clause(evidence: &Evidence) -> String {
+    match next_step(Trigger::Approve(evidence)) {
+        Step::GapLoop => format!(
+            "GSD's status is `gaps_found` (gaps remain), so approve runs a gap-closure pass \
+             (Plan `--gaps`, Code `--gaps-only`, then Validate) and does not finish the run \
+             {APPROVE_READS_AGAIN}"
+        ),
+        _ => VERIFICATION_APPROVE_RULE.to_string(),
+    }
+}
+
+/// D-21's note at the end of [`approve_clause`].
+const APPROVE_READS_AGAIN: &str =
+    "(approve reads GSD's status again; if it has changed, the new status decides)";
+
+/// [`approve_clause`] in a few words, for the gate file's own key (D-22).
+fn approve_short_form(evidence: &Evidence) -> Option<String> {
+    match next_step(Trigger::Approve(evidence)) {
+        Step::GapLoop => {
+            Some("approve runs a gap-closure pass; it does not finish the run".to_string())
+        }
+        _ => None,
+    }
+}
+
 /// The note a reject's route is rendered with: any non-empty note takes the
 /// route a reject with a note takes, and no route's description quotes it.
 const RENDERED_NOTE: &str = "the operator's note";
@@ -1458,21 +1488,32 @@ pub(crate) fn way_on_sentence(
     stage: Stage,
     canary_refusal: Option<&str>,
 ) -> String {
-    way_on_sentence_for(kind, phase, stage, canary_refusal, true)
+    way_on_sentence_for(kind, (phase, stage), canary_refusal, true, None)
+}
+
+/// [`way_on_sentence`] for a verification gate at Validate opened over
+/// `evidence`.
+#[cfg(test)]
+fn way_on_sentence_over(kind: GateKind, phase: PhaseId, evidence: &Evidence) -> String {
+    way_on_sentence_for(kind, (phase, Stage::Validate), None, true, Some(evidence))
 }
 
 /// [`way_on_sentence`], told whether the limit's reset is known: a rate-limit gate
 /// whose denial named none relaunches with no claim about a limit (#584 item 2,
-/// re-review 3), as `devflow gate approve` prints it.
+/// re-review 3), as `devflow gate approve` prints it. `evidence` is what a
+/// verification gate opened over, `None` where its site read none: the approve
+/// clause then states the general rule. No other family reads it.
 fn way_on_sentence_for(
     kind: GateKind,
-    phase: PhaseId,
-    stage: Stage,
+    (phase, stage): (PhaseId, Stage),
     canary_refusal: Option<&str>,
     reset_known: bool,
+    evidence: Option<&Evidence>,
 ) -> String {
     let approve = match answer_family(Some(kind)) {
-        AnswerFamily::Verification => Some(VERIFICATION_APPROVE_RULE.to_string()),
+        AnswerFamily::Verification => {
+            Some(evidence.map_or_else(|| VERIFICATION_APPROVE_RULE.to_string(), approve_clause))
+        }
         AnswerFamily::StageFailure
         | AnswerFamily::RateLimit
         | AnswerFamily::Preflight
@@ -1545,19 +1586,33 @@ pub(crate) fn lead_with_way_on(
     canary_refusal: Option<&str>,
     cause: &str,
 ) -> String {
-    lead_with_way_on_for(kind, at, canary_refusal, cause, true)
+    lead_with_way_on_for(kind, at, canary_refusal, cause, true, None)
 }
 
-/// [`lead_with_way_on`] with [`way_on_sentence_for`]'s `reset_known`.
+/// [`lead_with_way_on`] for a verification gate opened over `evidence`, whose
+/// approve clause says what an approve over it runs ([`approve_clause`], #541).
+pub(crate) fn lead_with_way_on_over(
+    kind: GateKind,
+    at: (PhaseId, Stage),
+    canary_refusal: Option<&str>,
+    evidence: &Evidence,
+    cause: &str,
+) -> String {
+    lead_with_way_on_for(kind, at, canary_refusal, cause, true, Some(evidence))
+}
+
+/// [`lead_with_way_on`] with [`way_on_sentence_for`]'s `reset_known` and
+/// `evidence`.
 fn lead_with_way_on_for(
     kind: GateKind,
     at: (PhaseId, Stage),
     canary_refusal: Option<&str>,
     cause: &str,
     reset_known: bool,
+    evidence: Option<&Evidence>,
 ) -> String {
     const MARKER: &str = "[never-silent] ";
-    let sentence = way_on_sentence_for(kind, at.0, at.1, canary_refusal, reset_known);
+    let sentence = way_on_sentence_for(kind, at, canary_refusal, reset_known, evidence);
     let (lead, rest) = match cause.strip_prefix(MARKER) {
         Some(rest) => (format!("{MARKER}{sentence}"), rest),
         None => (sentence, cause),
@@ -2245,10 +2300,11 @@ fn validate_gate_context(
     let (verdict, evidence) = round;
     let canary_refusal = recorded_canary_refusal(state);
     let lead = |cause: &str| {
-        lead_with_way_on(
+        lead_with_way_on_over(
             kind,
             (state.phase, Stage::Validate),
             canary_refusal.as_deref(),
+            evidence,
             cause,
         )
     };
@@ -2450,6 +2506,8 @@ struct GateOpening {
     event_context: String,
     /// Whether the gate offered a review retry.
     retry_review: bool,
+    /// The short approve clause the gate file holds (Phase 56 D-22).
+    approve_clause: Option<String>,
     /// The caller's ceiling read, as the answer's reset takes it (F-6).
     ceiling_gate: bool,
 }
@@ -2485,6 +2543,7 @@ fn validate_gate_opening(
             context,
             event_context,
             retry_review: matches!(evidence.review, ReviewFact::Failed { .. }),
+            approve_clause: approve_short_form(evidence),
             ceiling_gate: false,
         };
     }
@@ -2504,6 +2563,7 @@ fn validate_gate_opening(
         context,
         event_context,
         retry_review: false,
+        approve_clause: approve_short_form(evidence),
         // An ambiguous verdict spends no budget, so answering its gate resets
         // none.
         ceiling_gate: ceiling_gate && verdict != AgentVerdict::Ambiguous,
@@ -2762,7 +2822,7 @@ pub(crate) fn handle_validate_outcome(
                     context: &opening.context,
                     event_context: &opening.event_context,
                     retry_review: opening.retry_review,
-                    approve_clause: None,
+                    approve_clause: opening.approve_clause,
                 },
                 opening.ceiling_gate,
             )
@@ -3123,7 +3183,7 @@ fn run_review_step(
                     context: &opening.context,
                     event_context: &opening.event_context,
                     retry_review: opening.retry_review,
-                    approve_clause: None,
+                    approve_clause: opening.approve_clause,
                 },
                 opening.ceiling_gate,
             )
@@ -11966,9 +12026,9 @@ exec '{}' "$@"
             assert_eq!(gate["gate_kind"], "gaps_found", "{row}: {gate}");
             let context = gate["context"].as_str().expect("a gate context");
             // GATE-03 holds for how the gate reports GSD's status, the cause
-            // after the way-on sentence; the sentence's finish rule names
-            // `passed` on every verification gate (U10).
-            let sentence = way_on_sentence(GateKind::GapsFound, phase, Stage::Validate, None);
+            // after the way-on sentence.
+            let gaps = review_evidence(GsdStatus::GapsFound, false, ReviewFact::NotConfigured);
+            let sentence = way_on_sentence_over(GateKind::GapsFound, phase, &gaps);
             let cause = context
                 .strip_prefix(&sentence)
                 .unwrap_or_else(|| panic!("{row}: the gate leads with its way on: {context}"));
@@ -13929,6 +13989,12 @@ exec '{}' "$@"
             let phase = PhaseId::new(5700 + u32::try_from(index).unwrap());
             let replies: Vec<&str> = status.map(gsd_says).into_iter().collect();
             let _gsd = validate_evidence(root, phase, &replies);
+            // The evidence the row's outcome reads: a PASS counts on HEAD, any
+            // other verdict records none, and no review is configured.
+            let on_head = matches!(outcome, ValidateOutcome::Passed);
+            let evidence = status.map_or_else(unread_evidence, |status| {
+                review_evidence(status, on_head, ReviewFact::NotConfigured)
+            });
             let mut state = validate_state(root, phase, mode);
             state.consecutive_failures = streak;
             state.phase_validate_failures = total;
@@ -13940,19 +14006,17 @@ exec '{}' "$@"
             let context = gate["context"].as_str().unwrap().to_string();
             if kind == "human_needed" {
                 check_human_needed(&row, &context, phase);
-            } else if kind == "disagreement_over_human_needed" {
-                // #484: this kind's sentence carries the signoff clause.
-                let sentence = way_on_sentence(
-                    GateKind::DisagreementOverHumanNeeded,
-                    phase,
-                    Stage::Validate,
-                    None,
-                );
-                check(&row, &context, &sentence);
             } else {
-                check(&row, &context, &verification_sentence(phase));
+                let kind: GateKind = serde_json::from_value(gate["gate_kind"].clone()).unwrap();
+                check(
+                    &row,
+                    &context,
+                    &way_on_sentence_over(kind, phase, &evidence),
+                );
             }
-            verification_contexts.push((kind.to_string(), context));
+            if status != Some(GsdStatus::GapsFound) {
+                verification_contexts.push((kind.to_string(), context));
+            }
         }
 
         // The reopens: an approve over a fresh `human_needed`, and over a read
