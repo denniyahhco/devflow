@@ -106,12 +106,14 @@ pub(crate) struct SweepReport {
     /// claimed, the checkouts did not read, or the delete failed: cleanup exits
     /// non-zero for each.
     pub(crate) failed: usize,
+    /// Branches kept because the project's base is gone, so their merge cannot be checked.
+    pub(crate) kept_base_gone: usize,
 }
 
 impl SweepReport {
     /// Every merged branch the sweep kept and named on stderr.
     pub(crate) fn kept(&self) -> usize {
-        self.kept_live + self.failed
+        self.kept_live + self.failed + self.kept_base_gone
     }
 }
 
@@ -129,6 +131,7 @@ impl SweepReport {
 pub(crate) fn sweep_recorded_merged_branches<H>(
     project_root: &Path,
     git: &GitFlow,
+    _base: &str,
     recorded: &BTreeSet<PhaseId>,
     kept: &BTreeSet<PhaseId>,
     guard: impl Fn(PhaseId) -> Result<H, LivenessKeep>,
@@ -628,6 +631,7 @@ mod tests {
             let report = sweep_recorded_merged_branches(
                 root,
                 &GitFlow::new(root),
+                "develop",
                 &BTreeSet::from([phase]),
                 &BTreeSet::new(),
                 |_| {
@@ -658,5 +662,76 @@ mod tests {
                  the re-read alone decides"
             );
         }
+    }
+
+    /// D-13.5: with the project's base gone nothing can be compared, so the sweep keeps and
+    /// counts the branch without its phase's guard, and as no failure. The base is `trunk`,
+    /// and the branch has no commit `develop` lacks, so a count against another branch
+    /// would delete it. A branch the sweep would not have looked at (checked out, absent,
+    /// of a kept phase, or of one with a state) is not counted. Control: with the base
+    /// back, the guard is taken once and that one branch is deleted.
+    #[test]
+    fn the_sweep_takes_no_guard_for_a_branch_it_cannot_compare() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        crate::test_support::init_repo(root);
+        let [compared, checked_out, absent, kept, with_a_state] =
+            [5611, 5612, 5613, 5614, 5615].map(PhaseId::new);
+        for phase in [compared, checked_out, kept, with_a_state] {
+            git_out(root, &["branch", &phase_branch(phase), "develop"]);
+        }
+        git_out(root, &["checkout", "-q", &phase_branch(checked_out)]);
+        let state = workflow::state_path(root, with_a_state);
+        std::fs::create_dir_all(state.parent().unwrap()).unwrap();
+        std::fs::write(&state, "{}").unwrap();
+        let git = GitFlow::with_config(
+            root,
+            GitFlowConfig {
+                develop: "trunk".to_string(),
+                ..GitFlowConfig::default()
+            },
+        );
+        let guards = std::cell::Cell::new(0);
+        let sweep = || {
+            guards.set(0);
+            let report = sweep_recorded_merged_branches(
+                root,
+                &git,
+                "trunk",
+                &BTreeSet::from([compared, checked_out, absent, kept, with_a_state]),
+                &BTreeSet::from([kept]),
+                |_| {
+                    guards.set(guards.get() + 1);
+                    Ok::<(), LivenessKeep>(())
+                },
+            )
+            .unwrap();
+            (
+                guards.get(),
+                report,
+                git.branch_exists(&phase_branch(compared)),
+            )
+        };
+
+        let kept_one = SweepReport {
+            kept_base_gone: 1,
+            ..SweepReport::default()
+        };
+        assert_eq!(
+            sweep(),
+            (0, kept_one, true),
+            "the base is gone: (guards taken, report, branch exists)"
+        );
+
+        git_out(root, &["branch", "trunk", "develop"]);
+        let deleted_one = SweepReport {
+            deleted: 1,
+            ..SweepReport::default()
+        };
+        assert_eq!(
+            sweep(),
+            (1, deleted_one, false),
+            "control, the base is back: (guards taken, report, branch exists)"
+        );
     }
 }
