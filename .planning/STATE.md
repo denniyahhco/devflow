@@ -5,16 +5,16 @@ milestone_name: milestone (ACTIVE — Session Continuity)
 current_phase: 56
 current_phase_name: devflow init and run chaining
 status: executing
-stopped_at: Completed 56-09-PLAN.md
-last_updated: "2026-12-28T21:33:44.201Z"
+stopped_at: Completed 56-10-PLAN.md
+last_updated: "2026-12-28T22:02:23.409Z"
 last_activity: 2026-12-28
 last_activity_desc: Phase 56 execution started
-state_head: b31df7f69af7f14774d724a9b9af049cb1eaa992
+state_head: f7d0f0c07c4fce59b0f294a7dd6a1d3567402d73
 progress:
   total_phases: 20
   completed_phases: 1
   total_plans: 328
-  completed_plans: 320
+  completed_plans: 321
   percent: 93
 last_gate_trip: 54.8-43/1
 ---
@@ -180,7 +180,7 @@ change earns 2.0.
 ## Current Position
 
 Phase: 56 (devflow init and run chaining) — EXECUTING
-Plan: 11 of 18
+Plan: 12 of 18
 Status: In progress
 Last activity: 2026-12-28 — Phase 56 execution started
 ## Recently Shipped
@@ -1463,6 +1463,8 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 56]: [auto] 56-08: the CLI's measuring sites take the phase branch from run_ownership::recorded_branch, so core's private phase_branch_name stays private
 - [Phase 56]: [auto] 56-09: a holder's path that is special to the shell is printed in single quotes, so the copied command runs as printed
 - [Phase 56]: [auto] 56-09: with no holder, or when git cannot list the worktrees, the stale and diverged refusals keep their old text
+- [Phase 56]: [auto] 56-10: the way on from a deleted base names the base again instead of 'it', since the line can name an uncommitted change in between
+- [Phase 56]: [auto] 56-10: discard's line about the project's base claims no comparison, so it is also true when that base is gone, and it is left out when there is no branch
 
 ## Roadmap Evolution
 
@@ -1887,11 +1889,12 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 56 P07 | 23 min | 3 tasks | 5 files |
 | Phase 56 P08 | 26 min | 2 tasks | 4 files |
 | Phase 56 P09 | 12min | 2 tasks | 2 files |
+| Phase 56 P10 | 25min | 3 tasks | 5 files |
 
 ## Session
 
-**Last session:** 2026-12-28T21:33:37.256Z
-**Stopped at:** Completed 56-09-PLAN.md
+**Last session:** 2026-12-28T22:02:11.477Z
+**Stopped at:** Completed 56-10-PLAN.md
 **Resume file:** None
 
 ## Operator Next Steps
