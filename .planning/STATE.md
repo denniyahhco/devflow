@@ -5,17 +5,17 @@ milestone_name: milestone (ACTIVE — Session Continuity)
 current_phase: 56
 current_phase_name: devflow init and run chaining
 status: executing
-stopped_at: Completed 56-01-PLAN.md
-last_updated: "2026-12-28T16:45:38.920Z"
+stopped_at: Completed 56-02-PLAN.md
+last_updated: "2026-12-28T17:27:19.779Z"
 last_activity: 2026-12-28
 last_activity_desc: Phase 56 execution started
-state_head: 11855a3d0a2d5e1b801c7760c33452952784f2ed
+state_head: 88e1c4c702813126a5e24c52ba62c85d2c6244a2
 progress:
   total_phases: 20
   completed_phases: 1
   total_plans: 328
-  completed_plans: 311
-  percent: 90
+  completed_plans: 312
+  percent: 91
 last_gate_trip: 54.8-43/1
 ---
 
@@ -180,7 +180,7 @@ change earns 2.0.
 ## Current Position
 
 Phase: 56 (devflow init and run chaining) — EXECUTING
-Plan: 2 of 18
+Plan: 3 of 18
 Status: In progress
 Last activity: 2026-12-28 — Phase 56 execution started
 ## Recently Shipped
@@ -1447,6 +1447,8 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 55.2]: [auto] quick 261223-dk6: filed #627 as the tracking issue for the seven external-review findings; the commit guard refuses a fix commit that names no issue and the global rule requires issue plus attribution before a fix
 - [Phase 56]: [auto] merge_feature_into_develop passes its own merge subject, because git would write the full ref into the history (56-01)
 - [Phase 56]: [auto] No property test in 56-01: devflow-core has no proptest dependency and the phase keeps Cargo.toml unchanged; the name-collision property is in 56-16
+- [Phase 56]: [auto] In wait --json, stage at a pause is the stage the pause completed, as the line and its event name it, not the state's stage, which a loop-back to Code has already moved (56-02)
+- [Phase 56]: [auto] In wait --json, a run whose state is gone has the stage its last terminal event records; workflow_aborted records none, so a completed abort has null (56-02)
 
 ## Roadmap Evolution
 
@@ -1862,11 +1864,12 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 55.2 P10 | 18min | 2 tasks | 4 files |
 | Phase 55.2 P12 | 11 min | 2 tasks | 1 files |
 | Phase 56 P01 | 26min | 3 tasks | 2 files |
+| Phase 56 P02 | 39 min | 3 tasks | 4 files |
 
 ## Session
 
-**Last session:** 2026-12-28T16:45:32.113Z
-**Stopped at:** Completed 56-01-PLAN.md
+**Last session:** 2026-12-28T17:27:02.501Z
+**Stopped at:** Completed 56-02-PLAN.md
 **Resume file:** None
 
 ## Operator Next Steps
