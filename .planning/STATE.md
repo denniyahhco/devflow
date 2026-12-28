@@ -5,17 +5,17 @@ milestone_name: milestone (ACTIVE — Session Continuity)
 current_phase: 56
 current_phase_name: devflow init and run chaining
 status: executing
-stopped_at: Completed 56-07-PLAN.md
-last_updated: "2026-12-28T20:44:04.270Z"
+stopped_at: Completed 56-08-PLAN.md
+last_updated: "2026-12-28T21:10:30.972Z"
 last_activity: 2026-12-28
 last_activity_desc: Phase 56 execution started
-state_head: e5c3feb0bec1225410ac309afd055c915cb0d1d7
+state_head: 7ee0b4bf6241ae7bc622b0fe6ac78ee27e9d2735
 progress:
   total_phases: 20
   completed_phases: 1
   total_plans: 328
-  completed_plans: 318
-  percent: 92
+  completed_plans: 319
+  percent: 93
 last_gate_trip: 54.8-43/1
 ---
 
@@ -180,7 +180,7 @@ change earns 2.0.
 ## Current Position
 
 Phase: 56 (devflow init and run chaining) — EXECUTING
-Plan: 9 of 18
+Plan: 10 of 18
 Status: In progress
 Last activity: 2026-12-28 — Phase 56 execution started
 ## Recently Shipped
@@ -1459,6 +1459,8 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 56]: [auto] 56-06: with a leftover worktree or branch, start names the --base value in the leftover refusal without checking it first, because the run guards answer before the base checks (D-12)
 - [Phase 56]: [auto] 56-07: the moving-base test uses a test-only hook called right after the resolve, not a split of start_reserved, so production code gets no new function or option
 - [Phase 56]: [auto] 56-07: the CONTEXT.md check is tested at the runner's own call, because no shipped driver needs an existing CONTEXT.md and a start therefore never reads it
+- [Phase 56]: [auto] 56-08: advance prints D-13.4's stop without ResultError::Io's own text, which would blame a read of the agent's output; the public variant stays
+- [Phase 56]: [auto] 56-08: the CLI's measuring sites take the phase branch from run_ownership::recorded_branch, so core's private phase_branch_name stays private
 
 ## Roadmap Evolution
 
@@ -1881,11 +1883,12 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 56 P05 | 20 min | 2 tasks | 2 files |
 | Phase 56 P06 | 17 min | 2 tasks | 5 files |
 | Phase 56 P07 | 23 min | 3 tasks | 5 files |
+| Phase 56 P08 | 26 min | 2 tasks | 4 files |
 
 ## Session
 
-**Last session:** 2026-12-28T20:43:55.947Z
-**Stopped at:** Completed 56-07-PLAN.md
+**Last session:** 2026-12-28T21:10:22.526Z
+**Stopped at:** Completed 56-08-PLAN.md
 **Resume file:** None
 
 ## Operator Next Steps
