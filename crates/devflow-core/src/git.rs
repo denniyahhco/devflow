@@ -114,6 +114,53 @@ pub(crate) fn scrub_git_redirects(cmd: &mut Command) -> &mut Command {
     cmd
 }
 
+/// A git revision that names one thing, whatever tag or other ref shares a
+/// branch's short name (D-14, #207).
+///
+/// Git reads a bare name as a tag, or as a ref directly under `refs/`, before
+/// it reads it as a branch, and `@` as `HEAD`. So a branch name goes to git as
+/// a revision only through this type, on both sides of a range. A plain name
+/// stays right where git wants a branch name: checkout, branch creation and
+/// deletion.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Revision(String);
+
+impl Revision {
+    /// The local branch `name`: `refs/heads/<name>`.
+    pub fn local_branch(name: &str) -> Self {
+        Self(format!("refs/heads/{name}"))
+    }
+
+    /// The last fetched state of the branch `name` at `origin`:
+    /// `refs/remotes/origin/<name>`.
+    pub fn origin_branch(name: &str) -> Self {
+        Self(format!("refs/remotes/origin/{name}"))
+    }
+
+    /// A commit, by the full object id git printed. Operator text never goes
+    /// here: a branch name passed as a commit is the bare name this type
+    /// exists to rule out (#207).
+    pub fn commit(id: &str) -> Self {
+        Self(id.to_string())
+    }
+
+    /// The text to pass to git.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// The range `<self>..<tip>`: the commits `tip` has and `self` does not.
+    pub fn range_to(&self, tip: &Revision) -> String {
+        format!("{self}..{tip}")
+    }
+}
+
+impl std::fmt::Display for Revision {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
 /// Repository helper bound to a project root.
 #[derive(Debug, Clone)]
 pub struct GitFlow {
@@ -181,6 +228,17 @@ impl GitFlow {
         self.git(["checkout", &self.config.develop])?;
         self.git(["checkout", "-b", &branch])?;
         Ok(branch)
+    }
+
+    /// STUB (56-01 RED): forks as `feature_start` does and ignores `start`.
+    pub fn feature_start_at(&self, phase: PhaseId, _start: &Revision) -> Result<String, GitError> {
+        self.feature_start(phase)
+    }
+
+    /// STUB (56-01 RED): resolves the bare name.
+    pub fn resolve_local_branch(&self, name: &str) -> Result<Revision, GitError> {
+        let id = self.git_output(["rev-parse", name])?;
+        Ok(Revision::commit(id.trim()))
     }
 
     /// Create or reset a feature branch, overwriting it if it already exists.
@@ -945,6 +1003,155 @@ mod tests {
             .expect("feature_start");
         assert_eq!(branch, "feature/phase-03");
         assert_eq!(current_branch(root), "feature/phase-03");
+    }
+
+    /// The commit `rev` names in `root`, exactly as git reads it.
+    fn rev_parse(root: &Path, rev: &str) -> String {
+        let output = crate::test_support::git_command(root)
+            .args(["rev-parse", "--verify", rev])
+            .output()
+            .expect("rev-parse");
+        assert!(
+            output.status.success(),
+            "git rev-parse {rev} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    }
+
+    /// A helper whose trunk is `base`.
+    fn flow_on(root: &Path, base: &str) -> GitFlow {
+        GitFlow::with_config(
+            root,
+            GitFlowConfig {
+                develop: base.to_string(),
+                ..GitFlowConfig::default()
+            },
+        )
+    }
+
+    /// Put the branch `name`, the tag `name` and `HEAD` (on `develop`) on three
+    /// different commits. The branch is written as a ref, because `git branch`
+    /// refuses the name `@`.
+    fn split_branch_tag_and_head(root: &Path, name: &str) {
+        let branch = format!("refs/heads/{name}");
+        commit_file(root, "on-the-branch.txt");
+        git(root, &["update-ref", &branch, "HEAD"]);
+        commit_file(root, "on-the-tag.txt");
+        git(root, &["update-ref", &format!("refs/tags/{name}"), "HEAD"]);
+        commit_file(root, "on-head.txt");
+    }
+
+    /// D-14 / #207: the fork is cut from the branch the operator named, not from
+    /// a tag with its name, and a base named `@` is not `HEAD`. Control: git
+    /// itself reads the bare name as another commit in each fixture.
+    #[test]
+    fn feature_start_at_uses_the_branch_not_a_same_named_tag() {
+        for name in ["trunk", "@"] {
+            let repo = init_repo();
+            let root = repo.path();
+            split_branch_tag_and_head(root, name);
+            let on_branch = rev_parse(root, &format!("refs/heads/{name}"));
+            let on_tag = rev_parse(root, &format!("refs/tags/{name}"));
+            let on_head = rev_parse(root, "HEAD");
+            assert!(on_branch != on_tag && on_tag != on_head && on_branch != on_head);
+            let bare = rev_parse(root, name);
+            let expected_bare = if name == "@" { &on_head } else { &on_tag };
+            assert_eq!(&bare, expected_bare, "control: the bare name misses");
+
+            let gf = flow_on(root, name);
+            let start = gf.resolve_local_branch(name).expect("resolve the base");
+            assert_eq!(start.as_str(), on_branch, "resolved commit of `{name}`");
+            let branch = gf
+                .feature_start_at(PhaseId::new(7), &start)
+                .expect("feature_start_at");
+            assert_eq!(branch, "feature/phase-07");
+            assert_eq!(
+                rev_parse(root, "refs/heads/feature/phase-07"),
+                on_branch,
+                "`{name}`: the phase branch must fork from the branch's commit"
+            );
+            assert_eq!(current_branch(root), "feature/phase-07");
+        }
+    }
+
+    /// D-13.2: the fork does not check the base out, so a worktree that holds
+    /// the base does not stop it. Control: `feature_start` on the same fixture
+    /// is refused, and git's text names the worktree.
+    #[test]
+    fn feature_start_at_works_while_a_worktree_holds_the_base() {
+        let repo = init_repo();
+        let root = repo.path();
+        git(root, &["branch", "trunk"]);
+        let linked = tempfile::tempdir().unwrap();
+        let worktree = linked.path().join("holds-the-base");
+        git(
+            root,
+            &["worktree", "add", "-q", worktree.to_str().unwrap(), "trunk"],
+        );
+        let gf = flow_on(root, "trunk");
+
+        let refused = gf
+            .feature_start(PhaseId::new(7))
+            .expect_err("control: the base cannot be checked out twice")
+            .to_string();
+        assert!(
+            refused.contains("worktree") && refused.contains("holds-the-base"),
+            "control: {refused}"
+        );
+
+        let start = gf.resolve_local_branch("trunk").expect("resolve");
+        let forked = gf.feature_start_at(PhaseId::new(7), &start);
+        assert!(forked.is_ok(), "{forked:?}");
+        assert_eq!(
+            rev_parse(root, "refs/heads/feature/phase-07"),
+            start.as_str()
+        );
+    }
+
+    /// D-14: the checkout-then-create forms take the base's full ref as the
+    /// start point, so a base named `@` is not `HEAD`. Control: the fixture's
+    /// `HEAD` is another commit.
+    #[test]
+    fn feature_start_forks_from_a_base_named_like_head() {
+        for force in [false, true] {
+            let repo = init_repo();
+            let root = repo.path();
+            split_branch_tag_and_head(root, "@");
+            let on_branch = rev_parse(root, "refs/heads/@");
+            assert_ne!(on_branch, rev_parse(root, "HEAD"), "control");
+            let gf = flow_on(root, "@");
+            let branch = if force {
+                gf.feature_start_force(PhaseId::new(7))
+            } else {
+                gf.feature_start(PhaseId::new(7))
+            }
+            .expect("start");
+            assert_eq!(
+                rev_parse(root, &format!("refs/heads/{branch}")),
+                on_branch,
+                "force: {force}"
+            );
+        }
+    }
+
+    /// D-13.1: a base that is no local branch is an error naming it, also when a
+    /// tag has the name. Control: once the branch exists it resolves.
+    #[test]
+    fn resolve_local_branch_names_a_missing_branch() {
+        let repo = init_repo();
+        let root = repo.path();
+        git(root, &["tag", "trunk"]);
+        let gf = flow(root);
+        let resolved = gf.resolve_local_branch("trunk");
+        assert!(resolved.is_err(), "a tag is not a branch: {resolved:?}");
+        let text = resolved.unwrap_err().to_string();
+        assert!(text.contains("`trunk`"), "{text}");
+        git(root, &["branch", "trunk"]);
+        assert_eq!(
+            gf.resolve_local_branch("trunk").unwrap().as_str(),
+            rev_parse(root, "refs/heads/trunk")
+        );
     }
 
     #[test]

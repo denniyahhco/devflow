@@ -247,6 +247,9 @@ pub struct State {
     /// the pre-existing behaviour.
     #[serde(default)]
     pub base_branch: Option<String>,
+    /// STUB (56-01 RED): written as `null` when unset.
+    #[serde(default)]
+    pub base_fork_commit: Option<String>,
     /// What this run's delivery canary established (D-13/D-15, 31-03),
     /// recorded by the first stage launch that routes through the Claude
     /// `stream-json` transport. `None` means EITHER "no canary has run for
@@ -705,6 +708,7 @@ impl State {
             stop_reason: None,
             finished: false,
             base_branch: None,
+            base_fork_commit: None,
             canary: None,
             gate_notify_cmd: None,
             fallback_agent: None,
@@ -1535,6 +1539,30 @@ mod tests {
         }"#;
         let loaded: State = serde_json::from_str(json).unwrap();
         assert_eq!(loaded.session_id, None);
+    }
+
+    /// D-13.1: the fork commit stays out of the JSON while unset, so a state
+    /// written before the field existed and one without a fork commit read the
+    /// same. Control: once set, the key is written and survives a round trip.
+    #[test]
+    fn base_fork_commit_is_skipped_when_unset_and_round_trips() {
+        let mut state = State::new(
+            PhaseId::new(7),
+            AgentKind::Claude,
+            Mode::Auto,
+            PathBuf::from("/repo"),
+        );
+        let unset = serde_json::to_value(&state).unwrap();
+        assert!(unset.get("base_fork_commit").is_none(), "{unset}");
+        let loaded: State = serde_json::from_value(unset).unwrap();
+        assert_eq!(loaded.base_fork_commit, None);
+
+        let id = "0123456789abcdef0123456789abcdef01234567";
+        state.base_fork_commit = Some(id.into());
+        let set = serde_json::to_value(&state).unwrap();
+        assert_eq!(set["base_fork_commit"], id);
+        let loaded: State = serde_json::from_value(set).unwrap();
+        assert_eq!(loaded.base_fork_commit.as_deref(), Some(id));
     }
 
     /// 55.1 (D-19): the review fields round-trip, a state written before they
