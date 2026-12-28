@@ -159,12 +159,26 @@ pub(crate) enum PhaseReachability {
     },
 }
 
-/// Whether `roadmap` has a `### Phase N:` heading for `phase`.
+/// The ROADMAP headings that name `phase` (D-28, #478, #556): `### Phase 7:`, and
+/// `### Phase 07:` where the padded id differs. The trailing colon is load-bearing: it
+/// stops a probe for phase 7 from matching `### Phase 70:` or `### Phase 07.1:`.
+fn phase_headings(phase: PhaseId) -> Vec<String> {
+    let mut headings = vec![
+        format!("### Phase {phase}:"),
+        format!("### Phase {}:", phase.padded()),
+    ];
+    headings.dedup();
+    headings
+}
+
+/// Whether a line of `roadmap` starts with one of `phase`'s [`phase_headings`].
 fn roadmap_names_phase(roadmap: &str, phase: PhaseId) -> bool {
-    let heading = format!("### Phase {phase}:");
-    roadmap
-        .lines()
-        .any(|line| line.trim_start().starts_with(&heading))
+    let headings = phase_headings(phase);
+    roadmap.lines().any(|line| {
+        headings
+            .iter()
+            .any(|heading| line.trim_start().starts_with(heading))
+    })
 }
 
 /// Probe whether `phase` is reachable from `base` in the repository at
@@ -207,10 +221,7 @@ pub(crate) fn phase_reachability_on_base(
         _ => return PhaseReachability::Undeterminable,
     };
 
-    // Step 3: scan for the phase heading. The trailing colon is
-    // load-bearing — it stops a probe for phase 2 from matching
-    // `### Phase 24:`; every heading in this project's ROADMAP already uses
-    // this exact form.
+    // Step 3: scan for the phase heading, in either of its two forms.
     let roadmap_entry_found = roadmap_names_phase(&roadmap_text, phase);
 
     // Step 4: does the phase directory exist on the base branch? Same
@@ -268,7 +279,8 @@ pub(crate) fn unreachable_message(
     );
     if !roadmap_entry_found {
         msg.push_str(&format!(
-            "  missing: the `### Phase {phase}:` heading in `ROADMAP.md` on `{base}`\n"
+            "  missing: the `{}` heading in `ROADMAP.md` on `{base}`\n",
+            phase_headings(phase).join("` or `")
         ));
     }
     if !phase_dir_found {
