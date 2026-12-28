@@ -30,7 +30,7 @@ use devflow_core::phase_id::PhaseId;
 use devflow_core::plan_snapshot::PhasePlans;
 use devflow_core::stage::Stage;
 use devflow_core::state::{AgentKind, State};
-use devflow_core::{agents, events};
+use devflow_core::{agents, events, worktree};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -609,25 +609,113 @@ fn base_ref_currency_within(
     }
 }
 
-/// `text` as one word for `sh`.
-#[cfg(test)]
+/// Where a base branch is checked out, for the two refusals that tell an
+/// operator how to move it (D-13.3): git does not check a branch out a second
+/// time, so the command has to run where the branch already is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum BaseHolder {
+    /// No worktree has it checked out, or git could not list the worktrees.
+    Nowhere,
+    /// The worktree at this path relative to the project root, `.` for the root.
+    UnderRoot(PathBuf),
+    /// A worktree outside the project root. A message only describes it, since
+    /// its path would be an absolute one (WR-02).
+    Elsewhere,
+}
+
+impl BaseHolder {
+    /// The instruction to run `git <args>` where `base` is checked out, or
+    /// `None` when no worktree has it.
+    fn run_there(&self, base: &str, args: &str) -> Option<String> {
+        match self {
+            Self::Nowhere => None,
+            Self::UnderRoot(path) => Some(format!(
+                "run `git -C {} {args}` from the project root",
+                shell_word(&path.to_string_lossy())
+            )),
+            Self::Elsewhere => Some(format!(
+                "run `git {args}` in the worktree that has `{base}` checked out"
+            )),
+        }
+    }
+}
+
+/// The worktree of the repository at `project_root` that has `base` checked out.
+/// Git lists real paths, so the root is resolved before the two are compared.
+fn base_holder(project_root: &Path, base: &str) -> BaseHolder {
+    let holder = worktree::list(project_root)
+        .unwrap_or_default()
+        .into_iter()
+        .find(|worktree| worktree.branch.as_deref() == Some(base));
+    let Some(holder) = holder else {
+        return BaseHolder::Nowhere;
+    };
+    let real = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    match real(&holder.path).strip_prefix(real(project_root)) {
+        Ok(path) if path.as_os_str().is_empty() => BaseHolder::UnderRoot(PathBuf::from(".")),
+        Ok(path) => BaseHolder::UnderRoot(path.to_path_buf()),
+        Err(_) => BaseHolder::Elsewhere,
+    }
+}
+
+/// `text` as one word for `sh`: as it is when no character is special there,
+/// else in single quotes.
 fn shell_word(text: &str) -> String {
-    text.to_string()
+    let plain = |c: char| c.is_ascii_alphanumeric() || "._/-".contains(c);
+    if !text.is_empty() && text.chars().all(plain) {
+        return text.to_string();
+    }
+    format!("'{}'", text.replace('\'', r"'\''"))
 }
 
 /// Builds the operator-facing refusal message for a `Behind` result that
 /// could not be safely fast-forwarded — modelled on `unreachable_message`:
-/// self-contained, actionable, naming the exact repair command, and
-/// containing **no absolute filesystem path** (WR-02 — on Linux a path
-/// embeds the operator's username, and this string reaches operator
-/// output). Names refs and commands only.
-pub(crate) fn stale_base_message(base: &str, remote_ref: &str, count: u32) -> String {
+/// self-contained, actionable, naming the exact repair command for where the
+/// base is checked out (`holder`), and containing **no absolute filesystem
+/// path** (WR-02 — on Linux a path embeds the operator's username, and this
+/// string reaches operator output). Names refs, commands and a path relative
+/// to the project root only.
+pub(crate) fn stale_base_message(
+    base: &str,
+    remote_ref: &str,
+    count: u32,
+    holder: &BaseHolder,
+) -> String {
+    let (why, way_on) = match holder.run_there(base, &format!("merge --ff-only {remote_ref}")) {
+        Some(there) => ("it is checked out", format!("To update it, {there}")),
+        None => (
+            "it is currently checked out, or the fast-forward itself failed",
+            format!(
+                "Switch off `{base}` if it is currently checked out, then run `git fetch \
+                 {ORIGIN} {base} && git checkout {base} && git merge --ff-only {remote_ref}`"
+            ),
+        ),
+    };
     format!(
         "`{base}` is {count} commit(s) behind `{remote_ref}` and could not be safely \
-         fast-forwarded (it is currently checked out, or the fast-forward itself failed) \
-         — `devflow start` refuses to fork a phase worktree from a stale base. Switch off \
-         `{base}` if it is currently checked out, then run `git fetch {ORIGIN} {base} && \
-         git checkout {base} && git merge --ff-only {remote_ref}`, then re-run `devflow start`."
+         fast-forwarded ({why}) — `devflow start` refuses to fork a phase worktree from a \
+         stale base. {way_on}, then re-run `devflow start`."
+    )
+}
+
+/// The refusal for a `Diverged` result, under the rules of
+/// [`stale_base_message`]. Where a worktree holds the base it names the merge
+/// that keeps both sides, and the pull request a protected base needs instead.
+pub(crate) fn diverged_base_message(base: &str, remote_ref: &str, holder: &BaseHolder) -> String {
+    let way_on = match holder.run_there(base, &format!("merge {remote_ref}")) {
+        Some(there) => format!(
+            "It is checked out, so to join the two {there}, or, where `{base}` is protected, \
+             push its local commits through a pull request instead"
+        ),
+        None => format!(
+            "Resolve manually (e.g. `git checkout {base} && git rebase {remote_ref}`, or \
+             `git reset --hard {remote_ref}` if `{base}`'s local commits are disposable)"
+        ),
+    };
+    format!(
+        "`{base}` and `{remote_ref}` have diverged — neither is an ancestor of the other, so \
+         `devflow start` refuses to fork a phase worktree from either. {way_on}, then re-run \
+         `devflow start`."
     )
 }
 
@@ -807,12 +895,10 @@ fn ensure_base_ref_current_to(
         }
         BaseRefCurrency::Diverged => {
             let remote_ref = format!("{ORIGIN}/{base}");
-            Err(CliError::Message(format!(
-                "`{base}` and `{remote_ref}` have diverged — neither is an ancestor of the \
-                 other, so `devflow start` refuses to fork a phase worktree from either. \
-                 Resolve manually (e.g. `git checkout {base} && git rebase {remote_ref}`, or \
-                 `git reset --hard {remote_ref}` if `{base}`'s local commits are disposable), \
-                 then re-run `devflow start`."
+            Err(CliError::Message(diverged_base_message(
+                base,
+                &remote_ref,
+                &base_holder(project_root, base),
             )))
         }
         BaseRefCurrency::Behind { count } => {
@@ -846,6 +932,7 @@ fn ensure_base_ref_current_to(
                 base,
                 &remote_ref,
                 count,
+                &base_holder(project_root, base),
             )))
         }
     }
@@ -3860,8 +3947,13 @@ mod tests {
             .expect_err("a checked-out base behind its remote must refuse");
         assert_eq!(
             err.to_string(),
-            stale_base_message("develop", "origin/develop", 1),
-            "the behind-remote currency message must be unchanged"
+            stale_base_message(
+                "develop",
+                "origin/develop",
+                1,
+                &BaseHolder::UnderRoot(PathBuf::from("."))
+            ),
+            "a base behind its remote must get the stale-base refusal"
         );
         let printed = String::from_utf8(out).unwrap();
         assert!(
