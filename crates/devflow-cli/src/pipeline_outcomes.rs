@@ -22,8 +22,10 @@ use crate::pipeline_launch::{
     recorded_canary_refusal, with_stop_token,
 };
 use crate::review::{ReviewFact, ReviewSummary, RoundEnd};
+use crate::run_ownership::recorded_branch;
 pub(crate) use devflow_core::gates::render_gate_context;
 use devflow_core::gates::{GateAction, GateDecision, GateFile, GateKind, GateLabel, GateResponse};
+use devflow_core::git::{MeasureStart, measure_start};
 use devflow_core::gsd_reader::{self, GsdStatus, ReaderFailure, StatusReport};
 use devflow_core::mode::{self, Mode};
 use devflow_core::phase_id::PhaseId;
@@ -2652,7 +2654,7 @@ fn validate_gate_opening(
 /// 999.66: on a recorded failure, the counter now decides between beginning a
 /// fresh streak and continuing the existing one, instead of always
 /// continuing. It asks [`mode::consecutive_failures_made_progress`], fed by
-/// [`agent_result::phase_source_commit_count`] read fresh against `project_root` and
+/// [`agent_result::phase_source_commit_count_from`] read fresh against `project_root` and
 /// the baseline persisted in `state.last_validate_failure_commit_count`. A
 /// `true` (progress) result means new commits that change a path outside
 /// `.planning/` exist on the feature branch since the last recorded failure
@@ -2671,7 +2673,7 @@ fn validate_gate_opening(
 /// free extension of the [`mode::MAX_CONSECUTIVE_FAILURES`] ceiling.
 ///
 /// The guarantee the code now delivers instead: a cycle whose count could not
-/// be measured — [`agent_result::phase_source_commit_count`] returning `None` — is
+/// be measured — [`agent_result::phase_source_commit_count_from`] returning `None` — is
 /// treated as not-progress AND leaves the recorded baseline untouched, so the
 /// next real measurement is compared against the last real observation. A
 /// single transient fault can no longer buy a reset. What is still NOT claimed
@@ -2685,7 +2687,7 @@ fn validate_gate_opening(
 /// the phase's worktree when one is configured — because that is where the
 /// Validate agent authors the artifact and `.planning/` is tracked, so it is
 /// invisible from the main checkout until merge. The
-/// [`agent_result::phase_source_commit_count`] read one branch below keeps reading
+/// [`agent_result::phase_source_commit_count_from`] read one branch below keeps reading
 /// `project_root`, the main checkout, because git refs and the object
 /// database are shared across a repository's worktrees, so a commit made in
 /// the worktree is already visible from there. Retargeting the commit count
@@ -2700,7 +2702,7 @@ pub(crate) fn handle_validate_outcome(
     // the report it authors lands on `feature/phase-{N}` inside the worktree
     // and is invisible from the main checkout; GSD's reader and the HEAD read
     // must therefore run there (D-24). This is NOT the root the
-    // `phase_source_commit_count` read below uses: see the CR-01 note above.
+    // `phase_source_commit_count_from` read below uses: see the CR-01 note above.
     let evidence_root: PathBuf = state
         .worktree_path
         .clone()
@@ -3658,6 +3660,9 @@ fn phase_ceiling_clause(phase_validate_failures: u32) -> String {
 /// outcome) and a gaps Plan pass that wrote no gap-closure plan alike, so each
 /// reaches the per-phase ceiling the same way. Returns
 /// [`mode::phase_failure_ceiling_reached`] read after the update.
+///
+/// The one error besides a failed state write is D-13.4's stop: the base branch
+/// is deleted and the phase branch was rebased. It leaves the counters alone.
 fn record_validate_failure(project_root: &Path, state: &mut State) -> Result<bool, CliError> {
     // 999.78/WR-01 (D-07): the per-phase total accumulates on EVERY recorded
     // failure — including the arm below where the commit count could not be
@@ -3683,11 +3688,35 @@ fn record_validate_failure(project_root: &Path, state: &mut State) -> Result<boo
     // commits are only GSD's `.planning/` artifacts continues the streak.
     // D-13 (#304): the count is run-scoped, so it reads the base the run
     // recorded, like the handoff's count.
-    let measured_commit_count = agent_result::phase_source_commit_count(
+    //
+    // D-13.4: a deleted base is measured from the run's fork commit. A start that
+    // could not be read is a count that could not be taken (the `None` arm below).
+    // Only a rebased phase over a deleted base stops, before anything is written.
+    let git_flow =
+        devflow_core::config::git_flow_for_run(project_root, state.base_branch.as_deref());
+    let phase_branch = recorded_branch(state.phase);
+    let measured_commit_count = match measure_start(
         project_root,
-        &devflow_core::config::git_flow_for_run(project_root, state.base_branch.as_deref()),
-        state.phase,
-    );
+        &git_flow.develop,
+        state.base_fork_commit.as_deref(),
+        &phase_branch,
+    ) {
+        MeasureStart::At { revision, notice } => {
+            if let Some(notice) = notice {
+                eprintln!("note: {notice}");
+            }
+            agent_result::phase_source_commit_count_from(project_root, &revision, &phase_branch)
+        }
+        MeasureStart::Unmeasured { reason } => {
+            eprintln!("note: this failure's commits could not be counted: {reason}");
+            None
+        }
+        MeasureStart::Refused { message } => {
+            return Err(CliError::Message(format!(
+                "the Validate failure was not recorded: {message}"
+            )));
+        }
+    };
     commit(state, |s| {
         s.phase_validate_failures = s.phase_validate_failures.saturating_add(1);
         match measured_commit_count {

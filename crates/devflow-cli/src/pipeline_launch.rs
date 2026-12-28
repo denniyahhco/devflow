@@ -30,8 +30,10 @@ use crate::preflight::{
     print_rotation_notice_to, validate_fallback_rotation, worktree_writable_roots,
 };
 use crate::wait::StopKind;
+use devflow_core::agent_result::ResultError;
 use devflow_core::config::capture_retention;
 use devflow_core::gates::{AwaitOutcome, ClaimedAnswer, CloseReport, GateAnswer, GateId, Gates};
+use devflow_core::git::{MeasureStart, measure_start};
 use devflow_core::mode::Mode;
 use devflow_core::outcome_policy::{self, Action};
 use devflow_core::phase_id::PhaseId;
@@ -2330,11 +2332,28 @@ fn hand_off_agent(
     let launch_root = state.worktree_path.as_deref().unwrap_or(project_root);
     let tree_dirty = crate::staleness::run_git_stdout(launch_root, &["status", "--porcelain"])
         .map(|porcelain| !porcelain.trim().is_empty());
-    let commit_count = agent_result::phase_commit_count(
+    // D-13.4: the count has the event as its one reader, so a start that is not
+    // known, for either reason, is said and stays `null`; it never stops a handoff.
+    let git_flow =
+        devflow_core::config::git_flow_for_run(project_root, state.base_branch.as_deref());
+    let phase_branch = crate::run_ownership::recorded_branch(state.phase);
+    let commit_count = match measure_start(
         project_root,
-        &devflow_core::config::git_flow_for_run(project_root, state.base_branch.as_deref()),
-        state.phase,
-    );
+        &git_flow.develop,
+        state.base_fork_commit.as_deref(),
+        &phase_branch,
+    ) {
+        MeasureStart::At { revision, notice } => {
+            if let Some(notice) = notice {
+                eprintln!("note: {notice}");
+            }
+            agent_result::phase_commit_count_from(project_root, &revision, &phase_branch)
+        }
+        MeasureStart::Unmeasured { reason: why } | MeasureStart::Refused { message: why } => {
+            eprintln!("note: the commits handed over could not be counted: {why}");
+            None
+        }
+    };
 
     commit(state, |s| {
         // Review round 1 item 7: a resume's advance rides the switch's commit.
@@ -4257,8 +4276,18 @@ pub(crate) fn advance_with(
     // environment differs.
     let git_flow =
         devflow_core::config::git_flow_for_run(project_root, state.base_branch.as_deref());
-    let result = agent_result::evaluate_agent_result(project_root, &state, &git_flow)
-        .map_err(|err| CliError::Message(format!("could not evaluate agent result: {err}")))?;
+    let result =
+        agent_result::evaluate_agent_result(project_root, &state, &git_flow).map_err(|err| {
+            let why = match err {
+                // D-13.4's stop travels in this variant, whose own text would blame a
+                // read of the agent's output. No failed read has this kind.
+                ResultError::Io(stop) if stop.kind() == std::io::ErrorKind::Other => {
+                    stop.to_string()
+                }
+                err => err.to_string(),
+            };
+            CliError::Message(format!("could not evaluate agent result: {why}"))
+        })?;
     let stage = state.stage;
     println!("stage {stage} finished with status {:?}", result.status);
     if let Some(reason) = &result.reason {
