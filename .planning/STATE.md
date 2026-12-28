@@ -5,16 +5,16 @@ milestone_name: milestone (ACTIVE — Session Continuity)
 current_phase: 56
 current_phase_name: devflow init and run chaining
 status: executing
-stopped_at: Completed 56-05-PLAN.md
-last_updated: "2026-12-28T19:51:11.745Z"
+stopped_at: Completed 56-06-PLAN.md
+last_updated: "2026-12-28T20:09:58.526Z"
 last_activity: 2026-12-28
 last_activity_desc: Phase 56 execution started
-state_head: 812dc9e9d2ff828aa87caaeb7eea1ccad24cf86f
+state_head: e1be8178ae35fc13cf5a80006564204708c2d46b
 progress:
   total_phases: 20
   completed_phases: 1
   total_plans: 328
-  completed_plans: 316
+  completed_plans: 317
   percent: 92
 last_gate_trip: 54.8-43/1
 ---
@@ -180,7 +180,7 @@ change earns 2.0.
 ## Current Position
 
 Phase: 56 (devflow init and run chaining) — EXECUTING
-Plan: 7 of 18
+Plan: 8 of 18
 Status: In progress
 Last activity: 2026-12-28 — Phase 56 execution started
 ## Recently Shipped
@@ -1455,6 +1455,8 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 56]: [auto] Resumes that park again at Plan are checked for their reason too, not only starts: each opens a new gate, which could name another cause (56-18)
 - [Phase 56]: [auto] 56-05: measure_start runs in the idle timeout's workdir, where the git log already ran, so both answers come from one place
 - [Phase 56]: [auto] 56-05: no property test in devflow-core (no proptest dependency, Cargo.toml unchanged in this phase); plan 56-16 holds the name-collision property
+- [Phase 56]: [auto] 56-06: a --base value that fails validation is refused with the prefix --base: , as core prefixes DEVFLOW_BASE_BRANCH and devflow.toml
+- [Phase 56]: [auto] 56-06: with a leftover worktree or branch, start names the --base value in the leftover refusal without checking it first, because the run guards answer before the base checks (D-12)
 
 ## Roadmap Evolution
 
@@ -1875,11 +1877,12 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 56 P04 | 40min | 3 tasks | 5 files |
 | Phase 56 P18 | 31 min | 2 tasks | 4 files |
 | Phase 56 P05 | 20 min | 2 tasks | 2 files |
+| Phase 56 P06 | 17 min | 2 tasks | 5 files |
 
 ## Session
 
-**Last session:** 2026-12-28T19:51:04.967Z
-**Stopped at:** Completed 56-05-PLAN.md
+**Last session:** 2026-12-28T20:09:51.586Z
+**Stopped at:** Completed 56-06-PLAN.md
 **Resume file:** None
 
 ## Operator Next Steps
