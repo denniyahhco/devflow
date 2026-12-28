@@ -13905,15 +13905,16 @@ exec '{}' "$@"
          again and continues from what it finds, and the run finishes only on `passed` with a \
          Validate pass on this commit over a clean tree";
 
+    /// [`GENERAL_APPROVE_RULE`]'s short form.
+    const GENERAL_SHORT_FORM: &str =
+        "approve reads GSD's status again; it does not accept this result";
+
     /// The approve clause and the short form a gate of `kind` opened over
     /// `evidence` must show, written by hand from the table in 56-RESEARCH.md. It
     /// asks neither `next_step` nor `step_phrase`.
     fn expected_approve(kind: GateKind, evidence: &Evidence) -> (&'static str, &'static str) {
         let Some(status) = evidence.status() else {
-            return (
-                GENERAL_APPROVE_RULE,
-                "approve reads GSD's status again; it does not accept this result",
-            );
+            return (GENERAL_APPROVE_RULE, GENERAL_SHORT_FORM);
         };
         match (status, evidence.agent_pass_on_head, &evidence.review) {
             (GsdStatus::Passed, true, ReviewFact::NotConfigured | ReviewFact::Clean(_)) => (
@@ -14237,6 +14238,211 @@ exec '{}' "$@"
                 "{kind:?}, no evidence: {without_evidence}"
             );
         }
+    }
+
+    /// #541 (D-22): a Code failure over `gaps_found` opens its gate through
+    /// `code_gaps::after_code_failure`, which builds its own context: it holds the
+    /// same clause and short form as the Validate gate over that status.
+    #[test]
+    fn a_code_stage_gaps_found_gate_says_approve_runs_gap_closure() {
+        if !in_bounded_child(
+            "pipeline_outcomes::tests::a_code_stage_gaps_found_gate_says_approve_runs_gap_closure",
+        ) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5612);
+        let (mut state, _gsd) = code_failure_state(root, phase, &[gsd_says(GsdStatus::GapsFound)]);
+        let (gate, _) = at_the_gate(root, phase, Stage::Code, &abort_answer(), || {
+            let _ = crate::code_gaps::after_code_failure(root, &mut state, Some("failed".into()));
+        });
+        assert_eq!(gate["gate_kind"], "gaps_found", "{gate}");
+        let context = gate["context"].as_str().unwrap();
+        assert!(
+            context.starts_with(
+                "[never-silent] Answers — approve: GSD's status is `gaps_found` (gaps remain), so \
+                 approve runs a gap-closure pass (Plan `--gaps`, Code `--gaps-only`, then \
+                 Validate) and does not finish the run (approve reads GSD's status again; if it \
+                 has changed, the new status decides); reject with a note: "
+            ),
+            "{context}"
+        );
+        cause_starts_on_screen(context).unwrap_or_else(|why| panic!("{why}"));
+        assert_eq!(
+            gate["approve_clause"], "approve runs a gap-closure pass; it does not finish the run",
+            "{gate}"
+        );
+    }
+
+    /// #541 (D-22): the gate an approve over a fresh `human_needed` reopens holds
+    /// the clause and the short form for that fresh read, and so does the one it
+    /// reopens over a read that fails, which states the general rule.
+    #[test]
+    fn a_reopened_human_needed_gate_carries_its_clause() {
+        if !in_bounded_child(
+            "pipeline_outcomes::tests::a_reopened_human_needed_gate_carries_its_clause",
+        ) {
+            return;
+        }
+        let human = gsd_says(GsdStatus::HumanNeeded);
+        for (number, replies, reopened, clause, short) in [
+            (
+                5613,
+                vec![human, human],
+                "human_needed",
+                "Answers — approve: GSD's status is `human_needed` (a person must sign off), so \
+                 approve opens a new gate with the fresh evidence (approve reads GSD's status \
+                 again; if it has changed, the new status decides); reject with a note: ",
+                "approve opens a new gate; it does not sign off",
+            ),
+            (
+                5614,
+                vec![human],
+                "reader_failure",
+                "[never-silent] Answers — approve: does not accept this result; it reads GSD's \
+                 status again and continues from what it finds, and the run finishes only on \
+                 `passed` with a Validate pass on this commit over a clean tree; reject with a \
+                 note: ",
+                "approve reads GSD's status again; it does not accept this result",
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let phase = PhaseId::new(number);
+            let _gsd = validate_evidence(root, phase, &replies);
+            let mut state = validate_state(root, phase, Mode::Auto);
+            let answers = [approve_answer(), abort_answer()];
+            let gates = at_the_gates(root, phase, Stage::Validate, &answers, || {
+                let _ = handle_validate_outcome(root, &mut state, ValidateOutcome::Passed);
+            });
+            let gate = &gates[1];
+            assert_eq!(gate["gate_kind"], reopened, "{gate}");
+            let context = gate["context"].as_str().unwrap();
+            assert!(context.starts_with(clause), "{reopened}: {context}");
+            cause_starts_on_screen(context).unwrap_or_else(|why| panic!("{reopened}: {why}"));
+            assert_eq!(gate["approve_clause"], short, "{gate}");
+        }
+    }
+
+    /// The `open_verification_gate(` calls in the production half of `source`:
+    /// each one's enclosing function and argument text. A comment line and the
+    /// function's own definition are not calls.
+    fn verification_gate_sites(source: &str) -> Vec<(String, String)> {
+        const CALL: &str = "open_verification_gate(";
+        let production = source.split("\nmod tests {").next().unwrap_or(source);
+        let code: String = production
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .map(|line| format!("{line}\n"))
+            .collect();
+        let mut sites = Vec::new();
+        for (at, _) in code.match_indices(CALL) {
+            let before = &code[..at];
+            if before.ends_with("fn ")
+                || before.ends_with(|c: char| c.is_alphanumeric() || c == '_')
+            {
+                continue;
+            }
+            let function = before
+                .rsplit("fn ")
+                .next()
+                .and_then(|rest| rest.split(['(', '<']).next())
+                .unwrap_or_default()
+                .to_string();
+            let mut depth = 1;
+            let arguments: String = code[at + CALL.len()..]
+                .chars()
+                .take_while(|c| {
+                    depth += match c {
+                        '(' => 1,
+                        ')' => -1,
+                        _ => 0,
+                    };
+                    depth > 0
+                })
+                .collect();
+            sites.push((function, arguments));
+        }
+        sites
+    }
+
+    /// The sites of `sites` whose prompt sets no short form and that no entry of
+    /// `exceptions` (a function, and a text its call holds) names.
+    fn sites_without_a_short_form(
+        sites: &[(String, String)],
+        exceptions: &[(&str, &str)],
+    ) -> Vec<String> {
+        sites
+            .iter()
+            .filter(|(_, arguments)| !arguments.contains("approve_clause: Some("))
+            .filter(|(_, arguments)| !arguments.contains("approve_clause: opening.approve_clause"))
+            .filter(|(function, arguments)| {
+                !exceptions
+                    .iter()
+                    .any(|(name, text)| function == name && arguments.contains(text))
+            })
+            .map(|(function, arguments)| format!("{function}: {arguments}"))
+            .collect()
+    }
+
+    /// #541 (D-22): every production call that opens a verification gate sets the
+    /// short form, or is the one named exception, over the seven sites of the
+    /// crate. Controls: a planted call without one is reported, and so is the real
+    /// exception once the list is empty.
+    #[test]
+    fn every_verification_gate_site_sets_a_short_form() {
+        // The reviewer-change reopen keeps its gate byte for byte (D-22).
+        const EXCEPTIONS: [(&str, &str); 1] =
+            [("reopen_verification_gate", "kind: GateKind::CleanPass")];
+        let mut sites = Vec::new();
+        let mut directories = vec![Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
+        while let Some(directory) = directories.pop() {
+            for entry in std::fs::read_dir(directory).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    directories.push(path);
+                } else if path.extension().is_some_and(|extension| extension == "rs") {
+                    let source = std::fs::read_to_string(&path).unwrap();
+                    sites.extend(verification_gate_sites(&source));
+                }
+            }
+        }
+        let mut functions: Vec<&str> = sites.iter().map(|(name, _)| name.as_str()).collect();
+        functions.sort_unstable();
+        assert_eq!(
+            functions,
+            [
+                "after_code_failure",
+                "handle_gaps_plan_outcome",
+                "handle_gaps_plan_outcome",
+                "handle_validate_outcome",
+                "reopen_verification_gate",
+                "reopen_verification_gate",
+                "run_review_step",
+            ],
+            "the seven sites, so a new one is looked at"
+        );
+        assert_eq!(
+            sites_without_a_short_form(&sites, &EXCEPTIONS),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            sites_without_a_short_form(&sites, &[]).len(),
+            1,
+            "control: the exception is one real site"
+        );
+
+        let planted = "// open_verification_gate(a comment)\n\
+            fn planted() {\n    open_verification_gate(\n        root,\n        (stage, label),\n        \
+            (context, context).into(),\n        false,\n    )\n}\n\
+            fn set() { open_verification_gate(root, GatePrompt { approve_clause: Some(text) }) }\n\
+            \nmod tests {\n    fn t() { open_verification_gate(root) }\n}\n";
+        let planted = verification_gate_sites(planted);
+        assert_eq!(planted.len(), 2, "{planted:?}");
+        let reported = sites_without_a_short_form(&planted, &EXCEPTIONS);
+        assert_eq!(reported.len(), 1, "control: {reported:?}");
+        assert!(reported[0].starts_with("planted: "), "{reported:?}");
     }
 
     /// `Ok` when the approve clause of a verification gate's `context` ends, and
@@ -14577,7 +14783,8 @@ exec '{}' "$@"
             } else {
                 check(&row, &context, &sentence);
             }
-            let (clause, _) = expected_approve(kind, &evidence);
+            let (clause, short) = expected_approve(kind, &evidence);
+            assert_eq!(gate["approve_clause"], short, "{row}: {gate}");
             verification_contexts.push((row, clause, context));
         }
 
@@ -14608,7 +14815,9 @@ exec '{}' "$@"
             let context = gates[1]["context"].as_str().unwrap();
             let row = format!("reopen {reopened}");
             if reopened == "human_needed" {
-                let sentence = way_on_sentence(GateKind::HumanNeeded, phase, Stage::Validate, None);
+                let fresh =
+                    review_evidence(GsdStatus::HumanNeeded, true, ReviewFact::NotConfigured);
+                let sentence = way_on_sentence_over(GateKind::HumanNeeded, phase, &fresh);
                 check_human_needed(&row, context, phase, &sentence);
             } else {
                 check(&row, context, &verification_sentence(phase));
@@ -14630,6 +14839,7 @@ exec '{}' "$@"
             let _gsd = GsdStub::answering(root, &[]);
             let gate = gaps_plan_gate(root, &mut state);
             assert_eq!(gate["gate_kind"], "no_gap_closure_plan", "{gate}");
+            assert_eq!(gate["approve_clause"], GENERAL_SHORT_FORM, "{gate}");
             let context = gate["context"].as_str().unwrap();
             check(
                 &format!("no_gap_closure_plan (total {total})"),
@@ -14656,6 +14866,7 @@ exec '{}' "$@"
         let _gsd = GsdStub::answering(root, &["not json"]);
         let gate = gaps_plan_gate(root, &mut state);
         assert_eq!(gate["gate_kind"], "reader_failure", "{gate}");
+        assert_eq!(gate["approve_clause"], GENERAL_SHORT_FORM, "{gate}");
         check(
             "gaps Plan reader_failure",
             gate["context"].as_str().unwrap(),
