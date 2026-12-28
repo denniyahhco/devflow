@@ -1959,7 +1959,7 @@ pub(crate) fn cleanup(project_root: &Path) -> Result<(), CliError> {
     // Project-resolved (45-01): the merged-branch sweep counts "merged" relative to the
     // trunk and treats it as protected, so it must be the configured one.
     let flow = devflow_core::config::git_flow_for_project(project_root);
-    let git = GitFlow::with_config(project_root, flow);
+    let git = GitFlow::with_config(project_root, flow.clone());
     let worktrees_dir = worktree::worktrees_dir(project_root);
     let states = workflow::list_states(project_root);
     // #177, D-05: what the run records name, read before the per-phase pass removes any
@@ -2051,6 +2051,7 @@ pub(crate) fn cleanup(project_root: &Path) -> Result<(), CliError> {
     let sweep = crate::run_ownership::sweep_recorded_merged_branches(
         project_root,
         &git,
+        &flow.develop,
         &recorded,
         &kept_phases,
         |phase| {

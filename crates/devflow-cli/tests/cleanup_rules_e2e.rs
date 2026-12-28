@@ -1227,7 +1227,10 @@ fn cleanup_sweeps_a_merged_branch_a_registry_entry_names() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert_eq!(
         stdout.lines().collect::<Vec<_>>(),
-        [format!("deleted merged branch {}", case.branch())],
+        [format!(
+            "deleted merged branch {} (merged into `develop`, the project's base)",
+            case.branch()
+        )],
         "cleanup's stdout is not exactly the sweep's delete line:\n{}",
         text(&out)
     );
@@ -2205,5 +2208,68 @@ fn cleanup_sends_a_dead_start_to_discard_after_the_base_is_recreated() {
             "{shape:?}: (branch, state, worktree):\n{}",
             text(&out)
         );
+    }
+}
+
+/// D-13.5, review R2: a branch only a registry entry names is compared with the project's
+/// base. Once that base is gone the sweep keeps the branch, which holds a commit nothing
+/// else does, says so and how to go on, and does not fail; carried out, the advice lets it
+/// delete the branch. Control: with the base there and one commit behind, it says nothing.
+#[test]
+fn the_sweep_says_when_the_projects_base_is_gone() {
+    for develop_exists in [true, false] {
+        let case = Case::new(PhaseId::new(124));
+        git(&case.root, &["checkout", "-q", "-b", &case.branch()]);
+        git(&case.root, &["commit", "-q", "--allow-empty", "-m", "work"]);
+        git(&case.root, &["checkout", "-q", "main"]);
+        devflow_core::registry::register_in(&case.home.cache_dir(), &case.root, case.phase)
+            .expect("register the phase");
+        if !develop_exists {
+            git(&case.root, &["branch", "-q", "-D", "develop"]);
+        }
+        let tip = case.tip();
+
+        let out = case.cleanup();
+        assert_eq!(case.tip(), tip, "the branch moved:\n{}", text(&out));
+        assert!(out.status.success(), "cleanup failed:\n{}", text(&out));
+        if develop_exists {
+            assert!(
+                !text(&out).contains(&case.branch()),
+                "control: an unmerged branch is passed over without a line:\n{}",
+                text(&out)
+            );
+            continue;
+        }
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let line = stderr
+            .lines()
+            .find(|line| line.contains(&case.branch()))
+            .unwrap_or_else(|| panic!("no stderr line names the branch:\n{}", text(&out)));
+        for fragment in [
+            "of phase 124",
+            "cannot be checked for a merge, because the project's base `develop` no longer exists",
+            "`git branch develop <commit>`",
+            "run `devflow cleanup` again",
+        ] {
+            assert!(
+                line.contains(fragment),
+                "the line lacks {fragment:?}: {line}"
+            );
+        }
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("removed nothing; kept 1 "),
+            "the summary does not count the kept branch:\n{}",
+            text(&out)
+        );
+
+        git(&case.root, &["branch", "develop", &tip]);
+        let out = case.cleanup();
+        assert_eq!(
+            case.tip_of(&case.branch()),
+            None,
+            "the recreated base did not let the sweep finish:\n{}",
+            text(&out)
+        );
+        assert!(out.status.success(), "cleanup failed:\n{}", text(&out));
     }
 }
