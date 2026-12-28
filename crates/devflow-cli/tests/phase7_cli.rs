@@ -1298,7 +1298,7 @@ fn dry_run_without_reviews_shows_plain_plan_phase() {
 }
 
 /// The `.gitignore` lines GSD's derived files need, as the #285 warning names them.
-const GSD_IGNORE_LINES: &[&str] = &[".planning/state.json", ".planning/milestone.lock", ".gsd/"];
+const GSD_IGNORE_LINES: &[&str] = &[".planning/state.json", ".planning/milestone.lock"];
 
 /// `devflow start --dry-run --phase 1 --mode supervise` on `root`. Returns the child's
 /// stderr, after asserting the dry run exits 0.
