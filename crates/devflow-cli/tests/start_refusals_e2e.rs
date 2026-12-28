@@ -1207,3 +1207,167 @@ fn dry_run_with_reviews_names_the_reviews_check_as_not_checked() {
         "without --reviews the skipped-checks line changed"
     );
 }
+
+/// [`init_repo`] with a second local branch `other`: `develop` and `other` each have one
+/// commit the other lacks, both carry phase 12, and `develop` stays checked out.
+fn init_repo_with_other(root: &Path) {
+    init_repo(root);
+    git(root, &["checkout", "-q", "-b", "other"]);
+    git(root, &["commit", "-q", "--allow-empty", "-m", "on other"]);
+    git(root, &["checkout", "-q", "develop"]);
+    git(root, &["commit", "-q", "--allow-empty", "-m", "on develop"]);
+    assert_ne!(
+        branch_tip(root, "other"),
+        branch_tip(root, "develop"),
+        "premise: the two bases are on different commits"
+    );
+}
+
+/// [`start_phase`] with `envs` set over it.
+fn start_phase_with_env(
+    home: &common::HermeticHome,
+    root: &Path,
+    extra: &[&str],
+    envs: &[(&str, &str)],
+) -> (Output, common::LaunchedRunReaper) {
+    let fake_bin = fake_codex();
+    let parent = std::env::var_os("PATH").unwrap_or_default();
+    let path = format!("{}:{}", fake_bin.path.display(), parent.to_string_lossy());
+    start_phase_on_path(home, root, extra, path.as_ref(), envs)
+}
+
+/// The base note's lines on `out`'s stderr.
+fn base_notes(out: &Output) -> Vec<String> {
+    String::from_utf8_lossy(&out.stderr)
+        .lines()
+        .filter(|line| line.starts_with("note: ") && line.contains("forks from"))
+        .map(str::to_string)
+        .collect()
+}
+
+/// The one base note a run forked from `base` prints, with `source` as its source.
+fn base_note(base: &str, source: &str) -> String {
+    format!("note: the run forks from `{base}` and is measured against it (source: `{source}`)")
+}
+
+/// Assert `out` launched phase 12 from `base`'s tip and recorded `base` in its state.
+fn assert_forked_from(root: &Path, out: &Output, base: &str) {
+    let text = combined(out);
+    assert!(out.status.success(), "start was refused: {text}");
+    let tip = branch_tip(root, base).expect("premise: the base exists");
+    assert_eq!(
+        branch_tip(root, &phase_branch()).as_deref(),
+        Some(tip.as_str()),
+        "the phase branch is not at `{base}`'s commit: {text}"
+    );
+    let state = devflow_core::workflow::load_state(root, PhaseId::new(PHASE))
+        .expect("the run's state loads");
+    assert_eq!(
+        state.base_branch.as_deref(),
+        Some(base),
+        "the state records another base: {text}"
+    );
+}
+
+/// D-12, D-13: `--base other` forks this run from `other`, records it, and names it and
+/// the flag in the note, with `devflow.toml` untouched. Control: without the flag the
+/// same start forks from `develop`, although `other` is the checked-out branch.
+#[test]
+fn start_base_forks_from_the_named_branch() {
+    const TOML: &str = "# mine\ncapture_retention = 3\n";
+    let home = common::HermeticHome::new();
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    init_repo_with_other(root);
+    fs::write(root.join("devflow.toml"), TOML).unwrap();
+
+    let (out, _reaper) = start_phase(&home, root, &["--base", "other"]);
+    assert_forked_from(root, &out, "other");
+    assert_eq!(base_notes(&out), [base_note("other", "--base")]);
+    assert_eq!(
+        fs::read_to_string(root.join("devflow.toml")).unwrap(),
+        TOML,
+        "--base changed devflow.toml"
+    );
+    wait_for_settled(root);
+
+    let home = common::HermeticHome::new();
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    init_repo_with_other(root);
+    git(root, &["checkout", "-q", "other"]);
+    let (out, _reaper) = start_phase(&home, root, &[]);
+    assert_forked_from(root, &out, "develop");
+    wait_for_settled(root);
+}
+
+/// D-12: `--base` decides the fork of a `--no-worktree` run too.
+#[test]
+fn start_base_with_no_worktree_forks_from_the_named_branch() {
+    let home = common::HermeticHome::new();
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    init_repo_with_other(root);
+
+    let (out, _reaper) = start_phase(&home, root, &["--no-worktree", "--base", "other"]);
+    assert_forked_from(root, &out, "other");
+    assert_eq!(
+        git_stdout(root, &["symbolic-ref", "--short", "HEAD"]),
+        phase_branch(),
+        "a --no-worktree run is not in the primary checkout"
+    );
+    wait_for_settled(root);
+}
+
+/// D-13 (review R9): `--base develop` over another configured base still says where the
+/// base came from. Control: `develop` with no flag and no configured base prints no note.
+#[test]
+fn start_base_develop_names_its_source() {
+    let home = common::HermeticHome::new();
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    init_repo_with_other(root);
+    fs::write(root.join("devflow.toml"), "base_branch = \"other\"\n").unwrap();
+
+    let (out, _reaper) = start_phase(&home, root, &["--base", "develop"]);
+    assert_forked_from(root, &out, "develop");
+    assert_eq!(base_notes(&out), [base_note("develop", "--base")]);
+    wait_for_settled(root);
+
+    let home = common::HermeticHome::new();
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    init_repo_with_other(root);
+    let (out, _reaper) = start_phase(&home, root, &[]);
+    assert_forked_from(root, &out, "develop");
+    assert_eq!(base_notes(&out), [""; 0], "the default base printed a note");
+    wait_for_settled(root);
+}
+
+/// D-12: `--dry-run --base other` names `other` as the base its skipped checks would
+/// read, and creates no branch, worktree or state.
+#[test]
+fn dry_run_with_base_names_the_flags_branch() {
+    let home = common::HermeticHome::new();
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    init_repo_with_other(root);
+    let before = repo_snapshot(root);
+
+    let (dry, _reaper) = start_phase(&home, root, &["--dry-run", "--base", "other"]);
+    let text = combined(&dry);
+    assert!(dry.status.success(), "the dry run was refused: {text}");
+    let line = text
+        .lines()
+        .find(|line| line.contains("not checked by the dry run"))
+        .unwrap_or_else(|| panic!("no skipped-checks line: {text}"));
+    assert!(
+        line.contains("phase 12 on `other`") && !line.contains("`develop`"),
+        "the preview does not name the flag's branch: {line}"
+    );
+    assert_eq!(repo_snapshot(root), before, "the dry run wrote: {text}");
+    assert!(
+        !root.join(".worktrees").exists(),
+        "the dry run created a worktree: {text}"
+    );
+}
