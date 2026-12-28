@@ -1938,10 +1938,11 @@ enum CleanupOutcome {
 /// file, or a registry entry for this project), never a ref chosen by its name prefix or
 /// its ancestry. The merged-branch sweep deletes only the merged derived
 /// `feature/phase-NN` of a recorded phase whose run state is gone after the per-phase
-/// pass ([`crate::run_ownership::sweep_recorded_merged_branches`]); a recovery ref or a
-/// hand-made branch survives whatever its merge state. A worktree is removed only at the
-/// exact path a loaded run state recorded ([`crate::run_ownership::recorded_worktree_phase`]),
-/// and takes only its phase's derived branch with it. Every other worktree is kept and
+/// pass ([`crate::run_ownership::sweep_recorded_merged_branches`]), merged into the
+/// project's base, which its line names; with that base gone it keeps the branch, says so
+/// on stderr and does not fail (D-13.5). A recovery ref or a hand-made branch survives
+/// whatever its merge state. A worktree is removed only at the exact path a loaded run
+/// state recorded ([`crate::run_ownership::recorded_worktree_phase`]), and takes only its phase's derived branch with it. Every other worktree is kept and
 /// named, with `devflow discard --phase N` when it is the phase's derived worktree on its
 /// derived branch, else `git worktree remove`: a worktree left after `gate abort`, one
 /// whose state does not load, and a phase worktree made outside DevFlow included.
@@ -2785,7 +2786,7 @@ fn detached_commit_first(wt: &worktree::WorktreeInfo) -> String {
 /// Whether the local branch `branch` exists. A git that cannot run, or that answers
 /// anything but "yes" or "no", is an error: [`GitFlow::branch_exists`] reads both as
 /// "no", which would pass an unread branch off as absent.
-fn local_branch_exists(project_root: &Path, branch: &str) -> Result<bool, String> {
+pub(crate) fn local_branch_exists(project_root: &Path, branch: &str) -> Result<bool, String> {
     let output = devflow_core::git::git_command(project_root)
         .args(["show-ref", "--verify", "--quiet"])
         .arg(format!("refs/heads/{branch}"))
@@ -3397,7 +3398,7 @@ fn unmerged_commits_named(count: usize, existing: &workflow::Existing, base: &st
 }
 
 /// D-13.5: why a branch is kept while `base` is gone, said of that branch.
-fn merge_not_checked(existing: &workflow::Existing, base: &str) -> String {
+pub(crate) fn merge_not_checked(existing: &workflow::Existing, base: &str) -> String {
     format!(
         "cannot be checked for a merge, because {} no longer exists",
         named_base(existing, base)
@@ -3406,7 +3407,7 @@ fn merge_not_checked(existing: &workflow::Existing, base: &str) -> String {
 
 /// D-13.5: the way on while `base` is gone. Only the operator knows the commit: the run's
 /// fork commit is not where its work was merged, so it is not offered as one.
-fn recreate_base(base: &str) -> String {
+pub(crate) fn recreate_base(base: &str) -> String {
     format!(
         "recreate `{base}` where this phase's work was merged, with `git branch {base} <commit>`"
     )
