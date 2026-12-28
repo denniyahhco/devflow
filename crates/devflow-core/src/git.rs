@@ -676,6 +676,47 @@ pub fn ref_is_ancestor(project_root: &Path, ancestor: &str, descendant: &str) ->
     }
 }
 
+/// STUB (56-01 RED).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MeasureStart {
+    /// Measure from `revision`.
+    At {
+        /// Where the count starts.
+        revision: Revision,
+        /// What to tell the operator.
+        notice: Option<String>,
+    },
+    /// The question could not be answered.
+    Unmeasured {
+        /// Why.
+        reason: String,
+    },
+    /// D-13.4's stop.
+    Refused {
+        /// What to tell the operator.
+        message: String,
+    },
+}
+
+/// STUB (56-01 RED): the base by name when nothing says otherwise.
+pub fn measure_start(
+    _project_root: &Path,
+    base: &str,
+    fork_commit: Option<&str>,
+    _phase_branch: &str,
+) -> MeasureStart {
+    match fork_commit {
+        None => MeasureStart::At {
+            revision: Revision::local_branch(base),
+            notice: Some(String::new()),
+        },
+        Some(_) => MeasureStart::At {
+            revision: Revision::local_branch(base),
+            notice: None,
+        },
+    }
+}
+
 /// Derive the crates.io publish order for a workspace's local-path members
 /// (e.g. `devflow-core` before `devflow`) — sourced from the workspace's own
 /// `[workspace] members` list and each member's own `[dependencies]`
@@ -1778,6 +1819,229 @@ mod tests {
         assert_eq!(current_branch(root), "develop");
         assert!(root.join("from-the-branch.txt").exists());
         assert!(!root.join("from-the-tag.txt").exists());
+    }
+
+    const PHASE_BRANCH: &str = "feature/phase-08";
+
+    /// A phase branch two commits ahead of the base `trunk`, with `HEAD` on
+    /// `develop`. Returns the repository and the commit the phase forked from.
+    fn forked_phase() -> (TempDir, String) {
+        let repo = init_repo();
+        let root = repo.path();
+        git(root, &["checkout", "-q", "-b", "trunk"]);
+        commit_file(root, "on-trunk.txt");
+        let fork = rev_parse(root, "refs/heads/trunk");
+        git(root, &["checkout", "-q", "-b", PHASE_BRANCH]);
+        commit_file(root, "one.txt");
+        commit_file(root, "two.txt");
+        git(root, &["checkout", "-q", "develop"]);
+        (repo, fork)
+    }
+
+    /// Rebuild the phase branch on `develop`, so `trunk`'s commit is no longer
+    /// an ancestor of it.
+    fn rebase_phase_off_trunk(root: &Path) {
+        git(
+            root,
+            &["rebase", "-q", "--onto", "develop", "trunk", PHASE_BRANCH],
+        );
+        git(root, &["checkout", "-q", "develop"]);
+    }
+
+    /// The revision and notice of an `At` answer.
+    fn measured_at(start: MeasureStart) -> (Revision, Option<String>) {
+        match start {
+            MeasureStart::At { revision, notice } => (revision, notice),
+            other => panic!("expected At, got {other:?}"),
+        }
+    }
+
+    /// The reason of an `Unmeasured` answer.
+    fn unmeasured(start: MeasureStart) -> String {
+        match start {
+            MeasureStart::Unmeasured { reason } => reason,
+            other => panic!("expected Unmeasured, got {other:?}"),
+        }
+    }
+
+    /// The message of a `Refused` answer.
+    fn refused(start: MeasureStart) -> String {
+        match start {
+            MeasureStart::Refused { message } => message,
+            other => panic!("expected Refused, got {other:?}"),
+        }
+    }
+
+    /// D-13.4: while the base branch exists it is the start, as the commit it
+    /// points to now, with no notice; the recorded fork commit and a tag with
+    /// the base's name do not matter. Control: the tag, the fork commit and the
+    /// base sit on three commits.
+    #[test]
+    fn measure_start_prefers_the_base_branch_while_it_exists() {
+        let (repo, fork) = forked_phase();
+        let root = repo.path();
+        git(root, &["checkout", "-q", "trunk"]);
+        commit_file(root, "trunk-moved.txt");
+        git(root, &["checkout", "-q", "develop"]);
+        git(root, &["tag", "trunk", PHASE_BRANCH]);
+        let base = rev_parse(root, "refs/heads/trunk");
+        let tag = rev_parse(root, "trunk");
+        assert!(base != fork && base != tag && tag != fork, "control");
+
+        for recorded in [None, Some(fork.as_str())] {
+            assert_eq!(
+                measure_start(root, "trunk", recorded, PHASE_BRANCH),
+                MeasureStart::At {
+                    revision: Revision::commit(&base),
+                    notice: None,
+                },
+                "recorded: {recorded:?}"
+            );
+        }
+    }
+
+    /// D-13.4 (review R8): the choice is a commit, so a base deleted after it
+    /// still gives the count it gave before. Control: the range that starts at
+    /// the base's ref fails once the branch is gone.
+    #[test]
+    fn measure_start_still_counts_after_the_base_is_deleted() {
+        let (repo, fork) = forked_phase();
+        let root = repo.path();
+        let tip = Revision::local_branch(PHASE_BRANCH);
+        let count = |start: &Revision| {
+            let output = crate::test_support::git_command(root)
+                .args(["rev-list", "--count", &start.range_to(&tip)])
+                .output()
+                .expect("rev-list");
+            output
+                .status
+                .success()
+                .then(|| String::from_utf8_lossy(&output.stdout).trim().to_string())
+        };
+        let (chosen, _) = measured_at(measure_start(root, "trunk", Some(&fork), PHASE_BRANCH));
+        assert_eq!(count(&chosen).as_deref(), Some("2"));
+
+        git(root, &["branch", "-D", "trunk"]);
+        assert_eq!(
+            count(&Revision::local_branch("trunk")),
+            None,
+            "control: the ref's name no longer starts a range"
+        );
+        assert_eq!(count(&chosen).as_deref(), Some("2"));
+    }
+
+    /// D-13.4: with the base gone, the recorded fork commit is the start and the
+    /// notice names the deleted base and the commit. A tag with the base's name
+    /// does not stand in for the branch.
+    #[test]
+    fn measure_start_falls_back_to_the_fork_commit_with_a_notice() {
+        let (repo, fork) = forked_phase();
+        let root = repo.path();
+        git(root, &["branch", "-D", "trunk"]);
+        git(root, &["tag", "trunk", PHASE_BRANCH]);
+
+        let (revision, notice) =
+            measured_at(measure_start(root, "trunk", Some(&fork), PHASE_BRANCH));
+        assert_eq!(revision, Revision::commit(&fork));
+        let notice = notice.expect("a notice");
+        assert!(
+            notice.contains("`trunk`") && notice.contains(&fork[..7]) && !notice.contains(&fork),
+            "{notice}"
+        );
+    }
+
+    /// D-13.4: with the base gone and the phase branch rebuilt elsewhere, the
+    /// fork commit says nothing about the phase's commits, so this stops.
+    /// Control: before the rebuild the same call measures.
+    #[test]
+    fn measure_start_refuses_after_a_rebase() {
+        let (repo, fork) = forked_phase();
+        let root = repo.path();
+        rebase_phase_off_trunk(root);
+        // The base still exists: no stop.
+        measured_at(measure_start(root, "trunk", Some(&fork), PHASE_BRANCH));
+
+        git(root, &["branch", "-D", "trunk"]);
+        let message = refused(measure_start(root, "trunk", Some(&fork), PHASE_BRANCH));
+        assert!(
+            message.contains("`trunk`") && message.contains(&fork),
+            "{message}"
+        );
+    }
+
+    /// D-13.4: a state an older binary wrote has no fork commit, so a deleted
+    /// base leaves nothing to compare: not measured, and not the stop.
+    #[test]
+    fn measure_start_is_unmeasured_without_a_fork_commit() {
+        let (repo, _) = forked_phase();
+        let root = repo.path();
+        git(root, &["branch", "-D", "trunk"]);
+        let reason = unmeasured(measure_start(root, "trunk", None, PHASE_BRANCH));
+        assert!(
+            reason.contains("`trunk`") && reason.contains("no fork commit was recorded"),
+            "{reason}"
+        );
+    }
+
+    /// A-06: a git child that could not start answers nothing. Same fixture as
+    /// `phase_commit_count_reports_none_when_git_cannot_run`.
+    #[test]
+    fn measure_start_is_unmeasured_when_git_cannot_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let unspawnable_root = dir.path().join("this-directory-does-not-exist");
+        assert!(!unspawnable_root.exists(), "the fixture depends on this");
+        let id = "0123456789abcdef0123456789abcdef01234567";
+        for recorded in [None, Some(id)] {
+            let reason = unmeasured(measure_start(
+                &unspawnable_root,
+                "trunk",
+                recorded,
+                PHASE_BRANCH,
+            ));
+            assert!(reason.contains("`trunk`"), "{reason}");
+        }
+    }
+
+    /// A-06: `merge-base` exits 128 for an id that names no object. Git did not
+    /// say "no ancestor", so this is not the stop. Control: the rebuilt branch,
+    /// where it exits 1, is Refused.
+    #[test]
+    fn measure_start_is_unmeasured_when_the_fork_commit_cannot_be_read() {
+        let (repo, fork) = forked_phase();
+        let root = repo.path();
+        rebase_phase_off_trunk(root);
+        git(root, &["branch", "-D", "trunk"]);
+        let absent = "0123456789abcdef0123456789abcdef01234567";
+        let reason = unmeasured(measure_start(root, "trunk", Some(absent), PHASE_BRANCH));
+        assert!(
+            reason.contains("`trunk`") && reason.contains(absent),
+            "{reason}"
+        );
+
+        refused(measure_start(root, "trunk", Some(&fork), PHASE_BRANCH));
+    }
+
+    /// Outside a repository `show-ref` runs and exits 128. That is no word that
+    /// the branch is gone, so the base's ref stays the start and the read that
+    /// follows reports what it finds. Control: inside a repository the same
+    /// call returns a commit id.
+    #[test]
+    fn measure_start_outside_a_repository_keeps_the_base_ref() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = "0123456789abcdef0123456789abcdef01234567";
+        for recorded in [None, Some(id)] {
+            assert_eq!(
+                measure_start(dir.path(), "trunk", recorded, PHASE_BRANCH),
+                MeasureStart::At {
+                    revision: Revision::local_branch("trunk"),
+                    notice: None,
+                },
+                "recorded: {recorded:?}"
+            );
+        }
+        let (repo, fork) = forked_phase();
+        let (inside, _) = measured_at(measure_start(repo.path(), "trunk", None, PHASE_BRANCH));
+        assert_eq!(inside, Revision::commit(&fork));
     }
 
     #[test]
