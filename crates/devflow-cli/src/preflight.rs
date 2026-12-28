@@ -4381,6 +4381,55 @@ mod tests {
         );
     }
 
+    /// 56 D-10: the runner reads its worktree, so a config that only the primary checkout
+    /// has does not pass, and neither does one that does not parse. Both refusals name the
+    /// recorded base and `devflow init`, for a `resume`. A state with no recorded base names
+    /// none.
+    #[test]
+    fn the_runner_check_reads_the_worktree_and_not_the_primary_checkout() {
+        let phase = PhaseId::new(5610);
+        let (primary, _) = viable_unattended_fixture(phase);
+        let (worktree, mut state) = viable_unattended_fixture(phase);
+        state.project_root = primary.path().to_path_buf();
+        state.worktree_path = Some(worktree.path().to_path_buf());
+        state.base_branch = Some("trunk".to_string());
+        let check = |state: &State| preflight_unattended_launch_check(primary.path(), state);
+        assert!(check(&state).is_ok(), "control: {:?}", check(&state));
+
+        let config = worktree.path().join(".planning/config.json");
+        std::fs::remove_file(&config).unwrap();
+        let missing = check(&state).expect_err("the primary checkout's config was read");
+        std::fs::write(&config, "{ this is not json").unwrap();
+        let malformed = check(&state).expect_err("a malformed config passed");
+        for refusal in [&missing, &malformed] {
+            assert!(
+                refusal.contains("`trunk`") && refusal.contains("`devflow init`"),
+                "the refusal does not name the recorded base and the fix: {refusal}"
+            );
+        }
+        state.base_branch = None;
+        let unrecorded = check(&state).unwrap_err();
+        assert!(
+            unrecorded.contains("`devflow init`") && !unrecorded.contains("forked from"),
+            "the refusal names a base the state does not record: {unrecorded}"
+        );
+
+        std::fs::write(&config, VIABLE_GSD_CONFIG).unwrap();
+        assert!(check(&state).is_ok(), "restored: {:?}", check(&state));
+    }
+
+    /// 56 Open Question 2: only `start` asks for a JSON object. The runner's check accepts
+    /// any JSON value, as before.
+    #[test]
+    fn the_runner_check_still_accepts_any_json_value() {
+        let (dir, state) = viable_unattended_fixture(PhaseId::new(5611));
+        for text in ["[]", "1", "null", "\"x\"", "{}"] {
+            write_gsd_config(dir.path(), text);
+            let checked = preflight_unattended_launch_check(dir.path(), &state);
+            assert!(checked.is_ok(), "{text}: {checked:?}");
+        }
+    }
+
     /// C1, and the observability of the three-state design. A malformed config
     /// is COULD NOT BE DETERMINED, not DOES NOT HOLD: unreadable and absent are
     /// different facts and the operator's next action differs. If the two
