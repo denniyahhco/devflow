@@ -25,6 +25,7 @@ use crate::preflight::{
     ensure_phase_reachable_on_base, print_rotation_notice_to, validate_fallback_rotation,
 };
 use crate::run_ownership::{LivenessKeep, same_path};
+use crate::setup::SetupFinding;
 use crate::staleness::{enforce_this_build_staleness, run_git_stdout};
 use crate::verb_line::{Confirmation, Pickup, RecalibratingQuestion, ScoredAnswer, answer_taken};
 use devflow_core::agent;
@@ -9048,6 +9049,7 @@ pub(crate) fn doctor(project_root: &Path, json: bool) -> Result<(), CliError> {
     // contract).
     let stray_findings = collect_stray_process_findings(project_root);
     let set_aside = set_aside_answer_findings(project_root, &Gates::quarantined(project_root));
+    let setup = crate::setup::setup_findings(project_root);
 
     if json {
         // WR-01 (18-fix): a single top-level JSON document —
@@ -9061,7 +9063,14 @@ pub(crate) fn doctor(project_root: &Path, json: bool) -> Result<(), CliError> {
         // planning-doc check (D-05) and this plan's stray-process finding
         // (999.44) each extend this SAME object with one more key rather
         // than forking a second array.
-        let body = doctor_json_body(&checks, &facts, &doc_findings, &stray_findings, &set_aside);
+        let body = doctor_json_body(
+            &checks,
+            &facts,
+            &doc_findings,
+            &stray_findings,
+            &set_aside,
+            setup.as_deref(),
+        );
         println!(
             "{}",
             serde_json::to_string_pretty(&body).expect("doctor --json body must serialize")
@@ -9075,6 +9084,7 @@ pub(crate) fn doctor(project_root: &Path, json: bool) -> Result<(), CliError> {
                 &set_aside,
                 &doc_findings,
                 &stray_findings,
+                setup.as_deref(),
                 crate::render::colour_for_stdout(),
             )
         );
@@ -9083,7 +9093,7 @@ pub(crate) fn doctor(project_root: &Path, json: bool) -> Result<(), CliError> {
     Ok(())
 }
 
-/// `doctor`'s text report: the environment checks, then the reconciliation,
+/// `doctor`'s text report: the environment checks, then the setup, reconciliation,
 /// set-aside, planning-docs and stray-process sections. A pure string builder so a
 /// test can read the whole report without capturing stdout.
 fn doctor_text(
@@ -9092,6 +9102,7 @@ fn doctor_text(
     set_aside: &[PhaseFinding],
     doc_findings: &[PlanningDocFinding],
     stray_findings: &[StrayProcessFinding],
+    setup: Option<&[SetupFinding]>,
     colour: bool,
 ) -> String {
     let mut out = String::new();
@@ -9099,6 +9110,7 @@ fn doctor_text(
         out.push_str(&check_line(c, colour));
         out.push('\n');
     }
+    out.push_str(&render_setup_text(setup, colour));
     out.push_str(&render_reconciliation_text(facts, colour));
     out.push_str(&render_set_aside_findings_text(set_aside, colour));
     out.push_str(&render_planning_doc_text(doc_findings, colour));
@@ -9814,12 +9826,14 @@ fn checks_json_value(checks: &[Check]) -> serde_json::Value {
 /// this SAME object with a third key rather than forking a second reporter
 /// or printing a second top-level array.
 /// D-05 adds `"set_aside_gate_answers"`, an empty array when there are none.
+/// #261 adds `"setup"`, null outside a git project.
 fn doctor_json_body(
     checks: &[Check],
     facts: &[PhaseFacts],
     doc_findings: &[PlanningDocFinding],
     stray_findings: &[StrayProcessFinding],
     set_aside: &[PhaseFinding],
+    setup: Option<&[SetupFinding]>,
 ) -> serde_json::Value {
     serde_json::json!({
         "environment": checks_json_value(checks),
@@ -9827,6 +9841,49 @@ fn doctor_json_body(
         "planning_doc_staleness": render_planning_doc_findings_json(doc_findings),
         "stray_processes": render_stray_process_findings_json(stray_findings),
         "set_aside_gate_answers": render_set_aside_findings_json(set_aside),
+        "setup": render_setup_json(setup),
+    })
+}
+
+/// `doctor`'s setup section in text (#261, D-09), printed after the environment checks.
+/// Nothing outside a git project.
+fn render_setup_text(findings: Option<&[SetupFinding]>, colour: bool) -> String {
+    let Some(findings) = findings else {
+        return String::new();
+    };
+    let mut out = String::from("\nsetup:\n");
+    for finding in findings {
+        let line = format!(
+            "{} ({}): {}",
+            finding.check, finding.read_from, finding.detail
+        );
+        out.push_str(&format!(
+            "  {}\n",
+            crate::render::mark_line(severity_mark(finding.severity), &line, "", 0, colour)
+        ));
+        if let Some(repair) = &finding.repair {
+            out.push_str(&format!("    repair: {repair}\n"));
+        }
+    }
+    out
+}
+
+/// `doctor --json`'s `"setup"` value (#261, D-09): one object per check, or null outside a
+/// git project.
+fn render_setup_json(findings: Option<&[SetupFinding]>) -> serde_json::Value {
+    findings.map_or(serde_json::Value::Null, |findings| {
+        findings
+            .iter()
+            .map(|finding| {
+                serde_json::json!({
+                    "check": finding.check,
+                    "read_from": finding.read_from,
+                    "severity": finding.severity.label(),
+                    "detail": finding.detail,
+                    "repair": finding.repair,
+                })
+            })
+            .collect()
     })
 }
 
@@ -15832,7 +15889,7 @@ mod tests {
         let root = dir.path();
         let phase = PhaseId::new(7);
         let doctor_json = |findings: &[PhaseFinding]| {
-            doctor_json_body(&[], &[], &[], &[], findings)["set_aside_gate_answers"]
+            doctor_json_body(&[], &[], &[], &[], findings, None)["set_aside_gate_answers"]
                 .as_array()
                 .unwrap()
                 .clone()
@@ -19215,7 +19272,7 @@ mod tests {
             workflow::save_state(&state).unwrap();
             let facts = collect_phase_facts(root);
 
-            let body = doctor_json_body(&checks, &facts, &[], &[], &[]);
+            let body = doctor_json_body(&checks, &facts, &[], &[], &[], None);
             let serialized = serde_json::to_string(&body).unwrap();
             let reparsed: serde_json::Value = serde_json::from_str(&serialized)
                 .expect("doctor --json must be single-document JSON, not two concatenated arrays");
@@ -19240,8 +19297,12 @@ mod tests {
             );
             assert_eq!(
                 reparsed.as_object().unwrap().len(),
-                5,
-                "doctor --json must have exactly five top-level keys: {reparsed}"
+                6,
+                "doctor --json must have exactly six top-level keys: {reparsed}"
+            );
+            assert!(
+                reparsed["setup"].is_null(),
+                "#261: must carry the setup findings under a SIXTH key: {reparsed}"
             );
             assert!(reparsed["environment"].is_array());
             assert!(reparsed["reconciliation"].is_array());
@@ -19422,9 +19483,9 @@ mod tests {
                 detail: "detail".to_string(),
                 repair: None,
             }];
-            let body = doctor_json_body(&checks, &facts, &[], &stray_findings, &[]);
+            let body = doctor_json_body(&checks, &facts, &[], &stray_findings, &[], None);
             let obj = body.as_object().unwrap();
-            assert_eq!(obj.len(), 5, "must be exactly five top-level keys: {body}");
+            assert_eq!(obj.len(), 6, "must be exactly six top-level keys: {body}");
             assert!(obj.contains_key("stray_processes"));
             let strays = obj["stray_processes"].as_array().unwrap();
             assert_eq!(strays.len(), 1);
@@ -20203,13 +20264,13 @@ mod tests {
                 detail: "detail".to_string(),
                 repair: None,
             }];
-            let body = doctor_json_body(&checks, &facts, &doc_findings, &[], &[]);
+            let body = doctor_json_body(&checks, &facts, &doc_findings, &[], &[], None);
             let obj = body.as_object().unwrap();
             assert_eq!(
                 obj.len(),
-                5,
+                6,
                 "must be exactly {{environment, reconciliation, planning_doc_staleness, \
-                 stray_processes, set_aside_gate_answers}}: {body}"
+                 stray_processes, set_aside_gate_answers, setup}}: {body}"
             );
             assert!(obj.contains_key("environment"));
             assert!(obj.contains_key("reconciliation"));
@@ -20309,7 +20370,7 @@ mod tests {
             .collect();
         checks.push(pi_subagent_dispatch_check_for(true));
         let facts = vec![doctor_reconciliation::agreeing_facts(PhaseId::new(7))];
-        let text = doctor_text(&checks, &facts, &[], &[], &[], false);
+        let text = doctor_text(&checks, &facts, &[], &[], &[], None, false);
 
         let environment: Vec<&str> = text.lines().take_while(|l| !l.is_empty()).collect();
         assert_eq!(environment.len(), checks.len(), "{text}");
@@ -20379,7 +20440,21 @@ mod tests {
                 .into(),
             repair: Some("inspect it".into()),
         }];
-        let body = doctor_json_body(&checks, &facts, &doc_findings, &[], &set_aside);
+        let setup = vec![SetupFinding {
+            check: "ignore rules",
+            read_from: "branch `develop`".into(),
+            severity: Severity::Problem,
+            detail: "its committed `.gitignore` files do not ignore `.worktrees/`".into(),
+            repair: Some("run `devflow init`".into()),
+        }];
+        let body = doctor_json_body(
+            &checks,
+            &facts,
+            &doc_findings,
+            &[],
+            &set_aside,
+            Some(&setup),
+        );
         let pinned = serde_json::json!({
             "environment": [
                 {"name": "git", "status": "ok", "version": "git version 2.56.1",
@@ -20412,6 +20487,12 @@ mod tests {
                  "detail": "phase 7: an unused answer for the plan gate (gate g1) was set aside: x.json",
                  "repair": "inspect it"},
             ],
+            "setup": [
+                {"check": "ignore rules", "read_from": "branch `develop`",
+                 "severity": "problem",
+                 "detail": "its committed `.gitignore` files do not ignore `.worktrees/`",
+                 "repair": "run `devflow init`"},
+            ],
         });
         assert_eq!(body, pinned);
     }
@@ -20434,7 +20515,7 @@ mod tests {
             check_row("git", "ok", Some("git version 2.56.1"), None),
             rust_log_check(None),
         ];
-        let text = doctor_text(&checks, &[], &[], &[], &[], false);
+        let text = doctor_text(&checks, &[], &[], &[], &[], None, false);
         let line = text
             .lines()
             .find(|l| l.contains("debug tracing:"))
@@ -20453,7 +20534,7 @@ mod tests {
     fn doctor_labels_explain_themselves() {
         let checks = vec![pi_subagent_dispatch_check_for(true)];
         let facts = vec![doctor_reconciliation::agreeing_facts(PhaseId::new(7))];
-        let text = doctor_text(&checks, &facts, &[], &[], &[], false);
+        let text = doctor_text(&checks, &facts, &[], &[], &[], None, false);
         for wanted in [
             "  ✓ pi: typed subagents (optional, for GSD stages that dispatch subagents)\n",
             "  ✓ run records agree (state, gates, runner) — phase 7\n",
