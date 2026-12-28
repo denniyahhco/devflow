@@ -324,6 +324,19 @@ enum Command {
         #[arg(long = "for", value_name = "SECONDS", value_parser = wait_for::parse_wait_for)]
         for_: Option<std::time::Duration>,
         /// Print one JSON object that names the kind of stop, instead of the line.
+        ///
+        /// Its keys are always `kind`, `phase`, `stage`, `exit_code`, `message` (the line),
+        /// `gate_id`, `gate_kind` and `runner_exiting`; a value that is not known is null.
+        ///
+        /// Kinds with exit code 0: `gate_open`, `question_open`, `finished`, `until_cap`,
+        /// `paused`, `stopped`. Exit code 0 alone does not tell these stops apart: read `kind`.
+        ///
+        /// Kinds with exit code 1: `stage_failure_gate`, `rate_limit_gate`, `unknown_gate`,
+        /// `failed`, `aborted`, `runner_dead`, `no_run`, `state_unreadable`,
+        /// `liveness_unreadable`. With exit code 75: `running`.
+        ///
+        /// `finished` means the run ended after a passing Validate; it does not mean the phase
+        /// is merged.
         #[arg(long)]
         json: bool,
         /// Project root.
