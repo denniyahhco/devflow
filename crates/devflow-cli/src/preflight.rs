@@ -142,11 +142,11 @@ pub(crate) struct StartBase {
 
 /// The base `start` forks from (45-01 / D-01), resolved once, in the order of D-12:
 /// `flag` (`--base`), `DEVFLOW_BASE_BRANCH`, `devflow.toml`, `develop`. An explicitly
-/// supplied value is refused rather than replaced, and it must also be a local branch
-/// ([`ensure_base_is_a_local_branch`]). The default path does not check a clone with no
-/// local `develop`; a real `start` then stops where it resolves the base to a commit, a
-/// dry run does not. Shared by `start` and its dry run (52.1 D-27), so both refuse
-/// a base that any source names the same way.
+/// supplied value is refused rather than replaced, and the base must also be a local branch
+/// ([`ensure_base_is_a_local_branch`]), whatever named it: a clone with no local `develop`
+/// is refused here, before the currency check, with a text of its own that names the way on
+/// (56 D-11). Shared by `start` and its dry run (52.1 D-27), so both refuse a base the same
+/// way.
 ///
 /// With `flag` the configured base is never read: the resolver returns an error for a bad
 /// value, which the flag outranks.
@@ -179,19 +179,47 @@ pub(crate) fn resolve_start_base(
             }
         }
     };
-    if base.source != StartBaseSource::Default {
-        crate::commands::ensure_base_is_a_local_branch(
-            project_root,
-            &base.value,
-            base.source.label(),
-        )?;
-    }
+    crate::commands::ensure_base_is_a_local_branch(project_root, &base.value, base.source.label())
+        .map_err(|refusal| match base.source {
+            // Nobody named this base, so the advice for a wrong name does not fit it.
+            StartBaseSource::Default => CliError::Message(missing_default_base_message(
+                &base.value,
+                origin_branch_exists(project_root, &base.value),
+            )),
+            _ => refusal,
+        })?;
     Ok(base)
 }
 
-/// The refusal of a default base with no local branch (56 D-11).
-fn missing_default_base_message(_base: &str, _at_origin: bool) -> String {
-    String::new()
+/// The refusal of a default base with no local branch (56 D-11): `at_origin` says whether
+/// this clone has `origin/<base>` to make it from.
+fn missing_default_base_message(base: &str, at_origin: bool) -> String {
+    let (elsewhere, way_on) = if at_origin {
+        (
+            format!(", only `{ORIGIN}/{base}`"),
+            format!("Create it with `git branch {base} {ORIGIN}/{base}`"),
+        )
+    } else {
+        (
+            String::new(),
+            "Run `devflow init` to set up the branch this project's phases start from, or name \
+             it with `--base`"
+                .to_string(),
+        )
+    };
+    format!(
+        "this repository has no local branch `{base}`{elsewhere}, and no other base is \
+         configured. {way_on}, then run `devflow start` again."
+    )
+}
+
+/// Whether this clone has a remote-tracking `origin/<base>`.
+fn origin_branch_exists(project_root: &Path, base: &str) -> bool {
+    git_command(project_root)
+        .args(["show-ref", "--verify", "--quiet"])
+        .arg(Revision::origin_branch(base).as_str())
+        .output()
+        .is_ok_and(|out| out.status.success())
 }
 
 // ---------------------------------------------------------------------------

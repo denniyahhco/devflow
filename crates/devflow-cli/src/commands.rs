@@ -114,10 +114,10 @@ pub(crate) fn phase_artifact_on_base(
 /// measured against its base as well as forked from it, and what it is measured
 /// against must be a branch.
 ///
-/// **Scoped by the caller to a non-`Default` base**, deliberately: a fresh
-/// clone can legitimately have `develop` only as `origin/develop` with no
-/// local branch. `start` refuses that too, once it resolves the base to a
-/// commit (56 D-13.1); a dry run still falls open there.
+/// **It judges the built-in `develop` too** (56 D-11). A fresh clone can have
+/// `develop` only as `origin/develop`, and there is nothing to fork from until
+/// the local branch exists; the caller replaces this refusal with one that
+/// names the command for that.
 ///
 /// **Two ORDERED calls (46-02, D-07/D-08).** `rev-parse --verify` is a
 /// revision PARSER, and using one as a ref existence check is the root of
@@ -575,6 +575,10 @@ pub(crate) fn start_with_review(
         .as_ref()
         .map(|config| review_start_note(config, &state));
 
+    // 56 D-11: once for the real start and the dry run, and before the holder, whose file
+    // would leave a `.devflow/` in a directory that is no repository.
+    refuse_outside_a_work_tree(project_root)?;
+
     if dry_run {
         start_dry_run(project_root, &state, base_flag)?;
         if let Some(note) = &review_note {
@@ -702,11 +706,7 @@ pub(crate) const GSD_TRACKED_PATHS: &[&str] =
 /// work tree (start refuses such a root itself). A check git could not answer is named with
 /// its error, never read as a no.
 fn gsd_derived_paths_warning(project_root: &Path) -> Option<String> {
-    let inside = git_command(project_root)
-        .args(["rev-parse", "--is-inside-work-tree"])
-        .output()
-        .is_ok_and(|out| out.status.success() && out.stdout.trim_ascii() == b"true");
-    if !inside {
+    if !crate::setup::is_work_tree(project_root).unwrap_or(false) {
         return None;
     }
     let mut to_add = Vec::new();
@@ -935,6 +935,22 @@ fn failed_launch_message(phase: PhaseId, worktree: bool, why: &str) -> String {
         "start: phase {phase} was not launched: {why}; {kept}: run \
          `devflow discard --phase {phase}` before starting it again"
     )
+}
+
+/// 56 D-11: refuse a `start` whose project root is not in a git work tree, and one where
+/// git cannot say.
+fn refuse_outside_a_work_tree(project_root: &Path) -> Result<(), CliError> {
+    match crate::setup::is_work_tree(project_root) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(CliError::Message(
+            "start: the project directory is not a git work tree, and a run needs a branch to \
+             fork from. Run `devflow start` in the project's repository, or give it that path."
+                .to_string(),
+        )),
+        Err(why) => Err(CliError::Message(format!(
+            "start: could not tell whether the project directory is a git work tree: {why}"
+        ))),
+    }
 }
 
 /// `start --dry-run` (52.1 D-26, D-27): the real start's guard sequence, read-only and
@@ -23591,6 +23607,7 @@ mod tests {
         }
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
+        crate::test_support::init_repo(root);
         let phase = PhaseId::new(5017);
         let dead_run = std::env::var(RESERVE_CASE_ENV).unwrap() == "dead_run";
         let state_file = workflow::state_path(root, phase);

@@ -24,9 +24,15 @@ pub(crate) enum BaseConfig {
     NotAnObject,
 }
 
-/// Whether `project_root` is inside a git work tree (D-11).
-pub(crate) fn is_work_tree(_project_root: &Path) -> Result<bool, String> {
-    Ok(true)
+/// Whether `project_root` is inside a git work tree (D-11). Whatever a git that ran
+/// answers but `true` is a no, its failure outside a repository included; an `Err` is only
+/// a git that could not run.
+pub(crate) fn is_work_tree(project_root: &Path) -> Result<bool, String> {
+    git_command(project_root)
+        .args(["rev-parse", "--is-inside-work-tree"])
+        .output()
+        .map(|out| out.status.success() && out.stdout.trim_ascii() == b"true")
+        .map_err(|err| format!("git could not be run: {err}"))
 }
 
 /// The planning config at `at`, in the repository at `project_root`. Read from the
