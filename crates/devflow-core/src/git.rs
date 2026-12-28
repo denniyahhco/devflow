@@ -1607,6 +1607,179 @@ mod tests {
         assert!(gf.commits_not_in_develop("feature/phase-99").is_err());
     }
 
+    /// The refs git reads before `refs/heads/<name>` when it is given `name`:
+    /// a tag, and a ref directly under `refs/`.
+    fn shadowing_refs(name: &str) -> [String; 2] {
+        [format!("refs/tags/{name}"), format!("refs/{name}")]
+    }
+
+    /// The output of a git command that must succeed, trimmed.
+    fn git_text(root: &Path, args: &[&str]) -> String {
+        let output = crate::test_support::git_command(root)
+            .args(args)
+            .output()
+            .expect("spawn git");
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    }
+
+    /// D-14 / #207: a ref that shares the phase branch's name and sits on the
+    /// base's tip must not make unmerged work read as merged. Control: the bare
+    /// name in the same fixture does read as merged.
+    #[test]
+    fn a_tag_named_like_the_phase_branch_does_not_read_as_merged() {
+        let branch = "feature/phase-08";
+        for shadow in shadowing_refs(branch) {
+            let repo = init_repo();
+            let root = repo.path();
+            let gf = flow(root);
+            gf.feature_start(PhaseId::new(8)).expect("start");
+            commit_file(root, "one.txt");
+            commit_file(root, "two.txt");
+            git(root, &["checkout", "-q", "develop"]);
+            git(root, &["update-ref", &shadow, "refs/heads/develop"]);
+            // `git` asserts exit 0: the bare name is an ancestor of develop.
+            git(root, &["merge-base", "--is-ancestor", branch, "develop"]);
+
+            assert!(
+                !gf.is_merged_into_develop(PhaseId::new(8)),
+                "{shadow}: the branch has two unmerged commits"
+            );
+            assert_eq!(gf.commits_not_in_develop(branch).unwrap(), 2, "{shadow}");
+
+            git(
+                root,
+                &["merge", "-q", "--ff-only", "refs/heads/feature/phase-08"],
+            );
+            assert!(gf.is_merged_into_develop(PhaseId::new(8)), "{shadow}");
+            assert_eq!(gf.commits_not_in_develop(branch).unwrap(), 0, "{shadow}");
+        }
+    }
+
+    /// D-14 / #207: a ref that shares the base's name and sits on the phase
+    /// branch's tip must not hide the phase's commits. Control: the bare range
+    /// in the same fixture counts none.
+    #[test]
+    fn a_tag_named_like_the_base_does_not_change_the_count() {
+        for shadow in shadowing_refs("trunk") {
+            let repo = init_repo();
+            let root = repo.path();
+            git(root, &["branch", "trunk"]);
+            let gf = flow_on(root, "trunk");
+            gf.feature_start(PhaseId::new(8)).expect("start");
+            commit_file(root, "one.txt");
+            commit_file(root, "two.txt");
+            git(
+                root,
+                &["update-ref", &shadow, "refs/heads/feature/phase-08"],
+            );
+            assert_eq!(
+                git_text(root, &["rev-list", "--count", "trunk..feature/phase-08"]),
+                "0",
+                "control: {shadow}"
+            );
+
+            assert_eq!(
+                gf.commits_not_in_develop("feature/phase-08").unwrap(),
+                2,
+                "{shadow}"
+            );
+            assert!(!gf.is_merged_into_develop(PhaseId::new(8)), "{shadow}");
+        }
+    }
+
+    /// D-14 / Pitfall 6: git prints a branch that shares its name with a tag as
+    /// `heads/<name>`, which hid it from the list. The entry carries the plain
+    /// name and the branch's own counts and date. Control: the same listing
+    /// format prints the longer name, and the tag sits on the base's tip.
+    #[test]
+    fn feature_branches_are_listed_when_a_tag_shares_their_name() {
+        let repo = init_repo();
+        let root = repo.path();
+        let gf = flow(root);
+        gf.feature_start(PhaseId::new(12)).expect("start");
+        commit_file(root, "one.txt");
+        std::fs::write(root.join("two.txt"), "two").unwrap();
+        git(root, &["add", "two.txt"]);
+        git(
+            root,
+            &[
+                "commit",
+                "-q",
+                "-m",
+                "two",
+                "--date",
+                "2001-02-03T04:05:06Z",
+            ],
+        );
+        git(root, &["checkout", "-q", "develop"]);
+        commit_file(root, "develop-only.txt");
+        git(root, &["tag", "feature/phase-12", "develop"]);
+        git(root, &["tag", "develop", "refs/heads/feature/phase-12"]);
+        let short = git_text(root, &["branch", "--format=%(refname:short)"]);
+        assert!(
+            short.lines().any(|line| line == "heads/feature/phase-12"),
+            "control: {short}"
+        );
+
+        let branches = gf.list_feature_branches().unwrap();
+        let names: Vec<&str> = branches.iter().map(|b| b.name.as_str()).collect();
+        assert_eq!(names, ["feature/phase-12"]);
+        assert_eq!((branches[0].ahead, branches[0].behind), (2, 1));
+        assert!(
+            branches[0].last_commit.starts_with("2001-02-03T04:05:06"),
+            "{}",
+            branches[0].last_commit
+        );
+    }
+
+    /// D-14: a tag with the base's name on an unmerged branch's tip must not
+    /// make the sweep delete that branch. Controls: the bare name lists it as
+    /// merged, and a branch that is merged is still swept.
+    #[test]
+    fn cleanup_merged_keeps_an_unmerged_branch_when_a_tag_shares_the_base_name() {
+        let repo = init_repo();
+        let root = repo.path();
+        git(root, &["branch", "trunk"]);
+        git(root, &["branch", "swept-merged"]);
+        git(root, &["checkout", "-q", "-b", "unmerged", "trunk"]);
+        commit_file(root, "unmerged.txt");
+        git(root, &["checkout", "-q", "develop"]);
+        git(root, &["tag", "trunk", "unmerged"]);
+        let bare = git_text(root, &["branch", "--merged", "trunk"]);
+        assert!(bare.contains("unmerged"), "control: {bare}");
+
+        let gf = flow_on(root, "trunk");
+        let deleted = gf.cleanup_merged().expect("cleanup");
+        assert_eq!(deleted, vec!["swept-merged".to_string()]);
+        assert!(gf.branch_exists("unmerged") && gf.branch_exists("trunk"));
+    }
+
+    /// D-14: the merge takes the phase branch, not a tag with its name. Control:
+    /// the tag sits on another commit, whose file must not arrive.
+    #[test]
+    fn merge_takes_the_phase_branch_not_a_same_named_tag() {
+        let repo = init_repo();
+        let root = repo.path();
+        let gf = flow(root);
+        git(root, &["checkout", "-q", "-b", "elsewhere"]);
+        commit_file(root, "from-the-tag.txt");
+        git(root, &["tag", "feature/phase-08"]);
+        git(root, &["checkout", "-q", "develop"]);
+        gf.feature_start(PhaseId::new(8)).expect("start");
+        commit_file(root, "from-the-branch.txt");
+
+        gf.merge_feature_into_develop(PhaseId::new(8))
+            .expect("merge");
+        assert_eq!(current_branch(root), "develop");
+        assert!(root.join("from-the-branch.txt").exists());
+        assert!(!root.join("from-the-tag.txt").exists());
+    }
+
     #[test]
     fn merge_of_missing_branch_is_an_error() {
         let repo = init_repo();
