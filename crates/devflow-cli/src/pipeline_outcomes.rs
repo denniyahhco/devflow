@@ -1431,39 +1431,104 @@ pub(crate) fn relaunch_now_without_reset_phrase(stage: Stage) -> String {
     format!("relaunches the {stage} stage now on the same agent")
 }
 
-/// The approve clause of every verification gate (U10): the rule, not a row.
-/// An approve is routed on GSD's status read when the supervisor picks it up
-/// (D-45 rule 2), so a route chosen from the evidence the gate was opened over
-/// could name one the approve does not run.
-const VERIFICATION_APPROVE_RULE: &str = "reads GSD's verification status again and finishes \
-     the run only on `passed` with a Validate pass on this commit over a clean tree, otherwise \
-     taking the route the fresh read names";
+/// The approve clause of a verification gate no GSD status decides (U10, reworded
+/// by #541): a failed read, and the gaps Plan gate, whose site reads none. It is
+/// the rule, not a row, and does not read as accepting the result.
+const VERIFICATION_APPROVE_RULE: &str = "does not accept this result; it reads GSD's status \
+     again and continues from what it finds, and the run finishes only on `passed` with a \
+     Validate pass on this commit over a clean tree";
 
-/// The approve clause of a verification gate opened over `evidence` (#541,
-/// Phase 56 D-20): GSD's status in plain words, then what [`next_step`] runs for
-/// an approve over that evidence, never read from the gate's kind. It ends with
-/// D-21's note, because the approve is routed on a fresh read (D-45 rule 2).
-fn approve_clause(evidence: &Evidence) -> String {
-    match next_step(Trigger::Approve(evidence)) {
-        Step::GapLoop => format!(
-            "GSD's status is `gaps_found` (gaps remain), so approve runs a gap-closure pass \
-             (Plan `--gaps`, Code `--gaps-only`, then Validate) and does not finish the run \
-             {APPROVE_READS_AGAIN}"
+/// [`VERIFICATION_APPROVE_RULE`] in a few words, for the gate file's own key.
+const VERIFICATION_APPROVE_RULE_SHORT: &str =
+    "approve reads GSD's status again; it does not accept this result";
+
+/// What an approve of a verification gate does, in the two lengths a gate file
+/// holds (Phase 56 D-22).
+struct ApproveText {
+    /// The approve clause of the way-on sentence.
+    clause: String,
+    /// The same in a few words, for the gate file's `approve_clause` key.
+    short: String,
+}
+
+/// The approve text of a verification gate of `kind` opened over `evidence`
+/// (#541, D-20): GSD's status in plain words, then what [`next_step`] runs for an
+/// approve over that evidence, in [`step_phrase`]'s words where they say all of
+/// it. The clause ends with D-21's note, because the approve is routed on a fresh
+/// read (D-45 rule 2).
+///
+/// `kind` decides one thing. A `failure_cap` gate keeps its own context over a
+/// reviewer change ([`validate_gate_opening`]), so it lists no changed file and
+/// [`approve_route`] reopens rather than acknowledge versions nobody was shown
+/// (D-25). Every other gate over that evidence is the review's own, which lists
+/// them.
+fn approve_text(kind: GateKind, evidence: &Evidence) -> ApproveText {
+    let Some(status) = evidence.status() else {
+        return ApproveText {
+            clause: VERIFICATION_APPROVE_RULE.to_string(),
+            short: VERIFICATION_APPROVE_RULE_SHORT.to_string(),
+        };
+    };
+    let step = next_step(Trigger::Approve(evidence));
+    let phrase = step_phrase(&step);
+    let (runs, short) = match &step {
+        Step::Finish(_) if matches!(evidence.review, ReviewFact::BlockingAtCap(_)) => (
+            format!("{phrase}, overriding the findings"),
+            "finishes the run, overriding the findings",
         ),
-        _ => VERIFICATION_APPROVE_RULE.to_string(),
+        Step::GapLoop => (
+            "runs a gap-closure pass (Plan `--gaps`, Code `--gaps-only`, then Validate) and \
+             does not finish the run"
+                .to_string(),
+            "runs a gap-closure pass; it does not finish the run",
+        ),
+        Step::Reverify => (phrase.to_string(), "runs a re-verify pass, then Validate"),
+        Step::Reopen => (phrase.to_string(), "opens a new gate; it does not sign off"),
+        Step::Review { acknowledge } if acknowledge.is_empty() => {
+            (phrase.to_string(), "runs the external review round")
+        }
+        Step::Review { .. } if kind == GateKind::FailureCap => (
+            "opens a new gate that lists the changed reviewer files, whose approve runs the \
+             review round with the changed files acknowledged"
+                .to_string(),
+            "opens a new gate that lists the changed reviewer files",
+        ),
+        Step::Review { .. } => (
+            format!("{phrase}, with the changed files acknowledged"),
+            "runs the external review round with the changed files acknowledged",
+        ),
+        Step::ReviewFix(_) => (
+            phrase.to_string(),
+            "fixes the review's findings, then runs Validate",
+        ),
+        Step::Finish(_)
+        | Step::Gate
+        | Step::ValidateAgain
+        | Step::Quick(_)
+        | Step::VerifyWork(_)
+        | Step::End => (phrase.to_string(), phrase),
+    };
+    let reads = match status {
+        GsdStatus::Passed if evidence.agent_pass_on_head => "",
+        GsdStatus::Passed => ", but no Validate pass counts on this commit",
+        GsdStatus::GapsFound => " (gaps remain)",
+        GsdStatus::Stale => " (the report is out of date)",
+        GsdStatus::Missing => " (there is no report)",
+        GsdStatus::HumanNeeded => " (a person must sign off)",
+    };
+    ApproveText {
+        clause: format!(
+            "GSD's status is `{}`{reads}, so approve {runs} (approve reads GSD's status again; \
+             if it has changed, the new status decides)",
+            gsd_status_name(status)
+        ),
+        short: format!("approve {short}"),
     }
 }
 
-/// D-21's note at the end of [`approve_clause`].
-const APPROVE_READS_AGAIN: &str =
-    "(approve reads GSD's status again; if it has changed, the new status decides)";
-
-/// [`approve_clause`] in a few words, for the gate file's own key (D-22).
-fn approve_short_form(_kind: GateKind, evidence: &Evidence) -> String {
-    match next_step(Trigger::Approve(evidence)) {
-        Step::GapLoop => "approve runs a gap-closure pass; it does not finish the run".to_string(),
-        _ => String::new(),
-    }
+/// [`approve_text`]'s short form, for a gate file's `approve_clause` key.
+fn approve_short_form(kind: GateKind, evidence: &Evidence) -> String {
+    approve_text(kind, evidence).short
 }
 
 /// The note a reject's route is rendered with: any non-empty note takes the
@@ -1475,7 +1540,8 @@ const RENDERED_NOTE: &str = "the operator's note";
 /// and that abort ends the run. Rendered from [`approve_route_by_kind`] and
 /// [`reject_route_by_kind`] over the kind and `canary_refusal`, the run's
 /// recorded delivery canary refusal, except that a verification gate's approve
-/// clause states the finish rule (U10). Approve and reject on a stage-failure
+/// clause comes from the evidence it opened over ([`approve_text`], #541), or
+/// states the general rule where its site read none (U10). Approve and reject on a stage-failure
 /// gate under a refusing canary are the same route, so they share one clause.
 /// The kinds [`crate::gate_signoff::signoff_listed_for`] names also carry the
 /// sign-off answer's verify-work route (#484).
@@ -1509,9 +1575,10 @@ fn way_on_sentence_for(
     evidence: Option<&Evidence>,
 ) -> String {
     let approve = match answer_family(Some(kind)) {
-        AnswerFamily::Verification => {
-            Some(evidence.map_or_else(|| VERIFICATION_APPROVE_RULE.to_string(), approve_clause))
-        }
+        AnswerFamily::Verification => Some(evidence.map_or_else(
+            || VERIFICATION_APPROVE_RULE.to_string(),
+            |evidence| approve_text(kind, evidence).clause,
+        )),
         AnswerFamily::StageFailure
         | AnswerFamily::RateLimit
         | AnswerFamily::Preflight
@@ -1588,7 +1655,7 @@ pub(crate) fn lead_with_way_on(
 }
 
 /// [`lead_with_way_on`] for a verification gate opened over `evidence`, whose
-/// approve clause says what an approve over it runs ([`approve_clause`], #541).
+/// approve clause says what an approve over it runs ([`approve_text`], #541).
 pub(crate) fn lead_with_way_on_over(
     kind: GateKind,
     at: (PhaseId, Stage),
