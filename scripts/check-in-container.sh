@@ -16,6 +16,8 @@
 # DEVFLOW_E2E_POLL_BUDGET_SECS (phase7_cli's polling budget, #301) is passed
 # in: a host value is forwarded, otherwise 30, the CI length. CI itself is
 # not passed, because insta changes its snapshot-update default under CI.
+#
+# The container's memory is capped at DEVFLOW_CI_MEMORY, 8g by default.
 set -euo pipefail
 
 # Flatpak sandboxes (e.g. GitHub Desktop) bundle git under resources or rely on host tools
@@ -175,6 +177,18 @@ prune_orphaned_volumes() {
 . scripts/lib/ci-cpus.sh
 cpu_pin_prefix
 
+# Memory cap on the container itself: the Docker daemon starts it, so a limit
+# on this script (a systemd scope, ulimit) would not reach the build inside.
+# --memory-swap equals --memory, so the container gets no swap: a run that
+# needs more is killed instead of pushing the host into swap. Override with
+# DEVFLOW_CI_MEMORY=12g, or DEVFLOW_CI_MEMORY=none for no cap. CI does not run
+# this script, so its jobs are not capped.
+MEMORY="${DEVFLOW_CI_MEMORY:-8g}"
+MEMORY_CAP=()
+if [ "$MEMORY" != "none" ]; then
+    MEMORY_CAP=(--memory "$MEMORY" --memory-swap "$MEMORY")
+fi
+
 # HYG-02 (41-02, re-derived from real container runs 2026-08-20): a git
 # WORKTREE's `.git` is a FILE — `gitdir: <main>/.git/worktrees/<N>` — pointing
 # at the main repo's gitdir, which lives OUTSIDE the worktree and therefore
@@ -211,6 +225,7 @@ done
 echo "==> image:  $IMAGE"
 echo "==> target: $TARGET"
 echo "==> cpus:   $CPUS"
+echo "==> memory: $MEMORY"
 
 # Serialize concurrent container runs across worktrees on this host: both runs
 # pin to the same CPU list (scripts/lib/ci-cpus.sh), so overlapping runs contend
@@ -240,7 +255,10 @@ prune_orphaned_volumes || true
 # checksum-verified release into /ctarget/tools/bin first; /ctarget is the
 # persistent target volume, so later runs find it and skip the download. The
 # `bash -c ... exec "$@"` wrapper keeps the CPU pin on scripts/check.sh itself.
+# scripts/run-noting-oom.sh names a memory kill, which cargo reports only
+# as "signal: 9".
 exec "${DOCKER[@]}" run --rm "${RUN_TTY[@]}" "${RUN_EXTRA[@]}" \
+    "${MEMORY_CAP[@]}" \
     "${GITDIR_MOUNT[@]}" \
     -v "$REPO_ROOT":/workspace \
     -v "$TARGET_VOLUME":/ctarget \
@@ -249,6 +267,7 @@ exec "${DOCKER[@]}" run --rm "${RUN_TTY[@]}" "${RUN_EXTRA[@]}" \
     -e CARGO_TARGET_DIR=/ctarget \
     -e CARGO_TERM_COLOR=always \
     -e DEVFLOW_E2E_POLL_BUDGET_SECS="${DEVFLOW_E2E_POLL_BUDGET_SECS:-30}" \
+    -e DEVFLOW_CI_MEMORY="$MEMORY" \
     "$IMAGE" \
     bash -c 'scripts/install-nextest.sh /ctarget/tools/bin && PATH="/ctarget/tools/bin:$PATH" exec "$@"' install-nextest \
-    "${CPU_PIN[@]}" "${RUN_CMD[@]}"
+    scripts/run-noting-oom.sh "${CPU_PIN[@]}" "${RUN_CMD[@]}"
