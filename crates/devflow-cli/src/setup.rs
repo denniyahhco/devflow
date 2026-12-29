@@ -448,12 +448,25 @@ pub(crate) fn ref_exists(root: &Path, at: &Revision) -> bool {
         .is_ok_and(|out| out.status.success())
 }
 
-/// What to do about a base branch whose planning config is missing or unusable and that
-/// `devflow init` would not replace. `init` prints the same text.
-pub(crate) fn config_repair(base: &str) -> String {
-    format!(
+/// What to do about `base`, whose name came from `source` and whose planning config is
+/// `config`, a missing or unusable one. A branch without the file is likely the wrong one,
+/// so the way to another name comes first where there is one. `init` prints the same text.
+pub(crate) fn unusable_config_repair(
+    base: &str,
+    config: &BaseConfig,
+    source: crate::preflight::StartBaseSource,
+) -> String {
+    use crate::preflight::StartBaseSource as Source;
+    let correct = format!(
         "correct `{CONFIG_PATH}` on `{base}`, which must hold a JSON object, and commit it there"
-    )
+    );
+    match (config, source) {
+        (BaseConfig::Missing, Source::Default) => another_base_repair(source),
+        (BaseConfig::Missing, Source::Environment | Source::File) => {
+            format!("{}, or {correct}", another_base_repair(source))
+        }
+        _ => correct,
+    }
 }
 
 /// What to do about a `devflow.toml` the resolver cannot read.
@@ -572,14 +585,10 @@ fn check_base(root: &Path, settings_ok: bool) -> (SetupFinding, Option<String>) 
         let detail = format!("{named} has a usable `{CONFIG_PATH}`");
         return (finding(read_from, Severity::Ok, detail, None), Some(base));
     };
-    let repair = match (&config, source) {
-        _ if settings_broken => CORRECT_SETTINGS.to_string(),
-        (BaseConfig::Missing, Source::Default) => another_base_repair(source),
-        (BaseConfig::Missing, Source::Environment) => {
-            let alternative = config_repair(&base);
-            format!("{}, or {alternative}", another_base_repair(source))
-        }
-        _ => config_repair(&base),
+    let repair = if settings_broken {
+        CORRECT_SETTINGS.to_string()
+    } else {
+        unusable_config_repair(&base, &config, source)
     };
     let detail = format!("{named} {fault}");
     let finding = finding(read_from, Severity::Problem, detail, Some(repair));
@@ -610,7 +619,10 @@ pub(crate) fn branch_from_origin(root: &Path, base: &str) -> Option<String> {
         && devflow_core::config::validate_base_branch(base).is_ok()
         && !ref_exists(root, &Revision::local_branch(base))
         && ref_exists(root, &Revision::origin_branch(base));
-    waiting.then(|| format!("git branch {base} origin/{base}"))
+    waiting.then(|| {
+        let origin = shell_word(&format!("origin/{base}"));
+        format!("git branch {} {origin}", shell_word(base))
+    })
 }
 
 /// D-09.2: `devflow.toml` parses as the settings the base resolver reads. A `toml::Table`
@@ -1350,6 +1362,9 @@ mod tests {
                                       hold a JSON object, and commit it there";
         const SET_ANOTHER: &str = "set `base_branch` in devflow.toml to the branch that holds \
                                    the planning files, or remove that line and run `devflow init`";
+        const SET_ANOTHER_OR_CORRECT: &str = "set `base_branch` in devflow.toml to the branch that holds the planning files, or \
+             remove that line and run `devflow init`, or correct `.planning/config.json` on \
+             `develop`, which must hold a JSON object, and commit it there";
         let problem = Severity::Problem;
         let warn = Severity::Warn;
         let rows = [
@@ -1400,7 +1415,7 @@ mod tests {
                 fails: &[BASE],
                 severity: problem,
                 read_from: DEVELOP,
-                repair: CORRECT_CONFIG,
+                repair: SET_ANOTHER_OR_CORRECT,
             },
             Broken {
                 name: "a set branch exists nowhere",

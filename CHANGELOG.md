@@ -18,8 +18,8 @@
 ### Added
 
 - `devflow init` sets a GSD project up in one step: it names the base branch in `devflow.toml` and commits the ignore
-  rules a run needs. It checks everything first, a refusal changes nothing, and it never pushes or creates a branch.
-  It makes no commit on a base that is behind the last fetched `origin`, and names the merge instead (#655).
+  rules a run needs. It checks what it can before it writes, a refusal changes nothing, and it never pushes or creates
+  a branch. On a base that is behind the last fetched `origin` it makes no commit and names the merge (#655).
   `devflow doctor` checks that setup and says how to repair it; `doctor --json` has a new `setup` key (Phase 56, #261)
 - `devflow start --base <branch>` forks one run from a named local branch, another phase's unmerged branch included, and
   measures it against that branch (#186)

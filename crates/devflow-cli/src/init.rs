@@ -7,7 +7,7 @@
 //! succeeded they find nothing wrong.
 
 use crate::CliError;
-use crate::preflight::{BaseHolder, base_holder, shell_word};
+use crate::preflight::{BaseHolder, StartBaseSource, base_holder, shell_word};
 use crate::setup::{self, CommittedIgnoreFile, DEVFLOW_TOML, ROOT_IGNORE};
 use devflow_core::git::{GitFlow, Revision, git_command};
 use devflow_core::workflow::{devflow_dir, ensure_devflow_dir};
@@ -70,9 +70,23 @@ pub(crate) fn init(project: &Path, base: Option<&str>) -> Result<(), CliError> {
     let root = project
         .canonicalize()
         .map_err(|err| CliError::Message(format!("project path {}: {err}", project.display())))?;
-    let env = std::env::var_os("DEVFLOW_BASE_BRANCH");
-    let plan = decide(&root, base, env.as_deref())
+    // Without the note below: this one sends the operator to another directory.
+    ensure_top_of_main_work_tree(&root)
         .map_err(|refusal| CliError::Message(refusal.to_string()))?;
+    let note = directory_note(project, &root);
+    let noted = |text: String| match &note {
+        Some(note) => format!("{text} {note}"),
+        None => text,
+    };
+    let env = std::env::var_os("DEVFLOW_BASE_BRANCH");
+    let plan = decide(&root, base, env.as_deref()).map_err(|refusal| {
+        let text = refusal.to_string();
+        CliError::Message(if refusal.way_on.is_empty() {
+            text
+        } else {
+            noted(text)
+        })
+    })?;
     if plan.ignore.is_none() && plan.settings.is_none() {
         println!(
             "already set up: devflow.toml names `{0}`, the branch phases start from, and `{0}` has \
@@ -80,7 +94,7 @@ pub(crate) fn init(project: &Path, base: Option<&str>) -> Result<(), CliError> {
             plan.base
         );
     } else {
-        write(&root, &plan, base).map_err(CliError::Message)?;
+        write(&root, &plan, base).map_err(|why| CliError::Message(noted(why)))?;
         println!(
             "devflow.toml names `{}`, the branch phases start from; `devflow doctor` checks the \
              setup",
@@ -88,23 +102,37 @@ pub(crate) fn init(project: &Path, base: Option<&str>) -> Result<(), CliError> {
         );
     }
     if let Some(notice) = push_notice(&root, &plan.base) {
-        println!("{notice}");
+        println!("{}", noted(notice));
     }
     Ok(())
 }
 
+/// Where the commands `init` prints are to be run, when that is not here: `project`, as it was
+/// given, is `root`, and the operator is in another directory.
+fn directory_note(project: &Path, root: &Path) -> Option<String> {
+    let here = std::env::current_dir().and_then(|here| here.canonicalize());
+    if here.is_ok_and(|here| here == root) {
+        return None;
+    }
+    let project = shell_word(&project.to_string_lossy());
+    Some(format!(
+        "The commands are for the project's directory, so run `cd {project}` first."
+    ))
+}
+
 /// Every check of `init`, in order, and what they leave to write. It changes nothing.
-/// `env` is `DEVFLOW_BASE_BRANCH`.
+/// `env` is `DEVFLOW_BASE_BRANCH`. Check 1, that `root` is the top of the main work tree, was
+/// made before.
 ///
-/// Checks 1 to 7 ask whether this setup can work, and 9 to 13 protect a write. 9 is before
-/// 10 and 12 because a `--no-worktree` run has its phase branch checked out, and `git switch`
-/// would take the checkout from under it. 10 is before 11 because the repair of 11 is a
-/// commit on the base. 12 is before 13 because 13 compares `.gitignore` with the base's,
-/// which says something only while the base is checked out.
+/// Checks 2 to 7 ask whether this setup can work, and 9 to 15 protect a write. 9 is before 11
+/// and 13 because a `--no-worktree` run has its phase branch checked out, and `git switch`
+/// would take the checkout from under it. 10 is before them because git switches and merges
+/// nothing while it is at one of those. 11 is before 12 because the repair of 12 is a commit
+/// on the base. 13 is before 14 because 14 compares `.gitignore` with the base's, which says
+/// something only while the base is checked out. 15 is after it because a `.gitignore` that
+/// ignores itself is one 14 refuses.
 fn decide(root: &Path, flag: Option<&str>, env: Option<&OsStr>) -> Result<Plan, Refusal> {
     let again = rerun(flag);
-    // 1. The place.
-    ensure_top_of_main_work_tree(root)?;
     // 2. HEAD: a branch with a commit.
     let Some(checked_out) = checked_out(root) else {
         return Err(Refusal::new(
@@ -150,7 +178,12 @@ fn decide(root: &Path, flag: Option<&str>, env: Option<&OsStr>) -> Result<Plan, 
         Ok(Some(way_on)) => Refusal { way_on, ..refusal },
         _ => refusal,
     };
-    ensure_planning_config(root, &base).map_err(merge_first)?;
+    let source = if set == Some(&*base) {
+        StartBaseSource::File
+    } else {
+        StartBaseSource::Flag
+    };
+    ensure_planning_config(root, &base, source).map_err(merge_first)?;
     // 6. No derived file is tracked, because an ignore rule does nothing for such a file.
     let tracked = setup::tracked_derived_files(root, &at).map_err(Refusal::unanswered)?;
     if !tracked.is_empty() {
@@ -175,7 +208,18 @@ fn decide(root: &Path, flag: Option<&str>, env: Option<&OsStr>) -> Result<Plan, 
     }
     // 9. No run is live.
     ensure_no_live_run(root, &again)?;
-    // 10. A commit would not make the base and origin diverge. With none to make, being
+    // 10. Git is not in the middle of something that this commit would fail in or end.
+    if !missing.is_empty()
+        && let Some(operation) = operation_in_progress(root).map_err(Refusal::unanswered)?
+    {
+        return Err(Refusal::new(
+            format!("a {operation} is in progress, and a commit of init's would fail or end it"),
+            format!(
+                "Finish it, or undo it with `git {operation} --abort`, then run `{again}` again."
+            ),
+        ));
+    }
+    // 11. A commit would not make the base and origin diverge. With none to make, being
     // behind is no reason to stop.
     if !missing.is_empty()
         && let Some(way_on) = merge_from_origin(root, &base, &again).map_err(Refusal::unanswered)?
@@ -188,18 +232,28 @@ fn decide(root: &Path, flag: Option<&str>, env: Option<&OsStr>) -> Result<Plan, 
             way_on,
         ));
     }
-    // 11. The new .gitignore, which has to do its job.
+    // 12. The new .gitignore, which has to do its job.
     let ignore = if missing.is_empty() {
         None
     } else {
         Some(decide_ignore_file(root, &base, &missing)?)
     };
-    // 12. The commit lands on the base.
+    // 13. The commit lands on the base.
     if ignore.is_some() && checked_out != at.as_str() {
         return Err(base_not_checked_out(root, &base, &missing, &again));
     }
-    // 13. The tree is clean.
+    // 14. The tree is clean.
     ensure_clean(root, &base, ignore.as_ref(), &again)?;
+    // 15. Git takes the new .gitignore.
+    if ignore.is_some() && is_ignored(root, ROOT_IGNORE).map_err(Refusal::unanswered)? {
+        return Err(Refusal::new(
+            format!("git ignores `{ROOT_IGNORE}` here, so it would not commit the new one"),
+            format!(
+                "`git check-ignore -v {ROOT_IGNORE}` names the rule, which is not one of the \
+                 project's. Remove it, then run `{again}` again."
+            ),
+        ));
+    }
     Ok(Plan {
         ignore: ignore.map(|change| change.target),
         settings,
@@ -261,10 +315,40 @@ fn merge_from_origin(root: &Path, base: &str, again: &str) -> Result<Option<Stri
     }))
 }
 
+/// The operation git is in the middle of, by the file it keeps for it. Git commits no single
+/// path during a merge or a cherry-pick, and any commit ends a revert.
+fn operation_in_progress(root: &Path) -> Result<Option<&'static str>, String> {
+    for (marker, operation) in [
+        ("MERGE_HEAD", "merge"),
+        ("CHERRY_PICK_HEAD", "cherry-pick"),
+        ("REVERT_HEAD", "revert"),
+    ] {
+        let path = setup::git_read(root, &["rev-parse", "--git-path", marker])?;
+        let path = path.strip_suffix(b"\n").unwrap_or(&path);
+        if root.join(OsStr::from_bytes(path)).exists() {
+            return Ok(Some(operation));
+        }
+    }
+    Ok(None)
+}
+
+/// Whether git ignores `path`. It ignores no path that is in the index.
+fn is_ignored(root: &Path, path: &str) -> Result<bool, String> {
+    let out = git_command(root)
+        .args(["check-ignore", "-q", "--", path])
+        .output()
+        .map_err(|err| format!("git check-ignore: {err}"))?;
+    match out.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => Err(format!("git check-ignore: {}", out.status)),
+    }
+}
+
 /// The command to run again after a stop.
 fn rerun(flag: Option<&str>) -> String {
     match flag {
-        Some(base) => format!("devflow init --base {base}"),
+        Some(base) => format!("devflow init --base {}", shell_word(base)),
         None => "devflow init".to_string(),
     }
 }
@@ -380,6 +464,17 @@ fn ensure_clean(
             format!("{}, then run `{again}` again.", steps.join(". ")),
         ));
     }
+    if change.is_some()
+        && let Some(command) = unhide_command(root).map_err(Refusal::unanswered)?
+    {
+        return Err(Refusal::new(
+            format!(
+                "the index hides what `{ROOT_IGNORE}` is on disk, by the flag that \
+                 `git ls-files -v {ROOT_IGNORE}` shows"
+            ),
+            format!("Run `{command}`, then `{again}` again."),
+        ));
+    }
     if let Some(change) = change
         && !is_committed_or_target(root, change).map_err(Refusal::unanswered)?
     {
@@ -389,6 +484,31 @@ fn ensure_clean(
         ));
     }
     Ok(())
+}
+
+/// The command that makes git look at the `.gitignore` on disk again, when a flag in the index
+/// keeps it from that: `S` for a file left out of a sparse checkout or flagged by hand, a
+/// lower-case letter for one assumed unchanged. `git status` then shows no change of it, and
+/// a missing one is no deletion.
+fn unhide_command(root: &Path) -> Result<Option<&'static str>, String> {
+    let entry = setup::git_read(root, &["ls-files", "-v", "--", ROOT_IGNORE])?;
+    let is_set = |key: &str| {
+        setup::git_read(root, &["config", "--type=bool", "--get", key])
+            .is_ok_and(|value| value.trim_ascii() == b"true")
+    };
+    Ok(match entry.first() {
+        // A cone always has the files at the top, so there the flag was set by hand.
+        Some(b'S' | b's')
+            if is_set("core.sparseCheckout") && !is_set("core.sparseCheckoutCone") =>
+        {
+            Some("git sparse-checkout add /.gitignore")
+        }
+        Some(b'S' | b's') => Some("git update-index --no-skip-worktree .gitignore"),
+        Some(tag) if tag.is_ascii_lowercase() => {
+            Some("git update-index --no-assume-unchanged .gitignore")
+        }
+        _ => None,
+    })
 }
 
 /// `path`, as `git status` prints it, without the quotes git puts around one with an unusual
@@ -518,7 +638,7 @@ fn choose_base(root: &Path, flag: Option<&str>, set: Option<&str>) -> Result<Str
         validate_base_branch(name).map_err(|why| Refusal::new(format!("--base: {why}"), ""))?;
         if !is_branch(name) {
             let way_on = match setup::branch_from_origin(root, name) {
-                Some(command) => format!("Run `{command}`, then `devflow init --base {name}`."),
+                Some(command) => format!("Run `{command}`, then `{}`.", rerun(flag)),
                 None => "Name a local branch that holds the planning files.".to_string(),
             };
             let why = format!("`{name}` (from --base) is not a local branch");
@@ -633,15 +753,17 @@ fn candidates(root: &Path) -> Result<Vec<String>, Refusal> {
 }
 
 /// D-09: refuse a base whose planning config `start` and `doctor` would not accept.
-fn ensure_planning_config(root: &Path, base: &str) -> Result<(), Refusal> {
+/// `source` says whether devflow.toml names it.
+fn ensure_planning_config(root: &Path, base: &str, source: StartBaseSource) -> Result<(), Refusal> {
     let config = setup::base_config(root, &Revision::local_branch(base));
-    match setup::config_fault(&config.map_err(Refusal::unanswered)?) {
+    let config = config.map_err(Refusal::unanswered)?;
+    match setup::config_fault(&config) {
         None => Ok(()),
         Some(fault) => Err(Refusal::new(
             format!("`{base}` {fault}"),
             format!(
                 "To fix it, {}, then run `devflow init` again.",
-                setup::config_repair(base)
+                setup::unusable_config_repair(base, &config, source)
             ),
         )),
     }
@@ -1361,7 +1483,11 @@ mod tests {
                 Err(why) => {
                     let why = why.to_string();
                     assert!(!accepted, "{name}: {why}");
-                    let named = "`.gitignore` is not as `develop` has it";
+                    let named = if name.starts_with("hidden") {
+                        "the index hides what `.gitignore` is on disk"
+                    } else {
+                        "`.gitignore` is not as `develop` has it"
+                    };
                     assert!(why.contains(named), "{name}: {why}");
                 }
             }

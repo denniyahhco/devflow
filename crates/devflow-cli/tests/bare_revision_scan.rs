@@ -136,6 +136,7 @@ const NO_REVISION_VERBS: &[&str] = &[
     "check-ignore",
     "check-ref-format",
     "commit",
+    "config",
     "init",
     "ls-files",
     "push",
