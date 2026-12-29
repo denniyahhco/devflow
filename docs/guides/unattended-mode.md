@@ -141,10 +141,10 @@ A phase worktree is forked from your project's base branch, so it only has the
 than `develop` (a personal tracking branch, say), `devflow start --mode auto`
 refuses before it creates anything: the base has no `.planning/config.json`.
 
-Name the branch that has the files, and the problem goes away. `devflow init`
-finds it and writes it to `devflow.toml`; `devflow init --base <branch>` picks one
-when several have the files, `develop` holds older ones, or your `develop` would
-get them by a merge from `origin/develop`:
+Name the branch that has the files, and the problem goes away.
+`devflow init --base <branch>` writes it to `devflow.toml`. Without `--base`,
+`devflow init` takes no branch but `develop`; when `develop` lacks the files it
+lists the local branches that have them:
 
 ```toml
 # devflow.toml

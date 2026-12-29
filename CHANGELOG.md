@@ -19,10 +19,11 @@
 
 - `devflow init` sets a GSD project up in one step: it names the base branch in `devflow.toml` and commits the ignore
   rules a run needs. It checks what it can before it writes, a refusal changes nothing, and it never pushes or creates
-  a branch. On a base that is behind the last fetched `origin` it makes no commit and names the merge, also when that
-  merge is what brings GSD's planning files to `develop` (#655). It names that merge before it looks at any other
-  branch, also when exactly one other local branch has those files, and `--base <branch>` still picks that one (#656).
-  `devflow doctor` checks that setup and says how to repair it; `doctor --json` has a new `setup` key (Phase 56, #261)
+  a branch. The base is `--base <branch>`, else the `base_branch` in `devflow.toml`, else `develop` when it has GSD's
+  planning files. It takes no other branch on its own: it lists the local branches that have the files and says whether
+  `origin/develop` has them (#659). On a base that is behind the last fetched `origin` it makes no commit and names the
+  merge, also when that merge is what brings the planning files to `develop` (#655). `devflow doctor` checks that setup
+  and says how to repair it; `doctor --json` has a new `setup` key (Phase 56, #261)
 - `devflow start --base <branch>` forks one run from a named local branch, another phase's unmerged branch included, and
   measures it against that branch (#186)
 - `devflow wait --json` prints one JSON object whose `kind` names the stop, so a script can tell an open gate, a pause and
