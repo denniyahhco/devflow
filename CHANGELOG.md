@@ -19,7 +19,7 @@
 
 - `devflow init` sets a GSD project up in one step: it names the base branch in `devflow.toml` and commits the ignore
   rules a run needs. It checks everything first, a refusal changes nothing, and it never pushes or creates a branch.
-  `devflow doctor` checks that setup and names each repair; `doctor --json` has a new `setup` key (Phase 56, #261)
+  `devflow doctor` checks that setup and says how to repair it; `doctor --json` has a new `setup` key (Phase 56, #261)
 - `devflow start --base <branch>` forks one run from a named local branch, another phase's unmerged branch included, and
   measures it against that branch (#186)
 - `devflow wait --json` prints one JSON object whose `kind` names the stop, so a script can tell an open gate, a pause and
