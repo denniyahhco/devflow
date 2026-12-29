@@ -174,7 +174,7 @@ fn decide(root: &Path, flag: Option<&str>, env: Option<&OsStr>) -> Result<Plan, 
     }
     // 5. The base's planning config.
     // The repair of this one and the next is a commit on the base, so a merge comes first.
-    let merge_first = |refusal: Refusal| match merge_from_origin(root, &base, &again) {
+    let merge_first = |refusal: Refusal| match setup::merge_from_origin(root, &base, &again) {
         Ok(Some(way_on)) => Refusal { way_on, ..refusal },
         _ => refusal,
     };
@@ -222,7 +222,8 @@ fn decide(root: &Path, flag: Option<&str>, env: Option<&OsStr>) -> Result<Plan, 
     // 11. A commit would not make the base and origin diverge. With none to make, being
     // behind is no reason to stop.
     if !missing.is_empty()
-        && let Some(way_on) = merge_from_origin(root, &base, &again).map_err(Refusal::unanswered)?
+        && let Some(way_on) =
+            setup::merge_from_origin(root, &base, &again).map_err(Refusal::unanswered)?
     {
         return Err(Refusal::new(
             format!(
@@ -300,19 +301,6 @@ fn base_not_checked_out(root: &Path, base: &str, missing: &[&str], again: &str) 
             setup::quoted_list(missing)
         ),
     )
-}
-
-/// The way on when `base` lacks commits that the last fetched `origin/base` has, and `None`
-/// when it lacks none.
-fn merge_from_origin(root: &Path, base: &str, again: &str) -> Result<Option<String>, String> {
-    let Some(standing) = setup::standing_to_origin(root, base)? else {
-        return Ok(None);
-    };
-    let step = setup::merge_step(base, standing, &base_holder(root, base));
-    Ok(step.map(|step| {
-        let behind = setup::behind_origin(base, standing);
-        format!("First, {step}, because {behind}. Then run `{again}` again.")
-    }))
 }
 
 /// The operation git is in the middle of, by the file it keeps for it. Git commits no single
@@ -652,7 +640,7 @@ fn choose_base(root: &Path, flag: Option<&str>, set: Option<&str>) -> Result<Str
     {
         return Ok(name.to_string());
     }
-    if tracks_planning_config(root, DEVELOP) {
+    if tracks_planning_config(root, &Revision::local_branch(DEVELOP)) {
         return Ok(DEVELOP.to_string());
     }
 
@@ -686,7 +674,10 @@ fn choose_base(root: &Path, flag: Option<&str>, set: Option<&str>) -> Result<Str
             format!("`{name}`, the branch phases start from, is only at origin in this clone"),
             format!("Run `{command}`, then `devflow init`."),
         )
-    } else if !tracks_planning_config(root, MAIN) {
+    } else if let Some(way_on) = merge_for_planning_files(root, "devflow init") {
+        let why = format!("`{DEVELOP}` has no `{config}`, and `origin/{DEVELOP}` has it");
+        Refusal::new(why, way_on)
+    } else if !tracks_planning_config(root, &Revision::local_branch(MAIN)) {
         Refusal::new(
             format!("no local branch that phases can start from holds GSD's `{config}`"),
             "Set the project up with GSD's `/gsd-new-project` and commit its `.planning/`, then \
@@ -747,9 +738,20 @@ fn candidates(root: &Path) -> Result<Vec<String>, Refusal> {
         .lines()
         .filter_map(|full| full.strip_prefix("refs/heads/"))
         .filter(|name| *name != devflow_core::config::MAIN && !name.starts_with(&phase_branches))
-        .filter(|name| tracks_planning_config(root, name))
+        .filter(|name| tracks_planning_config(root, &Revision::local_branch(name)))
         .map(str::to_string)
         .collect())
+}
+
+/// The way on when a merge is all that `develop` needs to have GSD's planning files, and no
+/// local branch that could be the base has them (#655). To set GSD up here would make a second
+/// setup. `doctor` prints the same text where it would name `init`.
+pub(crate) fn merge_for_planning_files(root: &Path, again: &str) -> Option<String> {
+    use devflow_core::config::DEVELOP;
+    let waits = tracks_planning_config(root, &Revision::origin_branch(DEVELOP))
+        && candidates(root).is_ok_and(|names| names.is_empty());
+    let merge = waits.then(|| setup::merge_from_origin(root, DEVELOP, again));
+    merge?.ok()?
 }
 
 /// D-09: refuse a base whose planning config `start` and `doctor` would not accept.
@@ -769,9 +771,9 @@ fn ensure_planning_config(root: &Path, base: &str, source: StartBaseSource) -> R
     }
 }
 
-/// Whether the tip of the local branch `name` has a planning config, of whatever content.
-fn tracks_planning_config(root: &Path, name: &str) -> bool {
-    let config = format!("{}:{}", Revision::local_branch(name), setup::CONFIG_PATH);
+/// Whether `at` has a planning config, of whatever content.
+fn tracks_planning_config(root: &Path, at: &Revision) -> bool {
+    let config = format!("{at}:{}", setup::CONFIG_PATH);
     git_command(root)
         .args(["cat-file", "-e", &config])
         .output()
