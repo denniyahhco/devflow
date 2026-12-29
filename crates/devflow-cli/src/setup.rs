@@ -31,8 +31,10 @@ pub(crate) const SETUP_IGNORE_LINES: [(&str, &str); GSD_IGNORE_LINES.len() + 3] 
         lines[at] = GSD_IGNORE_LINES[at];
         at += 1;
     }
-    lines[at] = (".worktrees/x", ".worktrees/");
-    lines[at + 1] = (".devflow/x", ".devflow/");
+    // The directories themselves: git says yes to one exactly when it or all in it is ignored,
+    // and a rule for a file of some name in it is no such rule (#659).
+    lines[at] = (".worktrees/", ".worktrees/");
+    lines[at + 1] = (".devflow/", ".devflow/");
     lines[at + 2] = (DEVFLOW_TOML, DEVFLOW_TOML);
     lines
 };
@@ -191,7 +193,8 @@ pub(crate) struct CommittedIgnoreFile {
 pub(crate) const ROOT_IGNORE: &str = ".gitignore";
 
 /// The `.gitignore` files at `at` that can decide one of [`SETUP_IGNORE_LINES`]: the root
-/// one and one in each directory above a probe. Git consults no other for these paths.
+/// one, one in each directory above a probe and one in a probe that is a directory. Git
+/// consults no other for these paths.
 pub(crate) fn committed_ignore_files(
     root: &Path,
     at: &Revision,
@@ -199,23 +202,31 @@ pub(crate) fn committed_ignore_files(
     ignore_files_above(root, at, SETUP_IGNORE_LINES.iter().map(|(probe, _)| *probe))
 }
 
-/// The `.gitignore` files at `at` that can decide one of `paths`: the root one and one in
-/// each directory above a path.
+/// The `.gitignore` files at `at` that can decide one of `paths`: the root one, one in each
+/// directory above a path and, for a path that ends in a slash, the one in that directory.
 fn ignore_files_above<'a>(
     root: &Path,
     at: &Revision,
     paths: impl Iterator<Item = &'a str>,
 ) -> Result<Vec<CommittedIgnoreFile>, String> {
-    // Without the option git reads a name that starts with `:` as a pattern.
-    let mut args = vec!["--literal-pathspecs", "ls-tree", "-z", "--full-tree"];
-    args.extend([at.as_str(), "--"]);
-    let paths: BTreeSet<String> = paths
-        .flat_map(|path| Path::new(path).ancestors().skip(1))
-        .map(|dir| dir.join(ROOT_IGNORE).display().to_string())
-        .collect();
-    args.extend(paths.iter().map(String::as_str));
+    // So many names fit on a command line, however long they are.
+    const AT_ONCE: usize = 256;
+    let mut wanted = BTreeSet::from([ROOT_IGNORE.to_string()]);
+    for path in paths {
+        let ends = path.match_indices('/').map(|(end, _)| end);
+        wanted.extend(ends.map(|end| format!("{}/{ROOT_IGNORE}", &path[..end])));
+    }
+    let wanted: Vec<_> = wanted.iter().map(String::as_str).collect();
+    let mut entries = Vec::new();
+    for names in wanted.chunks(AT_ONCE) {
+        // Without the option git reads a name that starts with `:` as a pattern.
+        let mut args = vec!["--literal-pathspecs", "ls-tree", "-z", "--full-tree"];
+        args.extend([at.as_str(), "--"]);
+        args.extend(names);
+        entries.extend(nul_separated(&git_read(root, &args)?));
+    }
     let mut files = Vec::new();
-    for entry in nul_separated(&git_read(root, &args)?) {
+    for entry in entries {
         // `<mode> SP <type> SP <id> TAB <path>`
         let parsed = entry.split_once('\t').and_then(|(meta, path)| {
             let mut fields = meta.split(' ');
@@ -944,7 +955,7 @@ fn check_unpushed(root: &Path, base: &str) -> SetupFinding {
 /// untracked file that the rules of `base` cover is none, also while a branch without them is
 /// checked out: `init` leaves it out too, and its own `devflow.toml` is one.
 fn check_checkout(root: &Path, base: Option<&str>) -> SetupFinding {
-    let read = crate::pipeline_outcomes::raw_tree_entries(root);
+    let read = crate::pipeline_outcomes::exact_tree_entries(root);
     let count = read.map(|entries| {
         let absent = base.and_then(|base| Some((base, lines_without_effect(root, base).ok()?)));
         match absent {
@@ -1035,13 +1046,26 @@ fn check_ignore_rules(root: &Path, base: &str) -> SetupFinding {
     finding(Severity::Problem, wrong.join(", and "), Some(repair))
 }
 
-/// The first five of `items` in backquotes, and how many more there are.
+/// The first five of `items` in backquotes, and how many more there are. A control character
+/// in one is shown escaped, because a file's name can hold any and this goes to a terminal.
 pub(crate) fn quoted_list<T: std::fmt::Display>(items: &[T]) -> String {
     const SHOWN: usize = 5;
+    let shown = |c: char| {
+        if c.is_control() {
+            c.escape_default().to_string()
+        } else {
+            c.to_string()
+        }
+    };
     let mut list: Vec<_> = items
         .iter()
         .take(SHOWN)
-        .map(|item| format!("`{item}`"))
+        .map(|item| {
+            format!(
+                "`{}`",
+                item.to_string().chars().map(shown).collect::<String>()
+            )
+        })
         .collect();
     if items.len() > SHOWN {
         list.push(format!("and {} more", items.len() - SHOWN));
@@ -1457,6 +1481,50 @@ mod tests {
         assert_eq!(left("gone", &[]), 1);
         assert_eq!(left("develop", &[]), 0);
         assert_eq!(left("develop", &[".devflow/"]), 1);
+    }
+
+    /// Finding 5 of #659: the rules count for a run directory exactly when git ignores the
+    /// directory or all that is in it. A rule that only covers a file of some name in it, such as
+    /// `x`, does not. The rows were checked with git 2.56.1.
+    #[test]
+    fn a_rule_for_another_name_covers_no_run_directory() {
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        crate::test_support::init_repo(root);
+        let develop = Revision::local_branch("develop");
+        let is_missing = |rules: &str, line: &str| {
+            let missing = missing_ignore_lines(root, &develop, Some(rules.as_bytes()));
+            missing.unwrap().contains(&line)
+        };
+        let mut wrong = Vec::new();
+        for (rules, covered) in [
+            (".worktrees/", true),
+            (".worktrees", true),
+            ("/.worktrees/", true),
+            ("**/.worktrees/", true),
+            (".worktrees/*", true),
+            (".worktrees/**", true),
+            (".worktrees/*\n!.worktrees/keep", true),
+            ("*", true),
+            ("*/", true),
+            (".w*/", true),
+            ("x", false),
+            ("?", false),
+            (".worktrees/x", false),
+            (".worktrees/\n!.worktrees/", false),
+        ] {
+            if is_missing(rules, ".worktrees/") == covered {
+                wrong.push(format!("{rules:?} covers it: {covered}"));
+            }
+        }
+        // Only a file in the run directory itself.
+        for (rules, covered) in [("*\n", true), ("x\n", false)] {
+            commit_only(root, &[(".devflow/.gitignore", rules)]);
+            if is_missing("", ".devflow/") == covered {
+                wrong.push(format!("{rules:?} in `.devflow/` covers it: {covered}"));
+            }
+        }
+        assert_eq!(wrong, [""; 0]);
     }
 
     /// T-56-29: the scratch directory is gone after an answer, after a git that refused and
