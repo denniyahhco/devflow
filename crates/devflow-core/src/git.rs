@@ -236,10 +236,20 @@ impl GitFlow {
     /// Unlike [`Self::feature_start`] this never checks the base out, so it
     /// works while a linked worktree holds the base (D-13.2). Returns an error
     /// if the branch already exists.
+    ///
+    /// Also an error, and nothing changes, when `start` tracks a file that is
+    /// here but ignored: `--no-overwrite-ignore` keeps the operator's file,
+    /// which git replaces without a word by default (#658).
     pub fn feature_start_at(&self, phase: PhaseId, start: &Revision) -> Result<String, GitError> {
         let branch = format!("{}phase-{}", self.config.feature_prefix, phase.padded());
         info!("creating feature branch: {branch} at {start}");
-        self.git(["checkout", "-b", &branch, start.as_str()])?;
+        self.git([
+            "checkout",
+            "--no-overwrite-ignore",
+            "-b",
+            &branch,
+            start.as_str(),
+        ])?;
         Ok(branch)
     }
 
@@ -385,9 +395,13 @@ impl GitFlow {
     }
 
     /// Check out an existing branch in the main worktree.
+    ///
+    /// An error, and nothing changes, when the branch tracks a file that is
+    /// here but ignored: `--no-overwrite-ignore` keeps that file, which git
+    /// replaces without a word by default (#658).
     pub fn checkout(&self, branch: &str) -> Result<(), GitError> {
         debug!("checking out branch: {branch}");
-        self.git(["checkout", branch])
+        self.git(["checkout", "--no-overwrite-ignore", branch])
     }
 
     /// Whether the repository has at least one configured remote.
@@ -2166,6 +2180,61 @@ mod tests {
         let (repo, fork) = forked_phase();
         let (inside, _) = measured_at(measure_start(repo.path(), "trunk", None, PHASE_BRANCH));
         assert_eq!(inside, Revision::commit(&fork));
+    }
+
+    /// T-az5-01 (#658): the fork of a `--no-worktree` run and the checkout that undoes one are
+    /// refused when they would replace a file that is ignored here and tracked there. The file
+    /// keeps its bytes, HEAD stays and no branch is made. Control: without such a file both work.
+    #[test]
+    fn a_checkout_keeps_an_ignored_file_the_target_tracks() {
+        let phase = PhaseId::new(12);
+        let alternate = Revision::local_branch("alternate");
+        for (rules, kept) in [
+            (".gitignore", "settings"),
+            (".git/info/exclude", "settings"),
+            // A directory where the target has a file.
+            (".gitignore", "settings/notes"),
+        ] {
+            let repo = init_repo();
+            let root = repo.path();
+            git(root, &["checkout", "-q", "-b", "alternate"]);
+            commit_file(root, "settings");
+            git(root, &["checkout", "-q", "develop"]);
+            std::fs::write(root.join(rules), "settings\n").unwrap();
+            git(root, &["add", "."]);
+            git(root, &["commit", "-q", "--allow-empty", "-m", "rules"]);
+            let kept = root.join(kept);
+            std::fs::create_dir_all(kept.parent().unwrap()).unwrap();
+            std::fs::write(&kept, "mine\n").unwrap();
+
+            let fork = |flow: GitFlow| flow.feature_start_at(phase, &alternate).map(|_| ());
+            let restore = |flow: GitFlow| flow.checkout("alternate");
+            for name in ["fork", "restore"] {
+                let result = match name {
+                    "fork" => fork(flow(root)),
+                    _ => restore(flow(root)),
+                };
+                assert_eq!(
+                    std::fs::read_to_string(&kept).ok().as_deref(),
+                    Some("mine\n"),
+                    "the {name} replaced the ignored file, with the rule in {rules}"
+                );
+                let refusal = result.expect_err(name).to_string();
+                assert!(refusal.contains("settings"), "{name}: {refusal}");
+                assert_eq!(current_branch(root), "develop", "{name}");
+                assert!(!flow(root).branch_exists("feature/phase-12"), "{name}");
+            }
+
+            let in_the_way = root.join("settings");
+            if in_the_way.is_dir() {
+                std::fs::remove_dir_all(in_the_way).unwrap();
+            } else {
+                std::fs::remove_file(in_the_way).unwrap();
+            }
+            restore(flow(root)).unwrap();
+            fork(flow(root)).unwrap();
+            assert_eq!(current_branch(root), "feature/phase-12");
+        }
     }
 
     #[test]

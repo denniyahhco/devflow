@@ -2216,3 +2216,45 @@ fn a_no_worktree_start_git_refuses_over_a_local_edit_changes_nothing() {
         "a local edit\n"
     );
 }
+
+/// T-az5-01 (#658): a `--no-worktree` start whose base tracks a file that the checkout ignores
+/// is refused naming the file, and changes nothing. Git would replace such a file without a
+/// word, here the project's own settings.
+#[test]
+fn a_no_worktree_start_keeps_the_ignored_settings_its_base_tracks() {
+    const SETTINGS: &str = "# mine\ncapture_retention = 7\n";
+    let home = common::HermeticHome::new();
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    init_repo(root);
+    git(root, &["checkout", "-q", "-b", "alternate"]);
+    fs::write(root.join("devflow.toml"), "# theirs\n").unwrap();
+    git(root, &["add", "devflow.toml"]);
+    git(root, &["commit", "-q", "-m", "tracked settings"]);
+    git(root, &["checkout", "-q", "develop"]);
+    fs::write(root.join(".gitignore"), "devflow.toml\n.devflow/\n").unwrap();
+    git(root, &["add", ".gitignore"]);
+    git(root, &["commit", "-q", "-m", "ignore the settings"]);
+    fs::write(root.join("devflow.toml"), SETTINGS).unwrap();
+    let head = git_stdout(root, &["rev-parse", "HEAD"]);
+
+    let (out, _reaper) = start_phase(&home, root, &["--no-worktree", "--base", "alternate"]);
+    let text = combined(&out);
+    assert_eq!(
+        fs::read_to_string(root.join("devflow.toml")).unwrap(),
+        SETTINGS,
+        "start replaced the operator's settings: {text}"
+    );
+    assert!(!out.status.success(), "{text}");
+    assert!(
+        text.contains("would be overwritten by checkout") && text.contains("devflow.toml"),
+        "the refusal does not name the file: {text}"
+    );
+    assert_eq!(git_stdout(root, &["rev-parse", "HEAD"]), head, "{text}");
+    assert_eq!(
+        git_stdout(root, &["symbolic-ref", "HEAD"]),
+        "refs/heads/develop",
+        "{text}"
+    );
+    assert_eq!(branch_tip(root, &phase_branch()), None, "{text}");
+}
