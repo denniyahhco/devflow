@@ -142,7 +142,7 @@ In Claude's stream, DevFlow checks the final turn's latest top-level `rate_limit
 |---|---|
 | `devflow init [--base <branch>]` | Set a GSD project up for DevFlow: commit the ignore rules its runs need and name its base branch in `devflow.toml` |
 | `devflow discard --phase N` | Remove a phase's worktree, run state, branch, and the gate files and hold temps a killed run left, after listing them; refuses a live run |
-| `devflow doctor [--json]` | Check that the required tools and agents are installed and that the project is set up, naming the repair for each problem; it changes nothing in the project |
+| `devflow doctor [--json]` | Check that the required tools and agents are installed and that the project is set up, with the repair for what is not; it changes nothing in the project |
 
 ## Configuration
 
