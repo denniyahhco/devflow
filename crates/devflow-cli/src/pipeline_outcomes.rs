@@ -14200,15 +14200,19 @@ exec '{}' "$@"
             ),
             (GsdStatus::Stale, _, _) => (
                 "GSD's status is `stale` (the report is out of date), so approve relaunches Code \
-                 for a re-verify pass, then Validate (approve reads GSD's status again; if it has \
+                 (plans not yet executed, else a re-verify pass), then Validate, or opens a gate \
+                 if the plans cannot be read (approve reads GSD's status again; if it has \
                  changed, the new status decides)",
-                "approve runs a re-verify pass, then Validate",
+                "approve relaunches Code (plans not yet executed, else a re-verify pass), or \
+                 opens a gate if the plans cannot be read",
             ),
             (GsdStatus::Missing, _, _) => (
-                "GSD's status is `missing` (there is no report), so approve relaunches Code for a \
-                 re-verify pass, then Validate (approve reads GSD's status again; if it has \
-                 changed, the new status decides)",
-                "approve runs a re-verify pass, then Validate",
+                "GSD's status is `missing` (there is no report), so approve relaunches Code (plans \
+                 not yet executed, else a re-verify pass), then Validate, or opens a gate if the \
+                 plans cannot be read (approve reads GSD's status again; if it has changed, the \
+                 new status decides)",
+                "approve relaunches Code (plans not yet executed, else a re-verify pass), or \
+                 opens a gate if the plans cannot be read",
             ),
             (GsdStatus::HumanNeeded, _, _) => (
                 "GSD's status is `human_needed` (a person must sign off), so approve opens a new \
@@ -14385,7 +14389,7 @@ exec '{}' "$@"
             (
                 "reverify",
                 "so approve relaunches Code",
-                "approve runs a re-verify",
+                "approve relaunches Code",
             ),
             (
                 "reopen",
@@ -17522,6 +17526,17 @@ exec '{}' "$@"
         workflow::load_state(root, phase).ok()
     }
 
+    /// Assert that the re-verify step's words, in the approve clause and in its short
+    /// form, name the branch a route just took with `words` (WR-02, #655): the step is
+    /// named before the plans are read, so it has to name every branch.
+    fn assert_the_reverify_words_name(words: &str) {
+        let stale = review_evidence(GsdStatus::Stale, true, ReviewFact::NotConfigured);
+        let short = approve_short_form(GateKind::ReverifyNeeded, &stale);
+        for text in [step_phrase(&Step::Reverify), &short] {
+            assert!(text.contains(words), "`{words}` is not in: {text}");
+        }
+    }
+
     /// #424 (D-03): a re-verify route over a phase whose GSD plan read lists
     /// an incomplete plan runs the full execute pass, so the plan is executed
     /// instead of skipped.
@@ -17553,6 +17568,7 @@ exec '{}' "$@"
             "{:?}",
             phase_events(root, phase)
         );
+        assert_the_reverify_words_name("plans not yet executed");
     }
 
     /// #424: a plan whose SUMMARY is `status: blocked` is not executed, even
@@ -17612,6 +17628,7 @@ exec '{}' "$@"
             "{after:?}: {:?}",
             phase_events(root, phase)
         );
+        assert_the_reverify_words_name("else a re-verify pass");
     }
 
     /// D-03 (T-54.7-16): a re-verify route whose GSD plan read fails opens the
@@ -17645,6 +17662,7 @@ exec '{}' "$@"
             "{:?}",
             phase_events(root, phase)
         );
+        assert_the_reverify_words_name("opens a gate if the plans cannot be read");
     }
 
     /// Control (D-04): a `stale` read after a plain supervise Validate still
