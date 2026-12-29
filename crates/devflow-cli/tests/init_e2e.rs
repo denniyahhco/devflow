@@ -134,8 +134,12 @@ fn snapshot(dir: &Path) -> Vec<(&'static str, String)> {
         ("HEAD", git_answer(dir, &["rev-parse", "HEAD"])),
         ("checkout", git_answer(dir, &["symbolic-ref", "HEAD"])),
         ("refs", git_answer(dir, &["for-each-ref"])),
-        ("index", git_answer(dir, &["diff", "--cached"])),
-        ("status", git_answer(dir, &["status", "--porcelain"])),
+        ("index", git_answer(dir, &["ls-files", "-v", "--stage"])),
+        ("tree", git_answer(dir, &["diff"])),
+        (
+            "status",
+            git_answer(dir, &["status", "--porcelain", "--untracked-files=all"]),
+        ),
         (".gitignore", file(".gitignore")),
         ("devflow.toml", file("devflow.toml")),
         (".devflow", dir.join(".devflow").exists().to_string()),
@@ -145,15 +149,28 @@ fn snapshot(dir: &Path) -> Vec<(&'static str, String)> {
 /// `devflow init <args> <root>`, which must refuse, say that nothing was changed, and leave
 /// [`snapshot`] as it was. Gives the message.
 fn refused(home: &HermeticHome, args: &[&str], root: &Path) -> String {
-    let before = snapshot(root);
-    let (ok, text) = init(home, args, root);
-    assert!(!ok, "init {args:?} was not refused: {text}");
+    refused_by(devflow(home, &[&["init"], args].concat(), root), &[root])
+}
+
+/// [`refused`] for a `command` of its own, with the snapshot of each of `dirs`.
+fn refused_by(command: Command, dirs: &[&Path]) -> String {
+    let snapshots = || dirs.iter().map(|dir| snapshot(dir)).collect::<Vec<_>>();
+    let before = snapshots();
+    let (ok, text) = run(command);
+    assert!(!ok, "init was not refused: {text}");
     assert!(
         text.contains("init refused: ") && text.contains("nothing was changed"),
         "{text}"
     );
-    assert_eq!(snapshot(root), before, "a refused init wrote: {text}");
+    assert_eq!(snapshots(), before, "a refused init wrote: {text}");
     text
+}
+
+/// `devflow init <root>` with `value` as its `DEVFLOW_BASE_BRANCH`.
+fn init_with_env(home: &HermeticHome, value: &str, root: &Path) -> Command {
+    let mut command = devflow(home, &["init"], root);
+    command.env("DEVFLOW_BASE_BRANCH", value);
+    command
 }
 
 /// Assert that `text` holds each of `parts`.
@@ -787,12 +804,8 @@ fn doctor_start_and_init_name_the_same_way_out() {
     }
     assert_says(&start_refusal(&home, root), &["devflow.toml"]);
     assert_says(&refused(&home, &[], root), &[fix]);
-    let mut with_env = devflow(&home, &["init"], root);
-    with_env.env("DEVFLOW_BASE_BRANCH", "develop");
-    let before = snapshot(root);
-    let (ok, text) = run(with_env);
-    assert!(!ok && text.contains(fix), "{text}");
-    assert_eq!(snapshot(root), before, "{text}");
+    let text = refused_by(init_with_env(&home, "develop", root), &[root]);
+    assert_says(&text, &[fix]);
     write(root, "devflow.toml", &quoted.replace("\"5\"", "5"));
     init_ok(&home, &[], root);
     assert_eq!(doctor_problems(&home, root), Vec::<String>::new());
@@ -813,4 +826,238 @@ fn an_edited_devflow_toml_keeps_its_mode() {
     init_ok(&home, &[], root);
     let mode = std::fs::metadata(&path).unwrap().permissions().mode();
     assert_eq!(mode & 0o777, 0o604);
+}
+
+/// D-07: `init` commits on the checked-out branch of the directory it is given, so it takes
+/// only the top of the main work tree, with a branch and a commit there.
+#[test]
+fn init_refuses_the_wrong_place() {
+    let home = HermeticHome::new();
+    let dir = tempfile::tempdir().unwrap();
+    let at = |name: &str| {
+        let path = dir.path().join(name);
+        std::fs::create_dir(&path).unwrap();
+        path
+    };
+
+    let plain = at("plain");
+    let text = refused(&home, &[], &plain);
+    assert_says(&text, &["no git work tree here", "not a git repository"]);
+
+    let bare = at("bare");
+    git(&bare, &["init", "-q", "--bare"]);
+    let text = refused(&home, &[], &bare);
+    assert_says(&text, &["this repository is bare"]);
+
+    let root = at("project");
+    gsd_repo(&root, "develop");
+    let below = root.join("sub");
+    std::fs::create_dir(&below).unwrap();
+    let text = refused_by(devflow(&home, &["init"], &below), &[&root, &below]);
+    assert_says(&text, &["below the top directory of the repository"]);
+    let text = refused(&home, &[], &root.join(".git"));
+    assert_says(&text, &["inside the repository's `.git`"]);
+
+    // Each of these has the files `init` looks for, so nothing else can refuse them.
+    let linked = dir.path().join("linked");
+    let to = linked.to_str().unwrap();
+    git(&root, &["worktree", "add", "-q", "-b", "topic", to]);
+    let text = refused_by(devflow(&home, &["init"], &linked), &[&root, &linked]);
+    assert_says(&text, &["a linked worktree"]);
+
+    git(&root, &["switch", "-q", "--detach"]);
+    let text = refused(&home, &[], &root);
+    assert_says(&text, &["HEAD is detached", "`git switch <branch>`"]);
+    git(&root, &["switch", "-q", "develop"]);
+
+    let unborn = at("unborn");
+    git(&unborn, &["init", "-q", "-b", "develop"]);
+    let text = refused(&home, &[], &unborn);
+    assert_says(&text, &["no commit yet"]);
+
+    // Control: the same project, at its top and on its branch.
+    init_ok(&home, &[], &root);
+}
+
+/// D-07: `init` commits, so nobody else's work may lie around. It names the files, GSD's
+/// own runtime files included, and leaves out what the new ignore rules will cover.
+#[test]
+fn init_refuses_a_dirty_tree_naming_the_files() {
+    let staged: Edit = |root| {
+        write(root, "staged.txt", "mine\n");
+        git(root, &["add", "staged.txt"]);
+    };
+    let unstaged: Edit = |root| write(root, "README.md", "mine\n");
+    let untracked: Edit = |root| write(root, "notes/new.txt", "mine\n");
+    for (edits, named) in [
+        (&[staged][..], &["`staged.txt`"][..]),
+        (&[unstaged], &["`README.md`"]),
+        (&[untracked], &["`notes/new.txt`"]),
+        (
+            &[staged, unstaged, untracked],
+            &["`staged.txt`", "`README.md`", "`notes/new.txt`"],
+        ),
+    ] {
+        let home = HermeticHome::new();
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        gsd_repo(root, "develop");
+        for edit in edits {
+            edit(root);
+        }
+        let text = refused(&home, &[], root);
+        assert_says(&text, &["uncommitted or untracked", "Commit or remove"]);
+        assert_says(&text, named);
+    }
+
+    // The status `read_tree` hides: a changed GSD runtime file that the branch tracks.
+    let home = HermeticHome::new();
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    gsd_repo(root, "develop");
+    commit(root, ".gitignore", RULES);
+    git(root, &["switch", "-q", "-c", "topic"]);
+    commit(root, ".planning/state.json", "{}\n");
+    write(root, ".planning/state.json", "{\"changed\": 1}\n");
+    let text = refused(&home, &[], root);
+    let named = "uncommitted or untracked files: `.planning/state.json`;";
+    assert_says(&text, &[named]);
+
+    // Control: what the new rules cover is in nobody's way.
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    gsd_repo(root, "develop");
+    for path in [
+        ".planning/state.json",
+        ".planning/milestone.lock",
+        ".worktrees/phase-01/\u{e9}.txt",
+        ".devflow/notes.txt",
+        "sub/devflow.toml",
+    ] {
+        write(root, path, "{}\n");
+    }
+    let listed = git_answer(root, &["status", "--porcelain", "--untracked-files=all"]);
+    assert_eq!(listed.lines().count(), 5, "control: {listed}");
+    init_ok(&home, &[], root);
+    assert_eq!(git_answer(root, &["status", "--porcelain"]), "");
+}
+
+/// A checkout of `topic`, whose own `.gitignore` has the rules that `develop` lacks.
+fn rules_on_topic_only(root: &Path) {
+    gsd_repo(root, "develop");
+    git(root, &["switch", "-q", "-c", "topic"]);
+    commit(root, ".gitignore", RULES);
+}
+
+/// D-07: the commit has to land on the base, and rules on another branch give the base
+/// none.
+#[test]
+fn init_refuses_when_the_base_is_not_checked_out() {
+    let home = HermeticHome::new();
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    rules_on_topic_only(root);
+
+    let text = refused(&home, &[], root);
+    assert_says(&text, &["`develop` is not checked out", "`devflow init`"]);
+    let by_flag = refused(&home, &["--base", "develop"], root);
+    assert_says(&by_flag, &["`devflow init --base develop`"]);
+    follow(root, &text, "git switch develop");
+    init_ok(&home, &[], root);
+}
+
+/// D-07: with the rules on the base there is nothing to commit, so the checked-out branch
+/// does not matter.
+#[test]
+fn init_on_a_topic_checkout_writes_only_the_config() {
+    let home = HermeticHome::new();
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    rules_on_topic_only(root);
+    git(root, &["branch", "-q", "-f", "develop", "topic"]);
+
+    let kept = |mut all: Vec<(&'static str, String)>| {
+        all.retain(|(name, _)| !["devflow.toml", ".devflow"].contains(name));
+        all
+    };
+    let before = kept(snapshot(root));
+    init_ok(&home, &[], root);
+    assert_eq!(kept(snapshot(root)), before);
+    assert_eq!(git_answer(root, &["status", "--porcelain"]), "");
+    assert_eq!(
+        std::fs::read_to_string(root.join("devflow.toml")).unwrap(),
+        "base_branch = \"develop\"\n"
+    );
+}
+
+/// D-07: `DEVFLOW_BASE_BRANCH` outranks the file `init` writes, so another value there
+/// would undo the setup, also in a project that has it.
+#[test]
+fn init_refuses_a_differing_environment_base() {
+    for set_up in [false, true] {
+        let home = HermeticHome::new();
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        gsd_repo(root, "develop");
+        git(root, &["branch", "topic"]);
+        if set_up {
+            init_ok(&home, &[], root);
+        }
+        let text = refused_by(init_with_env(&home, "topic", root), &[root]);
+        assert_says(&text, &["`unset DEVFLOW_BASE_BRANCH`", "`topic`"]);
+        assert_never_says(&text, &["already set up"]);
+
+        let before = snapshot(root);
+        let (ok, text) = run(init_with_env(&home, "develop", root));
+        assert!(ok, "the same value was refused: {text}");
+        if set_up {
+            assert_eq!(snapshot(root), before, "{text}");
+        }
+        assert_eq!(doctor_problems(&home, root), Vec::<String>::new());
+    }
+}
+
+/// D-05: an ignore rule does nothing for a file git tracks. Untracking it is the
+/// operator's step, and `init` names the command.
+#[test]
+fn init_refuses_a_derived_file_tracked_on_the_base() {
+    let home = HermeticHome::new();
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    gsd_repo(root, "develop");
+    commit(root, ".planning/state.json", "{}\n");
+
+    let text = refused(&home, &[], root);
+    assert_says(
+        &text,
+        &["`develop` tracks files that GSD or DevFlow writes"],
+    );
+    let tracked = git_answer(root, &["ls-files", ".planning/state.json"]);
+    assert_eq!(tracked, ".planning/state.json\n");
+    follow(root, &text, "git rm --cached .planning/state.json");
+    git(root, &["commit", "-q", "-m", "untrack"]);
+    init_ok(&home, &[], root);
+    assert_eq!(doctor_problems(&home, root), Vec::<String>::new());
+}
+
+/// D-07, T-56-37: no commit under a live run. A `--no-worktree` run has its phase branch
+/// checked out, and `git switch` would take the checkout from under it.
+#[test]
+fn init_refuses_while_a_run_is_live() {
+    let home = HermeticHome::new();
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    gsd_repo(root, "develop");
+    git(root, &["switch", "-q", "-c", "feature/phase-01"]);
+    let phase = devflow_core::phase_id::PhaseId::new(1);
+    let hold = devflow_core::liveness::claim_runner_lock(root, phase).expect("hold the lock");
+
+    let text = refused(&home, &[], root);
+    assert_says(&text, &["phase 1", "is live", "`devflow stop --phase 1`"]);
+    assert_never_says(&text, &["git switch"]);
+
+    // Control: the same checkout once the run is gone.
+    drop(hold);
+    let text = refused(&home, &[], root);
+    assert_says(&text, &["`git switch develop`"]);
 }

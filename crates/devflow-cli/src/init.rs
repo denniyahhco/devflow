@@ -10,6 +10,7 @@ use crate::CliError;
 use crate::setup::{self, CommittedIgnoreFile, DEVFLOW_TOML, ROOT_IGNORE};
 use devflow_core::git::{GitFlow, Revision, git_command};
 use devflow_core::workflow::{devflow_dir, ensure_devflow_dir};
+use std::ffi::OsStr;
 use std::io::Write as _;
 use std::path::Path;
 
@@ -67,12 +68,15 @@ pub(crate) fn init(project: &Path, base: Option<&str>) -> Result<(), CliError> {
     let root = project
         .canonicalize()
         .map_err(|err| CliError::Message(format!("project path {}: {err}", project.display())))?;
-    let plan = decide(&root, base).map_err(|refusal| CliError::Message(refusal.to_string()))?;
+    let env = std::env::var_os("DEVFLOW_BASE_BRANCH");
+    let plan = decide(&root, base, env.as_deref())
+        .map_err(|refusal| CliError::Message(refusal.to_string()))?;
     write(&root, &plan, base).map_err(CliError::Message)
 }
 
 /// Every check of `init`, in order, and what they leave to write. It changes nothing.
-fn decide(root: &Path, flag: Option<&str>) -> Result<Plan, Refusal> {
+/// `env` is `DEVFLOW_BASE_BRANCH`.
+fn decide(root: &Path, flag: Option<&str>, _env: Option<&OsStr>) -> Result<Plan, Refusal> {
     // Read before the base is chosen, with `--base` too: `start` refuses a broken file
     // whatever branch it would name.
     let settings = setup::read_settings(root).map_err(|why| {
@@ -747,7 +751,7 @@ mod tests {
             let repo = project_with(settings);
             for flag in [None, Some("develop")] {
                 let shown = String::from_utf8_lossy(settings);
-                let refusal = decide(repo.path(), flag);
+                let refusal = decide(repo.path(), flag, None);
                 let text = refusal.expect_err(&shown).to_string();
                 for part in says {
                     assert!(text.contains(part), "{shown:?}: no {part:?} in: {text}");
@@ -758,7 +762,7 @@ mod tests {
         // `--base` against a branch that would do.
         let repo = project_with(b"base_branch = \"develop\"\n");
         git(repo.path(), &["branch", "topic"]);
-        let text = decide(repo.path(), Some("topic"))
+        let text = decide(repo.path(), Some("topic"), None)
             .expect_err("another value")
             .to_string();
         assert!(
@@ -781,7 +785,9 @@ mod tests {
             for step in steps {
                 git(repo.path(), step);
             }
-            let text = decide(repo.path(), None).expect_err("tracked").to_string();
+            let text = decide(repo.path(), None, None)
+                .expect_err("tracked")
+                .to_string();
             for part in [
                 "git tracks devflow.toml",
                 "`base_branch = \"develop\"`",
@@ -793,14 +799,17 @@ mod tests {
 
         let elsewhere = b"[other]\nbase_branch = \"trunk\"\n";
         let repo = project_with(elsewhere);
-        let plan = decide(repo.path(), None).expect("a key in another table");
+        let plan = decide(repo.path(), None, None).expect("a key in another table");
         let line = b"base_branch = \"develop\"\n";
         assert_eq!(plan.settings, Some([&line[..], elsewhere].concat()));
         let repo = project_with(line);
-        assert_eq!(decide(repo.path(), None).expect("set").settings, None);
+        assert_eq!(decide(repo.path(), None, None).expect("set").settings, None);
         // Nothing to write is no reason to refuse a tracked file.
         git(repo.path(), &["add", "-f", DEVFLOW_TOML]);
-        assert_eq!(decide(repo.path(), None).expect("tracked").settings, None);
+        assert_eq!(
+            decide(repo.path(), None, None).expect("tracked").settings,
+            None
+        );
     }
 
     /// T-56-34: a link is not replaced by a file, not even one that points nowhere.
@@ -812,9 +821,40 @@ mod tests {
             std::fs::remove_file(root.join(DEVFLOW_TOML)).unwrap();
             std::fs::write(root.join("settings.toml"), "capture_retention = 5\n").unwrap();
             std::os::unix::fs::symlink(target, root.join(DEVFLOW_TOML)).unwrap();
-            let text = decide(root, None).expect_err(target).to_string();
+            let text = decide(root, None, None).expect_err(target).to_string();
             assert!(text.contains("symbolic link"), "{text}");
         }
+    }
+
+    /// D-07, T-56-37: whether a run is live is asked before a write, and no answer is not
+    /// a no.
+    #[test]
+    fn an_unreadable_liveness_is_a_refusal() {
+        use crate::service::{ManagerUnavailableKind, double};
+        let repo = project_with(b"");
+        let run_files = devflow_dir(repo.path());
+        ensure_devflow_dir(&run_files).unwrap();
+        // The lock file of a phase whose runner is gone: the user manager is asked too.
+        std::fs::write(run_files.join(".runner-03"), "").unwrap();
+        decide(repo.path(), None, None).expect("control: no run is live");
+
+        double::set_manager(Some(ManagerUnavailableKind::Unreachable));
+        let refusal = decide(repo.path(), None, None);
+        double::set_manager(None);
+        let text = refusal.expect_err("no answer").to_string();
+        assert!(
+            text.contains("whether a run of phase 3 is live could not be read"),
+            "{text}"
+        );
+
+        std::fs::remove_dir_all(&run_files).unwrap();
+        std::fs::write(&run_files, "not a directory").unwrap();
+        let refusal = decide(repo.path(), None, None);
+        let text = refusal.expect_err("no phase list").to_string();
+        assert!(
+            text.contains("whether a run is live could not be read"),
+            "{text}"
+        );
     }
 
     const BOM: &str = "\u{feff}";
