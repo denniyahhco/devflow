@@ -385,6 +385,56 @@ fn init_names_its_commit_when_a_later_step_fails() {
     );
 }
 
+/// T-az5-02 (#658): a hook of `init`'s commit, or an editor open meanwhile, can change
+/// `devflow.toml` after `init` read it. Its newer state is kept, `init` fails and names its
+/// commit, and the next `init` sets the project up with that file.
+#[test]
+fn an_edit_made_while_init_commits_is_kept() {
+    for (before, body, after) in [
+        (
+            Some("# mine\n"),
+            "echo '# late' >> devflow.toml",
+            "# mine\n# late\n",
+        ),
+        (None, "echo '# late' > devflow.toml", "# late\n"),
+    ] {
+        let home = HermeticHome::new();
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        gsd_repo(root, "develop");
+        if let Some(before) = before {
+            write(root, "devflow.toml", before);
+        }
+        let hooks = tempfile::tempdir().unwrap();
+        install_hook(root, hooks.path(), "post-commit", body);
+
+        let commits = commit_count(root);
+        let (ok, text) = init(&home, &[], root);
+        let settings = || std::fs::read_to_string(root.join("devflow.toml")).unwrap();
+        assert_eq!(settings(), after, "init lost the edit: {text}");
+        assert!(!ok, "{text}");
+        assert_eq!(commit_count(root), commits + 1, "{text}");
+        let id = git_answer(root, &["rev-parse", "--short", "HEAD"]);
+        let named = format!("init committed .gitignore on develop as {}", id.trim());
+        assert_says(
+            &text,
+            &[
+                &named,
+                "devflow.toml changed while init ran",
+                "newer state was kept",
+                "Run `devflow init` again",
+            ],
+        );
+        assert_never_says(&text, &["nothing was changed"]);
+
+        git(root, &["config", "core.hooksPath", "/dev/null"]);
+        init_ok(&home, &[], root);
+        assert_eq!(settings(), format!("base_branch = \"develop\"\n{after}"));
+        assert_eq!(commit_count(root), commits + 1, "a second commit");
+        assert_eq!(doctor_problems(&home, root), Vec::<String>::new());
+    }
+}
+
 /// D-08: a commit git refuses is reported with git's own words, what was written, and that
 /// there is no commit.
 #[test]

@@ -57,10 +57,19 @@ struct Plan {
     base: String,
     /// The new root `.gitignore`. `None` when the base needs no line.
     ignore: Option<Vec<u8>>,
-    /// The new `devflow.toml`. `None` when it names the base already.
-    settings: Option<Vec<u8>>,
+    /// The edit of `devflow.toml`. `None` when it names the base already.
+    settings: Option<SettingsEdit>,
     /// The commit `HEAD` is on, which tells afterwards whether git made one.
     head: Option<String>,
+}
+
+/// The edit of `devflow.toml`, with what it was made from.
+#[derive(Debug, PartialEq)]
+struct SettingsEdit {
+    /// The bytes `init` read, `None` when there was no file.
+    read: Option<Vec<u8>>,
+    /// The bytes that replace them.
+    target: Vec<u8>,
 }
 
 /// `devflow init [--base <branch>] [PROJECT]`. `project` is the path as given, because
@@ -201,7 +210,11 @@ fn decide(root: &Path, flag: Option<&str>, env: Option<&OsStr>) -> Result<Plan, 
     }
     // 7. devflow.toml names the base or can take it.
     let text = settings.as_ref().map(|(text, _)| &**text);
-    let settings = decide_settings(root, text, set, &base, &again)?;
+    let target = decide_settings(root, text, set, &base, &again)?;
+    let settings = target.map(|target| SettingsEdit {
+        read: text.map(|text| text.as_bytes().to_vec()),
+        target,
+    });
     // 8. Already set up (D-08). What is left only protects a write.
     let missing = setup::missing_ignore_lines(root, &at, None).map_err(Refusal::unanswered)?;
     if missing.is_empty() && settings.is_none() {
@@ -1002,14 +1015,28 @@ fn write(root: &Path, plan: &Plan, flag: Option<&str>) -> Result<(), String> {
         }
     }
 
-    if let Some(settings) = &plan.settings {
-        replace_settings(root, &run_files, settings).map_err(|err| {
-            let why = format!("devflow.toml could not be replaced ({err})");
-            match committed {
-                Some(_) => stopped_after_commit(root, &why, flag),
-                None => format!(
-                    "init stopped: {why}, so devflow.toml was not written. Nothing was committed."
-                ),
+    if let Some(edit) = &plan.settings {
+        replace_settings(root, &run_files, edit).map_err(|err| match err {
+            NotReplaced::Failed(err) => {
+                let why = format!("devflow.toml could not be replaced ({err})");
+                match committed {
+                    Some(_) => stopped_after_commit(root, &why, flag),
+                    None => format!(
+                        "init stopped: {why}, so devflow.toml was not written. Nothing was \
+                         committed."
+                    ),
+                }
+            }
+            NotReplaced::Changed => {
+                let done = match &committed {
+                    Some(name) => format!("init committed .gitignore on {name}, then stopped"),
+                    None => "init stopped and committed nothing".to_string(),
+                };
+                format!(
+                    "{done}: devflow.toml changed while init ran. Its newer state was kept, and \
+                     devflow.toml was not written. Run `{}` again.",
+                    rerun(flag)
+                )
             }
         })?;
     }
@@ -1082,20 +1109,46 @@ fn commit_ignore_file(root: &Path, target: &[u8]) -> Result<(), String> {
         .map_err(|err| format!("git did not commit it ({err})"))
 }
 
-/// Replace `devflow.toml` with `bytes` in one step (T-56-34), through a temp file in
+/// Why `devflow.toml` is still what it was before [`replace_settings`].
+#[derive(Debug)]
+enum NotReplaced {
+    /// It is not what `init` read any more.
+    Changed,
+    Failed(std::io::Error),
+}
+
+/// Whether `path` is still what was read: no file for `None`, else a regular file with those
+/// bytes. One that cannot be read counts as changed, because it could be read before.
+fn is_as_read(path: &Path, read: Option<&[u8]>) -> bool {
+    match (std::fs::symlink_metadata(path), read) {
+        (Err(err), None) => err.kind() == std::io::ErrorKind::NotFound,
+        (Ok(file), Some(read)) => {
+            file.is_file() && std::fs::read(path).is_ok_and(|now| now == read)
+        }
+        _ => false,
+    }
+}
+
+/// Replace `devflow.toml` by `edit` in one step (T-56-34), through a temp file in
 /// `run_files`, where the ignore rules cover it if this process dies. The new file has the
-/// mode of the one it replaces.
-fn replace_settings(root: &Path, run_files: &Path, bytes: &[u8]) -> std::io::Result<()> {
+/// mode of the one it replaces. A hook of `init`'s commit or an editor can change the file
+/// after `init` read it, so it is compared with that right before it is replaced (#658).
+fn replace_settings(root: &Path, run_files: &Path, edit: &SettingsEdit) -> Result<(), NotReplaced> {
     let temp = run_files.join(format!(".{DEVFLOW_TOML}.{}.tmp", std::process::id()));
     let path = root.join(DEVFLOW_TOML);
     let written = std::fs::File::create(&temp).and_then(|mut file| {
         if let Ok(replaced) = std::fs::metadata(&path) {
             file.set_permissions(replaced.permissions())?;
         }
-        file.write_all(bytes)?;
+        file.write_all(&edit.target)?;
         file.sync_all()
     });
-    let replaced = written.and_then(|()| std::fs::rename(&temp, &path));
+    let replaced = written.map_err(NotReplaced::Failed).and_then(|()| {
+        if !is_as_read(&path, edit.read.as_deref()) {
+            return Err(NotReplaced::Changed);
+        }
+        std::fs::rename(&temp, &path).map_err(NotReplaced::Failed)
+    });
     if replaced.is_err() {
         let _ = std::fs::remove_file(&temp);
     }
@@ -1322,7 +1375,9 @@ mod tests {
         let repo = project_with(elsewhere);
         let plan = decide(repo.path(), None, None).expect("a key in another table");
         let line = b"base_branch = \"develop\"\n";
-        assert_eq!(plan.settings, Some([&line[..], elsewhere].concat()));
+        let edit = plan.settings.expect("an edit");
+        assert_eq!(edit.read.as_deref(), Some(&elsewhere[..]));
+        assert_eq!(edit.target, [&line[..], elsewhere].concat());
         let repo = project_with(line);
         assert_eq!(decide(repo.path(), None, None).expect("set").settings, None);
         // Nothing to write is no reason to refuse a tracked file.
@@ -1698,6 +1753,93 @@ mod tests {
             text.contains("whether a run is live could not be read"),
             "{text}"
         );
+    }
+
+    /// T-az5-02 (#658): `init` replaces `devflow.toml` only while it is what `init` read. For
+    /// any two states of the file, each no file or some bytes, equal ones end with the new
+    /// text, and any others keep what is there and are an error. A link and a directory are
+    /// never what was read. No temp file stays behind.
+    #[test]
+    fn settings_are_replaced_only_while_they_are_as_they_were_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let run_files = devflow_dir(root);
+        ensure_devflow_dir(&run_files).unwrap();
+        let path = root.join(DEVFLOW_TOML);
+        let files = || std::fs::read_dir(&run_files).unwrap().count();
+        let at_first = files();
+        let edit = |read: &Option<Vec<u8>>| SettingsEdit {
+            read: read.clone(),
+            target: b"base_branch = \"develop\"\n".to_vec(),
+        };
+
+        let state = || prop::option::of(prop::collection::vec(any::<u8>(), 0..6));
+        let states = (state(), state(), any::<bool>())
+            .prop_map(|(read, now, same)| (read.clone(), if same { read } else { now }));
+        proptest!(|((read, now) in states)| {
+            let _ = std::fs::remove_file(&path);
+            if let Some(now) = &now {
+                std::fs::write(&path, now).unwrap();
+            }
+            let edit = edit(&read);
+            let result = replace_settings(root, &run_files, &edit);
+            let left = std::fs::read(&path).ok();
+            if read == now {
+                prop_assert!(result.is_ok(), "{:?}", result);
+                prop_assert_eq!(left, Some(edit.target));
+            } else {
+                prop_assert_eq!(left, now, "read: {:?}", read);
+                prop_assert!(matches!(result, Err(NotReplaced::Changed)), "{:?}", result);
+            }
+            prop_assert_eq!(files(), at_first, "a temp file stayed behind");
+        });
+
+        let _ = std::fs::remove_file(&path);
+        let read = Some(b"# mine\n".to_vec());
+        std::fs::write(root.join("elsewhere"), "# mine\n").unwrap();
+        std::os::unix::fs::symlink("elsewhere", &path).unwrap();
+        for read in [&read, &None] {
+            let result = replace_settings(root, &run_files, &edit(read));
+            let kept = std::fs::read_link(&path).ok();
+            assert_eq!(kept.as_deref(), Some(Path::new("elsewhere")), "{read:?}");
+            assert!(matches!(result, Err(NotReplaced::Changed)), "{result:?}");
+        }
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        for read in [&read, &None] {
+            let result = replace_settings(root, &run_files, &edit(read));
+            assert!(matches!(result, Err(NotReplaced::Changed)), "{result:?}");
+            assert!(path.is_dir());
+        }
+        std::fs::remove_dir(&path).unwrap();
+        assert_eq!(files(), at_first, "a temp file stayed behind");
+    }
+
+    /// #658: where the base needed no commit, an `init` that finds `devflow.toml` changed
+    /// says that it committed nothing.
+    #[test]
+    fn a_changed_devflow_toml_without_a_commit_says_so() {
+        let repo = project_with(b"# newer\n");
+        let plan = Plan {
+            base: "develop".to_string(),
+            ignore: None,
+            settings: Some(SettingsEdit {
+                read: Some(b"# mine\n".to_vec()),
+                target: b"base_branch = \"develop\"\n# mine\n".to_vec(),
+            }),
+            head: head_commit(repo.path()),
+        };
+        let text = write(repo.path(), &plan, Some("develop")).unwrap_err();
+        for part in [
+            "devflow.toml changed while init ran",
+            "newer state was kept",
+            "committed nothing",
+            "Run `devflow init --base develop` again",
+        ] {
+            assert!(text.contains(part), "{part:?} in: {text}");
+        }
+        let left = std::fs::read(repo.path().join(DEVFLOW_TOML)).unwrap();
+        assert_eq!(left, b"# newer\n");
     }
 
     const BOM: &str = "\u{feff}";
