@@ -2186,7 +2186,7 @@ fn init_from_another_directory_says_where_its_commands_run() {
         (&root.join("below"), &[]),
     ] {
         let text = doctor(dir, args);
-        assert_says(&text, &["the project's top directory"]);
+        assert_says(&text, &["the project's main checkout", "top directory"]);
         assert_never_says(&text, &["`cd "]);
     }
     // With no repair there is no command to run there.
@@ -2198,4 +2198,58 @@ fn init_from_another_directory_says_where_its_commands_run() {
     std::fs::create_dir(root.join("sub")).unwrap();
     let text = refused_by(from(&elsewhere, "../my project/sub"), &[root]);
     assert_never_says(&text, &["`cd "]);
+}
+
+/// #658: in a linked worktree of a project with no `.devflow/` yet, `doctor` checks the main
+/// checkout, which is what its setup lines say, what `init` sets up and what runs start from.
+#[test]
+fn doctor_in_a_linked_worktree_checks_the_primary_checkout() {
+    for (separate_git_dir, below) in [(false, false), (false, true), (true, false)] {
+        let case = format!("separate git dir: {separate_git_dir}, below the top: {below}");
+        let home = HermeticHome::new();
+        let dir = tempfile::tempdir().unwrap();
+        let root = &dir.path().join("project");
+        std::fs::create_dir(root).unwrap();
+        if separate_git_dir {
+            let git_dir = dir.path().join("elsewhere.git");
+            let option = format!("--separate-git-dir={}", git_dir.display());
+            git(root, &["init", "-q", &option]);
+        }
+        gsd_repo(root, "develop");
+        commit(root, ".gitignore", ".worktrees/\n");
+        let worktree = root.join(".worktrees/other");
+        let at = worktree.to_str().unwrap();
+        git(root, &["worktree", "add", "-q", "-b", "topic", at]);
+        let from = if below {
+            worktree.join("sub")
+        } else {
+            worktree.clone()
+        };
+        std::fs::create_dir_all(&from).unwrap();
+        for (checkout, files) in [(root, &["one", "two"][..]), (&worktree, &["three"])] {
+            for file in files {
+                write(checkout, file, "mine\n");
+            }
+        }
+
+        let findings = doctor_setup(&home, &from);
+        let checkout = findings.iter().find(|one| one["check"] == "clean checkout");
+        let count = "2 uncommitted or untracked file(s)";
+        assert_eq!(checkout.unwrap()["detail"], count, "{case}");
+        let (ok, text) = run(devflow(&home, &["doctor"], &from));
+        assert!(ok, "{case}: {text}");
+        assert_says(&text, &["the project's main checkout", "`devflow init`"]);
+        assert_never_says(&text, &["`cd ", root.to_str().unwrap()]);
+
+        // Control: run in the main checkout, the same report needs no note.
+        let mut command = devflow(&home, &["doctor"], &from);
+        command.current_dir(root);
+        assert_never_says(&run(command).1, &["main checkout"]);
+
+        for file in ["one", "two"] {
+            std::fs::remove_file(root.join(file)).unwrap();
+        }
+        init_ok(&home, &[], root);
+        assert_eq!(doctor_problems(&home, &from), [""; 0], "{case}");
+    }
 }

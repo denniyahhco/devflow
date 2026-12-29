@@ -9125,7 +9125,12 @@ pub(crate) fn doctor(project_root: &Path, given: &Path, json: bool) -> Result<()
     // contract).
     let stray_findings = collect_stray_process_findings(project_root);
     let set_aside = set_aside_answer_findings(project_root, &Gates::quarantined(project_root));
-    let setup = crate::setup::setup_findings(project_root);
+    // Without a `.devflow/` the root of a linked worktree is the worktree itself, and `init`
+    // sets up the main checkout (#658).
+    let main_checkout = crate::linked_worktree_main_root(project_root)
+        .filter(|root| crate::setup::is_work_tree(root).unwrap_or(false));
+    let setup_root = main_checkout.as_deref().unwrap_or(project_root);
+    let setup = crate::setup::setup_findings(setup_root);
 
     if json {
         // WR-01 (18-fix): a single top-level JSON document —
@@ -9153,7 +9158,7 @@ pub(crate) fn doctor(project_root: &Path, given: &Path, json: bool) -> Result<()
         );
     } else {
         let colour = crate::render::colour_for_stdout();
-        let note = crate::init::directory_note(given, project_root);
+        let note = crate::init::directory_note(given, setup_root);
         print!(
             "{}",
             doctor_text(
