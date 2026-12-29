@@ -1139,8 +1139,12 @@ mod tests {
 
         type Edit = fn(&Path);
         // (the state, whether the base has the file, whether it is accepted, how it is made)
-        let rows: [(&str, bool, bool, Edit); 23] = [
+        let rows: [(&str, bool, bool, Edit); 24] = [
             ("untouched", true, true, |_| {}),
+            ("checked out with other line endings", true, true, |root| {
+                git(root, &["config", "core.autocrlf", "true"]);
+                put(root, "target/\r\n");
+            }),
             ("no file", false, true, |_| {}),
             ("the target staged", true, true, |root| stage(root, TARGET)),
             ("the target on disk", true, true, |root| put(root, TARGET)),
@@ -1316,7 +1320,7 @@ mod tests {
     }
 
     /// D-07, T-56-37: whether a run is live is asked before a write, and no answer is not
-    /// a no.
+    /// a no. A runner that is still exiting is not gone either.
     #[test]
     fn an_unreadable_liveness_is_a_refusal() {
         use crate::service::{ManagerUnavailableKind, double};
@@ -1326,6 +1330,15 @@ mod tests {
         // The lock file of a phase whose runner is gone: the user manager is asked too.
         std::fs::write(run_files.join(".runner-03"), "").unwrap();
         decide(repo.path(), None, None).expect("control: no run is live");
+
+        double::set_unit_state(Ok("deactivating"));
+        let refusal = decide(repo.path(), None, None);
+        double::set_unit_state(Ok("inactive"));
+        let text = refusal.expect_err("still exiting").to_string();
+        assert!(
+            text.contains("the runner of phase 3 is still exiting"),
+            "{text}"
+        );
 
         double::set_manager(Some(ManagerUnavailableKind::Unreachable));
         let refusal = decide(repo.path(), None, None);

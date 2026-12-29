@@ -926,6 +926,12 @@ fn init_refuses_a_dirty_tree_naming_the_files() {
     let named = "uncommitted or untracked files: `.planning/state.json`;";
     assert_says(&text, &[named]);
 
+    // `.gitignore` is a file like any other when `init` has no line to add to it.
+    git(root, &["checkout", "-q", "--", ".planning/state.json"]);
+    write(root, ".gitignore", &format!("{RULES}mine/\n"));
+    let text = refused(&home, &[], root);
+    assert_says(&text, &["uncommitted or untracked files: `.gitignore`;"]);
+
     // Control: what the new rules cover is in nobody's way.
     let repo = tempfile::tempdir().unwrap();
     let root = repo.path();
