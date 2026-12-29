@@ -1092,7 +1092,7 @@ const ALLOWED: &[(&str, &str, &str, &str)] = &[
     ),
     (
         "devflow-cli/src/setup.rs",
-        "committed_ignore_files",
+        "ignore_files_above",
         "blob",
         "a blob id that `git ls-tree` printed",
     ),
