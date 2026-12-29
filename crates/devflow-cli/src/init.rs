@@ -355,14 +355,29 @@ fn ensure_clean(
     let in_the_way: Vec<_> = entries
         .into_iter()
         .filter(|(state, path)| !(state == "??" && is_covered(path)))
-        .map(|(_, path)| path)
-        .filter(|path| change.is_none() || path != ROOT_IGNORE)
+        .filter(|(_, path)| change.is_none() || path != ROOT_IGNORE)
         .collect();
     if !in_the_way.is_empty() {
-        let files = setup::quoted_list(&in_the_way);
+        let paths: Vec<_> = in_the_way.iter().map(|(_, path)| path).collect();
+        let files = setup::quoted_list(&paths);
+        // Check 6 refuses a base that tracks these, so they are not to be committed.
+        let of_gsd = |(state, path): &&(String, String)| state == "??" && is_below_gsd(path);
+        let count = in_the_way.iter().filter(of_gsd).count();
+        let mut steps = Vec::new();
+        if count < in_the_way.len() {
+            let which = if count == 0 { "them" } else { "the others" };
+            steps.push(format!("Commit or remove {which}"));
+        }
+        if count > 0 {
+            steps.push(
+                "GSD writes the files under `.gsd/`, and the base must not track them: remove \
+                 them, or keep them and run `echo '*' >> .gsd/.gitignore`"
+                    .to_string(),
+            );
+        }
         return Err(Refusal::new(
             format!("the checkout has uncommitted or untracked files: {files}"),
-            format!("Commit or remove them, then run `{again}` again."),
+            format!("{}, then run `{again}` again.", steps.join(". ")),
         ));
     }
     if let Some(change) = change
@@ -376,14 +391,26 @@ fn ensure_clean(
     Ok(())
 }
 
+/// `path`, as `git status` prints it, without the quotes git puts around one with an unusual
+/// character. Its slashes git leaves alone.
+fn unquoted(path: &str) -> &str {
+    path.strip_prefix('"')
+        .and_then(|path| path.strip_suffix('"'))
+        .unwrap_or(path)
+}
+
+/// Whether `path`, as `git status` prints it, is GSD's `.gsd/` or below it, which no rule of
+/// `init` covers (D-27).
+fn is_below_gsd(path: &str) -> bool {
+    unquoted(path)
+        .strip_prefix(".gsd")
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
 /// Whether one of [`setup::SETUP_IGNORE_LINES`] in the root `.gitignore` covers the
 /// untracked `path`, as `git status` prints it.
 fn is_covered(path: &str) -> bool {
-    // Git puts a path with an unusual character in quotes and leaves its slashes alone.
-    let path = path
-        .strip_prefix('"')
-        .and_then(|path| path.strip_suffix('"'))
-        .unwrap_or(path);
+    let path = unquoted(path);
     let mut lines = setup::SETUP_IGNORE_LINES.iter();
     lines.any(|(_, line)| match line.strip_suffix('/') {
         // A directory of that name, at any depth.
