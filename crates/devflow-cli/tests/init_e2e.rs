@@ -273,12 +273,15 @@ fn a_nested_rule_that_beats_the_new_lines_is_refused_before_any_write() {
     }
 }
 
+/// A change to a repository.
+type Edit = fn(&Path);
+
 /// T-56-51: `init` replaces `.gitignore` as a whole, so an edit nobody committed is a
 /// refusal, wherever it is and also when git was told to hide it.
 #[test]
 fn init_refuses_a_gitignore_with_uncommitted_changes() {
     const MINE: &str = "target/\nmine/\n";
-    let edits: [(&str, bool, fn(&Path)); 4] = [
+    let edits: [(&str, bool, Edit); 4] = [
         ("staged", true, |root| {
             write(root, ".gitignore", MINE);
             git(root, &["add", ".gitignore"]);
@@ -388,4 +391,292 @@ fn init_says_what_it_wrote_when_the_commit_fails() {
         ],
     );
     assert_never_says(&text, &["nothing was changed", "init committed"]);
+}
+
+/// GSD's planning config. A base has to hold a JSON object there.
+const CONFIG: &str = ".planning/config.json";
+
+/// A clone of `origin`, with `origin`'s checked-out branch as its only local one.
+fn clone(origin: &Path, into: &Path) {
+    let (from, to) = (origin.to_str().unwrap(), into.to_str().unwrap());
+    git(origin, &["clone", "-q", from, to]);
+    configure(into);
+}
+
+/// Run `command`, a git command that `text` must name in backquotes.
+fn follow(root: &Path, text: &str, command: &str) {
+    assert_says(text, &[&format!("`{command}`")]);
+    let words: Vec<_> = command.split(' ').skip(1).collect();
+    git(root, &words);
+}
+
+/// `doctor`'s finding on the base branch.
+fn doctor_base(home: &HermeticHome, root: &Path) -> serde_json::Value {
+    let findings = doctor_setup(home, root).into_iter();
+    let mut base = findings.filter(|finding| finding["check"] == "base branch");
+    base.next().expect("a base branch check")
+}
+
+/// The repair `doctor` names for the base branch, which must have failed.
+fn doctor_base_repair(home: &HermeticHome, root: &Path) -> String {
+    let finding = doctor_base(home, root);
+    let repair = finding["repair"].as_str();
+    repair
+        .unwrap_or_else(|| panic!("no repair: {finding}"))
+        .to_string()
+}
+
+/// `start`'s refusal of the dry run.
+fn start_refusal(home: &HermeticHome, root: &Path) -> String {
+    let (ok, text) = start_dry_run(home, root);
+    assert!(!ok, "the dry run was accepted: {text}");
+    text
+}
+
+const DEVELOP_FROM_ORIGIN: &str = "git branch develop origin/develop";
+
+/// D-02: `init` does not guess between branches. It lists them and asks for `--base`, and
+/// where `develop` waits at origin it says how to get that, also when only one local branch
+/// is left to pick.
+#[test]
+fn several_candidates_are_listed_and_refused() {
+    let home = HermeticHome::new();
+    let dir = tempfile::tempdir().unwrap();
+
+    let root = &dir.path().join("local");
+    std::fs::create_dir(root).unwrap();
+    gsd_repo(root, "main");
+    for branch in ["feature/phase-02", "alpha", "topic/beta"] {
+        git(root, &["branch", branch]);
+    }
+    let text = refused(&home, &[], root);
+    assert_says(&text, &["`alpha`", "`topic/beta`", "--base"]);
+    assert_never_says(&text, &["feature/phase-02", "git branch", "`main`"]);
+
+    let origin = &dir.path().join("origin");
+    std::fs::create_dir(origin).unwrap();
+    gsd_repo(origin, "main");
+    git(origin, &["branch", "develop"]);
+    let root = &dir.path().join("two");
+    clone(origin, root);
+    git(root, &["switch", "-q", "-c", "alpha"]);
+    git(root, &["branch", "beta"]);
+    let named = format!("`{DEVELOP_FROM_ORIGIN}`");
+    let text = refused(&home, &[], root);
+    assert_says(&text, &["`alpha`", "`beta`", "--base", &named]);
+
+    git(root, &["branch", "-q", "-D", "main"]);
+    write(root, "devflow.toml", "base_branch = \"main\"\n");
+    let text = refused(&home, &[], root);
+    let repair = doctor_base_repair(&home, root);
+    assert_says(&text, &["`alpha`", "`beta`", "--base", &named, &repair]);
+    assert_never_says(&text, &["git branch main"]);
+
+    let root = &dir.path().join("one");
+    clone(origin, root);
+    git(root, &["switch", "-q", "-c", "alpha"]);
+    let text = refused(&home, &[], root);
+    assert_says(&text, &["`alpha`", "--base", &named]);
+    init_ok(&home, &["--base", "alpha"], root);
+    assert_eq!(doctor_problems(&home, root), Vec::<String>::new());
+}
+
+/// D-02: a repository without GSD's files needs GSD first, whatever its branches are.
+#[test]
+fn no_planning_branch_names_gsd_new_project() {
+    for branch in ["main", "develop"] {
+        let home = HermeticHome::new();
+        let repo = tempfile::tempdir().unwrap();
+        plain_repo(repo.path(), branch);
+        let text = refused(&home, &[], repo.path());
+        assert_says(
+            &text,
+            &["`/gsd-new-project`", "`.planning/`", "`devflow init`"],
+        );
+        assert_never_says(&text, &["git switch -c"]);
+    }
+}
+
+/// D-03: with a `develop` there already, the way on is to bring the files to it and not to
+/// make another one.
+#[test]
+fn a_develop_without_planning_files_is_named() {
+    let home = HermeticHome::new();
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    plain_repo(root, "main");
+    git(root, &["branch", "develop"]);
+    commit_planning_files(root);
+
+    let text = refused(&home, &[], root);
+    assert_says(&text, &["`develop` has no `.planning/config.json`"]);
+    assert_never_says(&text, &["git switch -c", "/gsd-new-project"]);
+    follow(root, &text, "git switch develop");
+    follow(root, &text, "git merge main");
+    init_ok(&home, &[], root);
+}
+
+const PUSH: &str = "`git push -u origin develop`";
+
+/// D-03: a commit that only this clone has is one that `start` will refuse over later, so
+/// `init` says to push it. It pushes nothing itself.
+#[test]
+fn init_prints_the_push_line_when_the_base_is_ahead() {
+    for pushed_before in [true, false] {
+        let home = HermeticHome::new();
+        let dir = tempfile::tempdir().unwrap();
+        let (origin, root) = (&dir.path().join("origin"), &dir.path().join("project"));
+        std::fs::create_dir_all(origin).unwrap();
+        std::fs::create_dir_all(root).unwrap();
+        git(origin, &["init", "-q", "--bare"]);
+        gsd_repo(root, "develop");
+        git(root, &["remote", "add", "origin", origin.to_str().unwrap()]);
+        if pushed_before {
+            git(root, &["push", "-q", "origin", "develop"]);
+        }
+        let at_origin = git_answer(origin, &["for-each-ref"]);
+
+        let text = init_ok(&home, &[], root);
+        assert_says(&text, &[PUSH, "diverged", "pull request"]);
+        assert_eq!(git_answer(origin, &["for-each-ref"]), at_origin, "a push");
+
+        follow(root, &text, "git push -u origin develop");
+        let text = init_ok(&home, &[], root);
+        assert_never_says(&text, &["git push"]);
+    }
+
+    let home = HermeticHome::new();
+    let repo = tempfile::tempdir().unwrap();
+    gsd_repo(repo.path(), "develop");
+    let text = init_ok(&home, &[], repo.path());
+    assert_never_says(&text, &["push", "origin"]);
+}
+
+/// D-09: a file of that name is not enough; it must be the JSON object `start` asks for.
+#[test]
+fn init_refuses_a_base_without_a_usable_planning_config() {
+    let home = HermeticHome::new();
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    plain_repo(root, "develop");
+    git(root, &["branch", "bare"]);
+    commit_planning_files(root);
+    let settings = root.join("devflow.toml");
+
+    for (config, what) in [("[]", "not a JSON object"), ("{bad", "does not parse")] {
+        commit(root, CONFIG, config);
+        let text = refused(&home, &[], root);
+        assert_says(&text, &["`develop`", CONFIG, what]);
+    }
+    for by_flag in [true, false] {
+        let args: &[&str] = if by_flag { &["--base", "bare"] } else { &[] };
+        if !by_flag {
+            write(root, "devflow.toml", "base_branch = \"bare\"\n");
+        }
+        let text = refused(&home, args, root);
+        assert_says(&text, &["`bare` has no `.planning/config.json`"]);
+    }
+
+    std::fs::remove_file(settings).unwrap();
+    commit(root, CONFIG, "{}");
+    init_ok(&home, &[], root);
+}
+
+/// D-03, D-24: what the push line warns of. The base has `init`'s commit, origin gets
+/// another one, and `start` refuses.
+#[test]
+fn a_remote_commit_after_init_makes_start_refuse_as_diverged() {
+    let home = HermeticHome::new();
+    let dir = tempfile::tempdir().unwrap();
+    let (origin, root) = (&dir.path().join("origin"), &dir.path().join("project"));
+    std::fs::create_dir(origin).unwrap();
+    gsd_repo(origin, "develop");
+    clone(origin, root);
+    let text = init_ok(&home, &[], root);
+    assert_says(&text, &[PUSH, "`devflow start` refuses", "diverged"]);
+    commit(origin, "another.txt", "someone else's work\n");
+
+    let phase = devflow_core::phase_id::PhaseId::new(1);
+    let _reaper = common::LaunchedRunReaper::for_home(&home, root, phase);
+    let bin = common::fake_bin_dir_for("codex", "exit 0");
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let args = [
+        "start", "--phase", "1", "--agent", "codex", "--mode", "auto",
+    ];
+    let mut start = devflow(&home, &args, root);
+    let path = format!("{}:{}", bin.path.display(), path.to_string_lossy());
+    start.hermetic_path(path);
+    let (ok, text) = run(start);
+    assert!(!ok, "start was accepted: {text}");
+    assert_says(&text, &["diverged", "`develop`"]);
+}
+
+/// D-09, D-11: `doctor`, `start` and `init` send the operator the same way, and that way
+/// works: each command they name is run and the next answer shows it.
+#[test]
+fn doctor_start_and_init_name_the_same_way_out() {
+    let home = HermeticHome::new();
+
+    // Only origin has `develop`, and `main` is checked out, with and without the files.
+    for on_main in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let (origin, root) = (&dir.path().join("origin"), &dir.path().join("project"));
+        std::fs::create_dir(origin).unwrap();
+        plain_repo(origin, "main");
+        if on_main {
+            commit_planning_files(origin);
+        }
+        git(origin, &["switch", "-q", "-c", "develop"]);
+        if !on_main {
+            commit_planning_files(origin);
+        }
+        git(origin, &["branch", "trunk"]);
+        git(origin, &["switch", "-q", "main"]);
+        clone(origin, root);
+
+        let named = format!("`{DEVELOP_FROM_ORIGIN}`");
+        assert_says(&doctor_base_repair(&home, root), &[&named]);
+        assert_says(&start_refusal(&home, root), &[&named]);
+        let text = refused(&home, &[], root);
+        assert_says(&text, &["`devflow init`"]);
+        assert_never_says(&text, &["git switch -c", "/gsd-new-project"]);
+
+        // The same clone with a base that only origin has.
+        write(root, "devflow.toml", "base_branch = \"trunk\"\n");
+        let command = "git branch trunk origin/trunk";
+        let named = format!("`{command}`");
+        assert_says(&doctor_base_repair(&home, root), &[&named]);
+        assert_says(&start_refusal(&home, root), &[&named]);
+        follow(root, &refused(&home, &[], root), command);
+        assert_eq!(doctor_base(&home, root)["severity"], "ok");
+        std::fs::remove_file(root.join("devflow.toml")).unwrap();
+        git(root, &["branch", "-q", "-D", "trunk"]);
+
+        follow(root, &text, DEVELOP_FROM_ORIGIN);
+        git(root, &["switch", "-q", "develop"]);
+        init_ok(&home, &[], root);
+    }
+
+    // `develop` has no planning files, and `trunk`, which is checked out, has them.
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    plain_repo(root, "develop");
+    git(root, &["switch", "-q", "-c", "trunk"]);
+    commit_planning_files(root);
+    assert_says(&doctor_base_repair(&home, root), &["`devflow init`"]);
+    assert_says(&start_refusal(&home, root), &["`devflow init`"]);
+    // The same, with `develop` named by the operator: the file has to come to it.
+    write(root, "devflow.toml", "base_branch = \"develop\"\n");
+    let repair = doctor_base_repair(&home, root);
+    assert_says(&repair, &["correct `.planning/config.json` on `develop`"]);
+    assert_says(&refused(&home, &[], root), &[&repair]);
+    assert_says(&start_refusal(&home, root), &["`devflow init`"]);
+    std::fs::remove_file(root.join("devflow.toml")).unwrap();
+
+    init_ok(&home, &[], root);
+    assert_eq!(
+        std::fs::read_to_string(root.join("devflow.toml")).unwrap(),
+        "base_branch = \"trunk\"\n"
+    );
+    assert_eq!(doctor_base(&home, root)["severity"], "ok");
 }

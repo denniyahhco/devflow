@@ -79,7 +79,7 @@ fn decide(root: &Path, flag: Option<&str>) -> Result<Plan, Refusal> {
             "Set `base_branch` in it to the branch that holds the planning files.",
         ));
     }
-    let base = choose_base(root, flag)?;
+    let base = choose_base(root, flag, None)?;
     Ok(Plan {
         ignore: decide_ignore_file(root, &base)?,
         settings: format!("base_branch = {}\n", toml::Value::String(base.clone())).into_bytes(),
@@ -89,7 +89,7 @@ fn decide(root: &Path, flag: Option<&str>) -> Result<Plan, Refusal> {
 }
 
 /// The branch phases start from: `flag`, else `develop`.
-fn choose_base(root: &Path, flag: Option<&str>) -> Result<String, Refusal> {
+fn choose_base(root: &Path, flag: Option<&str>, _set: Option<&str>) -> Result<String, Refusal> {
     if let Some(name) = flag {
         devflow_core::config::validate_base_branch(name)
             .map_err(|why| Refusal::new(format!("--base: {why}"), ""))?;
@@ -384,5 +384,104 @@ mod tests {
                 String::from_utf8_lossy(committed)
             );
         }
+    }
+
+    fn git(root: &Path, args: &[&str]) {
+        let status = devflow_core::test_support::git_command(root)
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?} failed");
+    }
+
+    /// Commit a planning config on the checked-out branch.
+    fn commit_config(root: &Path) {
+        std::fs::create_dir_all(root.join(".planning")).unwrap();
+        std::fs::write(root.join(setup::CONFIG_PATH), "{}").unwrap();
+        git(root, &["add", setup::CONFIG_PATH]);
+        git(root, &["commit", "-q", "-m", "config"]);
+    }
+
+    /// D-02: `--base`, then the `base_branch` that is set, then `develop`, then the only
+    /// branch with the planning files. The checked-out branch gets no preference, a phase
+    /// branch and `main` are never offered, and a `develop` that waits at origin is asked
+    /// about before a lone branch is taken for it.
+    #[test]
+    fn the_base_choice_follows_the_order() {
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        // `main` and a checked-out `develop`, both without planning files.
+        crate::test_support::init_repo(root);
+        git(root, &["branch", "bare"]);
+        let choose = |flag, set| choose_base(root, flag, set).map_err(|why| why.to_string());
+        let chosen = |name: &str| Ok(name.to_string());
+        let refusal = |flag, set| choose(flag, set).expect_err("a base was chosen");
+
+        // Nothing has the files.
+        assert!(refusal(None, None).contains("/gsd-new-project"));
+        assert_eq!(choose(Some("bare"), None), chosen("bare"));
+        assert_eq!(choose(None, Some("bare")), chosen("bare"));
+
+        // `develop` has none, and one other branch does. It is checked out.
+        git(root, &["switch", "-q", "-c", "topic"]);
+        commit_config(root);
+        for never in ["feature/phase-03", "feature/phase-12.1"] {
+            git(root, &["branch", never]);
+        }
+        git(root, &["branch", "-f", "main"]);
+        assert_eq!(choose(None, None), chosen("topic"));
+        assert_eq!(choose(None, Some("bare")), chosen("bare"));
+        assert_eq!(choose(Some("develop"), Some("bare")), chosen("develop"));
+
+        // A second one makes it a question.
+        git(root, &["branch", "other"]);
+        let text = refusal(None, None);
+        assert!(
+            text.contains("`other`, `topic`") && !text.contains("phase-"),
+            "{text}"
+        );
+        assert!(!text.contains("`main`"), "{text}");
+        assert_eq!(choose(None, Some("other")), chosen("other"));
+        assert_eq!(choose(Some("topic"), None), chosen("topic"));
+
+        // No `develop` anywhere, then one at origin only.
+        git(root, &["branch", "-q", "-D", "other", "develop"]);
+        assert_eq!(choose(None, None), chosen("topic"));
+        git(root, &["update-ref", "refs/remotes/origin/develop", "main"]);
+        let text = refusal(None, None);
+        for part in ["`topic`", "`git branch develop origin/develop`", "--base"] {
+            assert!(text.contains(part), "no {part}: {text}");
+        }
+        assert_eq!(choose(Some("topic"), None), chosen("topic"));
+        assert_eq!(choose(None, Some("topic")), chosen("topic"));
+        assert!(refusal(None, Some("gone")).contains("`gone`"));
+
+        // `develop` has them too, while `topic` is still the checked-out branch.
+        git(root, &["branch", "develop", "main"]);
+        assert_eq!(choose(None, None), chosen("develop"));
+        assert_eq!(choose(None, Some("topic")), chosen("topic"));
+        for unusable in ["main", "gone", "", "-x"] {
+            assert_eq!(
+                choose(None, Some(unusable)),
+                chosen("develop"),
+                "{unusable}"
+            );
+        }
+        for (flag, why) in [
+            ("main", "production branch"),
+            ("gone", "not a local branch"),
+            ("refs/heads/topic", "not a local branch"),
+            ("-x", "option"),
+            ("", "empty"),
+        ] {
+            let text = refusal(Some(flag), Some("topic"));
+            assert!(
+                text.contains("--base") && text.contains(why),
+                "{flag}: {text}"
+            );
+        }
+        git(root, &["update-ref", "refs/remotes/origin/away", "main"]);
+        let text = refusal(Some("away"), None);
+        assert!(text.contains("`git branch away origin/away`"), "{text}");
     }
 }
