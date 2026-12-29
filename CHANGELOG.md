@@ -51,6 +51,17 @@
   when a `post-checkout` hook fails. One that holds a commit or an uncommitted file is kept and named, and so are both
   where git keeps no reflog (`core.logAllRefUpdates=false`), because `start` cannot tell there that they are its own
   (#655)
+- `devflow start` sees that origin's base branch moved also in a clone whose fetch refspec leaves that branch out, such as
+  a `--single-branch` one. Its fetch now updates `origin/<base>` there, so `start` can refuse a base as behind or
+  diverged where it only warned (#658)
+- The refusal of a diverged base no longer names `git reset --hard`, which moved whatever branch was checked out. It
+  names `git branch -f <base>`, which moves only the base (#658)
+- The git commands DevFlow prints to repair a base name branches by their full ref, so a tag of the same name does not
+  make git refuse them, or merge the tag and report success (#658)
+- For a named base with no local branch, `devflow start` prints `git branch <base> ...` only when this clone has that
+  branch of origin's, and otherwise asks for another name or a fetch (#658)
+- `devflow start --no-worktree` no longer overwrites a file that git ignores in the checkout and the base tracks. Git
+  refuses the switch and names the file (#658)
 
 ## 4.0.0-alpha.4 — 2026-12-14
 
