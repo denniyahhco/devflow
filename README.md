@@ -146,7 +146,7 @@ In Claude's stream, DevFlow checks the final turn's latest top-level `rate_limit
 
 ## Configuration
 
-DevFlow stores runtime state per-phase in `.devflow/state-NN.json` (git-ignored). Run `devflow init` once in each checkout: it names the project's base branch in `devflow.toml` and commits the ignore rules a run needs. Workflow choices remain CLI flags; an optional minimal `devflow.toml` configures reliability knobs only.
+DevFlow stores runtime state per-phase in `.devflow/state-NN.json` (git-ignored). Run `devflow init` once in each checkout: it names the project's base branch in `devflow.toml` and commits the ignore rules a run needs. Workflow choices remain CLI flags; `devflow.toml` can also hold a few reliability settings:
 
 ```toml
 capture_retention = 5

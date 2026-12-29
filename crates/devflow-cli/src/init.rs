@@ -86,21 +86,8 @@ fn decide(root: &Path, flag: Option<&str>) -> Result<Plan, Refusal> {
         .as_ref()
         .and_then(|(_, parsed)| parsed.base_branch.as_deref());
     let base = choose_base(root, flag, set)?;
-    let _ = settings_with_base(b"", &base);
     ensure_planning_config(root, &base)?;
-    let settings = match (&settings, set) {
-        (None, _) => {
-            let value = toml::Value::String(base.clone());
-            Some(format!("base_branch = {value}\n").into_bytes())
-        }
-        (Some(_), Some(set)) if set == base => None,
-        (Some(_), _) => {
-            return Err(Refusal::new(
-                "devflow.toml is there already",
-                format!("Set `base_branch` in it to `{base}`."),
-            ));
-        }
-    };
+    let settings = decide_settings(root, settings.as_ref().map(|(text, _)| &**text), set, &base)?;
     Ok(Plan {
         ignore: decide_ignore_file(root, &base)?,
         settings,
@@ -109,9 +96,87 @@ fn decide(root: &Path, flag: Option<&str>) -> Result<Plan, Refusal> {
     })
 }
 
-/// `bytes`, a `devflow.toml`, with `base` as its `base_branch`.
-fn settings_with_base(bytes: &[u8], _base: &str) -> Result<Option<Vec<u8>>, String> {
-    Ok(Some(bytes.to_vec()))
+/// The new `devflow.toml` for `text`, the one that is there, which sets `set` (D-04).
+/// `None` when that is `base` already.
+fn decide_settings(
+    root: &Path,
+    text: Option<&str>,
+    set: Option<&str>,
+    base: &str,
+) -> Result<Option<Vec<u8>>, Refusal> {
+    let edited = settings_with_base(text.unwrap_or_default().as_bytes(), base);
+    let edited = edited.map_err(|why| {
+        let way_on = match set {
+            Some(set) => another_value_way_on(root, set, base),
+            None => String::new(),
+        };
+        Refusal::new(format!("devflow.toml {why}"), way_on)
+    })?;
+    if edited.is_none() {
+        return Ok(None);
+    }
+    let line = format!("base_branch = {}", toml::Value::String(base.to_string()));
+    let path = root.join(DEVFLOW_TOML);
+    if std::fs::symlink_metadata(path).is_ok_and(|file| file.is_symlink()) {
+        return Err(Refusal::new(
+            "devflow.toml is a symbolic link, which init would replace with a file",
+            format!(
+                "Add `{line}` at the top of the file it points to, then run `devflow init` again."
+            ),
+        ));
+    }
+    let at = Revision::local_branch(base);
+    if setup::tracks_settings(root, &at).map_err(Refusal::unanswered)? {
+        return Err(Refusal::new(
+            "git tracks devflow.toml, and init would leave its edit of it uncommitted",
+            format!(
+                "Add `{line}` at the top of devflow.toml and commit it, then run `devflow init` \
+                 again."
+            ),
+        ));
+    }
+    Ok(edited)
+}
+
+/// `bytes`, a `devflow.toml`, with `base` as its `base_branch` in a line of its own at the
+/// start, where any TOML document takes it, and no other byte changed (D-04, D-25). `None`
+/// when it is set to `base` already. The error is what stands in the way.
+fn settings_with_base(bytes: &[u8], base: &str) -> Result<Option<Vec<u8>>, String> {
+    const BOM: &[u8] = b"\xef\xbb\xbf";
+    let text =
+        std::str::from_utf8(bytes).map_err(|err| format!("cannot be read as text: {err}"))?;
+    match setup::parse_settings(text)?.base_branch {
+        Some(set) if set == base => return Ok(None),
+        Some(set) => {
+            return Err(format!(
+                "sets `base_branch` to `{set}`, and init would set it to `{base}`"
+            ));
+        }
+        None => {}
+    }
+    // Rendered by the TOML writer, so no name can end the string it is in (T-56-33).
+    let value = toml::Value::String(base.to_string());
+    let (bom, rest) = match bytes.strip_prefix(BOM) {
+        Some(rest) => (BOM, rest),
+        None => (&[][..], bytes),
+    };
+    let line = format!("base_branch = {value}\n");
+    Ok(Some([bom, line.as_bytes(), rest].concat()))
+}
+
+/// What to do when `devflow.toml` sets `set` and the base would be `base`. Which of the two
+/// is right is for the operator to say.
+fn another_value_way_on(root: &Path, set: &str, base: &str) -> String {
+    if let Some(command) = setup::branch_from_origin(root, set) {
+        return format!(
+            "To keep `{set}`, run `{command}`, then `devflow init`. Or change that line to `{base}`."
+        );
+    }
+    unusable(root, set).unwrap_or_else(|| {
+        format!(
+            "Change that line to `{base}`, or run `devflow init` without `--base` to keep `{set}`."
+        )
+    })
 }
 
 /// The branch phases start from (D-02): `flag`, else `set`, which is what `devflow.toml`
@@ -221,7 +286,7 @@ fn unusable(root: &Path, name: &str) -> Option<String> {
     };
     let repair = setup::another_base_repair(crate::preflight::StartBaseSource::File);
     Some(format!(
-        "Also correct the `base_branch` in devflow.toml: {why}. To do that, {repair}."
+        "The `base_branch` in devflow.toml has to change: {why}. To do that, {repair}."
     ))
 }
 
@@ -397,43 +462,30 @@ fn write(root: &Path, plan: &Plan, flag: Option<&str>) -> Result<(), String> {
 
     let mut committed = None;
     if let Some(target) = &plan.ignore {
-        commit_ignore_file(root, target).map_err(|why| {
-            if head_commit(root) == plan.head {
+        let made = || head_commit(root) != plan.head;
+        let stopped = |why: String| {
+            if made() {
+                stopped_after_commit(root, &why, flag)
+            } else {
                 format!(
                     "init wrote .gitignore, but {why}; nothing was committed, and devflow.toml was \
                      not written."
                 )
-            } else {
-                stopped_after_commit(root, &why, flag)
             }
-        })?;
+        };
+        commit_ignore_file(root, target).map_err(&stopped)?;
         // `commit_path` also succeeds when git had nothing to commit, and the commit is
         // wherever `HEAD` was. So the base itself is asked.
-        let why = match setup::missing_ignore_lines(root, &Revision::local_branch(&plan.base), None)
-        {
-            Ok(missing) if missing.is_empty() => None,
-            Ok(missing) => Some(format!(
-                "`{}` still does not ignore `{}`",
-                plan.base,
-                missing.join("`, `")
-            )),
-            Err(why) => Some(format!(
-                "the rules of `{}` could not be read: {why}",
-                plan.base
-            )),
-        };
-        let made = head_commit(root) != plan.head;
-        match why {
-            None => {}
-            Some(why) if made => return Err(stopped_after_commit(root, &why, flag)),
-            Some(why) => {
-                return Err(format!(
-                    "init wrote .gitignore, but git had nothing to commit and {why}; nothing was \
-                     committed, and devflow.toml was not written."
-                ));
-            }
+        let base = &plan.base;
+        let missing = setup::missing_ignore_lines(root, &Revision::local_branch(base), None)
+            .map_err(|why| stopped(format!("the rules of `{base}` could not be read: {why}")))?;
+        if !missing.is_empty() {
+            let missing = missing.join("`, `");
+            return Err(stopped(format!(
+                "`{base}` still does not ignore `{missing}`"
+            )));
         }
-        if made {
+        if made() {
             committed = Some(commit_name(root));
         }
     }
@@ -506,14 +558,19 @@ fn commit_ignore_file(root: &Path, target: &[u8]) -> Result<(), String> {
 }
 
 /// Replace `devflow.toml` with `bytes` in one step (T-56-34), through a temp file in
-/// `run_files`, where the ignore rules cover it if this process dies.
+/// `run_files`, where the ignore rules cover it if this process dies. The new file has the
+/// mode of the one it replaces.
 fn replace_settings(root: &Path, run_files: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let temp = run_files.join(format!(".{DEVFLOW_TOML}.{}.tmp", std::process::id()));
+    let path = root.join(DEVFLOW_TOML);
     let written = std::fs::File::create(&temp).and_then(|mut file| {
+        if let Ok(replaced) = std::fs::metadata(&path) {
+            file.set_permissions(replaced.permissions())?;
+        }
         file.write_all(bytes)?;
         file.sync_all()
     });
-    let replaced = written.and_then(|()| std::fs::rename(&temp, root.join(DEVFLOW_TOML)));
+    let replaced = written.and_then(|()| std::fs::rename(&temp, &path));
     if replaced.is_err() {
         let _ = std::fs::remove_file(&temp);
     }
@@ -709,10 +766,21 @@ mod tests {
             "{text}"
         );
 
-        for tracked in ["", "capture_retention = 5\n"] {
+        // In a commit and the index, in the index only, and in the base's commit only.
+        let record: &[&str] = &["commit", "-q", "-m", "settings"];
+        let unstage: &[&str] = &["rm", "-q", "--cached", DEVFLOW_TOML];
+        let rows: [(&str, &[&[&str]]); 4] = [
+            ("", &[record]),
+            ("capture_retention = 5\n", &[record]),
+            ("", &[]),
+            ("", &[record, unstage]),
+        ];
+        for (tracked, steps) in rows {
             let repo = project_with(tracked.as_bytes());
             git(repo.path(), &["add", "-f", DEVFLOW_TOML]);
-            git(repo.path(), &["commit", "-q", "-m", "settings"]);
+            for step in steps {
+                git(repo.path(), step);
+            }
             let text = decide(repo.path(), None).expect_err("tracked").to_string();
             for part in [
                 "git tracks devflow.toml",
@@ -730,6 +798,9 @@ mod tests {
         assert_eq!(plan.settings, Some([&line[..], elsewhere].concat()));
         let repo = project_with(line);
         assert_eq!(decide(repo.path(), None).expect("set").settings, None);
+        // Nothing to write is no reason to refuse a tracked file.
+        git(repo.path(), &["add", "-f", DEVFLOW_TOML]);
+        assert_eq!(decide(repo.path(), None).expect("tracked").settings, None);
     }
 
     /// T-56-34: a link is not replaced by a file, not even one that points nowhere.
