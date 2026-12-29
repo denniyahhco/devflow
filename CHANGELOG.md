@@ -11,6 +11,39 @@
   - `devflow-core`: `AgentKind::OpenCode`, `AgentKind::Hermes`, `agents::opencode`, `agents::hermes`, `OpenCodeDriver`
     and `HermesDriver` are gone
   - A Codex quota `turn.failed` is no longer set aside by an OpenCode step or error event in the same capture
+- `devflow start` refuses more before it creates anything (Phase 56, #261): a base branch with no local branch, the
+  default `develop` included; a project directory that is not a git work tree; and, in `--mode auto`, a base without a
+  usable `.planning/config.json` (a note in supervise). The dry run makes the same checks
+
+### Added
+
+- `devflow init` sets a GSD project up in one step: it names the base branch in `devflow.toml` and commits the ignore
+  rules a run needs. It checks everything first, a refusal changes nothing, and it never pushes or creates a branch.
+  `devflow doctor` checks that setup and names each repair; `doctor --json` has a new `setup` key (Phase 56, #261)
+- `devflow start --base <branch>` forks one run from a named local branch, another phase's unmerged branch included, and
+  measures it against that branch (#186)
+- `devflow wait --json` prints one JSON object whose `kind` names the stop, so a script can tell an open gate, a pause and
+  a finished run apart. The exit codes do not change (#423, part 1; chaining phases is not part of this)
+- `devflow-core`: `git::Revision`, `git::MeasureStart`, `git::measure_start`, `GitFlow::resolve_local_branch`,
+  `GitFlow::feature_start_at`, `agent_result::phase_commit_count_from`, `agent_result::phase_source_commit_count_from`,
+  `Gates::open_registered_with_approve_clause`, `gates::approve_clause_from_gate_text` and `State::base_fork_commit`
+
+### Changed
+
+- A verification gate says what `approve` does for the GSD status it opened over: at `gaps_found` it runs a gap-closure
+  pass and does not finish the run. `devflow wait` shows a short form, and `devflow status` names the kind of gate. No
+  route changed (#541, #459)
+- When a run's base branch is deleted, its commits and its review are measured from the commit it forked from.
+  `devflow cleanup` and `devflow discard` keep the phase's branch and say that the merge cannot be checked, also with
+  `--delete-unmerged-branch`, until the base is recreated (#186)
+- The refusals of a stale or diverged base name a command that works while another worktree has the base checked out
+
+### Fixed
+
+- A base name always means the local branch of that name. A tag or another ref with the same name no longer changes what
+  a run forks from, is measured against or counts as merged (#207)
+- `devflow start` finds a zero-padded phase heading in the ROADMAP, such as `### Phase 07.1:` (#478, #556)
+- `devflow start` no longer asks for a `.gsd/` ignore rule, which GSD writes itself (#479)
 
 ## 4.0.0-alpha.4 — 2026-12-14
 
