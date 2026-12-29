@@ -1401,7 +1401,7 @@ fn dry_run_with_base_names_the_flags_branch() {
 
 /// D-12: a valid `--base` is neither refused nor warned about over a bad base in the
 /// environment or in `devflow.toml`, with a leftover phase worktree too, where the guards
-/// name a base. Control: without the flag each setup is refused over that value. A
+/// name the base `discard` falls back to over that value (WR-03, #655). Control: without the flag each setup is refused over that value. A
 /// `devflow.toml` that does not parse is a broken file, not a bad base, and is refused
 /// whatever the flag says.
 #[test]
@@ -1455,8 +1455,8 @@ fn start_base_is_silent_about_bad_values_it_outranks() {
         let (out, _reaper) = start_phase_with_env(&home, root, &["--base", "other"], envs);
         assert_refused_naming_discard(root, &out);
         assert!(
-            combined(&out).contains("not merged into `other`"),
-            "{case}: the refusal does not name the flag's base: {}",
+            combined(&out).contains("not merged into the project's base `develop`"),
+            "{case}: the refusal does not name the base discard falls back to: {}",
             combined(&out)
         );
         assert_silent(case, &out);
@@ -1481,6 +1481,54 @@ fn start_base_is_silent_about_bad_values_it_outranks() {
     assert_forked_from(root, &out, "other");
     assert_silent("a real start", &out);
     wait_for_settled(root);
+}
+
+/// WR-03 (#655): over a leftover, `start --base other` names the base `devflow discard`
+/// then compares with, which is the project's and not the flag's, whichever source sets it.
+/// Control: the leftover has no commit beyond `other`, and `discard` still refuses it.
+#[test]
+fn start_base_over_a_leftover_names_the_base_discard_uses() {
+    for (toml, project_base) in [(None, "develop"), (Some("trunk"), "trunk")] {
+        for mode in FORK_MODES {
+            let home = common::HermeticHome::new();
+            let repo = tempfile::tempdir().unwrap();
+            let root = repo.path();
+            init_repo_with_other(root);
+            git(root, &["branch", "trunk", "develop"]);
+            if let Some(base) = toml {
+                fs::write(
+                    root.join("devflow.toml"),
+                    format!("base_branch = \"{base}\"\n"),
+                )
+                .unwrap();
+            }
+            git(root, &["branch", &phase_branch(), "other"]);
+
+            let extra = [mode, &["--base", "other"]].concat();
+            let (out, _reaper) = start_phase(&home, root, &extra);
+            assert_refused_naming_discard(root, &out);
+            let named = format!("not merged into the project's base `{project_base}`");
+            let refusal = combined(&out);
+            assert!(
+                refusal.contains(&named) && !refusal.contains("`other`"),
+                "{toml:?}, {mode:?}: {refusal}"
+            );
+
+            let discard = common::hermetic_devflow(&home)
+                .args(["discard", "--phase", &PHASE.to_string()])
+                .arg(root)
+                .env("DEVFLOW_TEST_ROOT", root)
+                .current_dir(root)
+                .output()
+                .expect("run devflow discard");
+            let text = combined(&discard);
+            assert!(
+                !discard.status.success()
+                    && text.contains(&format!("1 commit not merged into `{project_base}`")),
+                "{toml:?}, {mode:?}: discard compared with another base: {text}"
+            );
+        }
+    }
 }
 
 /// D-12, T-56-14, T-56-15: `--base` passes the checks of a configured base. Production

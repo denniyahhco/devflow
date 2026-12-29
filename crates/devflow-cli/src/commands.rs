@@ -20975,7 +20975,8 @@ mod tests {
 
     /// WR-01 (#655): a phase branch another process makes after the guards ran, at the very
     /// commit this start forks from and named by its id, is not taken for this start's own:
-    /// both fork modes refuse over it, and it and its worktree stay.
+    /// both fork modes refuse over it, and it and its worktree stay. The refusal names the
+    /// base `discard` will compare with, not the flag's (WR-03).
     #[test]
     fn a_branch_that_appears_after_the_guards_is_refused_and_kept() {
         const NAME: &str =
@@ -20996,7 +20997,8 @@ mod tests {
             let root = dir.path();
             init_start_repo(root, phase);
             let git = GitFlow::new(root);
-            let commit = git.resolve_local_branch(DEVELOP).unwrap();
+            git_out(root, &["branch", "other", DEVELOP]);
+            let commit = git.resolve_local_branch("other").unwrap();
             let branch = format!("{FEATURE_PREFIX}phase-{}", phase.padded());
             let wt = worktree::phase_path(root, phase);
             let (other, name, path) = (root.to_path_buf(), branch.clone(), wt.clone());
@@ -21008,13 +21010,28 @@ mod tests {
                 }
             });
 
-            let start = if worktree {
-                start_as_refusal_names
-            } else {
-                start_for_test
-            };
-            let err = start(root, phase).expect_err("a leftover is refused");
+            let err = start_with_review(
+                root,
+                phase,
+                AgentKind::Codex,
+                Mode::Supervise,
+                worktree,
+                Some("other"),
+                false,
+                None,
+                false,
+                FallbackSource::FlagOrConfig(vec![]),
+                false,
+                crate::review::ReviewFlags::default(),
+            )
+            .map(|_| ())
+            .expect_err("a leftover is refused")
+            .to_string();
             assert!(err.contains("left from an earlier run"), "{phase}: {err}");
+            assert!(
+                err.contains("not merged into the project's base `develop`"),
+                "{phase}: {err}"
+            );
             assert!(git.branch_exists(&branch), "{phase}: the branch is gone");
             assert_eq!(wt.exists(), with_its_worktree, "{phase}: {err}");
         }
