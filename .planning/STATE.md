@@ -5,17 +5,17 @@ milestone_name: milestone (ACTIVE — Session Continuity)
 current_phase: 56
 current_phase_name: devflow init and run chaining
 status: executing
-stopped_at: Completed 56-15-PLAN.md
-last_updated: "2026-12-29T01:38:48.824Z"
+stopped_at: Completed 56-16-PLAN.md
+last_updated: "2026-12-29T02:15:45.813Z"
 last_activity: 2026-12-28
 last_activity_desc: Phase 56 execution started
-state_head: 98d010f20f58c989c03cff9f32b08df9bae6332e
+state_head: 91e495bdb18f07127401ad692ce538596b3f9c43
 progress:
   total_phases: 20
   completed_phases: 1
   total_plans: 328
-  completed_plans: 326
-  percent: 94
+  completed_plans: 327
+  percent: 95
 last_gate_trip: 54.8-43/1
 ---
 
@@ -180,7 +180,7 @@ change earns 2.0.
 ## Current Position
 
 Phase: 56 (devflow init and run chaining) — EXECUTING
-Plan: 17 of 18
+Plan: 18 of 18
 Status: In progress
 Last activity: 2026-12-28 — Phase 56 execution started
 ## Recently Shipped
@@ -1482,6 +1482,9 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 56]: [auto] 56-15: init also refuses while a runner that let go of its lock is still exiting, because it may still use the checkout
 - [Phase 56]: [auto] 56-15: a set-up project still gets init's push line when origin lacks a commit of the base (D-03)
 - [Phase 56]: [auto] 56-15: a dirty-tree refusal names the first five files and counts the rest, as doctor does
+- [Phase 56]: [auto] 56-16: the revision scan reports every git revision argument it cannot trace to a Revision, not only the three base names, because a parameter called base hides where it came from
+- [Phase 56]: [auto] 56-16: the scan's allowlist names file, function and argument with a reason, not the function alone, so another bare name in an allowed function is still reported
+- [Phase 56]: [auto] 56-16: the collision property's fork control resolves the bare name first, because git worktree add refuses some ambiguous names instead of forking from the wrong commit
 
 ## Roadmap Evolution
 
@@ -1912,11 +1915,12 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 56 P13 | 30min | 2 tasks | 3 files |
 | Phase 56 P14 | 40min | 3 tasks | 8 files |
 | Phase 56 P15 | 45min | 2 tasks | 6 files |
+| Phase 56 P16 | 35min | 2 tasks | 2 files |
 
 ## Session
 
-**Last session:** 2026-12-29T01:38:39.005Z
-**Stopped at:** Completed 56-15-PLAN.md
+**Last session:** 2026-12-29T02:15:37.122Z
+**Stopped at:** Completed 56-16-PLAN.md
 **Resume file:** None
 
 ## Operator Next Steps
