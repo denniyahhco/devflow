@@ -388,9 +388,11 @@ which then reports that the run had already finished.
 
 ## Configuration
 
-DevFlow has no initialization step. Workflow options remain CLI flags to
-`devflow start` (`crates/devflow-cli/src/main.rs`, `Command::Start`). An
-optional `devflow.toml` holds reliability settings and external review configuration.
+`devflow init` (`crates/devflow-cli/src/init.rs`) sets a project up: it commits the
+ignore rules a run needs on the base branch and names that branch in `devflow.toml`.
+Workflow options remain CLI flags to `devflow start` (`crates/devflow-cli/src/main.rs`,
+`Command::Start`). `devflow.toml` can also hold reliability settings and external review
+configuration.
 
 | Flag | Purpose |
 |---|---|

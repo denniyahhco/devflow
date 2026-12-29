@@ -353,6 +353,9 @@ fn init_names_its_commit_when_a_later_step_fails() {
     let named = format!("init committed .gitignore on develop as {}", id.trim());
     assert_says(&text, &[&named, "devflow.toml was not written"]);
     assert_never_says(&text, &["nothing was changed"]);
+    let left = std::fs::read_dir(root.join(".devflow")).unwrap();
+    let left: Vec<_> = left.map(|entry| entry.unwrap().file_name()).collect();
+    assert_eq!(left, [".gitignore"], "a temp file stayed behind");
 
     git(root, &["config", "core.hooksPath", "/dev/null"]);
     std::fs::remove_dir(root.join("devflow.toml")).unwrap();
@@ -391,6 +394,55 @@ fn init_says_what_it_wrote_when_the_commit_fails() {
         ],
     );
     assert_never_says(&text, &["nothing was changed", "init committed"]);
+}
+
+/// D-08: git also succeeds with nothing to commit, here because a filter gives it the
+/// committed bytes again. The base still lacks the rules, and no commit is claimed.
+#[test]
+fn init_claims_no_commit_when_git_had_nothing_to_commit() {
+    let home = HermeticHome::new();
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    gsd_repo(root, "develop");
+    commit(root, ".gitignore", "target/\n");
+    commit(root, ".gitattributes", ".gitignore filter=first\n");
+    git(root, &["config", "filter.first.clean", "head -n 1"]);
+
+    let commits = commit_count(root);
+    let (ok, text) = init(&home, &[], root);
+    assert!(!ok, "{text}");
+    assert_eq!(commit_count(root), commits, "{text}");
+    assert!(!root.join("devflow.toml").exists(), "{text}");
+    assert_says(
+        &text,
+        &[
+            "wrote .gitignore",
+            "`develop` still does not ignore",
+            "nothing was committed",
+        ],
+    );
+    assert_never_says(&text, &["nothing was changed", "init committed"]);
+}
+
+/// D-08: the base is asked again after the commit, so `init` does not finish on a base that
+/// lost the new rules at once.
+#[test]
+fn init_stops_when_its_commit_does_not_stay_on_the_base() {
+    let home = HermeticHome::new();
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    gsd_repo(root, "develop");
+    let hooks = tempfile::tempdir().unwrap();
+    let undo = "git update-ref refs/heads/develop \
+                \"$(git commit-tree -p HEAD -m undone 'HEAD~1^{tree}')\"";
+    install_hook(root, hooks.path(), "post-commit", undo);
+
+    let (ok, text) = init(&home, &[], root);
+    assert!(!ok, "{text}");
+    assert!(!root.join("devflow.toml").exists(), "{text}");
+    let named = "init committed .gitignore on develop as ";
+    assert_says(&text, &[named, "`develop` still does not ignore"]);
+    assert_never_says(&text, &["nothing was"]);
 }
 
 /// GSD's planning config. A base has to hold a JSON object there.
@@ -746,7 +798,8 @@ fn doctor_start_and_init_name_the_same_way_out() {
     assert_eq!(doctor_problems(&home, root), Vec::<String>::new());
 }
 
-/// The file may be kept from other users, so the one that replaces it is too.
+/// The file may be kept from other users, so the one that replaces it is too. No usual umask
+/// gives a new file this mode.
 #[test]
 fn an_edited_devflow_toml_keeps_its_mode() {
     use std::os::unix::fs::PermissionsExt;
@@ -756,8 +809,8 @@ fn an_edited_devflow_toml_keeps_its_mode() {
     gsd_repo(root, "develop");
     write(root, "devflow.toml", "# mine\n");
     let path = root.join("devflow.toml");
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o604)).unwrap();
     init_ok(&home, &[], root);
     let mode = std::fs::metadata(&path).unwrap().permissions().mode();
-    assert_eq!(mode & 0o777, 0o600);
+    assert_eq!(mode & 0o777, 0o604);
 }

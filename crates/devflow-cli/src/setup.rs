@@ -254,13 +254,24 @@ pub(crate) fn missing_ignore_lines(
     if let Some(bytes) = proposed_root {
         files.push((ROOT_IGNORE.to_string(), bytes.to_vec()));
     }
-    let settings = ["ls-tree", "--full-tree", at.as_str(), "--", DEVFLOW_TOML];
-    let settings_tracked = !git_read(root, &settings)?.is_empty();
+    let settings_tracked = has_settings(root, at)?;
     let lines: Vec<_> = SETUP_IGNORE_LINES
         .into_iter()
         .filter(|(probe, _)| !(settings_tracked && *probe == DEVFLOW_TOML))
         .collect();
     missing_in_scratch(&std::env::temp_dir(), &files, &lines)
+}
+
+/// Whether `at` has a `devflow.toml`.
+fn has_settings(root: &Path, at: &Revision) -> Result<bool, String> {
+    let entry = ["ls-tree", "--full-tree", at.as_str(), "--", DEVFLOW_TOML];
+    git_read(root, &entry).map(|entry| !entry.is_empty())
+}
+
+/// Whether git tracks `devflow.toml`, in the index of this checkout or at `at`.
+pub(crate) fn tracks_settings(root: &Path, at: &Revision) -> Result<bool, String> {
+    let in_index = !git_read(root, &["ls-files", "--", DEVFLOW_TOML])?.is_empty();
+    Ok(in_index || has_settings(root, at)?)
 }
 
 /// The `lines` whose probe no rule in `files` ignores, asked of git in a repository of its
