@@ -12,10 +12,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Where GSD keeps a project's planning config, from the repository's root.
-const CONFIG_PATH: &str = ".planning/config.json";
+pub(crate) const CONFIG_PATH: &str = ".planning/config.json";
 
 /// The checkout's DevFlow settings, in the project root.
-const DEVFLOW_TOML: &str = "devflow.toml";
+pub(crate) const DEVFLOW_TOML: &str = "devflow.toml";
 
 /// The ignore rules a set-up base has in its committed tree (D-05), as (a path the rule
 /// must ignore, the `.gitignore` line that does it): [`GSD_IGNORE_LINES`], then the phase
@@ -122,7 +122,7 @@ pub(crate) fn base_config_problem(base: &str, source: &str, config: &BaseConfig)
 }
 
 /// The output of a read-only `git <args>` at `project_root`, or git's error.
-fn git_read(project_root: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
+pub(crate) fn git_read(project_root: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
     let out = git_command(project_root)
         .args(args)
         .output()
@@ -184,7 +184,7 @@ pub(crate) struct CommittedIgnoreFile {
 }
 
 /// The repository's root `.gitignore`, as [`CommittedIgnoreFile::path`] spells it.
-const ROOT_IGNORE: &str = ".gitignore";
+pub(crate) const ROOT_IGNORE: &str = ".gitignore";
 
 /// The `.gitignore` files at `at` that can decide one of [`SETUP_IGNORE_LINES`]: the root
 /// one and one in each directory above a probe. Git consults no other for these paths.
