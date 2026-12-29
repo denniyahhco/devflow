@@ -2587,6 +2587,89 @@ fn printed_commands_quote_the_branch_name() {
     assert_eq!(doctor_unpushed(&home, root)["severity"], "ok");
 }
 
+/// Finding 4 of #659: git reads `@` as `HEAD` where it would switch to a branch of that name.
+/// `init` names no switch to such a base: neither when it lacks the ignore rules and is checked
+/// out nowhere, nor when it is behind origin's, where following `init` and `doctor` moves the
+/// base and leaves the checked-out `topic`. Control: the switch that any other base gets fails.
+#[test]
+fn no_command_switches_to_a_base_named_at() {
+    let home = HermeticHome::new();
+    let args = ["--base", "@"];
+    let no_switch = &["git switch", "git checkout", "git merge", "git rebase"];
+    let is_refused = |root: &Path| {
+        let out = devflow_core::test_support::git_command(root)
+            .args(["switch", "@"])
+            .output()
+            .expect("spawn git");
+        assert!(!out.status.success(), "control: git switched to `@`");
+    };
+
+    for gone in [false, true] {
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        gsd_repo(root, "topic");
+        git(root, &["update-ref", "refs/heads/@", "topic"]);
+        if gone {
+            let at = root.join(".worktrees/at");
+            git(root, &["worktree", "add", "-q", at.to_str().unwrap(), "@"]);
+            std::fs::remove_dir_all(at).unwrap();
+        }
+        let text = refused(&home, &args, root);
+        assert_never_says(&text, no_switch);
+        assert_says(&text, &["as `HEAD`", "`devflow init --base <branch>`"]);
+        is_refused(root);
+    }
+
+    for (diverged, gone) in [(false, false), (true, false), (false, true), (true, true)] {
+        let case = format!("diverged: {diverged}, gone: {gone}");
+        for by_doctor in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (origin, root) = (&dir.path().join("origin"), &dir.path().join("project"));
+            std::fs::create_dir(origin).unwrap();
+            gsd_repo(origin, "develop");
+            commit(origin, ".gitignore", RULES);
+            clone(origin, root);
+            git(root, &["update-ref", "refs/heads/@", "develop"]);
+            commit(origin, OTHER_WORK.0, OTHER_WORK.1);
+            git(origin, &["update-ref", "refs/heads/@", "develop"]);
+            git(root, &["fetch", "-q", "origin"]);
+            if diverged {
+                commit(root, "ours.txt", "not pushed\n");
+                git(root, &["update-ref", "refs/heads/@", "develop"]);
+            }
+            git(root, &["switch", "-q", "-c", "topic"]);
+            commit(root, "topic.txt", "mine\n");
+            if gone {
+                let at = root.join(".worktrees/at");
+                git(root, &["worktree", "add", "-q", at.to_str().unwrap(), "@"]);
+                std::fs::remove_dir_all(at).unwrap();
+            }
+            let stands = || {
+                let topic = git_answer(root, &["rev-parse", "refs/heads/topic"]);
+                (topic, git_answer(root, &["symbolic-ref", "HEAD"]))
+            };
+            let before = stands();
+            let mut text = init_ok(&home, &args, root);
+            assert_says(&text, &["devflow.toml names `@`"]);
+            if by_doctor {
+                let finding = doctor_unpushed(&home, root);
+                text = finding["repair"].as_str().unwrap().to_string();
+            }
+            assert_never_says(&text, no_switch);
+            assert_eq!(text.contains("as `HEAD`"), diverged, "{case}: {text}");
+            if !diverged {
+                follow_all(root, &text);
+                let base = git_answer(root, &["rev-parse", "refs/heads/@"]);
+                let tip = git_answer(origin, &["rev-parse", "refs/heads/@"]);
+                assert_eq!(base, tip, "{case}: {text}");
+            }
+            assert_eq!(stands(), before, "{case}: {text}");
+            git(root, &["worktree", "prune"]);
+            is_refused(root);
+        }
+    }
+}
+
 /// Finding 17 of #658: git allows a branch whose name ends in a no-break space, and `init`
 /// takes it as it is. With the space cut off it would ask to switch to the branch that is
 /// checked out.
