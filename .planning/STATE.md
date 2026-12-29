@@ -5,16 +5,16 @@ milestone_name: milestone (ACTIVE — Session Continuity)
 current_phase: 56
 current_phase_name: devflow init and run chaining
 status: executing
-stopped_at: Completed 56-12-PLAN.md
-last_updated: "2026-12-28T23:38:45.556Z"
+stopped_at: Completed 56-13-PLAN.md
+last_updated: "2026-12-29T00:06:41.226Z"
 last_activity: 2026-12-28
 last_activity_desc: Phase 56 execution started
-state_head: 3188d3777f02a0897289e4f7564a6eb9010c2774
+state_head: 709cfec87f0aae1e630e977d3ee5fd6ddc7114d6
 progress:
   total_phases: 20
   completed_phases: 1
   total_plans: 328
-  completed_plans: 323
+  completed_plans: 324
   percent: 94
 last_gate_trip: 54.8-43/1
 ---
@@ -180,7 +180,7 @@ change earns 2.0.
 ## Current Position
 
 Phase: 56 (devflow init and run chaining) — EXECUTING
-Plan: 14 of 18
+Plan: 15 of 18
 Status: In progress
 Last activity: 2026-12-28 — Phase 56 execution started
 ## Recently Shipped
@@ -1471,6 +1471,9 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 56]: [auto] 56-12: a base with no origin branch in this clone counts as not ahead, and doctor says there is nothing to compare with
 - [Phase 56]: [auto] 56-12: doctor's git rm --cached line names the directory and not each file, so no file name needs quoting
 - [Phase 56]: [auto] 56-12: no 'git branch HEAD origin/HEAD' repair, because git makes no branch of that name
+- [Phase 56]: [auto] 56-13: the wait line has the short form after its dash and before the answer commands, cut at 300 characters; a blank one counts as none
+- [Phase 56]: [auto] 56-13: status prints a verification kind as its recorded name with spaces, so it matches gate_kind in the JSON
+- [Phase 56]: [auto] 56-13: status --verbose also names a usage limit, a failed stage and a question after gate: pending; a preflight gate stays plain
 
 ## Roadmap Evolution
 
@@ -1898,11 +1901,12 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 56 P10 | 25min | 3 tasks | 5 files |
 | Phase 56 P11 | 40min | 3 tasks | 6 files |
 | Phase 56 P12 | 40min | 2 tasks | 5 files |
+| Phase 56 P13 | 30min | 2 tasks | 3 files |
 
 ## Session
 
-**Last session:** 2026-12-28T23:38:37.513Z
-**Stopped at:** Completed 56-12-PLAN.md
+**Last session:** 2026-12-29T00:06:33.092Z
+**Stopped at:** Completed 56-13-PLAN.md
 **Resume file:** None
 
 ## Operator Next Steps
