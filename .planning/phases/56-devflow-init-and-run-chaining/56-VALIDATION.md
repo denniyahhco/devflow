@@ -115,6 +115,30 @@ Test names are proposals. "New" means the file or test does not exist yet.
 | #479 D-27 | no `.gsd/` ignore request; tracked file under `.gsd/` still named | e2e | `tests/phase7_cli.rs`, `tests/start_refusals_e2e.rs` | Change |
 | #478, #556 D-28 | four heading forms found; three near misses refused | unit | `preflight::tests` | Extend |
 
+### By external review finding (#658, quick task 261229-az5)
+
+These fixes came after the plans, so the map above does not list them. All are automated and ✅ green.
+
+| Finding | Test |
+|---------|------|
+| 1 | `git::tests::a_checkout_keeps_an_ignored_file_the_target_tracks`, `a_no_worktree_start_keeps_the_ignored_settings_its_base_tracks` |
+| 2 | `init::tests::settings_are_replaced_only_while_they_are_as_they_were_read` (property), `an_edit_made_while_init_commits_is_kept`, `init::tests::a_changed_devflow_toml_without_a_commit_says_so` |
+| 3 | `preflight::tests::the_diverged_refusal_moves_only_the_base_while_nothing_holds_it` |
+| 4 | `preflight::tests::a_moved_base_is_seen_when_the_fetch_refspec_leaves_it_out` |
+| 5 | `preflight::tests::printed_start_repairs_work_beside_tags_of_the_same_name`, `setup::tests::printed_setup_repairs_work_beside_tags_of_the_same_name`, `init_repairs_work_beside_tags_of_the_same_name` |
+| 6, 16 | `run_ownership::tests::a_refused_start_from_a_branch_named_at_is_not_called_restored`, `run_ownership::tests::a_fork_that_never_moved_head_restores_nothing` |
+| 7 | `discard_of_a_stacked_run_names_a_switch_git_accepts` |
+| 8 | `a_named_base_that_origin_lacks_gets_no_command_that_fails` |
+| 9 | `the_gsd_ignore_command_works_without_a_closing_newline` |
+| 10 | `a_base_that_tracks_a_file_under_worktrees_is_refused` |
+| 11 | `init::tests::a_path_is_covered_exactly_when_git_would_ignore_it` (property), `nested_run_files_that_an_anchored_rule_misses_are_named`, `setup::tests::a_nested_ignore_file_decides_for_its_directory` |
+| 12 | `doctor_in_a_linked_worktree_checks_the_primary_checkout` |
+| 13 | `agent_result::tests::a_deleted_base_is_named_when_the_verdict_counts_commits`, `monitor::tests::an_idle_timeout_records_what_its_commits_were_measured_from` |
+| 14 | `pipeline_outcomes::tests::every_verification_gate_site_sets_a_short_form`, `pipeline_outcomes::tests::a_gate_reopened_for_changed_reviewers_has_a_short_form` |
+| 15 | `pipeline_gate::tests::an_aborted_run_records_its_stage` |
+| 17 | `init::tests::a_branch_name_is_read_back_as_git_has_it` (property), `init_takes_a_base_whose_name_ends_in_a_no_break_space` |
+| D-02 (#656, WR-81) | `init::tests::the_base_choice_follows_the_order`, `planning_files_that_wait_at_origin_are_merged_and_not_made_again` |
+
 Failing controls: write each new case first and watch it fail on its message. For D-14 the control is the tag on a different commit: with a tag on the
 branch's own commit the test passes with the bug in place. For the nested ignore file the control is the same file without its `!` rule, and for the
 retry it is the count of each line, not the count of commits.
@@ -192,3 +216,23 @@ Checked at `4f2e707`, whose source is that of `1b856a8`:
 - **Open for the operator, not a test gap:** WR-81's second case in #656. When `develop` lacks the planning files that
   origin's has, `init` takes a lone topic branch as the base. `planning_files_that_wait_at_origin_are_merged_and_not_made_again`
   pins that as D-02 is written, so a change to D-02 must change that test.
+
+## Validation Audit 2026-12-29 (Validate stage, after the external review fixes)
+
+| Metric | Count |
+|--------|-------|
+| Gaps found | 0 |
+| Resolved | 0 |
+| Escalated | 0 |
+
+Checked at `eb234b9`, which has the 17 fixes of #658 and the new D-02 case:
+
+- **Full suite (`scripts/check.sh all`): exit 0.** 3869 passed, 0 failed, 61 skipped; fmt, clippy and the doctests passed.
+- **Plan tests:** 193 of the 194 named tests passed in that run; the other is the replaced one named above.
+- **Fix tests:** all 27 tests that the fix plan names passed in that run. The table "By external review finding" maps them.
+- **Closed:** the D-02 item that the audit before this one left open. The operator decided it and its test was changed.
+- **Not run in this stage:** the semver checks (208 of 208 passed on `58eb1a1`, with only docs since, per the fix summary),
+  `scripts/check-in-container.sh` (the push runs it), and the manual check, which was last run before these fixes.
+- **Known limits, not counted as gaps:** the fix summary lists what each fix leaves out. One can still give a wrong result:
+  a rule that takes back a single file in a nested run directory (`.devflow/*` with `!.devflow/keep`) leaves that file
+  counted as covered.
