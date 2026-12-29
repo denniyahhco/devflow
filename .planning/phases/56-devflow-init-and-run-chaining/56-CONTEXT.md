@@ -50,21 +50,24 @@ The operator agreed to these in the discuss session, after review round 1:
 ### devflow init (#261)
 - **D-01 [operator 2026-09-18, #261]:** `devflow init` finds the local branch that tracks `.planning/config.json` and
   writes it to `devflow.toml` as `base_branch`. No branch name is hardcoded.
-- **D-02 [review]:** How it picks the branch, in order: `--base <branch>` when given; else a `base_branch` already in
-  `devflow.toml` that passes the checks (the project is set up); else `develop` when it tracks the file; else, when
-  a local `develop` lacks the file, the last fetched `origin/develop` has it and a merge brings it, `init` refuses and
-  names that merge and `--base`, before it looks at any other branch, also when exactly one other local branch tracks
-  the file; `doctor` names the same merge [operator 2026-12-29, #656 WR-81]; else the only
-  local branch that tracks it, unless `develop` exists only at origin: then `init` refuses, lists the candidate, and
-  names `git branch develop refs/remotes/origin/develop` and `--base`, as `doctor` and `start` do [operator
-  2026-12-28]. A `base_branch` that exists only at origin keeps its own refusal, ahead of the merge [auto 2026-12-29].
-  A `develop` that already has origin's commits and deleted the file gets no merge named, because none brings it
-  back. The checked-out branch gets no preference, because every topic branch cut from the trunk tracks the file too.
-  Phase branches (`feature/phase-*`) and `main` are never candidates. Several candidates: refuse, list them, name
-  `--base`. No branch tracks the file: refuse and say the project needs GSD set up
-  (`/gsd-new-project`) and its `.planning/` committed. `init` runs no GSD command. The commands quoted here and in
-  D-03 and D-11 name the start point by its full ref since 2026-12-29, for D-14: beside a tag of the same name git
-  takes the short name for the tag (#658).
+- **D-02 [operator 2026-12-29, #659 A]:** How it picks the branch, each step before the next: (1) `--base <branch>`;
+  (2) a `base_branch` in `devflow.toml` that is valid and a local branch; (3) a valid `base_branch` that is only at
+  origin gets a refusal of its own, naming `git branch <branch> refs/remotes/origin/<branch>` and then `devflow init`,
+  whatever other branches there are; (4) the local `develop` when it tracks the file; (5) a refusal. `init` takes no
+  other branch without being told, also not the only one that tracks the file, because every topic branch cut from the
+  trunk tracks it too. The refusal of step 5 lists the local branches that have the file (never `main` or a
+  `feature/phase-*`), says whether the last fetched `origin/develop` has it, does not have it or is not in this clone,
+  and names the ways on: the merge of `origin/develop`, only while `develop` is strictly behind it and that tree has the
+  file, because a merge into a `develop` with commits of its own can keep a deletion (#659 finding 2; `doctor` names the
+  merge under the same condition); `git branch develop refs/remotes/origin/develop` when `develop` is only at origin and
+  has the file; else to bring the files to `develop`; and `devflow init --base <branch>` for another branch. With the
+  file neither at origin's `develop` nor on a branch that can be listed: the ways of D-03 and D-11, or that the project
+  needs GSD set up (`/gsd-new-project`) and its `.planning/` committed. `init` runs no GSD command. The commands name the
+  start point by its full ref, for D-14: beside a tag of the same name git takes the short name for the tag (#658).
+  This replaces the rule that the only local branch with the file is taken, both exceptions to it (a `develop` that is
+  only at origin [operator 2026-12-28], a `develop` that lacks only a merge [operator 2026-12-29, #656]) and the WR-81
+  case of the same day that named that merge also for diverged branches. It narrows D-01: `init` finds the branch that
+  tracks the file only where that is `develop`, and otherwise lists what it found.
 - **D-03 [operator 2026-12-28]:** A repository whose only planning branch is `main` is refused. The message says that
   DevFlow needs an integration branch other than `main`, that creating one changes the repository's branching model,
   and names the commands: `git switch -c develop refs/heads/main`, then `devflow init` (the start point is named so

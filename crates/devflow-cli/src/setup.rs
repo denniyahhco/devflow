@@ -118,8 +118,8 @@ pub(crate) fn base_config_problem(base: &str, source: &str, config: &BaseConfig)
     let what = config_fault(config)?;
     Some(format!(
         "base branch `{base}` (from {source}) {what}, and an unattended run needs GSD's config \
-         there. Commit it on `{base}`, or run `devflow init` to set DevFlow up on the branch that \
-         has it."
+         there. Commit it on `{base}`, or run `devflow init` with `--base <branch>` to set \
+         DevFlow up on the branch that has it."
     ))
 }
 
@@ -675,7 +675,7 @@ fn check_base(root: &Path, settings_ok: bool) -> (SetupFinding, Option<String>) 
         CORRECT_SETTINGS.to_string()
     } else {
         let merge = match (&config, source) {
-            // The repair is `init`, which may find another base.
+            // The repair is `init`, which may name another branch.
             (BaseConfig::Missing, Source::Default) => {
                 crate::init::merge_for_planning_files(root, DOCTOR)
             }

@@ -559,8 +559,7 @@ fn start_refusal(home: &HermeticHome, root: &Path) -> String {
 const DEVELOP_FROM_ORIGIN: &str = "git branch develop refs/remotes/origin/develop";
 
 /// D-02: `init` does not guess between branches. It lists them and asks for `--base`, and
-/// where `develop` waits at origin it says how to get that, also when only one local branch
-/// is left to pick.
+/// where `develop` waits at origin it says how to get that, also with one local branch.
 #[test]
 fn several_candidates_are_listed_and_refused() {
     let home = HermeticHome::new();
@@ -966,7 +965,8 @@ fn a_repair_by_commit_waits_for_the_merge() {
 
 /// WR-81: a clone from before the project was set up with GSD has a `develop` that only
 /// lacks origin's commits. `init` and `doctor` name the merge, wherever `develop` is checked
-/// out, and not a second `/gsd-new-project`; the merge is all it takes.
+/// out, and not a second `/gsd-new-project`; the merge is all it takes. A `develop` with a
+/// commit of its own gets no merge (#659).
 #[test]
 fn planning_files_that_wait_at_origin_are_merged_and_not_made_again() {
     let home = HermeticHome::new();
@@ -986,11 +986,20 @@ fn planning_files_that_wait_at_origin_are_merged_and_not_made_again() {
         let text = refused(&home, &[], root);
         let repair = doctor_base_repair(&home, root);
         for text in [&text, &repair] {
-            assert!(text.contains("merge "), "{case}: {text}");
-            assert!(text.contains("origin/develop`"), "{case}: {text}");
+            assert_eq!(
+                text.contains("git merge"),
+                !ahead && holder != "below",
+                "{case}: {text}"
+            );
+            assert_eq!(text.contains(" merge --ff-only "), !ahead, "{case}: {text}");
             assert_never_says(text, &["/gsd-new-project", "git push"]);
         }
-        follow_all(there, if ahead { &repair } else { &text });
+        if ahead {
+            assert_eq!(repair, "run `devflow init`", "{case}");
+            assert_says(&text, &["Bring the planning files to `develop`"]);
+            continue;
+        }
+        follow_all(there, if holder == "here" { &repair } else { &text });
         init_ok(&home, &[], root);
         assert_eq!(doctor_problems(&home, root), [""; 0], "{case}");
     }
@@ -1015,7 +1024,7 @@ fn planning_files_that_wait_at_origin_are_merged_and_not_made_again() {
         );
     }
 
-    // D-02, #656: also while `topic` is the one local branch that has the files. `--base` and
+    // D-02: also while `topic` is the one local branch that has the files. `--base` and
     // devflow.toml still choose it, and after the merge `develop` is the base.
     std::fs::remove_file(root.join("devflow.toml")).unwrap();
     git(root, &["switch", "-q", "-c", "topic", "origin/develop"]);
@@ -1045,6 +1054,216 @@ fn planning_files_that_wait_at_origin_are_merged_and_not_made_again() {
     let (root, _) = &behind_this_origin(dir.path(), false, "here", OTHER_WORK);
     assert_says(&refused(&home, &[], root), &["`/gsd-new-project`"]);
     assert_eq!(doctor_base_repair(&home, root), "run `devflow init`");
+}
+
+/// A project below `dir` whose local `develop` has the ignore rules and no planning files. It is
+/// strictly `behind` origin's, has `diverged` with a commit of its own, took the files in and
+/// `deleted` them, is `level` with origin's, or is `absent` from this clone. `at_origin` is whether origin's `develop` has the files, `None` for no
+/// origin. The branches `others` have them. `holder` is as in [`behind_origin`], and with
+/// `develop` absent a `main` without the files is checked out. Gives the project and the
+/// directory that has `develop`.
+fn choice_project(
+    dir: &Path,
+    at_origin: Option<bool>,
+    develop: &str,
+    others: &[&str],
+    holder: &str,
+) -> (std::path::PathBuf, std::path::PathBuf) {
+    let (origin, root) = (dir.join("origin"), dir.join("project"));
+    std::fs::create_dir(&origin).unwrap();
+    plain_repo(&origin, "develop");
+    commit(&origin, ".gitignore", RULES);
+    git(&origin, &["switch", "-q", "-c", "files"]);
+    commit_planning_files(&origin);
+    git(&origin, &["switch", "-q", "develop"]);
+    clone(&origin, &root);
+    for other in others {
+        git(&root, &["branch", "-q", other, "refs/remotes/origin/files"]);
+    }
+    git(&root, &["branch", "-q", "main", "develop"]);
+    match develop {
+        "diverged" => commit(&root, "ours.txt", "not pushed\n"),
+        "deleted" => {
+            git(&root, &["merge", "-q", "refs/remotes/origin/files"]);
+            git(&root, &["rm", "-q", "-r", ".planning"]);
+            git(&root, &["commit", "-q", "-m", "without the files"]);
+        }
+        "absent" => {
+            git(&root, &["switch", "-q", "main"]);
+            git(&root, &["branch", "-q", "-D", "develop"]);
+        }
+        _ => {}
+    }
+    match at_origin {
+        Some(true) => git(&origin, &["merge", "-q", "files"]),
+        Some(false) => {}
+        None => git(&root, &["remote", "remove", "origin"]),
+    }
+    if at_origin.is_some() {
+        git(&origin, &["branch", "-q", "-D", "files"]);
+        git(&root, &["fetch", "-q", "--prune", "origin"]);
+    }
+    if develop == "absent" || holder == "here" {
+        return (root.clone(), root);
+    }
+    git(&root, &["switch", "-q", "main"]);
+    let at = match holder {
+        "nowhere" => return (root.clone(), root),
+        "below" | "gone" => root.join(".worktrees/the base"),
+        _ => dir.join("outside"),
+    };
+    let to = at.to_str().unwrap();
+    git(&root, &["worktree", "add", "-q", to, "develop"]);
+    if holder == "gone" {
+        std::fs::remove_dir_all(&at).unwrap();
+        return (root.clone(), root);
+    }
+    (root, at)
+}
+
+/// The commands in `text` that a shell runs with git.
+fn git_commands(text: &str) -> Vec<&str> {
+    let named = text.split('`').skip(1).step_by(2);
+    named.filter(|part| part.starts_with("git ")).collect()
+}
+
+/// D-02 [operator 2026-12-29, #659 A]: without `--base` and a usable `base_branch`, `init` takes
+/// `develop` or nothing. The refusal lists the local branches that have the planning files, one
+/// or several, and says whether origin's `develop` has them. Each way it names, and `doctor`'s
+/// repair for the base, is followed to a set-up project.
+#[test]
+fn init_takes_no_branch_but_develop_on_its_own() {
+    let home = HermeticHome::new();
+    let (has, lacks, gone) = (
+        "the last fetched `origin/develop` has it",
+        "the last fetched `origin/develop` does not have it",
+        "`origin/develop` is not in this clone",
+    );
+    let makes_develop = format!("run `{DEVELOP_FROM_ORIGIN}`");
+    let mut rows = Vec::new();
+    for others in [&["alpha"][..], &["alpha", "beta"], &[]] {
+        if !others.is_empty() {
+            for (at_origin, develop, said) in [
+                (Some(false), "level", lacks),
+                (Some(false), "absent", lacks),
+                (None, "level", gone),
+                (None, "absent", gone),
+            ] {
+                rows.push((at_origin, develop, others, "nowhere", said, "base"));
+            }
+        }
+        for holder in HOLDERS {
+            rows.push((Some(true), "behind", others, holder, has, "merge"));
+        }
+        rows.push((Some(true), "absent", others, "here", has, "branch"));
+        for develop in ["diverged", "deleted"] {
+            rows.push((Some(true), develop, others, "here", has, "bring"));
+        }
+    }
+    for (at_origin, develop, others, holder, said, way) in rows {
+        let case = format!("{at_origin:?}, {develop} {holder}, others: {others:?}");
+        for by_doctor in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (root, at) = &choice_project(dir.path(), at_origin, develop, others, holder);
+            let there = if holder == "outside" { at } else { root };
+            let text = refused(&home, &[], root);
+            assert!(text.contains(said), "{case}: no {said:?}: {text}");
+            for other in others {
+                assert!(text.contains(&format!("`{other}`")), "{case}: {text}");
+            }
+            if others.is_empty() {
+                assert_says(
+                    &text,
+                    &["no local branch that phases can start from has it"],
+                );
+            }
+            assert_never_says(&text, &["`main`", "/gsd-new-project"]);
+            assert_says(&text, &["`devflow init --base <branch>`"]);
+            let named = git_commands(&text);
+            let is_named = |what: &str| named.iter().any(|command| command.contains(what));
+            assert_eq!(is_named("merge "), way == "merge", "{case}: {text}");
+            assert_eq!(is_named("git branch "), way == "branch", "{case}: {text}");
+            let repair = doctor_base_repair(&home, root);
+            // It says how to get a `develop` that is only at origin, also one without the files.
+            let by_init = way == "bring" || (way == "base" && repair != makes_develop);
+            assert_eq!(repair == "run `devflow init`", by_init, "{case}: {repair}");
+            let only_at_origin = at_origin.is_some() && develop == "absent";
+            assert_eq!(repair == makes_develop, only_at_origin, "{case}: {repair}");
+
+            // The other way: a branch the refusal listed.
+            if let Some(other) = others.last() {
+                let text = init_ok(&home, &["--base", other], root);
+                assert_says(&text, &[&format!("devflow.toml names `{other}`")]);
+                assert_eq!(doctor_problems(&home, root), [""; 0], "{case}");
+                std::fs::remove_file(root.join("devflow.toml")).unwrap();
+            }
+            match way {
+                "base" => continue,
+                // By hand, since no command is sure to do it.
+                "bring" => {
+                    assert_eq!(named, [""; 0], "{case}: {text}");
+                    assert_says(&text, &["Bring the planning files to `develop`"]);
+                    let files = "refs/remotes/origin/develop";
+                    git(there, &["checkout", "-q", files, "--", ".planning"]);
+                    git(there, &["commit", "-q", "-m", "the files"]);
+                }
+                _ if by_doctor => follow_all(there, &repair),
+                _ => follow_all(there, &text),
+            }
+            init_ok(&home, &[], root);
+            let settings = std::fs::read_to_string(root.join("devflow.toml")).unwrap();
+            assert_eq!(settings, "base_branch = \"develop\"\n", "{case}");
+            assert_eq!(doctor_problems(&home, root), [""; 0], "{case}");
+        }
+    }
+
+    // With no branch to offer, what is missing is said as before, now with the two facts.
+    for (at_origin, develop, said) in [
+        (None, "level", gone),
+        (Some(false), "level", lacks),
+        (Some(false), "absent", lacks),
+        (None, "absent", gone),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, _) = &choice_project(dir.path(), at_origin, develop, &[], "here");
+        let text = refused(&home, &[], root);
+        assert_says(
+            &text,
+            &["no local branch that phases can start from has it", said],
+        );
+        let make = at_origin.is_some() && develop == "absent";
+        assert_eq!(text.contains(DEVELOP_FROM_ORIGIN), make, "{text}");
+        assert_eq!(text.contains("/gsd-new-project"), !make, "{text}");
+        assert_never_says(&text, &["git merge"]);
+    }
+}
+
+/// Finding 2 of #659: `develop` deleted the planning files and origin only has other commits.
+/// The merge of the two succeeds and keeps the deletion, so neither `init` nor `doctor` names it
+/// as the way to the files. Control: that merge, run here.
+#[test]
+fn a_merge_that_would_not_bring_the_planning_files_is_not_named() {
+    let home = HermeticHome::new();
+    let dir = tempfile::tempdir().unwrap();
+    let (root, _) = &choice_project(dir.path(), Some(true), "deleted", &[], "here");
+    commit(&dir.path().join("origin"), OTHER_WORK.0, OTHER_WORK.1);
+    git(root, &["fetch", "-q", "origin"]);
+
+    let text = refused(&home, &[], root);
+    for text in [&text, &doctor_base_repair(&home, root)] {
+        assert_never_says(text, &["git merge", "git rebase", "git switch"]);
+        assert_says(text, &["`devflow init`"]);
+    }
+    let bring = "Bring the planning files to `develop`";
+    assert_says(&text, &["the last fetched `origin/develop` has it", bring]);
+
+    git(
+        root,
+        &["merge", "-q", "--no-edit", "refs/remotes/origin/develop"],
+    );
+    assert!(root.join(OTHER_WORK.0).exists());
+    assert!(!root.join(CONFIG).exists(), "control: the merge brought it");
+    refused(&home, &[], root);
 }
 
 /// WR-51, IN-55: an `init` with nothing to commit goes on behind origin, since it cannot
@@ -1142,7 +1361,10 @@ fn doctor_start_and_init_name_the_same_way_out() {
     assert_says(&start_refusal(&home, root), &["`devflow init`"]);
     std::fs::remove_file(root.join("devflow.toml")).unwrap();
 
-    init_ok(&home, &[], root);
+    // `init` takes no branch but `develop` without being told (#659).
+    let text = refused(&home, &[], root);
+    assert_says(&text, &["`trunk`", "`devflow init --base <branch>`"]);
+    init_ok(&home, &["--base", "trunk"], root);
     assert_eq!(
         std::fs::read_to_string(root.join("devflow.toml")).unwrap(),
         "base_branch = \"trunk\"\n"
@@ -1165,7 +1387,11 @@ fn doctor_start_and_init_name_the_same_way_out() {
     assert_says(&doctor_base_repair(&home, root), &[&named]);
     assert_says(&start_refusal(&home, root), &[&named]);
     let text = refused(&home, &[], root);
-    assert_says(&text, &["`develop`", "`trunk`"]);
+    assert_says(
+        &text,
+        &["`trunk`, which devflow.toml names, is only at origin"],
+    );
+    assert_eq!(git_commands(&text), [command]);
     follow(root, &text, command);
     git(root, &["switch", "-q", "trunk"]);
     init_ok(&home, &[], root);
