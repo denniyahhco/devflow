@@ -175,13 +175,19 @@ pub(crate) fn ensure_base_is_a_local_branch(
         .unwrap_or(true);
 
     if well_formed {
+        // A command only where git accepts it: this clone has the branch from origin (#658).
+        let way_on = match crate::setup::branch_from_origin(project_root, base) {
+            Some(command) => format!("Create it locally with `{command}` and re-run."),
+            None => format!(
+                "This clone has no branch `origin/{base}` to make it from either. Name a local \
+                 branch, or fetch the branch first when origin has it, and re-run."
+            ),
+        };
         return Err(CliError::Message(format!(
             "base branch `{base}` (from {source}) is not a local branch in this repository. \
              DevFlow forks the run from it and measures the run against it, so it must be a \
              branch — not a remote-tracking name, a `refs/heads/` path, `HEAD`, or a \
-             commit SHA. Create it locally (e.g. `git branch {} {}`) and re-run.",
-            crate::preflight::shell_word(base),
-            crate::preflight::shell_word(Revision::origin_branch(base).as_str())
+             commit SHA. {way_on}"
         )));
     }
 
@@ -18202,8 +18208,8 @@ mod tests {
     /// live bug (46-CONTEXT.md D-07).
     ///
     /// The remaining arms pin D-08's **two distinguishable messages**. A
-    /// well-formed but merely MISSING branch keeps today's message verbatim,
-    /// `git branch {base} origin/{base}` advice included; a MALFORMED value
+    /// well-formed but merely MISSING branch is told how to be made from
+    /// origin's when this clone has that one (#658); a MALFORMED value
     /// gets its own message and must NOT repeat that advice, which would
     /// instruct the operator to create a branch literally named `develop@{0}`.
     /// The `contains("git branch …")` and `!contains("git branch")` assertions
@@ -18321,9 +18327,17 @@ mod tests {
         );
 
         // D-08, second half of the discriminator, and its negative control: a
-        // well-formed but merely MISSING branch keeps today's message with its
-        // advice intact. Without this arm every `!contains` above would pass
+        // well-formed but merely MISSING branch that origin has gets the command
+        // that makes it. Without this arm every `!contains` above would pass
         // against an implementation that emitted ONE generic message.
+        let made = devflow_core::test_support::git_command(root)
+            .args([
+                "update-ref",
+                "refs/remotes/origin/nonexistent-xyz",
+                "refs/heads/develop",
+            ])
+            .status();
+        assert!(made.expect("update-ref").success());
         let missing_refusal = ensure_base_is_a_local_branch(root, "nonexistent-xyz", "--base");
         assert!(
             missing_refusal.is_err(),
@@ -18332,8 +18346,8 @@ mod tests {
         let missing_msg = missing_refusal.unwrap_err().to_string();
         assert!(
             missing_msg.contains("git branch nonexistent-xyz refs/remotes/origin/nonexistent-xyz"),
-            "a well-formed but missing branch must keep the create-a-branch \
-             advice verbatim: {missing_msg}"
+            "a well-formed but missing branch that origin has must get the \
+             create-a-branch command: {missing_msg}"
         );
         assert_source_and_no_merge(&missing_msg);
     }

@@ -1967,6 +1967,65 @@ fn start_names_the_remote_develop_when_it_exists() {
     );
 }
 
+/// Finding 8 of #658: a base that the flag, the variable or `devflow.toml` names and that is
+/// no local branch gets a `git branch` command only when this clone has the branch from
+/// origin, and that command then works. Otherwise git would refuse the command, so none is
+/// printed. Neither is one for a name that is no branch at all.
+#[test]
+fn a_named_base_that_origin_lacks_gets_no_command_that_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = dir.path().join("upstream");
+    fs::create_dir(&upstream).unwrap();
+    init_repo(&upstream);
+    git(&upstream, &["branch", "there"]);
+    for source in ["--base", "DEVFLOW_BASE_BRANCH", "devflow.toml"] {
+        let home = common::HermeticHome::new();
+        let name = source.trim_start_matches('-');
+        let root = &dir.path().join(name);
+        git(dir.path(), &["clone", "-q", "upstream", name]);
+        let fake_bin = fake_codex();
+        let parent = std::env::var_os("PATH").unwrap_or_default();
+        let path = format!("{}:{}", fake_bin.path.display(), parent.to_string_lossy());
+        let dry_run = |base: &str| {
+            let (mut args, mut variable) = (vec!["--dry-run"], "");
+            match source {
+                "--base" => args.extend(["--base", base]),
+                "DEVFLOW_BASE_BRANCH" => variable = base,
+                _ => {
+                    let line = format!("base_branch = \"{base}\"\n");
+                    fs::write(root.join("devflow.toml"), line).unwrap();
+                }
+            }
+            let envs = [("DEVFLOW_BASE_BRANCH", variable)];
+            start_phase_on_path(&home, root, &args, path.as_ref(), &envs).0
+        };
+
+        for base in ["absent", "HEAD", "origin/there", "refs/heads/develop"] {
+            let out = dry_run(base);
+            let refusal = error_line(&out);
+            assert!(!out.status.success(), "{source}, {base}: {refusal}");
+            assert!(!refusal.contains("`git "), "{source}, {base}: {refusal}");
+            for part in [
+                &format!("base branch `{base}` (from {source}"),
+                &format!("no branch `origin/{base}`"),
+                "Name a local branch",
+                "fetch",
+            ] {
+                assert!(refusal.contains(part), "{source}, no {part:?}: {refusal}");
+            }
+        }
+
+        let out = dry_run("there");
+        let refusal = error_line(&out);
+        assert!(!out.status.success(), "{source}: {refusal}");
+        let command = refusal.split('`').find(|part| part.starts_with("git "));
+        let command = command.unwrap_or_else(|| panic!("{source}: no command in {refusal}"));
+        git(root, &command.split(' ').skip(1).collect::<Vec<_>>());
+        let out = dry_run("there");
+        assert!(out.status.success(), "{source}: {}", combined(&out));
+    }
+}
+
 /// D-11: a directory that is not a git work tree gets its own refusal, not the base's, from
 /// a real start and a dry run, and neither leaves a `.devflow/` there. Control: a real
 /// start refused in a repository does leave one, so its absence says the check came first.
