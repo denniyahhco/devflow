@@ -152,7 +152,9 @@ about 600) and `devflow_core::test_support::git_command`.
 - [x] Feedback latency < 360s for the task commands; the full suite took about 450 s on this host
 - [x] `nyquist_compliant: true` set in frontmatter
 
-**Approval:** validated 2026-12-29 by the Code stage's audit. The manual check above is still to be done.
+**Approval:** validated 2026-12-29 by the Code stage's audit, and again by the Validate stage. The verifier ran the
+manual check above with a release binary installed to a scratch root (`56-VERIFICATION.md`, G1). It was not repeated
+with the operator's own installed `devflow`.
 
 ## Validation Audit 2026-12-29
 
@@ -166,3 +168,27 @@ The plans name 194 distinct tests by exact path. 193 of them passed in the full 
 `run_ownership::tests::a_branch_with_commits_is_kept_when_a_tag_shares_the_base_name`, was replaced in `f8819d5` by
 `a_branch_with_commits_is_kept_when_a_tag_shares_its_name`, because the undo now counts from the fork commit and not from
 the base's name (IN-01). That suite: 3844 passed, 0 failed, with fmt, clippy and the doctests clean. The semver checks were run by the executors (208 checks, additive).
+
+## Validation Audit 2026-12-29 (Validate stage)
+
+| Metric | Count |
+|--------|-------|
+| Gaps found | 0 |
+| Resolved | 0 |
+| Escalated | 0 |
+
+Checked at `4f2e707`, whose source is that of `1b856a8`:
+
+- **Plan tests:** 193 of the 194 named tests exist; the other is the replaced one named above.
+- **Review fixes (#655), which the plans' map does not list:** the behaviour fixes for WR-01 to WR-03, WR-51 to WR-54 and
+  WR-82 each have a test. Most were committed first as a failing `test(56): ... (red)` commit.
+- **Full suite (`scripts/check.sh all`): exit 100.** fmt and clippy were clean; 3843 passed, 1 failed, 61 skipped. The
+  script stops there, so the doctests were run separately (exit 0). The full suite was not run again.
+- **The failure:** `gates::tests::a_notify_hook_that_never_exits_is_killed_at_its_bound`, a known flaky test (#408) from
+  Phase 53. This phase changed neither it nor the hook runner. It passed 20 of 20 alone. Likely cause: its probe
+  takes a process in state `X` (dead) for a live one; a separate probe saw `X` after `Z` in 988 of about 38,900 deaths. The
+  cause and a fix are on #408. It covers no requirement of this phase, so it is not counted as a gap.
+- **Not run in this stage:** the semver checks and `scripts/check-in-container.sh` (the push runs the latter).
+- **Open for the operator, not a test gap:** WR-81's second case in #656. When `develop` lacks the planning files that
+  origin's has, `init` takes a lone topic branch as the base. `planning_files_that_wait_at_origin_are_merged_and_not_made_again`
+  pins that as D-02 is written, so a change to D-02 must change that test.
