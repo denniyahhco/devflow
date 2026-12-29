@@ -8,6 +8,7 @@
 use crate::commands::{GSD_IGNORE_LINES, GSD_TRACKED_PATHS, Severity};
 use crate::preflight::{BaseHolder, base_holder, shell_word};
 use devflow_core::git::{Revision, git_command};
+use std::collections::BTreeSet;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -193,10 +194,21 @@ pub(crate) fn committed_ignore_files(
     root: &Path,
     at: &Revision,
 ) -> Result<Vec<CommittedIgnoreFile>, String> {
-    let mut args = vec!["ls-tree", "-z", "--full-tree", at.as_str(), "--"];
-    let paths: std::collections::BTreeSet<String> = SETUP_IGNORE_LINES
-        .iter()
-        .flat_map(|(probe, _)| Path::new(probe).ancestors().skip(1))
+    ignore_files_above(root, at, SETUP_IGNORE_LINES.iter().map(|(probe, _)| *probe))
+}
+
+/// The `.gitignore` files at `at` that can decide one of `paths`: the root one and one in
+/// each directory above a path.
+fn ignore_files_above<'a>(
+    root: &Path,
+    at: &Revision,
+    paths: impl Iterator<Item = &'a str>,
+) -> Result<Vec<CommittedIgnoreFile>, String> {
+    // Without the option git reads a name that starts with `:` as a pattern.
+    let mut args = vec!["--literal-pathspecs", "ls-tree", "-z", "--full-tree"];
+    args.extend([at.as_str(), "--"]);
+    let paths: BTreeSet<String> = paths
+        .flat_map(|path| Path::new(path).ancestors().skip(1))
         .map(|dir| dir.join(ROOT_IGNORE).display().to_string())
         .collect();
     args.extend(paths.iter().map(String::as_str));
@@ -247,7 +259,22 @@ pub(crate) fn missing_ignore_lines(
     at: &Revision,
     proposed_root: Option<&[u8]>,
 ) -> Result<Vec<&'static str>, String> {
-    let mut files: Vec<(String, Vec<u8>)> = committed_ignore_files(root, at)?
+    let files = rules(committed_ignore_files(root, at)?, proposed_root);
+    let settings_tracked = has_settings(root, at)?;
+    let lines: Vec<_> = SETUP_IGNORE_LINES
+        .into_iter()
+        .filter(|(probe, _)| !(settings_tracked && *probe == DEVFLOW_TOML))
+        .collect();
+    missing_in_scratch(&std::env::temp_dir(), &files, &lines)
+}
+
+/// The rules in `committed`, by the path of their file, with `proposed_root` in place of
+/// those of the root file.
+fn rules(
+    committed: Vec<CommittedIgnoreFile>,
+    proposed_root: Option<&[u8]>,
+) -> Vec<(String, Vec<u8>)> {
+    let mut files: Vec<_> = committed
         .into_iter()
         .filter(|file| proposed_root.is_none() || file.path != ROOT_IGNORE)
         .filter_map(|file| Some((file.path, file.bytes?)))
@@ -255,12 +282,43 @@ pub(crate) fn missing_ignore_lines(
     if let Some(bytes) = proposed_root {
         files.push((ROOT_IGNORE.to_string(), bytes.to_vec()));
     }
-    let settings_tracked = has_settings(root, at)?;
-    let lines: Vec<_> = SETUP_IGNORE_LINES
-        .into_iter()
-        .filter(|(probe, _)| !(settings_tracked && *probe == DEVFLOW_TOML))
-        .collect();
-    missing_in_scratch(&std::env::temp_dir(), &files, &lines)
+    files
+}
+
+/// Those of `paths`, each from the repository's root, that the rules of `at` ignore, with
+/// `proposed_root` as in [`missing_ignore_lines`]. Git judges them, at whatever depth they are:
+/// a rule such as `/.devflow/` holds at the root alone (#658).
+pub(crate) fn ignored_paths(
+    root: &Path,
+    at: &Revision,
+    proposed_root: Option<&[u8]>,
+    paths: &BTreeSet<String>,
+) -> Result<BTreeSet<String>, String> {
+    if paths.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let committed = ignore_files_above(root, at, paths.iter().map(String::as_str))?;
+    let scratch = scratch_repository(&std::env::temp_dir(), &rules(committed, proposed_root))?;
+    // From a file, so that git waits for no reader. With `./` git reads no name that starts
+    // with `:` as a pattern.
+    let list = scratch.0.join(".git/devflow-paths");
+    let asked: String = paths.iter().map(|path| format!("./{path}\0")).collect();
+    std::fs::write(&list, asked).map_err(unwritten)?;
+    let out = git_command(&scratch.0)
+        .args(["-c", "core.excludesFile=/dev/null", "check-ignore"])
+        .args(["--no-index", "-z", "--stdin"])
+        .stdin(std::fs::File::open(&list).map_err(unwritten)?)
+        .output()
+        .map_err(|err| format!("git check-ignore: {err}"))?;
+    match out.status.code() {
+        // 1 is that it ignores none.
+        Some(0 | 1) => Ok(nul_separated(&out.stdout)
+            .iter()
+            .filter_map(|path| path.strip_prefix("./"))
+            .map(str::to_string)
+            .collect()),
+        _ => Err(git_failure("check-ignore", &out)),
+    }
 }
 
 /// Whether `at` has a `devflow.toml`.
@@ -282,19 +340,7 @@ fn missing_in_scratch(
     files: &[(String, Vec<u8>)],
     lines: &[(&str, &'static str)],
 ) -> Result<Vec<&'static str>, String> {
-    let unwritten = |err: std::io::Error| {
-        format!("could not write a scratch repository in the temp directory: {err}")
-    };
-    let scratch = ScratchDir::create(parent).map_err(unwritten)?;
-    for (path, bytes) in files {
-        let path = scratch.0.join(path);
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir).map_err(unwritten)?;
-        }
-        std::fs::write(path, bytes).map_err(unwritten)?;
-    }
-    // No template, so no `info/exclude` and no hooks from this machine.
-    git_read(&scratch.0, &["init", "-q", "--template="])?;
+    let scratch = scratch_repository(parent, files)?;
     let mut missing = Vec::new();
     for (probe, line) in lines {
         let out = git_command(&scratch.0)
@@ -309,6 +355,26 @@ fn missing_in_scratch(
         }
     }
     Ok(missing)
+}
+
+/// A repository below `parent` that holds only `files`, the rules to ask git about.
+fn scratch_repository(parent: &Path, files: &[(String, Vec<u8>)]) -> Result<ScratchDir, String> {
+    let scratch = ScratchDir::create(parent).map_err(unwritten)?;
+    for (path, bytes) in files {
+        let path = scratch.0.join(path);
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(unwritten)?;
+        }
+        std::fs::write(path, bytes).map_err(unwritten)?;
+    }
+    // No template, so no `info/exclude` and no hooks from this machine.
+    git_read(&scratch.0, &["init", "-q", "--template="])?;
+    Ok(scratch)
+}
+
+/// The error for a file of a [`scratch_repository`].
+fn unwritten(err: std::io::Error) -> String {
+    format!("could not write a scratch repository in the temp directory: {err}")
 }
 
 /// A directory of this process alone, removed with everything in it on drop.
@@ -770,12 +836,13 @@ fn check_unpushed(root: &Path, base: &str) -> SetupFinding {
 fn check_checkout(root: &Path, base: Option<&str>) -> SetupFinding {
     let read = crate::pipeline_outcomes::raw_tree_entries(root);
     let count = read.map(|entries| {
-        let absent = base.and_then(|base| lines_without_effect(root, base).ok());
-        let absent = absent.unwrap_or(SETUP_IGNORE_LINES.map(|(_, line)| line).to_vec());
-        let covered =
-            |state: &str, path: &str| state == "??" && crate::init::is_covered(path, &absent);
-        let left = entries.iter().filter(|(state, path)| !covered(state, path));
-        left.count()
+        let absent = base.and_then(|base| Some((base, lines_without_effect(root, base).ok()?)));
+        match absent {
+            Some((base, absent)) => {
+                crate::init::uncovered(root, base, None, &absent, entries).len()
+            }
+            None => entries.len(),
+        }
     });
     let (severity, detail, repair) = match count {
         Ok(0) => (Severity::Ok, "nothing is uncommitted".to_string(), None),
@@ -1231,6 +1298,55 @@ mod tests {
         );
         // `git hash-object` of "a\n", which git itself computed.
         assert_eq!(found[1].blob, "78981922613b2afb6025042ff6bd878ac1994e85");
+    }
+
+    /// #658: the committed `.gitignore` files of the directories above a path decide too, also
+    /// with a proposed root file, whatever a directory is called.
+    #[test]
+    fn a_nested_ignore_file_decides_for_its_directory() {
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        crate::test_support::init_repo(root);
+        let develop = Revision::local_branch("develop");
+        commit_only(
+            root,
+            &[
+                (".gitignore", "/.devflow/\n"),
+                ("adds/.gitignore", ".devflow/\n"),
+                (":x/.gitignore", ".devflow/\n"),
+                ("adds/takes back/.gitignore", "!.devflow/\n"),
+            ],
+        );
+        let set = |paths: &[&str]| paths.iter().map(ToString::to_string).collect();
+        let asked = set(&[
+            ".devflow/x",
+            "adds/sub/.devflow/x",
+            ":x/.devflow/x",
+            ":(glob)y/.devflow/x",
+            "adds/takes back/.devflow/x",
+            "other/.devflow/x",
+        ]);
+        let ignored = |proposed| ignored_paths(root, &develop, proposed, &asked);
+        let at_the_root = set(&[".devflow/x", ":x/.devflow/x", "adds/sub/.devflow/x"]);
+        assert_eq!(ignored(None), Ok(at_the_root));
+        let mut all_but_one = asked.clone();
+        all_but_one.remove("adds/takes back/.devflow/x");
+        assert_eq!(ignored(Some(b".devflow/\n")), Ok(all_but_one));
+        assert_eq!(
+            ignored_paths(root, &develop, None, &set(&["a"])),
+            Ok(set(&[]))
+        );
+
+        // Rules that cannot be read cover nothing.
+        let gone = Revision::local_branch("gone");
+        assert!(ignored_paths(root, &gone, None, &asked).is_err());
+        let entries = vec![("??".to_string(), ".devflow/x".to_string())];
+        let left = |base, missing| {
+            crate::init::uncovered(root, base, None, missing, entries.clone()).len()
+        };
+        assert_eq!(left("gone", &[]), 1);
+        assert_eq!(left("develop", &[]), 0);
+        assert_eq!(left("develop", &[".devflow/"]), 1);
     }
 
     /// T-56-29: the scratch directory is gone after an answer, after a git that refused and

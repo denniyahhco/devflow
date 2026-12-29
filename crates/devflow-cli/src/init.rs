@@ -447,11 +447,9 @@ fn ensure_clean(
     again: &str,
 ) -> Result<(), Refusal> {
     let entries = crate::pipeline_outcomes::raw_tree_entries(root).map_err(Refusal::unanswered)?;
-    let in_the_way: Vec<_> = entries
-        .into_iter()
-        .filter(|(state, path)| !(state == "??" && is_covered(path, &[])))
-        .filter(|(_, path)| change.is_none() || path != ROOT_IGNORE)
-        .collect();
+    let proposed = change.map(|change| &*change.target);
+    let mut in_the_way = uncovered(root, base, proposed, &[], entries);
+    in_the_way.retain(|(_, path)| change.is_none() || path != ROOT_IGNORE);
     if !in_the_way.is_empty() {
         let paths: Vec<_> = in_the_way.iter().map(|(_, path)| path).collect();
         let files = setup::quoted_list(&paths);
@@ -539,21 +537,54 @@ fn is_below_gsd(path: &str) -> bool {
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
-/// Whether one of [`setup::SETUP_IGNORE_LINES`] in the root `.gitignore`, which lacks the
-/// `missing` ones, covers the untracked `path`, as `git status` prints it.
-pub(crate) fn is_covered(path: &str, missing: &[&str]) -> bool {
+/// `entries`, as `git status` prints them, without the untracked files of GSD and DevFlow that
+/// the rules of `base` cover, where `proposed_root` stands in for its root `.gitignore`. The
+/// `missing` ones of [`setup::SETUP_IGNORE_LINES`] cover nothing, and neither does a rule that
+/// git could not be asked about.
+pub(crate) fn uncovered(
+    root: &Path,
+    base: &str,
+    proposed_root: Option<&[u8]>,
+    missing: &[&str],
+    entries: Vec<(String, String)>,
+) -> Vec<(String, String)> {
+    let to_ask = |(state, path): &(String, String)| match &**state {
+        "??" => questions(path, missing),
+        _ => Vec::new(),
+    };
+    let asked = entries.iter().flat_map(to_ask).collect();
+    let at = Revision::local_branch(base);
+    let ignored = setup::ignored_paths(root, &at, proposed_root, &asked).unwrap_or_default();
+    entries
+        .into_iter()
+        .filter(|entry| !to_ask(entry).iter().any(|path| ignored.contains(path)))
+        .collect()
+}
+
+/// The paths to ask git about for the untracked `path`, as `git status` prints it: `path` up
+/// to each name in it that one of [`setup::SETUP_IGNORE_LINES`] but the `missing` ones is for,
+/// with a file `x` below that where it is a directory. Git ignores all that is in a directory
+/// it ignores, so this is one question for a directory of many files, and an unusual name of a
+/// file in it, which `git status` escapes, is in none.
+fn questions(path: &str, missing: &[&str]) -> Vec<String> {
     let path = unquoted(path);
-    let lines = setup::SETUP_IGNORE_LINES.iter().map(|(_, line)| line);
-    let mut lines = lines.filter(|line| !missing.contains(line));
-    lines.any(|line| match line.strip_suffix('/') {
-        // A directory of that name, at any depth.
-        Some(dir) => path.split('/').rev().skip(1).any(|part| part == dir),
-        // With a slash inside, a path from the root.
-        None if line.contains('/') => path
-            .strip_prefix(line)
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/')),
-        None => path.split('/').any(|part| part == *line),
-    })
+    let lines = setup::SETUP_IGNORE_LINES.iter().map(|(_, line)| *line);
+    let lines: Vec<_> = lines.filter(|line| !missing.contains(line)).collect();
+    let ends = path.match_indices('/').map(|(at, _)| at);
+    ends.chain([path.len()])
+        .filter_map(|end| {
+            let (up_to, below) = path.split_at(end);
+            let name = up_to.rsplit('/').next();
+            let is_directory = !below.is_empty();
+            let named = lines.iter().any(|line| match line.strip_suffix('/') {
+                Some(dir) => is_directory && name == Some(dir),
+                // With a slash inside, a path from the root.
+                None if line.contains('/') => up_to == *line,
+                None => name == Some(line),
+            });
+            named.then(|| format!("{up_to}{}", if is_directory { "/x" } else { "" }))
+        })
+        .collect()
 }
 
 /// The new `devflow.toml` for `text`, the one that is there, which sets `set` (D-04).
@@ -1659,73 +1690,89 @@ mod tests {
         }
     }
 
-    /// What `git check-ignore` says of each of `paths` under a root `.gitignore` in `root`.
-    fn ignored_by_git(root: &Path, paths: &[String]) -> Vec<bool> {
-        let paths_file = root.join("paths");
-        std::fs::write(&paths_file, paths.join("\0")).unwrap();
-        let out = devflow_core::test_support::git_command(root)
-            .args(["-c", "core.excludesFile=/dev/null", "check-ignore"])
-            .args(["--no-index", "--stdin", "-z", "--verbose", "--non-matching"])
-            .stdin(std::fs::File::open(&paths_file).unwrap())
-            .output()
-            .unwrap();
-        // Four fields for each path: the file, line and pattern that match, then the path.
-        let out = String::from_utf8(out.stdout).unwrap();
-        let fields: Vec<_> = out.split_terminator('\0').collect();
-        let answers: Vec<_> = fields.chunks(4).map(|entry| !entry[2].is_empty()).collect();
-        assert_eq!(answers.len(), paths.len(), "{out:?}");
-        answers
-    }
-
-    /// D-07: the clean-tree check leaves out an untracked file exactly when git ignores it
-    /// under the lines `init` adds. Control: a rule that only looks at how a path starts
-    /// finds a counterexample.
+    /// D-07, #658: the clean-tree check leaves out an untracked file exactly when `git status`
+    /// does under the same rules, whatever form they have. Control: the names alone, with
+    /// nothing asked of git, find a counterexample.
     #[test]
     fn a_path_is_covered_exactly_when_git_would_ignore_it() {
         let repo = tempfile::tempdir().unwrap();
         let root = repo.path();
-        git(root, &["init", "-q", "--template="]);
+        crate::test_support::init_repo(root);
+        git(root, &["rm", "-rfq", "."]);
+        git(root, &["commit", "-q", "--allow-empty", "-m", "no file"]);
+        // The developer's own rules are none of the base's.
+        git(root, &["config", "core.excludesFile", "/dev/null"]);
         let lines = setup::SETUP_IGNORE_LINES.map(|(_, line)| line);
-        std::fs::write(root.join(ROOT_IGNORE), lines.join("\n")).unwrap();
+        let gsd = lines.into_iter().filter(|line| line.starts_with(".pl"));
+        let gsd: Vec<_> = gsd.map(str::to_string).collect();
+        let devflow = [".worktrees/", ".devflow/", "devflow.toml"];
+        assert_eq!(gsd.len() + devflow.len(), lines.len());
 
-        let mut parts = vec!["a", "x y", "\u{e9}", "state.json.bak", ".devflowx"];
+        // Each of DevFlow's lines: at any depth, at the root alone, below `a`, or not there.
+        let forms = prop::array::uniform3(prop::sample::select(vec!["", "/", "a/", "#"]));
+        let rules = forms.prop_map(move |forms| {
+            let devflow = forms
+                .iter()
+                .zip(devflow)
+                .map(|(form, line)| form.to_string() + line);
+            gsd.iter()
+                .cloned()
+                .chain(devflow)
+                .collect::<Vec<_>>()
+                .join("\n")
+        });
+        let mut parts = vec!["a", ":x", "x y", "\u{e9}", "state.json.bak", ".devflowx"];
         parts.extend(lines.iter().flat_map(|line| line.split('/')));
         parts.retain(|part| !part.is_empty());
-        let any_path = prop::collection::vec(prop::sample::select(parts), 1..4);
+        let any_path = prop::collection::vec(prop::sample::select(parts), 1..5);
         // The lines themselves, and what is below them, so that both answers are common.
         let a_line = prop::sample::select(lines.to_vec());
         let near = (a_line, any_path.clone())
             .prop_map(|(line, below)| format!("{}/{}", line.trim_end_matches('/'), below[0]));
         let path = prop_oneof![any_path.prop_map(|parts| parts.join("/")), near];
-        let paths = prop::collection::vec(path, 1..40);
-        let check = |rule: &dyn Fn(&str) -> bool| {
+        let paths = prop::collection::vec(path, 1..20);
+
+        let status = || crate::pipeline_outcomes::raw_tree_entries(root).unwrap();
+        type Entries = Vec<(String, String)>;
+        let check = |rule: &dyn Fn(&str, Entries) -> Entries| {
             let config = Config {
                 cases: 64,
                 failure_persistence: None,
                 ..Config::default()
             };
-            TestRunner::new(config).run(&paths, |paths| {
-                for (path, ignored) in paths.iter().zip(ignored_by_git(root, &paths)) {
-                    prop_assert_eq!(rule(path), ignored, "{}", path);
-                    prop_assert_eq!(rule(&format!("\"{path}\"")), ignored, "{} quoted", path);
+            TestRunner::new(config).run(&(rules.clone(), paths.clone()), |(rules, paths)| {
+                for entry in std::fs::read_dir(root).unwrap() {
+                    let path = entry.unwrap().path();
+                    if path.is_dir() && !path.ends_with(".git") {
+                        std::fs::remove_dir_all(path).unwrap();
+                    } else if path.is_file() {
+                        std::fs::remove_file(path).unwrap();
+                    }
                 }
+                for path in paths {
+                    let path = root.join(path);
+                    // One path can need as a directory what is a file for another.
+                    if std::fs::create_dir_all(path.parent().unwrap()).is_ok() {
+                        let _ = std::fs::write(path, "");
+                    }
+                }
+                let entries = status();
+                std::fs::write(root.join(ROOT_IGNORE), &rules).unwrap();
+                let mut listed = status();
+                listed.retain(|(_, path)| path != ROOT_IGNORE);
+                prop_assert_eq!(rule(&rules, entries), listed, "under {:?}", rules);
                 Ok(())
             })
         };
-        check(&|path| is_covered(path, &[])).unwrap();
-        let control = check(&|path| {
-            let path = path.trim_matches('"');
-            lines.iter().any(|line| path.starts_with(line))
+        check(&|rules, entries| uncovered(root, "develop", Some(rules.as_bytes()), &[], entries))
+            .unwrap();
+        let by_name = check(&|_, mut entries| {
+            entries.retain(|(_, path)| questions(path, &[]).is_empty());
+            entries
         });
-        // Of a base that lacks one of the lines, that one covers nothing.
-        for missing in lines {
-            let kept: Vec<_> = lines.into_iter().filter(|line| *line != missing).collect();
-            std::fs::write(root.join(ROOT_IGNORE), kept.join("\n")).unwrap();
-            check(&|path| is_covered(path, &[missing])).unwrap();
-        }
         assert!(
-            matches!(control, Err(TestError::Fail(..))),
-            "the control found no counterexample: {control:?}"
+            matches!(by_name, Err(TestError::Fail(..))),
+            "the control found no counterexample: {by_name:?}"
         );
     }
 

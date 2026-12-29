@@ -1334,6 +1334,54 @@ fn init_refuses_a_dirty_tree_naming_the_files() {
     assert_eq!(git_answer(root, &["status", "--porcelain"]), "");
 }
 
+/// D-07, #658: a rule such as `/.devflow/` holds at the root alone, and `init` adds no rule
+/// for a `devflow.toml` that the base tracks. A nested file of that name is then one that
+/// `git status` lists, so `init` names it and `doctor` counts it.
+#[test]
+fn nested_run_files_that_an_anchored_rule_misses_are_named() {
+    let home = HermeticHome::new();
+    let named = |root: &Path, nested: &[&str]| {
+        for path in nested {
+            write(root, path, "mine\n");
+        }
+        let status = git_answer(root, &["status", "--porcelain", "--untracked-files=all"]);
+        assert_eq!(status.lines().count(), nested.len(), "control: {status}");
+        let text = refused(&home, &[], root);
+        for path in nested {
+            assert_says(&text, &[&format!("`{path}`")]);
+        }
+        let findings = doctor_setup(&home, root);
+        let checkout = findings.iter().find(|one| one["check"] == "clean checkout");
+        let count = format!("{} uncommitted or untracked file(s)", nested.len());
+        assert_eq!(checkout.unwrap()["detail"], count.as_str(), "{status}");
+        // Control: without them nothing is in the way.
+        for path in nested {
+            std::fs::remove_file(root.join(path)).unwrap();
+        }
+        init_ok(&home, &[], root);
+    };
+
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    gsd_repo(root, "develop");
+    let anchored: String = RULES.lines().map(|line| format!("/{line}\n")).collect();
+    commit(root, ".gitignore", &anchored);
+    named(
+        root,
+        &[
+            "sub/.devflow/notes.txt",
+            "sub/.worktrees/notes.txt",
+            "sub/devflow.toml",
+        ],
+    );
+
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    gsd_repo(root, "develop");
+    commit(root, "devflow.toml", "base_branch = \"develop\"\n");
+    named(root, &["sub/devflow.toml"]);
+}
+
 /// A checkout of `topic`, whose own `.gitignore` has the rules that `develop` lacks.
 fn rules_on_topic_only(root: &Path) {
     gsd_repo(root, "develop");
