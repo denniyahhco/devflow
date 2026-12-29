@@ -1976,3 +1976,166 @@ fn start_says_when_git_cannot_be_run() {
         );
     }
 }
+
+/// Make git run `script` as `root`'s `post-checkout` hook, from a directory outside the
+/// repository; the hook lasts as long as the returned directory.
+fn set_post_checkout_hook(root: &Path, script: &str) -> tempfile::TempDir {
+    let hooks = tempfile::tempdir().unwrap();
+    write_executable(
+        &hooks.path().join("post-checkout"),
+        &format!("#!/bin/sh\n{script}\n"),
+    );
+    git(
+        root,
+        &["config", "core.hooksPath", hooks.path().to_str().unwrap()],
+    );
+    hooks
+}
+
+/// The two fork modes of `start`, as extra arguments.
+const FORK_MODES: [&[&str]; 2] = [&["--no-worktree"], &[]];
+
+/// WR-01 (#655): git reports a failing `post-checkout` hook, such as git-lfs's where
+/// `git-lfs` is not installed, after it created the branch and the worktree, and again on
+/// the undo's own checkout. The refused start still leaves neither behind, says so, puts
+/// the checkout back, and the next start is not refused as a leftover.
+#[test]
+fn a_start_refused_by_a_failing_checkout_hook_leaves_nothing_behind() {
+    for mode in FORK_MODES {
+        let home = common::HermeticHome::new();
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        init_repo(root);
+        let _hooks = set_post_checkout_hook(root, "exit 1");
+
+        for attempt in ["first", "second"] {
+            let (out, _reaper) = start_phase(&home, root, mode);
+            let text = combined(&out);
+            assert!(!out.status.success(), "{mode:?}, {attempt}: {text}");
+            assert_eq!(
+                branch_tip(root, &phase_branch()),
+                None,
+                "{mode:?}, {attempt}: the refused start left its branch: {text}"
+            );
+            assert!(
+                !root.join(".worktrees/phase-12").exists(),
+                "{mode:?}, {attempt}: the refused start left its worktree: {text}"
+            );
+            assert_eq!(
+                git_stdout(root, &["symbolic-ref", "HEAD"]),
+                "refs/heads/develop",
+                "{mode:?}, {attempt}: the checkout is not back: {text}"
+            );
+            assert!(
+                text.contains("removed the branch `feature/phase-12`")
+                    && text.contains("post-checkout"),
+                "{mode:?}, {attempt}: start does not say what it undid and why: {text}"
+            );
+            assert!(
+                !text.contains("could not restore") && !text.contains("left from an earlier run"),
+                "{mode:?}, {attempt}: {text}"
+            );
+        }
+    }
+}
+
+/// WR-01 (#655): what a failing hook left in the new checkout is not lost. A branch the
+/// hook committed to is kept in both modes, and a worktree it left an uncommitted file in
+/// is kept with its branch; each line names `devflow discard`.
+#[test]
+fn a_start_refused_by_a_failing_checkout_hook_keeps_what_holds_work() {
+    const COMMITS: &str = "git commit -q --allow-empty -m 'from the hook'\nexit 1";
+    const WRITES: &str = "echo work > from-the-hook.txt\nexit 1";
+    for (mode, script) in [
+        (FORK_MODES[0], COMMITS),
+        (FORK_MODES[1], COMMITS),
+        (FORK_MODES[1], WRITES),
+    ] {
+        let home = common::HermeticHome::new();
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        init_repo(root);
+        // The undo's checkout must not commit too, so the hook acts on the phase branch only.
+        let guard = "[ \"$(git symbolic-ref HEAD)\" = refs/heads/feature/phase-12 ] || exit 1";
+        let _hooks = set_post_checkout_hook(root, &format!("{guard}\n{script}"));
+
+        let (out, _reaper) = start_phase(&home, root, mode);
+        let text = combined(&out);
+        assert!(!out.status.success(), "{mode:?}: {text}");
+        let tip = branch_tip(root, &phase_branch());
+        assert!(
+            tip.is_some(),
+            "{mode:?}, {script}: the work is gone: {text}"
+        );
+        if script == COMMITS {
+            assert_ne!(tip, branch_tip(root, "develop"), "control: {text}");
+        } else {
+            assert!(
+                root.join(".worktrees/phase-12/from-the-hook.txt").is_file(),
+                "the uncommitted file is gone: {text}"
+            );
+        }
+        assert!(
+            text.contains("start: kept the") && text.contains("devflow discard --phase 12"),
+            "{mode:?}, {script}: start does not name what it left: {text}"
+        );
+        assert_eq!(
+            git_stdout(root, &["symbolic-ref", "HEAD"]),
+            "refs/heads/develop",
+            "{mode:?}, {script}: {text}"
+        );
+    }
+}
+
+/// WR-01 (#655): `git worktree add -b` creates the branch first, so it is left also when
+/// git then cannot create the worktree. That branch is undone too.
+#[test]
+fn a_start_whose_worktree_cannot_be_created_leaves_no_branch() {
+    let home = common::HermeticHome::new();
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    init_repo(root);
+    fs::write(root.join(".worktrees"), "a file, not a directory\n").unwrap();
+
+    let (out, _reaper) = start_phase(&home, root, &[]);
+    let text = combined(&out);
+    assert!(!out.status.success(), "{text}");
+    assert!(
+        text.contains("Not a directory"),
+        "premise: git failed to create the worktree: {text}"
+    );
+    assert_eq!(branch_tip(root, &phase_branch()), None, "{text}");
+}
+
+/// Control for WR-01: a `--no-worktree` start git refuses before it creates the branch,
+/// over a local edit the switch would overwrite, removes nothing and keeps the edit.
+#[test]
+fn a_no_worktree_start_git_refuses_over_a_local_edit_changes_nothing() {
+    let home = common::HermeticHome::new();
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    init_repo(root);
+    git(root, &["checkout", "-q", "-b", "elsewhere"]);
+    fs::write(root.join("README.md"), "elsewhere\n").unwrap();
+    git(root, &["commit", "-q", "-a", "-m", "elsewhere"]);
+    fs::write(root.join("README.md"), "a local edit\n").unwrap();
+
+    let (out, _reaper) = start_phase(&home, root, &["--no-worktree"]);
+    let text = combined(&out);
+    assert!(!out.status.success(), "{text}");
+    assert!(
+        text.contains("would be overwritten by checkout"),
+        "premise: git refused the switch: {text}"
+    );
+    assert!(!text.contains("start: removed"), "{text}");
+    assert_eq!(branch_tip(root, &phase_branch()), None, "{text}");
+    assert_eq!(
+        git_stdout(root, &["symbolic-ref", "HEAD"]),
+        "refs/heads/elsewhere",
+        "{text}"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("README.md")).unwrap(),
+        "a local edit\n"
+    );
+}
