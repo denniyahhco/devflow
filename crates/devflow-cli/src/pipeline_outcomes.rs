@@ -3301,7 +3301,12 @@ pub(crate) fn reopen_verification_gate(
                     not_before: None,
                 },
             ),
-            (context.as_str(), event_context.as_str()).into(),
+            GatePrompt {
+                context: &context,
+                event_context: &event_context,
+                retry_review: false,
+                approve_clause: Some(approve_short_form(GateKind::CleanPass, evidence)),
+            },
             false,
         );
     }
@@ -14566,6 +14571,34 @@ exec '{}' "$@"
         }
     }
 
+    /// D-22 (#658): the gate reopened because the phase changed a reviewer file has a short
+    /// form for `wait` to print. Its context stays what an approve compares it with.
+    #[test]
+    fn a_gate_reopened_for_changed_reviewers_has_a_short_form() {
+        if !in_bounded_child(
+            "pipeline_outcomes::tests::a_gate_reopened_for_changed_reviewers_has_a_short_form",
+        ) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5615);
+        let mut state = validate_state(root, phase, Mode::Auto);
+        let [_, _, changed, ..] = every_review_fact();
+        let evidence = review_evidence(GsdStatus::Passed, true, changed);
+        let (context, _) = review_gate_context(&evidence).expect("a review gate");
+        let (gate, _) = at_the_gate(root, phase, Stage::Validate, &abort_answer(), || {
+            let _ = reopen_verification_gate(root, &mut state, Stage::Validate, &evidence);
+        });
+        assert_eq!(gate["gate_kind"], "clean_pass", "{gate}");
+        assert_eq!(gate["context"], context.as_str());
+        assert_eq!(
+            gate["approve_clause"],
+            "approve runs the external review round with the changed files acknowledged",
+            "{gate}"
+        );
+    }
+
     /// The `open_verification_gate(` calls in the production half of `source`:
     /// each one's enclosing function and argument text. A comment line and the
     /// function's own definition are not calls.
@@ -14608,33 +14641,20 @@ exec '{}' "$@"
         sites
     }
 
-    /// The sites of `sites` whose prompt sets no short form and that no entry of
-    /// `exceptions` (a function, and a text its call holds) names.
-    fn sites_without_a_short_form(
-        sites: &[(String, String)],
-        exceptions: &[(&str, &str)],
-    ) -> Vec<String> {
+    /// The sites of `sites` whose prompt sets no short form.
+    fn sites_without_a_short_form(sites: &[(String, String)]) -> Vec<String> {
         sites
             .iter()
             .filter(|(_, arguments)| !arguments.contains("approve_clause: Some("))
-            .filter(|(function, arguments)| {
-                !exceptions
-                    .iter()
-                    .any(|(name, text)| function == name && arguments.contains(text))
-            })
             .map(|(function, arguments)| format!("{function}: {arguments}"))
             .collect()
     }
 
     /// #541 (D-22): every production call that opens a verification gate sets the
-    /// short form, or is the one named exception, over the seven sites of the
-    /// crate. Controls: a planted call without one is reported, and so is the real
-    /// exception once the list is empty.
+    /// short form, over the seven sites of the crate. Control: a planted call
+    /// without one is reported.
     #[test]
     fn every_verification_gate_site_sets_a_short_form() {
-        // The reviewer-change reopen keeps its gate byte for byte (D-22).
-        const EXCEPTIONS: [(&str, &str); 1] =
-            [("reopen_verification_gate", "kind: GateKind::CleanPass")];
         let mut sites = Vec::new();
         let mut directories = vec![Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
         while let Some(directory) = directories.pop() {
@@ -14663,15 +14683,7 @@ exec '{}' "$@"
             ],
             "the seven sites, so a new one is looked at"
         );
-        assert_eq!(
-            sites_without_a_short_form(&sites, &EXCEPTIONS),
-            Vec::<String>::new()
-        );
-        assert_eq!(
-            sites_without_a_short_form(&sites, &[]).len(),
-            1,
-            "control: the exception is one real site"
-        );
+        assert_eq!(sites_without_a_short_form(&sites), Vec::<String>::new());
 
         let planted = "// open_verification_gate(a comment)\n\
             fn planted() {\n    open_verification_gate(\n        root,\n        (stage, label),\n        \
@@ -14680,7 +14692,7 @@ exec '{}' "$@"
             \nmod tests {\n    fn t() { open_verification_gate(root) }\n}\n";
         let planted = verification_gate_sites(planted);
         assert_eq!(planted.len(), 2, "{planted:?}");
-        let reported = sites_without_a_short_form(&planted, &EXCEPTIONS);
+        let reported = sites_without_a_short_form(&planted);
         assert_eq!(reported.len(), 1, "control: {reported:?}");
         assert!(reported[0].starts_with("planted: "), "{reported:?}");
     }

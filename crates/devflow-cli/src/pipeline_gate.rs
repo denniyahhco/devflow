@@ -1796,6 +1796,7 @@ pub(crate) fn abort_recorded(
         "workflow_aborted",
         serde_json::json!({
             "reason": truncate_reason(reason),
+            "stage": state.stage.to_string(),
             "launch_id": state.launch_id,
         }),
     );
@@ -3062,6 +3063,31 @@ mod tests {
 
         let (notified, aborted) = the_notification_after(root, "aborted", "workflow_aborted");
         assert!(notified > aborted, "notified after workflow_aborted");
+    }
+
+    /// 56 D-17 (#658): the state is gone after an abort, so its event is the only place
+    /// `wait` can read the stage from.
+    #[test]
+    fn an_aborted_run_records_its_stage() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for (number, stage) in [(5565, Stage::Plan), (5566, Stage::Validate)] {
+            let phase = PhaseId::new(number);
+            let mut state = State::new(phase, AgentKind::Claude, Mode::Auto, root.to_path_buf());
+            state.stage = stage;
+            workflow::save_state(&state).unwrap();
+
+            abort(root, &state, "the ceiling was reached").unwrap();
+
+            let aborted =
+                devflow_core::events::last_event_of_kind_for_phase(root, phase, "workflow_aborted")
+                    .expect("the abort is recorded");
+            assert_eq!(aborted["stage"], stage.to_string(), "{aborted}");
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let outcome = crate::wait::wait(root, phase, &crate::wait::WaitFrom::Now, deadline);
+            assert_eq!(outcome.stage, Some(stage), "{outcome:?}");
+            assert_eq!(outcome.kind.name(), "aborted", "{outcome:?}");
+        }
     }
 
     /// R2-M4 follow-through: an abort answered at a gate, which reaches the variant that
