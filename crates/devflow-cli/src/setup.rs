@@ -373,6 +373,12 @@ fn untrack_command(files: &[String]) -> String {
     format!("git rm {flag}--cached {}", tracked.join(" "))
 }
 
+/// What to do about `files`, which `base` tracks and must not. `init` prints the same text.
+pub(crate) fn untrack_repair(base: &str, files: &[String]) -> String {
+    let command = untrack_command(files);
+    format!("on `{base}`, run `{command}` and commit")
+}
+
 /// How many commits the local branch `base` has that `origin/base` has not, by the last
 /// fetched state: this asks no remote. `None` when either branch is not in this clone.
 pub(crate) fn commits_ahead_of_origin(root: &Path, base: &str) -> Result<Option<usize>, String> {
@@ -687,10 +693,7 @@ fn check_ignore_rules(root: &Path, base: &str) -> SetupFinding {
             "it tracks files that GSD or DevFlow writes: {}",
             quoted_list(&tracked)
         ));
-        steps.push(format!(
-            "on `{base}`, run `{}` and commit",
-            untrack_command(&tracked)
-        ));
+        steps.push(untrack_repair(base, &tracked));
     }
     if !missing.is_empty() {
         wrong.push(format!(
@@ -711,7 +714,7 @@ fn check_ignore_rules(root: &Path, base: &str) -> SetupFinding {
 }
 
 /// The first five of `items` in backquotes, and how many more there are.
-fn quoted_list<T: std::fmt::Display>(items: &[T]) -> String {
+pub(crate) fn quoted_list<T: std::fmt::Display>(items: &[T]) -> String {
     const SHOWN: usize = 5;
     let mut list: Vec<_> = items
         .iter()

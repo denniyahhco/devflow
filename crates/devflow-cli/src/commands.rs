@@ -4954,7 +4954,7 @@ fn threshold_text(value: Option<f64>, source: &ThresholdSource) -> String {
 /// `NN-{stage}.json` in [`Gates::dir`] and state files through
 /// [`workflow::state_file_phases`], whether or not they load. A missing directory is an
 /// empty set; any other read error is returned, never read as empty.
-fn status_phases(project_root: &Path) -> Result<BTreeSet<PhaseId>, CliError> {
+pub(crate) fn status_phases(project_root: &Path) -> Result<BTreeSet<PhaseId>, CliError> {
     let mut phases = BTreeSet::new();
     for name in file_names(&workflow::devflow_dir(project_root))? {
         if let Some(phase) = name

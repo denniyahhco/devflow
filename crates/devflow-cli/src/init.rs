@@ -12,6 +12,7 @@ use devflow_core::git::{GitFlow, Revision, git_command};
 use devflow_core::workflow::{devflow_dir, ensure_devflow_dir};
 use std::ffi::OsStr;
 use std::io::Write as _;
+use std::os::unix::ffi::OsStrExt as _;
 use std::path::Path;
 
 /// The subject of the one commit `init` makes.
@@ -76,9 +77,32 @@ pub(crate) fn init(project: &Path, base: Option<&str>) -> Result<(), CliError> {
 
 /// Every check of `init`, in order, and what they leave to write. It changes nothing.
 /// `env` is `DEVFLOW_BASE_BRANCH`.
-fn decide(root: &Path, flag: Option<&str>, _env: Option<&OsStr>) -> Result<Plan, Refusal> {
-    // Read before the base is chosen, with `--base` too: `start` refuses a broken file
-    // whatever branch it would name.
+///
+/// The numbers are the order of plan 56-15. Checks 1 to 7 ask whether this setup can work,
+/// and 10 to 12 protect a write. 10 is before 11 because a `--no-worktree` run has its
+/// phase branch checked out, and `git switch` would take the checkout from under it. 11 is
+/// before 12 because 12 compares `.gitignore` with the base's, which says something only
+/// while the base is checked out.
+fn decide(root: &Path, flag: Option<&str>, env: Option<&OsStr>) -> Result<Plan, Refusal> {
+    let again = rerun(flag);
+    // 1. The place.
+    ensure_top_of_main_work_tree(root)?;
+    // 2. HEAD: a branch with a commit.
+    let Some(checked_out) = checked_out(root) else {
+        return Err(Refusal::new(
+            "HEAD is detached, so no branch is checked out",
+            format!("Check one out with `git switch <branch>`, then run `{again}` again."),
+        ));
+    };
+    let head = head_commit(root);
+    if head.is_none() {
+        return Err(Refusal::new(
+            "the checked-out branch has no commit yet",
+            format!("Commit the project, GSD's `.planning/` included, then run `{again}` again."),
+        ));
+    }
+    // 3. The base. devflow.toml is read before, with `--base` too: `start` refuses a broken
+    // file whatever branch it would name.
     let settings = setup::read_settings(root).map_err(|why| {
         let way_on = format!(
             "To fix it, {}, then run `devflow init` again.",
@@ -90,13 +114,188 @@ fn decide(root: &Path, flag: Option<&str>, _env: Option<&OsStr>) -> Result<Plan,
         .as_ref()
         .and_then(|(_, parsed)| parsed.base_branch.as_deref());
     let base = choose_base(root, flag, set)?;
+    let at = Revision::local_branch(&base);
+    // 4. The variable that outranks devflow.toml.
+    if let Some(value) = env.filter(|value| !value.is_empty() && *value != OsStr::new(&base)) {
+        return Err(Refusal::new(
+            format!(
+                "DEVFLOW_BASE_BRANCH is `{}`, which outranks the `{base}` that devflow.toml is to \
+                 name",
+                value.display()
+            ),
+            format!("Run `unset DEVFLOW_BASE_BRANCH`, then `{again}` again."),
+        ));
+    }
+    // 5. The base's planning config.
     ensure_planning_config(root, &base)?;
+    // 6. No derived file is tracked, because an ignore rule does nothing for such a file.
+    let tracked = setup::tracked_derived_files(root, &at).map_err(Refusal::unanswered)?;
+    if !tracked.is_empty() {
+        let files = setup::quoted_list(&tracked);
+        let repair = setup::untrack_repair(&base, &tracked);
+        return Err(Refusal::new(
+            format!("`{base}` tracks files that GSD or DevFlow writes: {files}"),
+            format!("To fix it, {repair}, then run `{again}` again."),
+        ));
+    }
+    // 7. devflow.toml names the base or can take it.
     let settings = decide_settings(root, settings.as_ref().map(|(text, _)| &**text), set, &base)?;
+    // 9. The new .gitignore, which has to do its job.
+    let missing = setup::missing_ignore_lines(root, &at, None).map_err(Refusal::unanswered)?;
+    let ignore = if missing.is_empty() {
+        None
+    } else {
+        Some(decide_ignore_file(root, &base, &missing)?)
+    };
+    // 10. No run is live.
+    ensure_no_live_run(root, &again)?;
+    // 11. The commit lands on the base.
+    if ignore.is_some() && checked_out != at.as_str() {
+        return Err(Refusal::new(
+            format!("`{base}` lacks ignore rules, and `{base}` is not checked out"),
+            format!(
+                "init commits them on the branch that is. Run `git switch {base}`, then `{again}` \
+                 again."
+            ),
+        ));
+    }
+    // 12. The tree is clean.
+    ensure_clean(root, &base, ignore.as_ref(), &again)?;
     Ok(Plan {
-        ignore: decide_ignore_file(root, &base)?,
+        ignore: ignore.map(|change| change.target),
         settings,
-        head: head_commit(root),
+        head,
         base,
+    })
+}
+
+/// The command to run again after a stop.
+fn rerun(flag: Option<&str>) -> String {
+    match flag {
+        Some(base) => format!("devflow init --base {base}"),
+        None => "devflow init".to_string(),
+    }
+}
+
+/// D-07: `root`, a canonical path, is the top directory of a repository's main work tree.
+fn ensure_top_of_main_work_tree(root: &Path) -> Result<(), Refusal> {
+    let refuse = |why: String| {
+        let way_on = "Run `devflow init` in the top directory of the project's main work tree.";
+        Refusal::new(why, way_on)
+    };
+    let ask = |what: &str| {
+        setup::git_read(root, &["rev-parse", what])
+            .map_err(|why| refuse(format!("there is no git work tree here ({why})")))
+    };
+    let is = |what: &str| ask(what).map(|answer| answer.trim_ascii() == b"true");
+    if !is("--is-inside-work-tree")? {
+        return Err(refuse(if is("--is-bare-repository")? {
+            "this repository is bare, so it has no checkout".to_string()
+        } else {
+            "this directory is inside the repository's `.git`".to_string()
+        }));
+    }
+    let directory = |what: &str| {
+        let answer = ask(what)?;
+        // Only the newline git adds: a directory's name can hold others.
+        let answer = answer.strip_suffix(b"\n").unwrap_or(&answer);
+        root.join(OsStr::from_bytes(answer))
+            .canonicalize()
+            .map_err(|err| Refusal::unanswered(format!("git rev-parse {what}: {err}")))
+    };
+    if directory("--show-toplevel")? != root {
+        return Err(refuse(
+            "this directory is below the top directory of the repository".to_string(),
+        ));
+    }
+    if directory("--git-dir")? != directory("--git-common-dir")? {
+        return Err(refuse("this is a linked worktree".to_string()));
+    }
+    Ok(())
+}
+
+/// D-07, T-56-37: no run is live in the project, because `init` commits on the checkout the
+/// run may be using. No answer is a refusal too.
+fn ensure_no_live_run(root: &Path, again: &str) -> Result<(), Refusal> {
+    use crate::commands::{RunnerLiveness, runner_liveness, status_phases};
+    let phases = status_phases(root).map_err(|why| {
+        Refusal::new(
+            format!("whether a run is live could not be read: {why}"),
+            "",
+        )
+    })?;
+    for phase in phases {
+        let (why, first) = match runner_liveness(root, phase) {
+            Ok(RunnerLiveness::NotLive) => continue,
+            Ok(RunnerLiveness::Live { .. }) => (
+                format!("the run of phase {phase} is live"),
+                format!("Wait until it has ended or run `devflow stop --phase {phase}`"),
+            ),
+            Ok(RunnerLiveness::Stopping { .. }) => (
+                format!("the runner of phase {phase} is still exiting"),
+                "Wait until it is gone".to_string(),
+            ),
+            Err(why) => {
+                return Err(Refusal::new(
+                    format!("whether a run of phase {phase} is live could not be read: {why}"),
+                    "",
+                ));
+            }
+        };
+        return Err(Refusal::new(
+            why,
+            format!("{first}, then run `{again}` again."),
+        ));
+    }
+    Ok(())
+}
+
+/// D-07: nothing is uncommitted or untracked, but for what the new rules will cover, and
+/// for `.gitignore` when `change` replaces it, which has a rule of its own. This is the
+/// unfiltered read, because `read_tree` hides a change to a GSD runtime file.
+fn ensure_clean(
+    root: &Path,
+    base: &str,
+    change: Option<&IgnoreChange>,
+    again: &str,
+) -> Result<(), Refusal> {
+    let entries = crate::pipeline_outcomes::raw_tree_entries(root).map_err(Refusal::unanswered)?;
+    let in_the_way: Vec<_> = entries
+        .into_iter()
+        .filter(|(state, path)| !(state == "??" && is_covered(path)))
+        .map(|(_, path)| path)
+        .filter(|path| change.is_none() || path != ROOT_IGNORE)
+        .collect();
+    if !in_the_way.is_empty() {
+        let files = setup::quoted_list(&in_the_way);
+        return Err(Refusal::new(
+            format!("the checkout has uncommitted or untracked files: {files}"),
+            format!("Commit or remove them, then run `{again}` again."),
+        ));
+    }
+    match change {
+        Some(change) => ensure_as_committed(root, base, change.committed.as_ref()),
+        None => Ok(()),
+    }
+}
+
+/// Whether one of [`setup::SETUP_IGNORE_LINES`] in the root `.gitignore` covers the
+/// untracked `path`, as `git status` prints it.
+fn is_covered(path: &str) -> bool {
+    // Git puts a path with an unusual character in quotes and leaves its slashes alone.
+    let path = path
+        .strip_prefix('"')
+        .and_then(|path| path.strip_suffix('"'))
+        .unwrap_or(path);
+    let mut lines = setup::SETUP_IGNORE_LINES.iter();
+    lines.any(|(_, line)| match line.strip_suffix('/') {
+        // A directory of that name, at any depth.
+        Some(dir) => path.split('/').rev().skip(1).any(|part| part == dir),
+        // With a slash inside, a path from the root.
+        None if line.contains('/') => path
+            .strip_prefix(line)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/')),
+        None => path.split('/').any(|part| part == *line),
     })
 }
 
@@ -333,14 +532,21 @@ fn tracks_planning_config(root: &Path, name: &str) -> bool {
         .is_ok_and(|out| out.status.success())
 }
 
-/// The root `.gitignore` that gives `base` every line it lacks (D-05), or `None` when it
-/// lacks none. Refuses when that file would not do it, and when writing it would lose an
-/// edit nobody committed.
-fn decide_ignore_file(root: &Path, base: &str) -> Result<Option<Vec<u8>>, Refusal> {
+/// The change of the base's root `.gitignore`.
+struct IgnoreChange {
+    /// The file as the base has it.
+    committed: Option<CommittedIgnoreFile>,
+    /// What it becomes.
+    target: Vec<u8>,
+}
+
+/// The root `.gitignore` that gives `base` the lines it is `missing` (D-05). Refuses when
+/// that file would not do it.
+fn decide_ignore_file(root: &Path, base: &str, missing: &[&str]) -> Result<IgnoreChange, Refusal> {
     let at = Revision::local_branch(base);
     let files = setup::committed_ignore_files(root, &at).map_err(Refusal::unanswered)?;
-    let committed = files.iter().find(|file| file.path == ROOT_IGNORE);
-    let bytes = match committed {
+    let committed = files.into_iter().find(|file| file.path == ROOT_IGNORE);
+    let bytes = match &committed {
         None => &[][..],
         Some(CommittedIgnoreFile {
             bytes: Some(bytes), ..
@@ -353,11 +559,7 @@ fn decide_ignore_file(root: &Path, base: &str) -> Result<Option<Vec<u8>>, Refusa
             ));
         }
     };
-    let missing = setup::missing_ignore_lines(root, &at, None).map_err(Refusal::unanswered)?;
-    if missing.is_empty() {
-        return Ok(None);
-    }
-    let target = gitignore_target(bytes, &missing);
+    let target = gitignore_target(bytes, missing);
     let beaten = setup::missing_ignore_lines(root, &at, Some(&target));
     if let Some(line) = beaten.map_err(Refusal::unanswered)?.first() {
         // The new lines are the last of the root file, so only a file nearer to the path
@@ -372,8 +574,7 @@ fn decide_ignore_file(root: &Path, base: &str) -> Result<Option<Vec<u8>>, Refusa
             format!("Remove that rule from `{nested}`, commit it, then run `devflow init` again."),
         ));
     }
-    ensure_as_committed(root, base, committed)?;
-    Ok(Some(target))
+    Ok(IgnoreChange { committed, target })
 }
 
 /// Refuse unless `.gitignore` is, in the index and on disk, what `base` has committed. The
@@ -432,17 +633,20 @@ fn head_commit(root: &Path) -> Option<String> {
     Some(id.trim().to_string())
 }
 
+/// The full name of the checked-out branch, or `None` when `HEAD` is detached.
+fn checked_out(root: &Path) -> Option<String> {
+    let name = setup::git_read(root, &["symbolic-ref", "--quiet", "HEAD"]).ok()?;
+    Some(String::from_utf8_lossy(&name).trim_end().to_string())
+}
+
 /// `<branch> as <short id>` of the commit `HEAD` is on now, which is where git put `init`'s.
 fn commit_name(root: &Path) -> String {
-    let read = |args: &[&str]| {
-        let out = setup::git_read(root, args).ok()?;
-        Some(String::from_utf8_lossy(&out).trim().to_string())
-    };
-    let branch = read(&["symbolic-ref", "--quiet", "HEAD"]);
+    let branch = checked_out(root);
     let branch = branch
         .as_deref()
         .and_then(|full| full.strip_prefix("refs/heads/"));
-    let id = read(&["rev-parse", "--short", "HEAD"]);
+    let id = setup::git_read(root, &["rev-parse", "--short", "HEAD"]);
+    let id = id.map(|id| String::from_utf8_lossy(&id).trim().to_string());
     format!(
         "{} as {}",
         branch.unwrap_or("a detached HEAD"),
@@ -540,14 +744,11 @@ fn push_notice(root: &Path, base: &str) -> Option<String> {
 
 /// The text of an `init` that stopped after its commit: the commit stays, so it is named.
 fn stopped_after_commit(root: &Path, why: &str, flag: Option<&str>) -> String {
-    let again = match flag {
-        Some(base) => format!("devflow init --base {base}"),
-        None => "devflow init".to_string(),
-    };
     format!(
         "init committed .gitignore on {}, then stopped: {why}. devflow.toml was not written. Once \
-         that is fixed, run `{again}` again.",
-        commit_name(root)
+         that is fixed, run `{}` again.",
+        commit_name(root),
+        rerun(flag)
     )
 }
 
@@ -806,6 +1007,7 @@ mod tests {
         assert_eq!(decide(repo.path(), None, None).expect("set").settings, None);
         // Nothing to write is no reason to refuse a tracked file.
         git(repo.path(), &["add", "-f", DEVFLOW_TOML]);
+        git(repo.path(), record);
         assert_eq!(
             decide(repo.path(), None, None).expect("tracked").settings,
             None
@@ -824,6 +1026,72 @@ mod tests {
             let text = decide(root, None, None).expect_err(target).to_string();
             assert!(text.contains("symbolic link"), "{text}");
         }
+    }
+
+    /// What `git check-ignore` says of each of `paths` under a root `.gitignore` in `root`.
+    fn ignored_by_git(root: &Path, paths: &[String]) -> Vec<bool> {
+        let paths_file = root.join("paths");
+        std::fs::write(&paths_file, paths.join("\0")).unwrap();
+        let out = devflow_core::test_support::git_command(root)
+            .args(["-c", "core.excludesFile=/dev/null", "check-ignore"])
+            .args(["--no-index", "--stdin", "-z", "--verbose", "--non-matching"])
+            .stdin(std::fs::File::open(&paths_file).unwrap())
+            .output()
+            .unwrap();
+        // Four fields for each path: the file, line and pattern that match, then the path.
+        let out = String::from_utf8(out.stdout).unwrap();
+        let fields: Vec<_> = out.split_terminator('\0').collect();
+        let answers: Vec<_> = fields.chunks(4).map(|entry| !entry[2].is_empty()).collect();
+        assert_eq!(answers.len(), paths.len(), "{out:?}");
+        answers
+    }
+
+    /// D-07: the clean-tree check leaves out an untracked file exactly when git ignores it
+    /// under the lines `init` adds. Control: a rule that only looks at how a path starts
+    /// finds a counterexample.
+    #[test]
+    fn a_path_is_covered_exactly_when_git_would_ignore_it() {
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        git(root, &["init", "-q", "--template="]);
+        let lines = setup::SETUP_IGNORE_LINES.map(|(_, line)| line);
+        std::fs::write(root.join(ROOT_IGNORE), lines.join("\n")).unwrap();
+
+        let mut parts = vec!["a", "x y", "\u{e9}", "state.json.bak", ".devflowx"];
+        parts.extend(lines.iter().flat_map(|line| line.split('/')));
+        parts.retain(|part| !part.is_empty());
+        let any_path = prop::collection::vec(prop::sample::select(parts), 1..4);
+        // The lines themselves, and what is below them, so that both answers are common.
+        let a_line = prop::sample::select(lines.to_vec());
+        let near = (a_line, any_path.clone())
+            .prop_map(|(line, below)| format!("{}/{}", line.trim_end_matches('/'), below[0]));
+        let path = prop_oneof![any_path.prop_map(|parts| parts.join("/")), near];
+        let paths = prop::collection::vec(path, 1..40);
+        let check = |rule: fn(&str) -> bool| {
+            let config = Config {
+                cases: 64,
+                failure_persistence: None,
+                ..Config::default()
+            };
+            TestRunner::new(config).run(&paths, |paths| {
+                for (path, ignored) in paths.iter().zip(ignored_by_git(root, &paths)) {
+                    prop_assert_eq!(rule(path), ignored, "{}", path);
+                    prop_assert_eq!(rule(&format!("\"{path}\"")), ignored, "{} quoted", path);
+                }
+                Ok(())
+            })
+        };
+        check(is_covered).unwrap();
+        let by_start: fn(&str) -> bool = |path| {
+            let path = path.trim_matches('"');
+            let mut lines = setup::SETUP_IGNORE_LINES.iter();
+            lines.any(|(_, line)| path.starts_with(line))
+        };
+        let control = check(by_start);
+        assert!(
+            matches!(control, Err(TestError::Fail(..))),
+            "the control found no counterexample: {control:?}"
+        );
     }
 
     /// D-07, T-56-37: whether a run is live is asked before a write, and no answer is not
