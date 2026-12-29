@@ -2040,6 +2040,9 @@ const MAX_CAUSE_TEXT_CHARS: usize = 160;
 /// Public so the CLI can pin this budget to its display bound in a test.
 pub const MAX_IDLE_TIMEOUT_CLAUSE_CHARS: usize = 200;
 
+/// The bound on the note about the commits read back from an idle-timeout record.
+const MAX_COMMITS_NOTE_CHARS: usize = 500;
+
 /// The bound on the class label read back from an idle-timeout record.
 const MAX_CLASS_LABEL_CHARS: usize = 64;
 
@@ -2113,6 +2116,10 @@ pub(crate) struct IdleTimeoutRecordOnDisk {
     /// (D-10).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) open_item: Option<String>,
+    /// What the operator should know about `commits`: that they were measured from the run's
+    /// fork commit, or why they could not be read (D-13.4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) commits_note: Option<String>,
 }
 
 impl IdleTimeoutRecordOnDisk {
@@ -2128,6 +2135,7 @@ impl IdleTimeoutRecordOnDisk {
             budget_secs: None,
             silence_secs: None,
             open_item: None,
+            commits_note: None,
         }
     }
 
@@ -2514,6 +2522,11 @@ fn parse_idle_timeout_side_channel(project_root: &Path, phase: PhaseId) -> Optio
             named.join("; ")
         )
     };
+    let commits_note = on_disk
+        .commits_note
+        .as_deref()
+        .map(|note| format!(" Note: {}.", bound_text(note, MAX_COMMITS_NOTE_CHARS)))
+        .unwrap_or_default();
 
     // D-15: the cause clause sits directly after the leading words, so it is
     // inside the gate context even when a long commit phrase is truncated away.
@@ -2554,8 +2567,8 @@ fn parse_idle_timeout_side_channel(project_root: &Path, phase: PhaseId) -> Optio
     Some(idle_timeout_result(
         format!(
             "{lead} the agent's output stream was silent for {silence}, so DevFlow \
-             terminated it (agent pid {}). {commit_phrase} Review the branch before deciding \
-             what to keep — this run is TERMINAL and is not retried automatically.",
+             terminated it (agent pid {}). {commit_phrase}{commits_note} Review the branch before \
+             deciding what to keep — this run is TERMINAL and is not retried automatically.",
             record.agent_pid
         ),
         Some(record.commits.len() as u32),
@@ -3417,14 +3430,23 @@ pub fn evaluate_agent_result(
     git_flow: &GitFlowConfig,
 ) -> Result<AgentResult, ResultError> {
     let approval = crate::verify::external_verification_approval();
-    evaluate_agent_result_inner(project_root, state, git_flow, approval.as_deref())
+    let mut stderr = std::io::stderr();
+    evaluate_agent_result_inner(
+        project_root,
+        state,
+        git_flow,
+        approval.as_deref(),
+        &mut stderr,
+    )
 }
 
+/// [`evaluate_agent_result`] with its approval and the stream for its notice.
 fn evaluate_agent_result_inner(
     project_root: &Path,
     state: &State,
     git_flow: &GitFlowConfig,
     approved_commands: Option<&[String]>,
+    out: &mut dyn std::io::Write,
 ) -> Result<AgentResult, ResultError> {
     // Layer 0: operator-authored external post-condition (authoritative failure)
     if let Some(result) = evaluate_layer0(project_root, state, approved_commands) {
@@ -3459,6 +3481,8 @@ fn evaluate_agent_result_inner(
         MeasureStart::At { revision, notice } => {
             if let Some(notice) = notice {
                 tracing::warn!("{notice}");
+                // The log is off unless the operator turned it on.
+                let _ = writeln!(out, "note: {notice}");
             }
             phase_commit_count_from(project_root, revision, &branch)
         }
@@ -4146,6 +4170,17 @@ mod tests {
     use crate::prompt::{FixType, StageIntent};
     use crate::stage::Stage;
     use crate::state::{AgentKind, State};
+
+    /// The function of that name, for the tests that read no notice.
+    fn evaluate_agent_result_inner(
+        project_root: &Path,
+        state: &State,
+        git_flow: &GitFlowConfig,
+        approved_commands: Option<&[String]>,
+    ) -> Result<AgentResult, ResultError> {
+        let out = &mut std::io::sink();
+        super::evaluate_agent_result_inner(project_root, state, git_flow, approved_commands, out)
+    }
 
     fn state_in(root: &Path, phase: PhaseId) -> State {
         let mut state = State::new(phase, AgentKind::Claude, Mode::Auto, root.to_path_buf());
@@ -7260,7 +7295,8 @@ mod tests {
     /// written only when set, so a record with an intact capture keeps the
     /// shape without it. The four class keys (`budget_class`, `budget_secs`,
     /// `silence_secs`, `open_item`, D-10) are written by every idle kill and
-    /// skipped when unset, so a record without them is the older shape.
+    /// skipped when unset, so a record without them is the older shape. `commits_note`
+    /// (#658) is written only when there is something to say about the commits.
     #[test]
     fn the_on_disk_idle_timeout_record_key_set_is_pinned() {
         let cause_keys: std::collections::BTreeSet<String> = [
@@ -7272,6 +7308,7 @@ mod tests {
             "budget_secs",
             "silence_secs",
             "open_item",
+            "commits_note",
         ]
         .into_iter()
         .map(str::to_string)
@@ -7295,6 +7332,7 @@ mod tests {
         full.budget_secs = Some(1800);
         full.silence_secs = Some(1800);
         full.open_item = Some("nothing open".to_string());
+        full.commits_note = Some("the base is gone".to_string());
         let expected: std::collections::BTreeSet<String> =
             record_keys.union(&cause_keys).cloned().collect();
         assert_eq!(
@@ -10601,6 +10639,17 @@ mod tests {
         exit: Option<&str>,
         fork_commit: Option<&str>,
     ) -> Result<AgentResult, ResultError> {
+        evaluate_forked_to(root, flow, stage, exit, fork_commit).0
+    }
+
+    /// [`evaluate_forked`], and what it printed.
+    fn evaluate_forked_to(
+        root: &Path,
+        flow: &GitFlowConfig,
+        stage: Stage,
+        exit: Option<&str>,
+        fork_commit: Option<&str>,
+    ) -> (Result<AgentResult, ResultError>, String) {
         let exit_path = exit_code_path(root, FORKED_PHASE);
         match exit {
             Some(code) => std::fs::write(exit_path, code).unwrap(),
@@ -10610,7 +10659,39 @@ mod tests {
         let mut state = state_in(root, FORKED_PHASE);
         state.stage = stage;
         state.base_fork_commit = fork_commit.map(str::to_string);
-        evaluate_agent_result_inner(root, &state, flow, None)
+        let mut out = Vec::new();
+        let result = super::evaluate_agent_result_inner(root, &state, flow, None, &mut out);
+        (result, String::from_utf8(out).unwrap())
+    }
+
+    /// D-13.4, #658: a verdict that counts commits from the fork commit says so where the
+    /// operator reads it, at Layer 2 (exit 0) and at Layer 3 (no exit file). Control: while the
+    /// base is there it prints nothing.
+    #[test]
+    fn a_deleted_base_is_named_when_the_verdict_counts_commits() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (flow, fork) = forked_from_trunk(root);
+        let printed = |exit, layer| {
+            let (result, out) = evaluate_forked_to(root, &flow, Stage::Code, exit, Some(&fork));
+            let result = result.unwrap();
+            assert_eq!(result.commits, Some(1), "exit {exit:?}");
+            assert_eq!(result.decided_by_layer, Some(layer), "exit {exit:?}");
+            out
+        };
+        for (exit, layer) in [(Some("0"), 2), (None, 3)] {
+            assert_eq!(printed(exit, layer), "", "control, exit {exit:?}");
+        }
+        git(root, &["branch", "-D", "trunk"]);
+        for (exit, layer) in [(Some("0"), 2), (None, 3)] {
+            let out = printed(exit, layer);
+            assert!(
+                out.starts_with("note: the base branch `trunk` no longer exists")
+                    && out.contains(&fork[..7])
+                    && out.lines().count() == 1,
+                "exit {exit:?}: {out:?}"
+            );
+        }
     }
 
     /// D-13.4: with the base deleted, the phase's commits are counted from the

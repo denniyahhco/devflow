@@ -1048,7 +1048,9 @@ final line, or one after a quota denial), the clause starts with
 timeout. After the torn-line segment the clause names the idle budget class in
 force and its budget, as in `idle timeout (extended budget 1800s)`; the
 reason's body adds the silence and the open item that set the budget, or
-`nothing open`, and `devflow gate show` prints all of it. For a Claude or Codex capture the torn line may have been a quota denial; the
+`nothing open`, and `devflow gate show` prints all of it. When the run's base
+branch no longer exists, the body also says from which commit the commits it
+names were counted, or why they could not be. For a Claude or Codex capture the torn line may have been a quota denial; the
 classifier reads only Claude's and Codex's denials, so for other agents it says
 nothing about one either way. A torn final line outranks a quota denial parsed before
 it, because the torn line may be a later event that replaced the denial: the

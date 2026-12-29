@@ -2025,10 +2025,18 @@ fn fire_idle_timeout(
 
     // 2. Write, flush, fsync. This completing is the ONLY thing that stops
     //    Layer 2 from later scoring partial commits as Success.
-    let write_error =
-        write_idle_timeout_record(project_root, phase, kill, child_pid, &commits, cause, torn)
-            .err()
-            .map(|err| err.to_string());
+    let enumerated = (&*commits, enumeration_note.as_deref());
+    let write_error = write_idle_timeout_record(
+        project_root,
+        phase,
+        kill,
+        child_pid,
+        enumerated,
+        cause,
+        torn,
+    )
+    .err()
+    .map(|err| err.to_string());
     if let Some(err) = &write_error {
         warn!("idle timeout: could not persist the verdict: {err}");
     }
@@ -2111,7 +2119,7 @@ fn withdraw_denial_suppression_unless_denied(
     }
     let (commits, enumeration_note) =
         enumerate_phase_commits(project_root, &suppressed.workdir, phase);
-    if let Some(note) = enumeration_note {
+    if let Some(note) = &enumeration_note {
         warn!("idle timeout: commit enumeration degraded: {note}");
     }
     let cause = crate::agent_result::idle_timeout_cause(project_root, phase);
@@ -2120,7 +2128,7 @@ fn withdraw_denial_suppression_unless_denied(
         phase,
         &suppressed.kill,
         suppressed.child_pid,
-        &commits,
+        (&commits, enumeration_note.as_deref()),
         cause,
         torn,
     ) {
@@ -2239,12 +2247,14 @@ fn enumerate_phase_commits(
 /// it is the budget in force at the kill, never the measured silence, so it is
 /// exact and free of scheduling jitter. The silence goes in `silence_secs`,
 /// beside the class, the budget and the open item (D-10).
+///
+/// `commits` come with the note [`enumerate_phase_commits`] gave about them.
 fn write_idle_timeout_record(
     project_root: &Path,
     phase: PhaseId,
     kill: &IdleKill,
     child_pid: u32,
-    commits: &[IdleTimeoutCommit],
+    (commits, commits_note): (&[IdleTimeoutCommit], Option<&str>),
     cause: IdleTimeoutCause,
     capture_torn_final_line: bool,
 ) -> std::io::Result<()> {
@@ -2266,6 +2276,7 @@ fn write_idle_timeout_record(
     on_disk.budget_secs = Some(kill.budget.as_secs());
     on_disk.silence_secs = Some(kill.silence.as_secs());
     on_disk.open_item = Some(kill.open_text());
+    on_disk.commits_note = commits_note.map(str::to_string);
     let json = serde_json::to_string(&on_disk)
         .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
 
@@ -2657,6 +2668,12 @@ mod tests {
             "{note}"
         );
 
+        idle_timeout_of_a_silent_agent(root);
+    }
+
+    /// Fire the idle timeout of [`IDLE_PHASE`] on an agent that says nothing. Gives the record
+    /// on disk and the reason of the verdict, which must be the timeout.
+    fn idle_timeout_of_a_silent_agent(root: &Path) -> (serde_json::Value, String) {
         let mut agent = std::process::Command::new("sleep")
             .arg("30")
             .process_group(0)
@@ -2680,6 +2697,36 @@ mod tests {
             verdict.status,
             crate::agent_result::AgentStatus::IdleTimeout
         );
+        let record = crate::agent_result::idle_timeout_path(root, IDLE_PHASE);
+        let record = std::fs::read(record).expect("the record");
+        (
+            serde_json::from_slice(&record).expect("the record is JSON"),
+            verdict.reason.expect("a reason"),
+        )
+    }
+
+    /// D-13.4, #658: a log that is off by default is no notice, so what the commits were
+    /// measured from is in the record and in the reason of the verdict. Control: while the base
+    /// exists neither says a word about it.
+    #[test]
+    fn an_idle_timeout_records_what_its_commits_were_measured_from() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let fork = idle_run_on_a_base(root, true);
+        let (record, reason) = idle_timeout_of_a_silent_agent(root);
+        assert_eq!(record.get("commits_note"), None, "control: {record}");
+        assert!(!reason.contains("workspace/example"), "control: {reason}");
+
+        commit_range_git(root, &["branch", "-D", IDLE_BASE]);
+        let (record, reason) = idle_timeout_of_a_silent_agent(root);
+        let note = record["commits_note"].as_str().unwrap_or_default();
+        for (name, text) in [("record", note), ("reason", &reason)] {
+            assert!(
+                text.contains("`workspace/example` no longer exists") && text.contains(&fork[..7]),
+                "{name}: {text:?}"
+            );
+        }
+        assert!(reason.contains("agent-work commit"), "{reason}");
     }
 
     /// D-13.4: a deleted base with no recorded fork commit gives no names and
