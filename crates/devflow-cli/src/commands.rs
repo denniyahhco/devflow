@@ -1403,7 +1403,8 @@ fn start_reserved(
     // 52.1 D-24: no check of how far the primary checkout is behind the base runs
     // here: both forks start at `fork_point`, whatever is checked out.
     if worktree {
-        let wt = ensure_phase_worktree(project_root, phase, base, &fork_point)
+        let discard_base = discard_base_without_a_run(project_root);
+        let wt = ensure_phase_worktree(project_root, phase, &discard_base, &fork_point)
             .map_err(|err| fork_failed(err, fork))?;
         fork.worktree = Some(wt.clone());
         fork.branch = Some(format!(
@@ -1421,7 +1422,11 @@ fn start_reserved(
         // rather than by `git checkout -b`'s own error.
         let branch = format!("{FEATURE_PREFIX}phase-{padded}", padded = phase.padded());
         if git.branch_exists(&branch) {
-            return Err(leftover_refusal(phase, &format!("branch `{branch}`"), base));
+            return Err(leftover_refusal(
+                phase,
+                &format!("branch `{branch}`"),
+                &discard_base_without_a_run(project_root),
+            ));
         }
         // #370, #349 (D-09): the fork switches the primary checkout; a refused
         // start puts it back where it found it (`run_ownership::undo_refused_start`).
@@ -1693,7 +1698,8 @@ pub(crate) struct GuardFacts {
     pub(crate) leftover_worktree: Option<PathBuf>,
     /// The phase branch, when it exists.
     pub(crate) leftover_branch: Option<String>,
-    /// The base the leftover refusal names; resolved only when a leftover was found.
+    /// The base the leftover refusal names, [`discard_base_without_a_run`]'s; resolved
+    /// only when a leftover was found.
     pub(crate) base: String,
 }
 
@@ -1739,14 +1745,10 @@ pub(crate) fn gather_guard_facts(
         .branch_exists(&branch)
         .then_some(branch);
     let base = if leftover_worktree.is_some() || leftover_branch.is_some() {
-        match base_flag {
-            Some(base) => base.to_string(),
-            None => {
-                config::base_branch(project_root)
-                    .map_err(CliError::Message)?
-                    .value
-            }
+        if base_flag.is_none() {
+            config::base_branch(project_root).map_err(CliError::Message)?;
         }
+        discard_base_without_a_run(project_root)
     } else {
         String::new()
     };
@@ -3423,6 +3425,14 @@ fn discard_base(project_root: &Path, existing: &workflow::Existing) -> (String, 
         flow.develop.clone(),
         GitFlow::with_config(project_root, flow),
     )
+}
+
+/// [`discard_base`]'s answer for a phase with no run state, for a refusal that sends the
+/// operator to `discard` (WR-03, #655): the project's base, or `develop` when its
+/// configuration is unusable, without the warning `discard` itself prints then. A base
+/// `start --base` named is recorded nowhere once that start is refused.
+fn discard_base_without_a_run(project_root: &Path) -> String {
+    config::base_branch(project_root).map_or_else(|_| DEVELOP.to_string(), |base| base.value)
 }
 
 /// How many commits of `branch` are not in `base`, `git`'s trunk; `None` when the local

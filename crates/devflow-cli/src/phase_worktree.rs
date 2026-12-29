@@ -2,7 +2,7 @@
 //! `feature/phase-NN`). Moved out of the removed `parallel` module (52-07, D-23)
 //! unchanged in behaviour.
 
-use devflow_core::config::{FEATURE_PREFIX, GitFlowConfig};
+use devflow_core::config::FEATURE_PREFIX;
 use devflow_core::git::{GitFlow, Revision};
 use devflow_core::phase_id::PhaseId;
 use devflow_core::worktree;
@@ -18,26 +18,25 @@ use crate::CliError;
 /// is the run's own (D-01 / AUTO-01), not the built-in trunk: a project whose
 /// `.planning/` lives on a planning branch needs the worktree to carry it, or
 /// `preflight_unattended_launch_check` refuses every unattended launch.
-/// `base` is that base's name, for the leftover refusal.
+/// `discard_base` is the base `devflow discard` would compare with, for the leftover
+/// refusal: not always the run's own (#655).
 pub(crate) fn ensure_phase_worktree(
     project_root: &Path,
     phase: PhaseId,
-    base: &str,
+    discard_base: &str,
     start_point: &Revision,
 ) -> Result<PathBuf, CliError> {
     let wt = worktree::phase_path(project_root, phase);
     let branch = format!("{FEATURE_PREFIX}phase-{padded}", padded = phase.padded());
-    let git = GitFlow::with_config(
-        project_root,
-        GitFlowConfig {
-            develop: base.to_string(),
-            ..GitFlowConfig::default()
-        },
-    );
+    let git = GitFlow::new(project_root);
     // 52.1 D-09.1, D-10: `start` removes nothing an earlier run left, so a leftover
     // branch is refused here rather than by `git worktree add -b`'s own error.
     if !wt.exists() && git.branch_exists(&branch) {
-        return Err(leftover_refusal(phase, &format!("branch `{branch}`"), base));
+        return Err(leftover_refusal(
+            phase,
+            &format!("branch `{branch}`"),
+            discard_base,
+        ));
     }
 
     match worktree::add(project_root, &wt, &branch, start_point.as_str(), true) {
@@ -45,7 +44,7 @@ pub(crate) fn ensure_phase_worktree(
         Err(devflow_core::worktree::WorktreeError::Exists(path)) => Err(leftover_refusal(
             phase,
             &format!("the phase worktree {}", path.display()),
-            base,
+            discard_base,
         )),
         Err(err) => Err(err.into()),
     }
@@ -61,12 +60,13 @@ pub(crate) fn unmerged_commits(count: usize, base: &str) -> String {
 /// `start`'s refusal over `what` (a phase worktree or branch) that an earlier run of
 /// `phase` left. `start` removes nothing (52.1 D-09.1, D-10): `devflow discard` is the
 /// verb that removes a phase's worktree, branch and run state, and it lists them first.
-pub(crate) fn leftover_refusal(phase: PhaseId, what: &str, base: &str) -> CliError {
+/// `discard_base` is the base it compares with when no run state is left, the project's.
+pub(crate) fn leftover_refusal(phase: PhaseId, what: &str, discard_base: &str) -> CliError {
     CliError::Message(format!(
         "phase {phase}: {what} is left from an earlier run, and `start` removes nothing. \
          Run `devflow discard --phase {phase}` to remove the phase's worktree, branch and run \
-         state (it lists them first, and refuses a branch with commits not merged into \
-         `{base}` unless you name it), then run this start again"
+         state (it lists them first, and refuses a branch with commits not merged into the \
+         project's base `{discard_base}` unless you name it), then run this start again"
     ))
 }
 
