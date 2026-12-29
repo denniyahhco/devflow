@@ -841,12 +841,12 @@ fn behind_this_origin(
     (root, at)
 }
 
-/// Run each command that `text` names in backquotes and that starts with `git` or `echo`,
+/// Run each command that `text` names in backquotes and that starts with `git` or `printf`,
 /// as a shell in `dir` does with a copied line.
 fn follow_all(dir: &Path, text: &str) {
     let named = text.split('`').skip(1).step_by(2);
     let commands: Vec<_> = named
-        .filter(|command| command.starts_with("git ") || command.starts_with("echo "))
+        .filter(|command| command.starts_with("git ") || command.starts_with("printf "))
         .collect();
     assert!(!commands.is_empty(), "no command to follow in: {text}");
     for command in commands {
@@ -1609,6 +1609,40 @@ fn a_rejecting_hook_then_a_second_init_ends_set_up() {
     }
     assert_eq!(git_answer(root, &["status", "--porcelain"]), "");
     assert_eq!(doctor_problems(&home, root), Vec::<String>::new());
+}
+
+/// Finding 9 of #658: the command that keeps GSD's files out of git works whatever
+/// `.gsd/.gitignore` is before it: missing, empty, or with a last line that a new line must
+/// not join. The rules that were there still hold.
+#[test]
+fn the_gsd_ignore_command_works_without_a_closing_newline() {
+    for before in [None, Some(""), Some("cache/\n"), Some("cache/")] {
+        let home = HermeticHome::new();
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        gsd_repo(root, "develop");
+        write(root, ".gsd/dispatch.jsonl", "{}\n");
+        if let Some(text) = before {
+            write(root, ".gsd/.gitignore", text);
+        }
+
+        let text = refused(&home, &[], root);
+        let mut commands = text.split('`').filter(|part| part.contains(" >> .gsd/"));
+        let command = commands.next().expect("a command for .gsd/.gitignore");
+        let out = devflow_core::git::hermetic_command("sh", root)
+            .args(["-c", command])
+            .output()
+            .expect("spawn sh");
+        assert!(out.status.success(), "`{command}`: {out:?}");
+
+        let after = std::fs::read_to_string(root.join(".gsd/.gitignore")).unwrap();
+        let lines: Vec<_> = after.lines().filter(|line| !line.is_empty()).collect();
+        let kept = before.unwrap_or_default().lines();
+        let expected: Vec<_> = kept.chain(["*"]).collect();
+        assert_eq!(lines, expected, "from {before:?}, after `{command}`");
+        init_ok(&home, &[], root);
+        assert_eq!(doctor_problems(&home, root), Vec::<String>::new());
+    }
 }
 
 /// D-07: only a `.gitignore` that `init` itself left there is accepted.
