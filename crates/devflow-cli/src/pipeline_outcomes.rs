@@ -1910,7 +1910,7 @@ fn tree_entries(evidence_root: &Path) -> Result<Vec<(String, String)>, String> {
 /// configures, so a path git quotes (a non-ASCII or non-UTF-8 name, a quote, a
 /// backslash, a control character) keeps its quotes and every unquoted path is
 /// plain ASCII.
-fn raw_tree_entries(evidence_root: &Path) -> Result<Vec<(String, String)>, String> {
+pub(crate) fn raw_tree_entries(evidence_root: &Path) -> Result<Vec<(String, String)>, String> {
     let output = devflow_core::git::hermetic_command("git", evidence_root)
         .args([
             "-c",
