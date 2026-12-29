@@ -1681,6 +1681,7 @@ mod tests {
         let holder = prop_oneof![
             Just(BaseHolder::Nowhere),
             Just(BaseHolder::Elsewhere),
+            Just(BaseHolder::Gone),
             Just(BaseHolder::UnderRoot(".".into())),
             "[a-z ;$]{1,8}".prop_map(|path| BaseHolder::UnderRoot(path.into())),
         ];
@@ -1694,8 +1695,10 @@ mod tests {
                 prop_assert!(step.contains(&format!("{origin}`")), "{}", step);
                 prop_assert!(!step.contains("push"), "{}", step);
                 let switch = format!("`git switch {}`", shell_word(&base));
-                let nowhere = holder == BaseHolder::Nowhere;
-                prop_assert_eq!(step.contains(&switch), nowhere, "{}", step);
+                let to_switch = [BaseHolder::Nowhere, BaseHolder::Gone].contains(&holder);
+                prop_assert_eq!(step.contains(&switch), to_switch, "{}", step);
+                let prunes = step.contains("`git worktree prune`");
+                prop_assert_eq!(prunes, holder == BaseHolder::Gone, "{}", step);
             }
         });
     }
