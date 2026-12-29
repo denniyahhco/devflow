@@ -322,10 +322,11 @@ fn init_refuses_a_gitignore_with_uncommitted_changes() {
         }
         edit(root);
         let text = refused(&home, &[], root);
-        assert!(
-            text.contains("`.gitignore` is not as `develop` has it"),
-            "{name}: {text}"
-        );
+        let why = match name {
+            "hidden" => "the index hides what `.gitignore` is on disk",
+            _ => "`.gitignore` is not as `develop` has it",
+        };
+        assert!(text.contains(why), "{name}: {text}");
     }
 }
 
