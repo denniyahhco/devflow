@@ -19,6 +19,9 @@ use std::path::Path;
 /// The subject of the one commit `init` makes.
 const COMMIT_SUBJECT: &str = "chore: ignore DevFlow and GSD run files";
 
+/// What the texts call the checkout `init` runs in.
+const IN_THE_PROJECT: &str = "the project's directory";
+
 /// Why `init` stopped before its first change, and what to do about it.
 #[derive(Debug)]
 struct Refusal {
@@ -151,9 +154,21 @@ fn decide(root: &Path, flag: Option<&str>, env: Option<&OsStr>) -> Result<Plan, 
     let again = rerun(flag);
     // 2. HEAD: a branch with a commit.
     let Some(checked_out) = checked_out(root) else {
+        // Which branch is the operator's to say, so this is about any that has the file.
+        let branches: Vec<_> = local_branches(root)?
+            .iter()
+            .map(|name| Revision::local_branch(name))
+            .collect();
+        let aside = setup::settings_aside(root, IN_THE_PROJECT, &branches);
+        let first = aside.map(|aside| {
+            format!("Before a branch that has a `{DEVFLOW_TOML}` of its own, {aside}. ")
+        });
         return Err(Refusal::new(
             "HEAD is detached, so no branch is checked out",
-            format!("Check one out with `git switch <branch>`, then run `{again}` again."),
+            format!(
+                "{}Check one out with `git switch <branch>`, then run `{again}` again.",
+                first.unwrap_or_default()
+            ),
         ));
     };
     let head = head_commit(root);
@@ -291,12 +306,15 @@ fn decide(root: &Path, flag: Option<&str>, env: Option<&OsStr>) -> Result<Plan, 
 /// commit is made there, and what is left for `init` is `devflow.toml`.
 fn base_not_checked_out(root: &Path, base: &str, missing: &[&str], again: &str) -> Refusal {
     let switch = format!("`git switch {}`", shell_word(base));
+    let to_base = [Revision::local_branch(base)];
+    let aside = || setup::settings_aside(root, IN_THE_PROJECT, &to_base);
     let place = match base_holder(root, base) {
         BaseHolder::Nowhere => {
             return Refusal::new(
                 format!("`{base}` lacks ignore rules, and `{base}` is not checked out"),
                 format!(
-                    "init commits them on the branch that is. Run {switch}, then `{again}` again."
+                    "init commits them on the branch that is. {}, then `{again}` again.",
+                    setup::sentence(setup::after(aside().as_deref(), &format!("run {switch}")))
                 ),
             );
         }
@@ -307,7 +325,11 @@ fn base_not_checked_out(root: &Path, base: &str, missing: &[&str], again: &str) 
                      that is gone"
                 ),
                 format!(
-                    "Run `git worktree prune` to forget it, then {switch}, then `{again}` again."
+                    "{}, then {switch}, then `{again}` again.",
+                    setup::sentence(setup::after(
+                        aside().as_deref(),
+                        "run `git worktree prune` to forget it"
+                    ))
                 ),
             );
         }
@@ -765,17 +787,23 @@ fn no_base(root: &Path) -> Result<Refusal, Refusal> {
          `devflow init`."
             .to_string()
     } else if is_here {
+        let main = Revision::local_branch(MAIN);
+        let (_, aside) = setup::place_to_join(root, DEVELOP, &main);
+        let merge = format!("run `git switch {DEVELOP}` and `git merge {main}`");
         format!(
-            "Only `{MAIN}` has it. Bring the planning files to `{DEVELOP}`, for example with `git \
-             switch {DEVELOP}` and `git merge {}`, then run `devflow init`.",
-            Revision::local_branch(MAIN)
+            "Only `{MAIN}` has it. To bring the planning files to `{DEVELOP}`, you can {}. Then \
+             run `devflow init`.",
+            setup::after(aside.as_deref(), &merge)
         )
     } else {
+        let main = Revision::local_branch(MAIN);
+        let make = format!("run `git switch -c {DEVELOP} {main}`");
+        let aside = setup::settings_aside(root, IN_THE_PROJECT, &[main]);
         format!(
             "Only `{MAIN}` has it, and DevFlow needs an integration branch other than `{MAIN}`, \
              the production branch. Making one changes this repository's branching model. To do \
-             it, run `git switch -c {DEVELOP} {}`, then `devflow init`.",
-            Revision::local_branch(MAIN)
+             it, {}, then `devflow init`.",
+            setup::after(aside.as_deref(), &make)
         )
     };
     Ok(Refusal::new(why, way_on))
@@ -799,14 +827,21 @@ fn unusable(root: &Path, name: &str, again: &str) -> Option<String> {
 /// The local branches with a planning config that could be the base: not `main` and no
 /// phase branch.
 fn candidates(root: &Path) -> Result<Vec<String>, Refusal> {
+    let phase_branches = format!("{}phase-", devflow_core::config::FEATURE_PREFIX);
+    Ok(local_branches(root)?
+        .into_iter()
+        .filter(|name| name != devflow_core::config::MAIN && !name.starts_with(&phase_branches))
+        .filter(|name| tracks_planning_config(root, &Revision::local_branch(name)))
+        .collect())
+}
+
+/// The names of the local branches.
+fn local_branches(root: &Path) -> Result<Vec<String>, Refusal> {
     let refs = setup::git_read(root, &["for-each-ref", "--format=%(refname)", "refs/heads"]);
     let refs = refs.map_err(Refusal::unanswered)?;
-    let phase_branches = format!("{}phase-", devflow_core::config::FEATURE_PREFIX);
     Ok(String::from_utf8_lossy(&refs)
         .lines()
         .filter_map(|full| full.strip_prefix("refs/heads/"))
-        .filter(|name| *name != devflow_core::config::MAIN && !name.starts_with(&phase_branches))
-        .filter(|name| tracks_planning_config(root, &Revision::local_branch(name)))
         .map(str::to_string)
         .collect())
 }
@@ -1116,7 +1151,7 @@ fn push_notice(root: &Path, base: &str) -> Option<String> {
     let by_request =
         format!("If `{base}` is protected, take the commit there with a pull request.");
     if let Some(standing) = standing
-        && let Some(step) = setup::merge_step(base, standing, &base_holder(root, base))
+        && let Some(step) = setup::merge_step_at(root, base, standing)
     {
         let behind = setup::behind_origin(base, standing);
         return Some(if standing.ahead == 0 {

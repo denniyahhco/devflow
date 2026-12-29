@@ -668,6 +668,16 @@ pub(crate) enum BaseHolder {
 }
 
 impl BaseHolder {
+    /// What a text calls the checkout that a printed command for `base` changes, as
+    /// [`base_checkout`] picks it.
+    pub(crate) fn place(&self, base: &str) -> String {
+        match self {
+            Self::UnderRoot(path) if path != Path::new(".") => format!("`{}`", path.display()),
+            Self::Elsewhere => format!("the worktree that has `{base}` checked out"),
+            _ => "the project's directory".to_string(),
+        }
+    }
+
     /// The instruction to run `git <args>` where `base` is checked out, or
     /// `None` when no worktree has it.
     pub(crate) fn run_there(&self, base: &str, args: &str) -> Option<String> {
@@ -692,22 +702,31 @@ impl BaseHolder {
 /// The worktree of the repository at `project_root` that has `base` checked out.
 /// Git lists real paths, so the root is resolved before the two are compared.
 pub(crate) fn base_holder(project_root: &Path, base: &str) -> BaseHolder {
+    base_checkout(project_root, base).0
+}
+
+/// [`base_holder`], and the directory whose files a printed command for `base` changes: the
+/// worktree that has it, else the project root, where the command switches to it. That
+/// directory is for a look into it and never for a text, since it can be an absolute path
+/// outside the project (WR-02).
+pub(crate) fn base_checkout(project_root: &Path, base: &str) -> (BaseHolder, PathBuf) {
     let holder = worktree::list(project_root)
         .unwrap_or_default()
         .into_iter()
         .find(|worktree| worktree.branch.as_deref() == Some(base));
     let Some(holder) = holder else {
-        return BaseHolder::Nowhere;
+        return (BaseHolder::Nowhere, project_root.to_path_buf());
     };
     if matches!(holder.path.try_exists(), Ok(false)) {
-        return BaseHolder::Gone;
+        return (BaseHolder::Gone, project_root.to_path_buf());
     }
     let real = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    match real(&holder.path).strip_prefix(real(project_root)) {
+    let place = match real(&holder.path).strip_prefix(real(project_root)) {
         Ok(path) if path.as_os_str().is_empty() => BaseHolder::UnderRoot(PathBuf::from(".")),
         Ok(path) => BaseHolder::UnderRoot(path.to_path_buf()),
         Err(_) => BaseHolder::Elsewhere,
-    }
+    };
+    (place, holder.path)
 }
 
 /// `text` as one word for `sh`: as it is when no character is special there,
@@ -728,24 +747,33 @@ pub(crate) fn shell_word(text: &str) -> String {
 /// string reaches operator output). Names refs, commands and a path relative
 /// to the project root only. The commands name origin's branch by its full ref, and
 /// the fetch says where it goes, so a tag of the same name is not taken for it (#658).
+/// `aside` goes before the command; [`crate::setup::place_to_join`] gives it and `holder`.
 pub(crate) fn stale_base_message(
     base: &str,
     remote_ref: &str,
     count: u32,
     holder: &BaseHolder,
+    aside: Option<&str>,
 ) -> String {
+    use crate::setup::after;
     let (local, remote) = (Revision::local_branch(base), Revision::origin_branch(base));
     let (base_word, remote_word) = (shell_word(base), shell_word(remote.as_str()));
     let (why, way_on) = match holder.run_there(base, &format!("merge --ff-only {remote_word}")) {
-        Some(there) => ("it is checked out", format!("To update it, {there}")),
+        Some(there) => (
+            "it is checked out",
+            format!("To update it, {}", after(aside, &there)),
+        ),
         None => {
             let refspec = shell_word(&format!("+{local}:{remote}"));
+            let update = format!(
+                "run `git fetch {ORIGIN} {refspec} && git checkout {base_word} && git merge \
+                 --ff-only {remote_word}`"
+            );
             (
                 "it is currently checked out, or the fast-forward itself failed",
                 format!(
-                    "Switch off `{base}` if it is currently checked out, then run `git fetch \
-                     {ORIGIN} {refspec} && git checkout {base_word} && git merge --ff-only \
-                     {remote_word}`"
+                    "Switch off `{base}` if it is currently checked out, then {}",
+                    after(aside, &update)
                 ),
             )
         }
@@ -761,19 +789,30 @@ pub(crate) fn stale_base_message(
 /// [`stale_base_message`]. Where a worktree holds the base it names the merge
 /// that keeps both sides, and the pull request a protected base needs instead.
 /// Where none does, no command may move another branch: `git branch -f` moves the
-/// base alone, and git refuses it once a worktree has the base (#658).
-pub(crate) fn diverged_base_message(base: &str, remote_ref: &str, holder: &BaseHolder) -> String {
+/// base alone, and git refuses it once a worktree has the base (#658). It touches no file, so
+/// `aside` goes before the other command only.
+pub(crate) fn diverged_base_message(
+    base: &str,
+    remote_ref: &str,
+    holder: &BaseHolder,
+    aside: Option<&str>,
+) -> String {
+    use crate::setup::after;
     let remote = Revision::origin_branch(base);
     let (base_word, remote_word) = (shell_word(base), shell_word(remote.as_str()));
     let way_on = match holder.run_there(base, &format!("merge {remote_word}")) {
         Some(there) => format!(
-            "It is checked out, so to join the two {there}, or, where `{base}` is protected, \
-             push its local commits through a pull request instead"
+            "It is checked out, so to join the two {}, or, where `{base}` is protected, push its \
+             local commits through a pull request instead",
+            after(aside, &there)
         ),
         None => format!(
-            "Resolve manually (e.g. `git checkout {base_word} && git rebase {remote_word}`, \
-             or `git branch -f {base_word} {remote_word}` if `{base}`'s local commits are \
-             disposable)"
+            "To keep `{base}`'s local commits, {}. If they are disposable, run `git branch -f \
+             {base_word} {remote_word}` instead",
+            after(
+                aside,
+                &format!("run `git checkout {base_word} && git rebase {remote_word}`")
+            )
         ),
     };
     format!(
@@ -960,10 +999,13 @@ fn ensure_base_ref_current_to(
         }
         BaseRefCurrency::Diverged => {
             let remote_ref = format!("{ORIGIN}/{base}");
+            let origin = Revision::origin_branch(base);
+            let (holder, aside) = crate::setup::place_to_join(project_root, base, &origin);
             Err(CliError::Message(diverged_base_message(
                 base,
                 &remote_ref,
-                &base_holder(project_root, base),
+                &holder,
+                aside.as_deref(),
             )))
         }
         BaseRefCurrency::Behind { count } => {
@@ -993,11 +1035,14 @@ fn ensure_base_ref_current_to(
                     }
                 }
             }
+            let origin = Revision::origin_branch(base);
+            let (holder, aside) = crate::setup::place_to_join(project_root, base, &origin);
             Err(CliError::Message(stale_base_message(
                 base,
                 &remote_ref,
                 count,
-                &base_holder(project_root, base),
+                &holder,
+                aside.as_deref(),
             )))
         }
     }
@@ -4090,7 +4135,8 @@ mod tests {
                 "develop",
                 "origin/develop",
                 1,
-                &BaseHolder::UnderRoot(PathBuf::from("."))
+                &BaseHolder::UnderRoot(PathBuf::from(".")),
+                None
             ),
             "a base behind its remote must get the stale-base refusal"
         );
@@ -4437,7 +4483,8 @@ mod tests {
         tagged(root, &commit_of(root, "HEAD"));
         tagged(remote.path(), &commit_of(remote.path(), "HEAD"));
         advance_remote(remote.path(), "remote.txt");
-        let message = stale_base_message("develop", "origin/develop", 1, &BaseHolder::Nowhere);
+        let message =
+            stale_base_message("develop", "origin/develop", 1, &BaseHolder::Nowhere, None);
         wrong.extend(follow(root, remote.path(), &message));
 
         // It is behind or has diverged where a worktree holds it, also a deleted one.
@@ -4452,6 +4499,114 @@ mod tests {
             wrong.extend(follow(root, remote.path(), &refusal(root)));
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// #659 B: whoever follows a refusal of `start` keeps an untracked `devflow.toml` that git
+    /// ignores, wherever the base is checked out: at the root, below it, outside it, in a
+    /// worktree that is gone, or nowhere. Each command is followed in a fixture of its own.
+    /// Control: with the words about the file left out, the same command loses the bytes, all but
+    /// `git branch -f`, which touches no file. Second control: a file only in the project's
+    /// directory is not named for a merge in another worktree.
+    #[test]
+    fn no_command_of_start_replaces_an_untracked_devflow_toml() {
+        const MINE: &str = "capture_retention = 7\n";
+        const ASIDE: &str = "move `devflow.toml` out of ";
+        for (diverged, holder, number) in [
+            (false, "root", 0),
+            (true, "root", 0),
+            (false, "below", 0),
+            (true, "below", 0),
+            (false, "outside", 0),
+            (true, "outside", 0),
+            (false, "gone", 0),
+            (true, "gone", 0),
+            (false, "nowhere", 0),
+            (true, "nowhere", 0),
+            (true, "nowhere", 1),
+        ] {
+            let case = format!("diverged: {diverged}, held at: {holder}, command {number}");
+            for heeds in [true, false] {
+                let outside = tempfile::tempdir().unwrap();
+                let (remote, local) = currency_fixture();
+                let root = local.path();
+                std::fs::write(
+                    remote.path().join("devflow.toml"),
+                    "capture_retention = 3\n",
+                )
+                .unwrap();
+                advance_remote(remote.path(), "remote.txt");
+                if diverged {
+                    advance_remote(root, "local.txt");
+                }
+                let mut there = root.to_path_buf();
+                if holder != "root" {
+                    run_git(root, &["checkout", "-q", "-b", "other"]);
+                    let at = match holder {
+                        "outside" => outside.path().join("elsewhere"),
+                        _ => root.join(".worktrees/phase-07"),
+                    };
+                    if holder != "nowhere" {
+                        run_git(
+                            root,
+                            &["worktree", "add", "-q", at.to_str().unwrap(), "develop"],
+                        );
+                    }
+                    if holder == "gone" {
+                        std::fs::remove_dir_all(&at).unwrap();
+                    } else if holder != "nowhere" {
+                        there = at;
+                    }
+                }
+                std::fs::write(root.join(".git/info/exclude"), "devflow.toml\n").unwrap();
+                let refuse = || {
+                    if diverged || holder != "nowhere" {
+                        return refusal(root);
+                    }
+                    run_git(root, &["fetch", "-q", "origin"]);
+                    stale_message_for(root)
+                };
+                if there != root {
+                    std::fs::write(root.join("devflow.toml"), MINE).unwrap();
+                    let message = refuse();
+                    assert!(!message.contains(ASIDE), "{case}: {message}");
+                }
+                let file = there.join("devflow.toml");
+                std::fs::write(&file, MINE).unwrap();
+
+                let message = refuse();
+                let kept_at = outside.path().join("kept.toml");
+                let says_so = message.contains(ASIDE);
+                if says_so && heeds {
+                    std::fs::rename(&file, &kept_at).unwrap();
+                }
+                let named = message.split('`').skip(1).step_by(2);
+                let mut commands: Vec<_> =
+                    named.filter(|quoted| quoted.starts_with("git ")).collect();
+                if holder == "nowhere" {
+                    commands = vec![commands[number]];
+                }
+                for command in commands {
+                    let at = if holder == "outside" { &there } else { root };
+                    let out = run_copied(at, command);
+                    assert!(out.status.success(), "{case}: {command}: {out:?}");
+                }
+                let kept = [&file, &kept_at]
+                    .iter()
+                    .any(|path| std::fs::read_to_string(path).is_ok_and(|text| text == MINE));
+                let touches_no_file = number == 1;
+                assert_eq!(kept, heeds || touches_no_file, "{case}: {message}");
+                assert!(ensure_base_ref_current(root, "develop").is_ok(), "{case}");
+            }
+        }
+    }
+
+    /// The refusal of a `develop` that is behind and that no worktree has, which `start` gives
+    /// when its fast-forward failed.
+    fn stale_message_for(root: &Path) -> String {
+        let origin = Revision::origin_branch("develop");
+        let (holder, aside) = crate::setup::place_to_join(root, "develop", &origin);
+        assert_eq!(holder, BaseHolder::Nowhere);
+        stale_base_message("develop", "origin/develop", 1, &holder, aside.as_deref())
     }
 
     /// IN-02 (#655): the git commands the refusals and `cleanup` and `discard` print hold a
@@ -4471,10 +4626,10 @@ mod tests {
                 crate::commands::ensure_base_is_a_local_branch(dir.path(), base, "a test")
                     .unwrap_err()
                     .to_string(),
-                stale_base_message(base, &remote, 2, &BaseHolder::Nowhere),
-                stale_base_message(base, &remote, 2, &BaseHolder::Elsewhere),
-                diverged_base_message(base, &remote, &BaseHolder::Nowhere),
-                diverged_base_message(base, &remote, &BaseHolder::Elsewhere),
+                stale_base_message(base, &remote, 2, &BaseHolder::Nowhere, None),
+                stale_base_message(base, &remote, 2, &BaseHolder::Elsewhere, None),
+                diverged_base_message(base, &remote, &BaseHolder::Nowhere, None),
+                diverged_base_message(base, &remote, &BaseHolder::Elsewhere, None),
                 crate::commands::recreate_base(base),
             ]
             .join("\n")
