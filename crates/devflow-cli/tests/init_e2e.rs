@@ -1604,3 +1604,218 @@ fn two_inits_at_once_leave_one_commit_and_one_line() {
         "base_branch = \"develop\"\n"
     );
 }
+
+/// IN-51: a base that `devflow.toml` names and that never had planning files is more likely
+/// the wrong name than a branch to repair, so `doctor` and `init` say how to change the
+/// name first. Following that ends in a set-up project.
+#[test]
+fn a_named_base_without_planning_files_may_be_the_wrong_name() {
+    let home = HermeticHome::new();
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    plain_repo(root, "trunk");
+    git(root, &["switch", "-q", "-c", "develop"]);
+    commit_planning_files(root);
+    write(root, "devflow.toml", "base_branch = \"trunk\"\n");
+
+    let text = refused(&home, &[], root);
+    for text in [&doctor_base_repair(&home, root), &text] {
+        assert_says(text, &["remove that line and run `devflow init`"]);
+        let (name, file) = (
+            text.find("set `base_branch`"),
+            text.find("correct `.planning"),
+        );
+        assert!(name.is_some() && name < file, "{text}");
+    }
+    // Control: a name given with `--base` is not in the file.
+    std::fs::remove_file(root.join("devflow.toml")).unwrap();
+    let by_flag = refused(&home, &["--base", "trunk"], root);
+    assert_never_says(&by_flag, &["remove that line"]);
+    init_ok(&home, &[], root);
+    assert_eq!(doctor_problems(&home, root), Vec::<String>::new());
+}
+
+/// IN-52: during a merge, a cherry-pick or a revert git refuses to commit one path, or the
+/// commit would end the revert. So `init` says so before it writes. Control: with nothing to
+/// commit it goes on, and leaves the merge as it is.
+#[test]
+fn init_makes_no_commit_during_a_merge_a_pick_or_a_revert() {
+    let begin: [(&str, &str, Edit); 3] = [
+        ("MERGE_HEAD", "`git merge --abort`", |root| {
+            git(root, &["merge", "-q", "--no-commit", "--no-ff", "side"]);
+        }),
+        ("CHERRY_PICK_HEAD", "`git cherry-pick --abort`", |root| {
+            // Empty, so git stops and exits 1.
+            git_answer(root, &["cherry-pick", "side"]);
+        }),
+        ("REVERT_HEAD", "`git revert --abort`", |root| {
+            git(root, &["revert", "-n", "develop"]);
+            git(root, &["checkout", "-q", "HEAD", "--", "."]);
+        }),
+    ];
+    for (marker, abort, begin) in begin {
+        for has_rules in [false, true] {
+            let home = HermeticHome::new();
+            let repo = tempfile::tempdir().unwrap();
+            let root = repo.path();
+            gsd_repo(root, "develop");
+            if has_rules {
+                commit(root, ".gitignore", RULES);
+            }
+            git(root, &["switch", "-q", "-c", "side"]);
+            git(root, &["commit", "-q", "--allow-empty", "-m", "side"]);
+            git(root, &["switch", "-q", "develop"]);
+            commit(root, "README.md", "another project\n");
+            begin(root);
+            let marked = root.join(".git").join(marker);
+            assert!(marked.exists(), "control: no {marker}");
+            assert_eq!(git_answer(root, &["status", "--porcelain"]), "");
+
+            if has_rules {
+                init_ok(&home, &[], root);
+                assert!(marked.exists(), "init ended it: {marker}");
+                continue;
+            }
+            let text = refused(&home, &[], root);
+            assert_says(&text, &["is in progress", abort]);
+            follow_all(root, &text);
+            init_ok(&home, &[], root);
+        }
+    }
+}
+
+/// IN-52: git does not add an untracked `.gitignore` that a rule outside the project
+/// ignores, however often `init` is run. The rule is the operator's to remove. Control: a
+/// tracked one is not ignored.
+#[test]
+fn init_refuses_a_gitignore_that_git_ignores() {
+    for tracked in [false, true] {
+        let home = HermeticHome::new();
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        gsd_repo(root, "develop");
+        if tracked {
+            commit(root, ".gitignore", "target/\n");
+        }
+        write(root, ".git/info/exclude", ".gitignore\n");
+        if !tracked {
+            let text = refused(&home, &[], root);
+            assert_says(&text, &["git ignores `.gitignore`"]);
+            // The command names the rule and its file.
+            follow_all(root, &text);
+            write(root, ".git/info/exclude", "");
+        }
+        init_ok(&home, &[], root);
+    }
+}
+
+/// IN-53: a `.gitignore` that the index hides may have no change at all, and `git status`
+/// shows none. So `init` names the flag and the command that clears it, for a sparse
+/// checkout too. Each is followed to a set-up project.
+#[test]
+fn init_names_what_hides_the_gitignore() {
+    let hide: [(&str, &str, Edit); 3] = [
+        ("S", "`git sparse-checkout add /.gitignore`", |root| {
+            let only = ["/README.md", "/.planning/"];
+            git(
+                root,
+                &[&["sparse-checkout", "set", "--no-cone"][..], &only].concat(),
+            );
+            assert!(!root.join(".gitignore").exists(), "control: not sparse");
+        }),
+        (
+            "S",
+            "`git update-index --no-skip-worktree .gitignore`",
+            |root| git(root, &["update-index", "--skip-worktree", ".gitignore"]),
+        ),
+        (
+            "h",
+            "`git update-index --no-assume-unchanged .gitignore`",
+            |root| git(root, &["update-index", "--assume-unchanged", ".gitignore"]),
+        ),
+    ];
+    for (tag, command, hide) in hide {
+        let home = HermeticHome::new();
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        gsd_repo(root, "develop");
+        commit(root, ".gitignore", "target/\n");
+        hide(root);
+        let flagged = git_answer(root, &["ls-files", "-v", ".gitignore"]);
+        assert_eq!(flagged, format!("{tag} .gitignore\n"), "control");
+        assert_eq!(git_answer(root, &["status", "--porcelain"]), "");
+
+        let text = refused(&home, &[], root);
+        assert_says(&text, &["`git ls-files -v .gitignore`", command]);
+        assert_never_says(&text, &["Commit the change"]);
+        follow_all(root, &text);
+        init_ok(&home, &[], root);
+        assert_eq!(doctor_problems(&home, root), Vec::<String>::new());
+    }
+}
+
+/// IN-54: a branch name git accepts can hold what a shell would split or run. Each command
+/// is run by a shell as it is printed.
+#[test]
+fn printed_commands_quote_the_branch_name() {
+    const NAME: &str = "a;b$(id)";
+    let home = HermeticHome::new();
+    let dir = tempfile::tempdir().unwrap();
+    let (origin, root) = (&dir.path().join("origin"), &dir.path().join("project"));
+    std::fs::create_dir(origin).unwrap();
+    plain_repo(origin, "main");
+    git(origin, &["switch", "-q", "-c", NAME]);
+    commit_planning_files(origin);
+    git(origin, &["switch", "-q", "main"]);
+    clone(origin, root);
+    let args = ["--base", NAME];
+
+    // Made from origin's, checked out, and pushed.
+    follow_all(root, &refused(&home, &args, root));
+    let text = refused(&home, &args, root);
+    assert_says(&text, &["`devflow init --base 'a;b$(id)'`"]);
+    follow_all(root, &text);
+    let text = init_ok(&home, &args, root);
+    assert_says(&text, &["`git push -u origin 'a;b$(id)'`"]);
+    let repair = doctor_unpushed(&home, root)["repair"].to_string();
+    assert_says(&repair, &["`git push origin 'a;b$(id)'`"]);
+    follow_all(root, &text);
+    assert_eq!(doctor_unpushed(&home, root)["severity"], "ok");
+}
+
+/// IN-54: `init` takes the project's path, and the commands it prints are for that
+/// directory. Run from another one, it says to go there.
+#[test]
+fn init_from_another_directory_says_where_its_commands_run() {
+    let home = HermeticHome::new();
+    let dir = tempfile::tempdir().unwrap();
+    let (origin, root) = (&dir.path().join("origin"), &dir.path().join("my project"));
+    let elsewhere = dir.path().join("elsewhere");
+    for made in [origin, &elsewhere] {
+        std::fs::create_dir(made).unwrap();
+    }
+    gsd_repo(origin, "develop");
+    clone(origin, root);
+    git(root, &["switch", "-q", "-c", "topic"]);
+    let from = |dir: &Path, project: &str| {
+        let mut command = common::hermetic_devflow(&home);
+        command.args(["init", project]).current_dir(dir);
+        command.env("DEVFLOW_BASE_BRANCH", "");
+        command
+    };
+    let there = "`cd '../my project'`";
+
+    let text = refused_by(from(&elsewhere, "../my project"), &[root]);
+    assert_says(&text, &["`git switch develop`", there]);
+    let text = refused_by(from(root, "."), &[root]);
+    assert_never_says(&text, &["`cd "]);
+    git(root, &["switch", "-q", "develop"]);
+    let (ok, text) = run(from(&elsewhere, "../my project"));
+    assert!(ok, "{text}");
+    assert_says(&text, &[PUSH, there]);
+
+    // Where it is no project directory, going there does not help.
+    std::fs::create_dir(root.join("sub")).unwrap();
+    let text = refused_by(from(&elsewhere, "../my project/sub"), &[root]);
+    assert_never_says(&text, &["`cd "]);
+}
