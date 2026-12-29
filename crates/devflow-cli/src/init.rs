@@ -54,8 +54,8 @@ struct Plan {
     base: String,
     /// The new root `.gitignore`. `None` when the base needs no line.
     ignore: Option<Vec<u8>>,
-    /// The new `devflow.toml`.
-    settings: Vec<u8>,
+    /// The new `devflow.toml`. `None` when it names the base already.
+    settings: Option<Vec<u8>>,
     /// The commit `HEAD` is on, which tells afterwards whether git made one.
     head: Option<String>,
 }
@@ -73,44 +73,180 @@ pub(crate) fn init(project: &Path, base: Option<&str>) -> Result<(), CliError> {
 
 /// Every check of `init`, in order, and what they leave to write. It changes nothing.
 fn decide(root: &Path, flag: Option<&str>) -> Result<Plan, Refusal> {
-    if std::fs::symlink_metadata(root.join(DEVFLOW_TOML)).is_ok() {
-        return Err(Refusal::new(
-            "devflow.toml is there already",
-            "Set `base_branch` in it to the branch that holds the planning files.",
-        ));
-    }
-    let base = choose_base(root, flag, None)?;
+    // Read before the base is chosen, with `--base` too: `start` refuses a broken file
+    // whatever branch it would name.
+    let settings = setup::read_settings(root).map_err(|why| {
+        let way_on = format!(
+            "To fix it, {}, then run `devflow init` again.",
+            setup::CORRECT_SETTINGS
+        );
+        Refusal::new(format!("devflow.toml {why}"), way_on)
+    })?;
+    let set = settings
+        .as_ref()
+        .and_then(|(_, parsed)| parsed.base_branch.as_deref());
+    let base = choose_base(root, flag, set)?;
+    ensure_planning_config(root, &base)?;
+    let settings = match (&settings, set) {
+        (None, _) => {
+            let value = toml::Value::String(base.clone());
+            Some(format!("base_branch = {value}\n").into_bytes())
+        }
+        (Some(_), Some(set)) if set == base => None,
+        (Some(_), _) => {
+            return Err(Refusal::new(
+                "devflow.toml is there already",
+                format!("Set `base_branch` in it to `{base}`."),
+            ));
+        }
+    };
     Ok(Plan {
         ignore: decide_ignore_file(root, &base)?,
-        settings: format!("base_branch = {}\n", toml::Value::String(base.clone())).into_bytes(),
+        settings,
         head: head_commit(root),
         base,
     })
 }
 
-/// The branch phases start from: `flag`, else `develop`.
-fn choose_base(root: &Path, flag: Option<&str>, _set: Option<&str>) -> Result<String, Refusal> {
+/// The branch phases start from (D-02): `flag`, else `set`, which is what `devflow.toml`
+/// names, when it can be a base, else `develop` when it has the planning files, else the
+/// only branch that has them. The checked-out branch gets no preference, because every
+/// topic branch has those files too. More than one is a question for the operator, and so
+/// is a lone one while `develop` waits at origin.
+fn choose_base(root: &Path, flag: Option<&str>, set: Option<&str>) -> Result<String, Refusal> {
+    use devflow_core::config::{DEVELOP, MAIN, validate_base_branch};
+    let is_branch = |name: &str| setup::ref_exists(root, &Revision::local_branch(name));
     if let Some(name) = flag {
-        devflow_core::config::validate_base_branch(name)
-            .map_err(|why| Refusal::new(format!("--base: {why}"), ""))?;
-        if !setup::ref_exists(root, &Revision::local_branch(name)) {
-            return Err(Refusal::new(
-                format!("`{name}` (from --base) is not a local branch"),
-                "",
-            ));
+        validate_base_branch(name).map_err(|why| Refusal::new(format!("--base: {why}"), ""))?;
+        if !is_branch(name) {
+            let way_on = match setup::branch_from_origin(root, name) {
+                Some(command) => format!("Run `{command}`, then `devflow init --base {name}`."),
+                None => "Name a local branch that holds the planning files.".to_string(),
+            };
+            let why = format!("`{name}` (from --base) is not a local branch");
+            return Err(Refusal::new(why, way_on));
         }
         return Ok(name.to_string());
     }
-    let develop = devflow_core::config::DEVELOP;
-    if tracks_planning_config(root, develop) {
-        return Ok(develop.to_string());
+    if let Some(name) = set
+        && validate_base_branch(name).is_ok()
+        && is_branch(name)
+    {
+        return Ok(name.to_string());
     }
-    Err(Refusal::new(
-        "only `main` holds the planning files, and DevFlow needs an integration branch other \
-         than `main`, the production branch",
-        "Making one changes this repository's branching model. To do it, run \
-         `git switch -c develop main`, then `devflow init`.",
+    if tracks_planning_config(root, DEVELOP) {
+        return Ok(DEVELOP.to_string());
+    }
+
+    let mut candidates = candidates(root)?;
+    let develop_from_origin = setup::branch_from_origin(root, DEVELOP);
+    if candidates.len() == 1 && develop_from_origin.is_none() {
+        return Ok(candidates.remove(0));
+    }
+    // No base. A branch that waits at origin comes before anything else `init` could say:
+    // a new `develop` could diverge from that one (D-11).
+    let from_origin = set
+        .and_then(|name| Some((name, setup::branch_from_origin(root, name)?)))
+        .or(develop_from_origin.map(|command| (DEVELOP, command)));
+    let config = setup::CONFIG_PATH;
+    let mut refusal = if !candidates.is_empty() {
+        let names: Vec<_> = candidates.iter().map(|name| format!("`{name}`")).collect();
+        let why = format!(
+            "which branch phases start from is not clear: `{config}` is on {}",
+            names.join(", ")
+        );
+        let by_name = "ame that branch with `devflow init --base <branch>`.";
+        match from_origin {
+            Some((name, command)) => Refusal::new(
+                format!("{why}, and `{name}` is only at origin in this clone"),
+                format!("Run `{command}`, then `devflow init`. Or n{by_name}"),
+            ),
+            None => Refusal::new(why, format!("N{by_name}")),
+        }
+    } else if let Some((name, command)) = from_origin {
+        Refusal::new(
+            format!("`{name}`, the branch phases start from, is only at origin in this clone"),
+            format!("Run `{command}`, then `devflow init`."),
+        )
+    } else if !tracks_planning_config(root, MAIN) {
+        Refusal::new(
+            format!("no local branch that phases can start from holds GSD's `{config}`"),
+            "Set the project up with GSD's `/gsd-new-project` and commit its `.planning/`, then \
+             run `devflow init`.",
+        )
+    } else if is_branch(DEVELOP) {
+        Refusal::new(
+            format!("`{DEVELOP}` has no `{config}`, only `{MAIN}` has it"),
+            format!(
+                "Bring the planning files to `{DEVELOP}`, for example with `git switch {DEVELOP}` \
+                 and `git merge {MAIN}`, then run `devflow init`."
+            ),
+        )
+    } else {
+        Refusal::new(
+            format!(
+                "only `{MAIN}` holds the planning files, and DevFlow needs an integration branch \
+                 other than `{MAIN}`, the production branch"
+            ),
+            format!(
+                "Making one changes this repository's branching model. To do it, run \
+                 `git switch -c {DEVELOP} {MAIN}`, then `devflow init`."
+            ),
+        )
+    };
+    // A `develop` that is not here yet is the branch the text above is about.
+    if let Some(note) = set
+        .filter(|name| *name != DEVELOP)
+        .and_then(|name| unusable(root, name))
+    {
+        refusal.way_on = format!("{} {note}", refusal.way_on);
+    }
+    Err(refusal)
+}
+
+/// Why the `name` that `devflow.toml` sets cannot be the base, and `doctor`'s repair. `None`
+/// when it can, or when it only has to be made from origin.
+fn unusable(root: &Path, name: &str) -> Option<String> {
+    let why = match devflow_core::config::validate_base_branch(name) {
+        Err(why) => why,
+        Ok(()) if setup::ref_exists(root, &Revision::local_branch(name)) => return None,
+        Ok(()) if setup::branch_from_origin(root, name).is_some() => return None,
+        Ok(()) => format!("`{name}` is not a local branch"),
+    };
+    let repair = setup::another_base_repair(crate::preflight::StartBaseSource::File);
+    Some(format!(
+        "Also correct the `base_branch` in devflow.toml: {why}. To do that, {repair}."
     ))
+}
+
+/// The local branches with a planning config that could be the base: not `main` and no
+/// phase branch.
+fn candidates(root: &Path) -> Result<Vec<String>, Refusal> {
+    let refs = setup::git_read(root, &["for-each-ref", "--format=%(refname)", "refs/heads"]);
+    let refs = refs.map_err(Refusal::unanswered)?;
+    let phase_branches = format!("{}phase-", devflow_core::config::FEATURE_PREFIX);
+    Ok(String::from_utf8_lossy(&refs)
+        .lines()
+        .filter_map(|full| full.strip_prefix("refs/heads/"))
+        .filter(|name| *name != devflow_core::config::MAIN && !name.starts_with(&phase_branches))
+        .filter(|name| tracks_planning_config(root, name))
+        .map(str::to_string)
+        .collect())
+}
+
+/// D-09: refuse a base whose planning config `start` and `doctor` would not accept.
+fn ensure_planning_config(root: &Path, base: &str) -> Result<(), Refusal> {
+    let config = setup::base_config(root, &Revision::local_branch(base));
+    match setup::config_fault(&config.map_err(Refusal::unanswered)?) {
+        None => Ok(()),
+        Some(fault) => Err(Refusal::new(
+            format!("`{base}` {fault}"),
+            format!(
+                "To fix it, {}, then run `devflow init` again.",
+                setup::config_repair(base)
+            ),
+        )),
+    }
 }
 
 /// Whether the tip of the local branch `name` has a planning config, of whatever content.
@@ -296,25 +432,48 @@ fn write(root: &Path, plan: &Plan, flag: Option<&str>) -> Result<(), String> {
         }
     }
 
-    replace_settings(root, &run_files, &plan.settings).map_err(|err| {
-        let why = format!("devflow.toml could not be replaced ({err})");
-        match committed {
-            Some(_) => stopped_after_commit(root, &why, flag),
-            None => format!(
-                "init stopped: {why}, so devflow.toml was not written. Nothing was committed."
-            ),
-        }
-    })?;
+    if let Some(settings) = &plan.settings {
+        replace_settings(root, &run_files, settings).map_err(|err| {
+            let why = format!("devflow.toml could not be replaced ({err})");
+            match committed {
+                Some(_) => stopped_after_commit(root, &why, flag),
+                None => format!(
+                    "init stopped: {why}, so devflow.toml was not written. Nothing was committed."
+                ),
+            }
+        })?;
+    }
 
     if let Some(name) = committed {
         println!("committed .gitignore on {name}");
     }
     println!(
-        "wrote base_branch to devflow.toml: phases start from `{}`",
+        "devflow.toml names `{}`, the branch phases start from; `devflow doctor` checks the setup",
         plan.base
     );
-    println!("`devflow doctor` checks the setup");
+    if let Some(notice) = push_notice(root, &plan.base) {
+        println!("{notice}");
+    }
     Ok(())
+}
+
+/// D-03: the command that pushes `base`, and why it matters, when origin lacks a commit of it
+/// or the branch. `init` pushes nothing itself. `None` without an `origin`, where there is
+/// nothing to push to and nothing to diverge from.
+fn push_notice(root: &Path, base: &str) -> Option<String> {
+    let remotes = setup::git_read(root, &["remote"]).ok()?;
+    let has_origin = String::from_utf8_lossy(&remotes)
+        .lines()
+        .any(|name| name == "origin");
+    // A count git could not give is no reason to say nothing.
+    let level = setup::commits_ahead_of_origin(root, base) == Ok(Some(0));
+    (has_origin && !level).then(|| {
+        format!(
+            "push `{base}` now: `git push -u origin {base}`. Once `origin/{base}` has a commit \
+             that `{base}` lacks, `devflow start` refuses the two as diverged. If `{base}` is \
+             protected, take the commit there with a pull request."
+        )
+    })
 }
 
 /// The text of an `init` that stopped after its commit: the commit stays, so it is named.
