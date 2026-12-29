@@ -652,6 +652,9 @@ pub(crate) enum BaseHolder {
     /// A worktree outside the project root. A message only describes it, since
     /// its path would be an absolute one (WR-02).
     Elsewhere,
+    /// A worktree whose directory is not there any more. Git still keeps the branch
+    /// from being checked out until the worktree is pruned.
+    Gone,
 }
 
 impl BaseHolder {
@@ -667,6 +670,11 @@ impl BaseHolder {
             Self::Elsewhere => Some(format!(
                 "run `git {args}` in the worktree that has `{base}` checked out"
             )),
+            Self::Gone => Some(format!(
+                "run `git worktree prune`, since the worktree that has `{base}` checked out is \
+                 gone, then `git switch {}` and `git {args}`",
+                shell_word(base)
+            )),
         }
     }
 }
@@ -681,6 +689,9 @@ pub(crate) fn base_holder(project_root: &Path, base: &str) -> BaseHolder {
     let Some(holder) = holder else {
         return BaseHolder::Nowhere;
     };
+    if matches!(holder.path.try_exists(), Ok(false)) {
+        return BaseHolder::Gone;
+    }
     let real = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
     match real(&holder.path).strip_prefix(real(project_root)) {
         Ok(path) if path.as_os_str().is_empty() => BaseHolder::UnderRoot(PathBuf::from(".")),
@@ -4167,6 +4178,29 @@ mod tests {
                 "{command}"
             );
             assert!(message.contains("through a pull request"), "{message}");
+        }
+    }
+
+    /// WR-52: a worktree whose directory was deleted still holds the base, and no command can
+    /// run there. The refusals name the prune first, and all their commands work in turn.
+    #[test]
+    fn the_refusal_commands_work_when_the_worktree_is_gone() {
+        for diverged in [false, true] {
+            let (_remote, local, holder) =
+                held_base_fixture(|root| root.join(".worktrees/phase-07"), diverged);
+            let root = local.path();
+            std::fs::remove_dir_all(holder).unwrap();
+            assert_checkout_is_refused(root);
+
+            let message = refusal(root);
+            let named = message.split('`').skip(1).step_by(2);
+            let commands: Vec<_> = named.filter(|quoted| quoted.starts_with("git ")).collect();
+            assert_eq!(commands[0], "git worktree prune", "{message}");
+            for command in commands {
+                let out = run_copied(root, command);
+                assert!(out.status.success(), "{command}: {out:?}");
+            }
+            assert!(ensure_base_ref_current(root, "develop").is_ok());
         }
     }
 

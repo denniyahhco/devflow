@@ -7,7 +7,7 @@
 //! succeeded they find nothing wrong.
 
 use crate::CliError;
-use crate::preflight::{base_holder, shell_word};
+use crate::preflight::{BaseHolder, base_holder, shell_word};
 use crate::setup::{self, CommittedIgnoreFile, DEVFLOW_TOML, ROOT_IGNORE};
 use devflow_core::git::{GitFlow, Revision, git_command};
 use devflow_core::workflow::{devflow_dir, ensure_devflow_dir};
@@ -196,13 +196,7 @@ fn decide(root: &Path, flag: Option<&str>, env: Option<&OsStr>) -> Result<Plan, 
     };
     // 12. The commit lands on the base.
     if ignore.is_some() && checked_out != at.as_str() {
-        return Err(Refusal::new(
-            format!("`{base}` lacks ignore rules, and `{base}` is not checked out"),
-            format!(
-                "init commits them on the branch that is. Run `git switch {base}`, then `{again}` \
-                 again."
-            ),
-        ));
+        return Err(base_not_checked_out(root, &base, &missing, &again));
     }
     // 13. The tree is clean.
     ensure_clean(root, &base, ignore.as_ref(), &again)?;
@@ -212,6 +206,46 @@ fn decide(root: &Path, flag: Option<&str>, env: Option<&OsStr>) -> Result<Plan, 
         head,
         base,
     })
+}
+
+/// The refusal while `base` lacks the ignore rules `missing` and is not checked out in the
+/// project. Git does not check a branch out twice, so when another worktree has it the
+/// commit is made there, and what is left for `init` is `devflow.toml`.
+fn base_not_checked_out(root: &Path, base: &str, missing: &[&str], again: &str) -> Refusal {
+    let switch = format!("`git switch {}`", shell_word(base));
+    let place = match base_holder(root, base) {
+        BaseHolder::Nowhere => {
+            return Refusal::new(
+                format!("`{base}` lacks ignore rules, and `{base}` is not checked out"),
+                format!(
+                    "init commits them on the branch that is. Run {switch}, then `{again}` again."
+                ),
+            );
+        }
+        BaseHolder::Gone => {
+            return Refusal::new(
+                format!(
+                    "`{base}` lacks ignore rules, and git has `{base}` checked out in a worktree \
+                     that is gone"
+                ),
+                format!(
+                    "Run `git worktree prune` to forget it, then {switch}, then `{again}` again."
+                ),
+            );
+        }
+        BaseHolder::UnderRoot(path) => format!("`{}`", path.display()),
+        BaseHolder::Elsewhere => "outside this directory, see `git worktree list`".to_string(),
+    };
+    Refusal::new(
+        format!(
+            "`{base}` lacks ignore rules, and another worktree has `{base}` checked out ({place})"
+        ),
+        format!(
+            "Add these lines to `{ROOT_IGNORE}` in that worktree and commit it there: {}. Then \
+             run `{again}` again here.",
+            setup::quoted_list(missing)
+        ),
+    )
 }
 
 /// The way on when `base` lacks commits that the last fetched `origin/base` has, and `None`
