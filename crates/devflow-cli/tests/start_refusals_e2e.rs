@@ -2250,6 +2250,7 @@ fn a_no_worktree_start_keeps_the_ignored_settings_its_base_tracks() {
         text.contains("would be overwritten by checkout") && text.contains("devflow.toml"),
         "the refusal does not name the file: {text}"
     );
+    assert!(!text.contains("restored the checkout"), "{text}");
     assert_eq!(git_stdout(root, &["rev-parse", "HEAD"]), head, "{text}");
     assert_eq!(
         git_stdout(root, &["symbolic-ref", "HEAD"]),
