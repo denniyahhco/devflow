@@ -691,7 +691,7 @@ fn base_holder(project_root: &Path, base: &str) -> BaseHolder {
 
 /// `text` as one word for `sh`: as it is when no character is special there,
 /// else in single quotes.
-fn shell_word(text: &str) -> String {
+pub(crate) fn shell_word(text: &str) -> String {
     let plain = |c: char| c.is_ascii_alphanumeric() || "._/-".contains(c);
     if !text.is_empty() && text.chars().all(plain) {
         return text.to_string();
@@ -712,13 +712,15 @@ pub(crate) fn stale_base_message(
     count: u32,
     holder: &BaseHolder,
 ) -> String {
-    let (why, way_on) = match holder.run_there(base, &format!("merge --ff-only {remote_ref}")) {
+    let (base_word, remote_word) = (shell_word(base), shell_word(remote_ref));
+    let (why, way_on) = match holder.run_there(base, &format!("merge --ff-only {remote_word}")) {
         Some(there) => ("it is checked out", format!("To update it, {there}")),
         None => (
             "it is currently checked out, or the fast-forward itself failed",
             format!(
                 "Switch off `{base}` if it is currently checked out, then run `git fetch \
-                 {ORIGIN} {base} && git checkout {base} && git merge --ff-only {remote_ref}`"
+                 {ORIGIN} {base_word} && git checkout {base_word} && git merge --ff-only \
+                 {remote_word}`"
             ),
         ),
     };
@@ -733,14 +735,15 @@ pub(crate) fn stale_base_message(
 /// [`stale_base_message`]. Where a worktree holds the base it names the merge
 /// that keeps both sides, and the pull request a protected base needs instead.
 pub(crate) fn diverged_base_message(base: &str, remote_ref: &str, holder: &BaseHolder) -> String {
-    let way_on = match holder.run_there(base, &format!("merge {remote_ref}")) {
+    let (base_word, remote_word) = (shell_word(base), shell_word(remote_ref));
+    let way_on = match holder.run_there(base, &format!("merge {remote_word}")) {
         Some(there) => format!(
             "It is checked out, so to join the two {there}, or, where `{base}` is protected, \
              push its local commits through a pull request instead"
         ),
         None => format!(
-            "Resolve manually (e.g. `git checkout {base} && git rebase {remote_ref}`, or \
-             `git reset --hard {remote_ref}` if `{base}`'s local commits are disposable)"
+            "Resolve manually (e.g. `git checkout {base_word} && git rebase {remote_word}`, or \
+             `git reset --hard {remote_word}` if `{base}`'s local commits are disposable)"
         ),
     };
     format!(
@@ -4219,6 +4222,44 @@ mod tests {
                 let absolute: Vec<&str> = words.filter(|word| word.starts_with('/')).collect();
                 assert!(absolute.is_empty(), "{absolute:?} in: {message}");
             }
+        }
+    }
+
+    /// IN-02 (#655): the git commands the refusals and `cleanup` and `discard` print hold a
+    /// base name git accepts and `sh` does not read as one word in quotes. Control: a plain
+    /// name is printed as it is.
+    #[test]
+    fn copied_git_commands_quote_the_base_name() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::test_support::init_repo(dir.path());
+        let commands = |base: &str| {
+            let remote = format!("origin/{base}");
+            [
+                crate::commands::ensure_base_is_a_local_branch(dir.path(), base, "a test")
+                    .unwrap_err()
+                    .to_string(),
+                stale_base_message(base, &remote, 2, &BaseHolder::Nowhere),
+                stale_base_message(base, &remote, 2, &BaseHolder::Elsewhere),
+                diverged_base_message(base, &remote, &BaseHolder::Nowhere),
+                diverged_base_message(base, &remote, &BaseHolder::Elsewhere),
+                crate::commands::recreate_base(base),
+            ]
+            .join("\n")
+            .split('`')
+            .skip(1)
+            .step_by(2)
+            .filter(|quoted| quoted.starts_with("git "))
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+        };
+        let (plain, special) = (commands("trunk"), commands("wip;$x"));
+        assert_eq!(plain.len(), 7, "{plain:?}");
+        for (plain, special) in plain.iter().zip(&special) {
+            assert!(!plain.contains('\''), "control: {plain}");
+            let quoted = plain
+                .replace("origin/trunk", "'origin/wip;$x'")
+                .replace("trunk", "'wip;$x'");
+            assert_eq!(special, &quoted);
         }
     }
 

@@ -5,7 +5,7 @@
 //! refused as a leftover. That holds too when git creates them and then reports a failure
 //! ([`record_failed_fork`], #655). It removes only what this call recorded in [`StartCreated`],
 //! never anything chosen by name or ancestry, and deletes a branch only while it has no
-//! commit beyond the base, measured just before. Whatever it does not remove it keeps and
+//! commit beyond the one it was forked from, measured just before. Whatever it does not remove it keeps and
 //! names with `devflow discard --phase N`.
 //!
 //! It also holds [`LivenessKeep`], how `cleanup` tells a run confirmed live (a keep)
@@ -23,7 +23,6 @@
 //! derived worktree only when Git lists it and its directory exists
 //! ([`dead_reservation_removed_line`], [`kept_state_keep_reason`], WR-01).
 
-use devflow_core::config::GitFlowConfig;
 use devflow_core::git::{GitFlow, Revision};
 use devflow_core::phase_id::PhaseId;
 use devflow_core::state::State;
@@ -33,7 +32,6 @@ use std::path::{Path, PathBuf};
 
 use crate::CliError;
 use crate::commands::{local_branch_exists, merge_not_checked, recreate_base};
-use crate::phase_worktree::unmerged_commits;
 use crate::staleness::run_git_stdout;
 
 /// What one `start` call created before it could fail, filled by `start_reserved` as
@@ -41,9 +39,9 @@ use crate::staleness::run_git_stdout;
 /// reported a failure. Empty fields mean there is nothing of it to undo.
 #[derive(Debug, Default)]
 pub(crate) struct StartCreated {
-    /// The resolved base the phase branch was cut from: a created branch is deleted
-    /// only while it has no commit beyond it.
-    pub(crate) base: String,
+    /// The commit the phase branch was cut from: a created branch is deleted only while
+    /// it has no commit beyond it.
+    pub(crate) fork_point: Option<Revision>,
     /// The phase worktree `ensure_phase_worktree` added.
     pub(crate) worktree: Option<PathBuf>,
     /// The phase branch this call created (in the worktree, or by `feature_start_at`).
@@ -417,13 +415,7 @@ pub(crate) fn undo_refused_start(
     phase: PhaseId,
     created: &StartCreated,
 ) -> Vec<String> {
-    let git = GitFlow::with_config(
-        project_root,
-        GitFlowConfig {
-            develop: created.base.clone(),
-            ..GitFlowConfig::default()
-        },
-    );
+    let git = GitFlow::new(project_root);
     let mut lines = Vec::new();
     if let Some(branch) = created.unproven_branch.as_deref() {
         lines.push(format!(
@@ -445,7 +437,13 @@ pub(crate) fn undo_refused_start(
         return lines;
     };
     let Some(wt) = created.worktree.as_deref() else {
-        lines.push(undo_created_branch(&git, phase, branch, &created.base));
+        lines.push(undo_created_branch(
+            project_root,
+            &git,
+            phase,
+            branch,
+            created,
+        ));
         return lines;
     };
     let keep = |why: String| {
@@ -455,7 +453,7 @@ pub(crate) fn undo_refused_start(
             wt.display()
         )
     };
-    if let Err(why) = no_commits_beyond_base(&git, branch, &created.base) {
+    if let Err(why) = no_commits_of_its_own(project_root, branch, created) {
         lines.push(keep(why));
         return lines;
     }
@@ -504,14 +502,26 @@ fn undo_checkout_start(
         "start: restored the checkout to `{prior}`, where this refused start found it"
     ));
     if let Some(branch) = created.branch.as_deref() {
-        lines.push(undo_created_branch(git, phase, branch, &created.base));
+        lines.push(undo_created_branch(
+            project_root,
+            git,
+            phase,
+            branch,
+            created,
+        ));
     }
     lines
 }
 
 /// Delete the created `branch`, checked out nowhere, unless it has commits of its own.
-fn undo_created_branch(git: &GitFlow, phase: PhaseId, branch: &str, base: &str) -> String {
-    match no_commits_beyond_base(git, branch, base) {
+fn undo_created_branch(
+    project_root: &Path,
+    git: &GitFlow,
+    phase: PhaseId,
+    branch: &str,
+    created: &StartCreated,
+) -> String {
+    match no_commits_of_its_own(project_root, branch, created) {
         Ok(()) => delete_created_branch(git, phase, branch),
         Err(why) => format!(
             "start: kept the branch `{branch}` that this refused start created ({why}); run \
@@ -520,19 +530,30 @@ fn undo_created_branch(git: &GitFlow, phase: PhaseId, branch: &str, base: &str) 
     }
 }
 
-/// `Ok` when `branch` has no commit beyond `base`, else why it is kept.
-fn no_commits_beyond_base(git: &GitFlow, branch: &str, base: &str) -> Result<(), String> {
-    match git.commits_not_in_develop(branch) {
-        Ok(0) => Ok(()),
-        Ok(count) => Err(unmerged_commits(count, base)),
-        Err(err) => Err(format!(
-            "its commits beyond `{base}` could not be counted: {err}"
-        )),
+/// `Ok` when `branch` has no commit beyond the one `created` was forked from, else why it
+/// is kept. Counted from that commit and not from the base's name, so a base that moves or
+/// goes while `start` runs changes nothing (56 D-13.1, #655).
+fn no_commits_of_its_own(
+    project_root: &Path,
+    branch: &str,
+    created: &StartCreated,
+) -> Result<(), String> {
+    let count = created.fork_point.as_ref().and_then(|fork_point| {
+        let range = fork_point.range_to(&Revision::local_branch(branch));
+        run_git_stdout(project_root, &["rev-list", "--count", &range, "--"])?
+            .trim()
+            .parse::<usize>()
+            .ok()
+    });
+    match count {
+        Some(0) => Ok(()),
+        Some(1) => Err("it has 1 commit of its own".to_string()),
+        Some(count) => Err(format!("it has {count} commits of its own")),
+        None => Err("its own commits could not be counted".to_string()),
     }
 }
 
-/// Delete `branch`, which [`no_commits_beyond_base`] just measured at zero commits
-/// beyond the base, so `-D` loses nothing; the line says what happened.
+/// Delete `branch`, which [`no_commits_of_its_own`] just measured at zero commits, so `-D` loses nothing; the line says what happened.
 fn delete_created_branch(git: &GitFlow, phase: PhaseId, branch: &str) -> String {
     match git.delete_branch(branch, true) {
         Ok(()) => format!("start: removed the branch `{branch}` that this refused start created"),
@@ -547,6 +568,7 @@ fn delete_created_branch(git: &GitFlow, phase: PhaseId, branch: &str) -> String 
 mod tests {
     use super::*;
     use crate::phase_worktree::ensure_phase_worktree;
+    use devflow_core::config::GitFlowConfig;
 
     /// `git` in `root`, asserting success, returning its trimmed stdout.
     fn git_out(root: &Path, args: &[&str]) -> String {
@@ -579,7 +601,7 @@ mod tests {
         let tip = git_out(root, &["rev-parse", &branch]);
 
         let created = StartCreated {
-            base: "develop".to_string(),
+            fork_point: Some(Revision::commit(&tip)),
             ..StartCreated::default()
         };
         let lines = undo_refused_start(root, phase, &created);
@@ -605,7 +627,7 @@ mod tests {
         let tip = git_out(root, &["rev-parse", &branch]);
 
         let created = StartCreated {
-            base: "develop".to_string(),
+            fork_point: Some(GitFlow::new(root).resolve_local_branch("develop").unwrap()),
             worktree: Some(wt.clone()),
             branch: Some(branch.clone()),
             ..StartCreated::default()
@@ -658,7 +680,7 @@ mod tests {
             assert!(!phase_branch_is_absent(root, phase), "{case}");
 
             let mut created = StartCreated {
-                base: "develop".to_string(),
+                fork_point: Some(fork_point.clone()),
                 ..StartCreated::default()
             };
             let failure = CliError::Message("the fork failed".into());
@@ -702,8 +724,8 @@ mod tests {
         let git = GitFlow::new(root);
         let start = git.resolve_local_branch("develop").unwrap();
         let created = StartCreated {
-            base: "develop".to_string(),
             branch: Some(git.feature_start_at(phase, &start).unwrap()),
+            fork_point: Some(start),
             prior_checkout: prior,
             ..StartCreated::default()
         };
@@ -734,44 +756,85 @@ mod tests {
         assert_eq!(current_checkout(root), Some(commit));
     }
 
-    /// D-14: a created branch with a commit beyond its base is kept when a tag of the base's
-    /// name sits on the branch's own tip. Control: counted from the bare name, git finds no
-    /// commit beyond it, and the branch would be deleted as holding none.
+    /// D-14: a created branch with a commit of its own is kept when a tag of the branch's
+    /// name sits on the commit it was forked from. Control: counted to the bare name, git
+    /// finds no commit, and the branch would be deleted as holding none.
     #[test]
-    fn a_branch_with_commits_is_kept_when_a_tag_shares_the_base_name() {
+    fn a_branch_with_commits_is_kept_when_a_tag_shares_its_name() {
         let dir = tempfile::tempdir().unwrap();
         let (root, phase) = (dir.path(), PhaseId::new(5602));
         crate::test_support::init_repo(root);
         let branch = phase_branch(phase);
-        git_out(root, &["branch", "trunk", "develop"]);
-        git_out(root, &["checkout", "-q", "-b", &branch, "trunk"]);
+        let git = GitFlow::new(root);
+        let fork_point = git.resolve_local_branch("develop").unwrap();
+        git_out(root, &["checkout", "-q", "-b", &branch, "develop"]);
         git_out(root, &["commit", "-q", "--allow-empty", "-m", "work"]);
-        git_out(root, &["tag", "trunk", &branch]);
+        git_out(root, &["tag", &branch, fork_point.as_str()]);
+        let bare = format!("{fork_point}..{branch}");
         assert_eq!(
-            git_out(root, &["rev-list", "--count", &format!("trunk..{branch}")]),
+            git_out(root, &["rev-list", "--count", &bare]),
             "0",
-            "control: git reads the bare base name as the tag"
+            "control: git reads the bare branch name as the tag"
         );
 
-        let git = GitFlow::with_config(
-            root,
-            GitFlowConfig {
-                develop: "trunk".to_string(),
-                ..GitFlowConfig::default()
-            },
-        );
-        assert_eq!(
-            no_commits_beyond_base(&git, &branch, "trunk"),
-            Err(unmerged_commits(1, "trunk"))
-        );
         let created = StartCreated {
-            base: "trunk".to_string(),
+            fork_point: Some(fork_point),
             branch: Some(branch.clone()),
             prior_checkout: Some("develop".to_string()),
             ..StartCreated::default()
         };
+        assert_eq!(
+            no_commits_of_its_own(root, &branch, &created),
+            Err("it has 1 commit of its own".to_string())
+        );
         let lines = undo_refused_start(root, phase, &created);
         assert!(git.branch_exists(&branch), "the work is gone: {lines:?}");
+    }
+
+    /// IN-01 (#655, D-13.1): the undo of a refused start removes its worktree and branch
+    /// also when the base was rewound or deleted meanwhile. Control: counted from the
+    /// base's name, the rewound base gives the branch a commit and the deleted one no count.
+    #[test]
+    fn undo_measures_from_the_fork_commit_when_the_base_moved_or_went() {
+        for deleted in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (root, phase) = (dir.path(), PhaseId::new(5808));
+            crate::test_support::init_repo(root);
+            git_out(root, &["checkout", "-q", "-b", "trunk"]);
+            git_out(root, &["commit", "-q", "--allow-empty", "-m", "on trunk"]);
+            git_out(root, &["checkout", "-q", "develop"]);
+            let fork_point = GitFlow::new(root).resolve_local_branch("trunk").unwrap();
+            let wt = ensure_phase_worktree(root, phase, "develop", &fork_point).unwrap();
+            let branch = phase_branch(phase);
+            if deleted {
+                git_out(root, &["branch", "-q", "-D", "trunk"]);
+            } else {
+                git_out(root, &["branch", "-q", "-f", "trunk", "develop"]);
+            }
+            let by_name = GitFlow::with_config(
+                root,
+                GitFlowConfig {
+                    develop: "trunk".to_string(),
+                    ..GitFlowConfig::default()
+                },
+            )
+            .commits_not_in_develop(&branch)
+            .ok();
+            assert_eq!(by_name, (!deleted).then_some(1), "control");
+
+            let created = StartCreated {
+                fork_point: Some(fork_point),
+                worktree: Some(wt.clone()),
+                branch: Some(branch.clone()),
+                ..StartCreated::default()
+            };
+            let lines = undo_refused_start(root, phase, &created);
+            assert!(!wt.exists(), "deleted: {deleted}: {lines:?}");
+            assert!(
+                phase_branch_is_absent(root, phase),
+                "deleted: {deleted}: {lines:?}"
+            );
+        }
     }
 
     /// #560: the sweep reads the checkouts once before a phase's guard and again under

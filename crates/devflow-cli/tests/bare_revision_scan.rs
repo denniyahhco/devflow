@@ -736,18 +736,6 @@ fn base_name_readers(source: &str) -> BTreeSet<(String, &'static str)> {
 /// no bare branch name: (file, function, argument, why).
 const ALLOWED: &[(&str, &str, &str, &str)] = &[
     (
-        "devflow-cli/src/commands.rs",
-        "tag_exists_and_reachable",
-        "tag",
-        "a release tag, looked up under refs/tags/ first; outside D-14",
-    ),
-    (
-        "devflow-cli/src/commands.rs",
-        "tag_exists_and_reachable",
-        "base_branch",
-        "always the production branch `main`, compared with a release tag; outside D-14",
-    ),
-    (
         "devflow-cli/src/init.rs",
         "ensure_top_of_main_work_tree",
         "what",
@@ -1059,12 +1047,17 @@ fn no_production_code_passes_a_bare_branch_as_a_revision() {
 const READERS: &[(&str, &str, &str)] = &[
     ("devflow-cli/src/commands.rs", "cleanup", "name"),
     ("devflow-cli/src/commands.rs", "discard_base", "name"),
+    (
+        "devflow-cli/src/commands.rs",
+        "discard_base_without_a_run",
+        "name",
+    ),
     ("devflow-cli/src/commands.rs", "gather_guard_facts", "name"),
     ("devflow-cli/src/commands.rs", "open_branch_entries", "name"),
     (
         "devflow-cli/src/commands.rs",
         "tag_exists_and_reachable",
-        "name",
+        "helper",
     ),
     (
         "devflow-cli/src/commands.rs",

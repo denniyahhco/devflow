@@ -637,14 +637,20 @@ pub enum AncestorStatus {
 }
 
 /// Check whether `origin/main` is an ancestor of `HEAD`, against
-/// ALREADY-FETCHED local refs — issues NO `git fetch`. Mirrors
+/// ALREADY-FETCHED local refs — issues NO `git fetch`. The ref is spelled in full, so a
+/// tag or a local branch named `origin/main` is not read for it. Otherwise it mirrors
 /// `scripts/sync-main-to-develop.sh`'s own `git merge-base --is-ancestor
 /// origin/main HEAD` invocation (`:41`), minus the preceding `git fetch`
 /// (`:38`), which mutates `.git/FETCH_HEAD`/tracking refs and would make a
 /// "read-only" preflight false (20d, review: Codex HIGH).
 pub fn origin_main_ancestor_status(project_root: &Path) -> AncestorStatus {
     let ref_exists = git_command(project_root)
-        .args(["rev-parse", "--verify", "--quiet", "origin/main"])
+        .args([
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "refs/remotes/origin/main",
+        ])
         .output()
         .map(|out| out.status.success())
         .unwrap_or(false);
@@ -652,7 +658,12 @@ pub fn origin_main_ancestor_status(project_root: &Path) -> AncestorStatus {
         return AncestorStatus::RefAbsent;
     }
     let is_ancestor = git_command(project_root)
-        .args(["merge-base", "--is-ancestor", "origin/main", "HEAD"])
+        .args([
+            "merge-base",
+            "--is-ancestor",
+            "refs/remotes/origin/main",
+            "HEAD",
+        ])
         .output()
         .map(|out| out.status.success())
         .unwrap_or(false);
@@ -2360,6 +2371,32 @@ mod tests {
         let head_sha = String::from_utf8_lossy(&head.stdout).trim().to_string();
         git(root, &["update-ref", "refs/remotes/origin/main", &head_sha]);
         assert_eq!(origin_main_ancestor_status(root), AncestorStatus::Ancestor);
+    }
+
+    /// IN-03 (#655): a tag or a local branch named `origin/main` is not the remote-tracking
+    /// branch, neither in place of a missing one nor before a diverged one.
+    #[test]
+    fn origin_main_ancestor_status_reads_only_the_remote_tracking_branch() {
+        for shadow in ["refs/tags/origin/main", "refs/heads/origin/main"] {
+            let repo = init_repo();
+            let root = repo.path();
+            git(root, &["update-ref", shadow, "HEAD"]);
+            assert_eq!(
+                origin_main_ancestor_status(root),
+                AncestorStatus::RefAbsent,
+                "{shadow}"
+            );
+
+            git(root, &["checkout", "-q", "-b", "aside"]);
+            commit_file(root, "aside.txt");
+            git(root, &["update-ref", "refs/remotes/origin/main", "aside"]);
+            git(root, &["checkout", "-q", "develop"]);
+            assert_eq!(
+                origin_main_ancestor_status(root),
+                AncestorStatus::Diverged,
+                "{shadow}"
+            );
+        }
     }
 
     // -----------------------------------------------------------------
