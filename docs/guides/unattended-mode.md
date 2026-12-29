@@ -143,7 +143,8 @@ refuses before it creates anything: the base has no `.planning/config.json`.
 
 Name the branch that has the files, and the problem goes away. `devflow init`
 finds it and writes it to `devflow.toml`; `devflow init --base <branch>` picks one
-when several have the files or `develop` holds older ones:
+when several have the files, `develop` holds older ones, or your `develop` would
+get them by a merge from `origin/develop`:
 
 ```toml
 # devflow.toml

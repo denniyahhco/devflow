@@ -51,21 +51,30 @@ The operator agreed to these in the discuss session, after review round 1:
 - **D-01 [operator 2026-09-18, #261]:** `devflow init` finds the local branch that tracks `.planning/config.json` and
   writes it to `devflow.toml` as `base_branch`. No branch name is hardcoded.
 - **D-02 [review]:** How it picks the branch, in order: `--base <branch>` when given; else a `base_branch` already in
-  `devflow.toml` that passes the checks (the project is set up); else `develop` when it tracks the file; else the only
+  `devflow.toml` that passes the checks (the project is set up); else `develop` when it tracks the file; else, when
+  a local `develop` lacks the file, the last fetched `origin/develop` has it and a merge brings it, `init` refuses and
+  names that merge and `--base`, before it looks at any other branch, also when exactly one other local branch tracks
+  the file; `doctor` names the same merge [operator 2026-12-29, #656 WR-81]; else the only
   local branch that tracks it, unless `develop` exists only at origin: then `init` refuses, lists the candidate, and
-  names `git branch develop origin/develop` and `--base`, as `doctor` and `start` do [operator 2026-12-28]. The
-  checked-out branch gets no preference, because every topic branch cut from the trunk tracks the file too. Phase branches (`feature/phase-*`) and `main` are never candidates. Several candidates:
-  refuse, list them, name `--base`. No branch tracks the file: refuse and say the project needs GSD set up
-  (`/gsd-new-project`) and its `.planning/` committed. `init` runs no GSD command.
+  names `git branch develop refs/remotes/origin/develop` and `--base`, as `doctor` and `start` do [operator
+  2026-12-28]. A `base_branch` that exists only at origin keeps its own refusal, ahead of the merge [auto 2026-12-29].
+  A `develop` that already has origin's commits and deleted the file gets no merge named, because none brings it
+  back. The checked-out branch gets no preference, because every topic branch cut from the trunk tracks the file too.
+  Phase branches (`feature/phase-*`) and `main` are never candidates. Several candidates: refuse, list them, name
+  `--base`. No branch tracks the file: refuse and say the project needs GSD set up
+  (`/gsd-new-project`) and its `.planning/` committed. `init` runs no GSD command. The commands quoted here and in
+  D-03 and D-11 name the start point by its full ref since 2026-12-29, for D-14: beside a tag of the same name git
+  takes the short name for the tag (#658).
 - **D-03 [operator 2026-12-28]:** A repository whose only planning branch is `main` is refused. The message says that
   DevFlow needs an integration branch other than `main`, that creating one changes the repository's branching model,
-  and names the commands: `git switch -c develop main`, then `devflow init` (the start point is named so the new
-  branch holds the planning files whatever is checked out). When a local `develop` exists without the planning files,
-  the message says so instead. `init` creates no branch and switches none; there is no `--create-base` flag (dropped
-  after review: most of `init`'s failure cases came from it, and it made a setup verb change the branching model).
-  `init` never pushes. Whenever the base ends with commits its remote branch lacks, or has no remote branch, `init`
-  prints the push line and says why it matters: once the remote branch moves, `start` refuses the base as diverged
-  (`preflight.rs` 496 to 499, 708 to 716). Where the base is protected, the commit goes up through a pull request.
+  and names the commands: `git switch -c develop refs/heads/main`, then `devflow init` (the start point is named so
+  the new branch holds the planning files whatever is checked out). When a local `develop` exists without the planning
+  files, the message says so instead. `init` creates no branch and switches none; there is no `--create-base` flag
+  (dropped after review: most of `init`'s failure cases came from it, and it made a setup verb change the branching
+  model). `init` never pushes. Whenever the base ends with commits its remote branch lacks, or has no remote branch,
+  `init` prints the push line and says why it matters: once the remote branch moves, `start` refuses the base as
+  diverged (`preflight.rs` 496 to 499, 708 to 716). Where the base is protected, the commit goes up through a pull
+  request.
 - **D-04 [review]:** `base_branch` is written even when it is `develop`. An existing untracked `devflow.toml` keeps
   every byte: after parsing it and finding no `base_branch` key, the line is prepended at byte 0 (after a BOM), which is
   valid for any TOML document without that key and needs no scanner. A key already set to the chosen branch is left
@@ -134,12 +143,12 @@ The operator agreed to these in the discuss session, after review round 1:
   its source), so a `resume` gets the fix named too.
 - **D-11 [review]:** A default base `develop` with no local branch is refused by `start` and by `start --dry-run`, before
   the remote currency check and before any git scaffolding or run state. With `origin/develop` present the message
-  names `git branch develop origin/develop`; otherwise `devflow init`. A project root that is not a git work tree gets
-  a refusal of its own first, saying that; none exists before base resolution today (`project_root` in `main.rs`
-  returns the directory when it finds no `.git`, and the dry run exits 0 there). Today the dry run passes a
+  names `git branch develop refs/remotes/origin/develop`; otherwise `devflow init`. A project root that is not a git
+  work tree gets a refusal of its own first, saying that; none exists before base resolution today (`project_root` in
+  `main.rs` returns the directory when it finds no `.git`, and the dry run exits 0 there). Today the dry run passes a
   repository without `develop` with exit 0 *(probed)*; a real start then fails at the currency check when
-  `origin/develop` exists (read in `preflight.rs` 477 to 499, not run) or at git's `invalid reference: develop` when it
-  does not *(probed with git alone)*. The comments that call this a useful fall-open are corrected in the same
+  `origin/develop` exists (read in `preflight.rs` 477 to 499, not run) or at git's `invalid reference: develop` when
+  it does not *(probed with git alone)*. The comments that call this a useful fall-open are corrected in the same
   change: `commands.rs`, `preflight.rs` and `config.rs` near line 113. The new message does not say "merges phase work
   back into it".
 

@@ -1015,13 +1015,27 @@ fn planning_files_that_wait_at_origin_are_merged_and_not_made_again() {
         );
     }
 
-    // Control, D-02: the one local branch that has the files is still the base, and `doctor`
-    // still leads there.
+    // D-02, #656: also while `topic` is the one local branch that has the files. `--base` and
+    // devflow.toml still choose it, and after the merge `develop` is the base.
     std::fs::remove_file(root.join("devflow.toml")).unwrap();
     git(root, &["switch", "-q", "-c", "topic", "origin/develop"]);
-    assert_eq!(doctor_base_repair(&home, root), "run `devflow init`");
+    let text = refused(&home, &[], root);
+    assert_says(&text, &["`devflow init --base <branch>`"]);
+    let repair = doctor_base_repair(&home, root);
+    for text in [&text, &repair] {
+        assert_says(
+            text,
+            &["`git switch develop` and then `git merge --ff-only refs/remotes/origin/develop`"],
+        );
+    }
+    let names_topic = &["devflow.toml names `topic`"];
+    assert_says(&init_ok(&home, &["--base", "topic"], root), names_topic);
+    // It names `topic` now, which is then the base without the flag.
+    assert_says(&init_ok(&home, &[], root), names_topic);
+    std::fs::remove_file(root.join("devflow.toml")).unwrap();
+    follow_all(root, &text);
     let text = init_ok(&home, &[], root);
-    assert_says(&text, &["devflow.toml names `topic`"]);
+    assert_says(&text, &["devflow.toml names `develop`"]);
 
     // Control: origin's commits do not bring the files.
     let dir = tempfile::tempdir().unwrap();
