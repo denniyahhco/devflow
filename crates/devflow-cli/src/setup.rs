@@ -99,7 +99,7 @@ fn classify_config(bytes: &[u8]) -> BaseConfig {
 
 /// What is wrong with a branch whose planning config is `config`, to follow the branch's
 /// name. `None` when it is usable.
-fn config_fault(config: &BaseConfig) -> Option<String> {
+pub(crate) fn config_fault(config: &BaseConfig) -> Option<String> {
     Some(match config {
         BaseConfig::Object => return None,
         BaseConfig::Missing => format!("has no `{CONFIG_PATH}`"),
@@ -394,7 +394,7 @@ pub(crate) fn config_repair(base: &str) -> String {
 }
 
 /// What to do about a `devflow.toml` the resolver cannot read.
-const CORRECT_SETTINGS: &str = "correct devflow.toml";
+pub(crate) const CORRECT_SETTINGS: &str = "correct devflow.toml";
 
 /// The setup section of `doctor` (#261, D-09): five checks, in the order of D-09. `None`
 /// outside a git work tree. It reads only: the one thing it writes is a scratch repository
@@ -524,7 +524,7 @@ fn check_base(root: &Path, settings_ok: bool) -> (SetupFinding, Option<String>) 
 }
 
 /// The way to another base than the one `source` names, or, for the default, to any.
-fn another_base_repair(source: crate::preflight::StartBaseSource) -> String {
+pub(crate) fn another_base_repair(source: crate::preflight::StartBaseSource) -> String {
     use crate::preflight::StartBaseSource as Source;
     match source {
         Source::Default => "run `devflow init`",
@@ -539,10 +539,12 @@ fn another_base_repair(source: crate::preflight::StartBaseSource) -> String {
 }
 
 /// The command that makes the local branch `base` from the one at origin, when that is the
-/// way out (D-11): there is no such local branch and this clone has `origin/<base>`.
-fn branch_from_origin(root: &Path, base: &str) -> Option<String> {
+/// way out (D-11): `base` can be a base, there is no such local branch and this clone has
+/// `origin/<base>`. `init` prints the same command.
+pub(crate) fn branch_from_origin(root: &Path, base: &str) -> Option<String> {
     // A clone has `origin/HEAD`, and git makes no branch of that name.
     let waiting = base != "HEAD"
+        && devflow_core::config::validate_base_branch(base).is_ok()
         && !ref_exists(root, &Revision::local_branch(base))
         && ref_exists(root, &Revision::origin_branch(base));
     waiting.then(|| format!("git branch {base} origin/{base}"))
@@ -558,23 +560,39 @@ fn check_settings(root: &Path) -> SetupFinding {
         detail,
         repair: repair.map(str::to_string),
     };
-    let broken = |detail| finding(Severity::Problem, detail, Some(CORRECT_SETTINGS));
+    match read_settings(root) {
+        Ok(Some(_)) => finding(Severity::Ok, "parses".to_string(), None),
+        Ok(None) => {
+            let detail = "there is none, so the defaults apply".to_string();
+            finding(Severity::Ok, detail, None)
+        }
+        Err(detail) => finding(Severity::Problem, detail, Some(CORRECT_SETTINGS)),
+    }
+}
+
+/// The text of `devflow.toml` and the settings in it, `None` when there is no such file, or
+/// what is wrong with it. Read here and not through `config::load_config`, which gives the
+/// defaults for a bad file, nor `config::base_branch`, which does not open it while
+/// `DEVFLOW_BASE_BRANCH` is set.
+pub(crate) fn read_settings(
+    root: &Path,
+) -> Result<Option<(String, devflow_core::config::DevflowConfig)>, String> {
     let text = match std::fs::read_to_string(root.join(DEVFLOW_TOML)) {
         Ok(text) => text,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            let detail = "there is none, so the defaults apply".to_string();
-            return finding(Severity::Ok, detail, None);
-        }
-        Err(err) => return broken(format!("cannot be read as text: {err}")),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(format!("cannot be read as text: {err}")),
     };
-    match toml::from_str::<devflow_core::config::DevflowConfig>(&text) {
-        Ok(_) => finding(Severity::Ok, "parses".to_string(), None),
-        Err(err) => {
-            // One line, without the excerpt of the file that `Display` adds.
-            let why: Vec<_> = err.message().split_whitespace().collect();
-            broken(format!("does not parse: {}", why.join(" ")))
-        }
-    }
+    let settings = parse_settings(&text)?;
+    Ok(Some((text, settings)))
+}
+
+/// `text` as the settings the base resolver reads, or why it is not.
+pub(crate) fn parse_settings(text: &str) -> Result<devflow_core::config::DevflowConfig, String> {
+    toml::from_str(text).map_err(|err| {
+        // One line, without the excerpt of the file that `Display` adds.
+        let why: Vec<_> = err.message().split_whitespace().collect();
+        format!("does not parse: {}", why.join(" "))
+    })
 }
 
 /// D-09.4: the base has no commit `origin` lacks. A run forks from the local base and is
