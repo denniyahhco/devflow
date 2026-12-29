@@ -5,16 +5,16 @@ milestone_name: milestone (ACTIVE — Session Continuity)
 current_phase: 56
 current_phase_name: devflow init and run chaining
 status: executing
-stopped_at: Completed 56-13-PLAN.md
-last_updated: "2026-12-29T00:06:41.226Z"
+stopped_at: Completed 56-14-PLAN.md
+last_updated: "2026-12-29T00:44:23.249Z"
 last_activity: 2026-12-28
 last_activity_desc: Phase 56 execution started
-state_head: 709cfec87f0aae1e630e977d3ee5fd6ddc7114d6
+state_head: 39825e12a03aac62f66a7c146e45af8d9ccdbe5b
 progress:
   total_phases: 20
   completed_phases: 1
   total_plans: 328
-  completed_plans: 324
+  completed_plans: 325
   percent: 94
 last_gate_trip: 54.8-43/1
 ---
@@ -180,7 +180,7 @@ change earns 2.0.
 ## Current Position
 
 Phase: 56 (devflow init and run chaining) — EXECUTING
-Plan: 15 of 18
+Plan: 16 of 18
 Status: In progress
 Last activity: 2026-12-28 — Phase 56 execution started
 ## Recently Shipped
@@ -1474,6 +1474,11 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 56]: [auto] 56-13: the wait line has the short form after its dash and before the answer commands, cut at 300 characters; a blank one counts as none
 - [Phase 56]: [auto] 56-13: status prints a verification kind as its recorded name with spaces, so it matches gate_kind in the JSON
 - [Phase 56]: [auto] 56-13: status --verbose also names a usage limit, a failed stage and a question after gate: pending; a preflight gate stays plain
+- [Phase 56]: [auto] init prints the push line only when the repository has a remote named origin; without one there is nothing to push to and nothing to diverge from
+- [Phase 56]: [auto] init refuses a devflow.toml that is a symbolic link, because its rename would put a file in the link's place
+- [Phase 56]: [auto] init keeps the file mode of the devflow.toml it replaces, since the file may be private
+- [Phase 56]: [auto] For init, devflow.toml counts as tracked when it is in the index or on the base branch
+- [Phase 56]: [auto] init --base naming a branch that is only at origin gets the same git branch line that doctor and start give
 
 ## Roadmap Evolution
 
@@ -1902,11 +1907,12 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 56 P11 | 40min | 3 tasks | 6 files |
 | Phase 56 P12 | 40min | 2 tasks | 5 files |
 | Phase 56 P13 | 30min | 2 tasks | 3 files |
+| Phase 56 P14 | 40min | 3 tasks | 8 files |
 
 ## Session
 
-**Last session:** 2026-12-29T00:06:33.092Z
-**Stopped at:** Completed 56-13-PLAN.md
+**Last session:** 2026-12-29T00:44:13.626Z
+**Stopped at:** Completed 56-14-PLAN.md
 **Resume file:** None
 
 ## Operator Next Steps
