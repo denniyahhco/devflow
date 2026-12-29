@@ -7,8 +7,17 @@
 //! one is looked at before it lands.
 //!
 //! The scan reads text, not types. It sees argument lists that start with a git verb, what
-//! is chained or pushed onto them, and the arguments of the [`SINKS`]. It does not see a
-//! range joined without `format!`.
+//! is chained or pushed onto them, and the arguments of the [`SINKS`]. A verb that no list
+//! here names is reported in a call it can tell is git's: a list given to `git_command(..)`,
+//! `git_read(..)` or another function of such a name. Elsewhere, as in a list kept in a
+//! variable, only the verbs in [`UNSUPPORTED_VERBS`] are.
+//!
+//! Known blind spots:
+//! - a list elsewhere whose verb is in no list here, or is no literal;
+//! - a variable that is given another value after its `let`;
+//! - an option built in a variable for `branch` or `tag` (`let only = format!("--merged=..")`),
+//!   and a revision that is the value of a `commit` option, such as `--fixup`;
+//! - a name in the refspec of a `push`.
 
 use std::collections::BTreeSet;
 use std::ops::Range;
@@ -85,11 +94,13 @@ const GLOBAL_OPTIONS: &[(&str, bool)] = &[
     ("-C", true),
     ("--literal-pathspecs", false),
     ("--no-literal-pathspecs", false),
+    ("--no-optional-locks", false),
     ("--no-pager", false),
 ];
 
-/// Verbs whose every argument before `--` can be a revision. `show-ref` and `update-ref`
-/// take only full refs, which is what the scan asks for.
+/// Verbs whose every argument before `--` can be a revision. `show-ref`, `symbolic-ref` and
+/// `update-ref` take only full refs, which is what the scan asks for, and the patterns of
+/// `for-each-ref` are full refs too.
 const REVISION_VERBS: &[&str] = &[
     "archive",
     "cat-file",
@@ -98,12 +109,14 @@ const REVISION_VERBS: &[&str] = &[
     "diff",
     "diff-tree",
     "fetch",
+    "for-each-ref",
     "log",
     "ls-tree",
     "merge",
     "merge-base",
     "merge-tree",
     "name-rev",
+    "notes",
     "rebase",
     "reset",
     "restore",
@@ -112,7 +125,70 @@ const REVISION_VERBS: &[&str] = &[
     "revert",
     "show",
     "show-ref",
+    "symbolic-ref",
     "update-ref",
+];
+
+/// Verbs that take no revision, or none that production code gives them. `push` takes a
+/// branch by its plain name.
+const NO_REVISION_VERBS: &[&str] = &[
+    "add",
+    "check-ignore",
+    "check-ref-format",
+    "commit",
+    "init",
+    "ls-files",
+    "push",
+    "remote",
+    "status",
+];
+
+/// Verbs that [`Production::revision_slots`] reads by their options.
+const VERBS_WITH_FORMS: &[&str] = &["branch", "checkout", "switch", "tag", "worktree"];
+
+/// Verbs that take a revision and that production code does not use, so nothing here says
+/// where. They are reported wherever a list starts with one.
+const UNSUPPORTED_VERBS: &[&str] = &[
+    "am",
+    "annotate",
+    "bisect",
+    "blame",
+    "bundle",
+    "cherry",
+    "commit-tree",
+    "diff-files",
+    "diff-index",
+    "difftool",
+    "fast-export",
+    "filter-branch",
+    "format-patch",
+    "grep",
+    "merge-file",
+    "pack-objects",
+    "pull",
+    "range-diff",
+    "read-tree",
+    "replace",
+    "replay",
+    "request-pull",
+    "send-email",
+    "shortlog",
+    "show-branch",
+    "stash",
+    "submodule",
+    "subtree",
+    "verify-commit",
+    "verify-tag",
+    "whatchanged",
+];
+
+/// Options of `branch` and `tag` whose value is a revision.
+const FILTERS: &[&str] = &[
+    "--merged",
+    "--no-merged",
+    "--contains",
+    "--no-contains",
+    "--points-at",
 ];
 
 /// The production part of a source: up to its first `mod tests {` line, twice, byte for
@@ -122,6 +198,12 @@ struct Production {
     code: String,
     mask: String,
     functions: Vec<(String, Range<usize>)>,
+}
+
+/// An argument list that starts with a git verb, or with what stands in its place.
+struct GitList {
+    verb: Argument,
+    arguments: Vec<Argument>,
 }
 
 /// One argument in a git argument list: where it is, and its text when it is one literal.
@@ -378,9 +460,68 @@ impl Production {
             .collect()
     }
 
-    /// Every argument list in the source that starts with a git verb, as that verb and
-    /// the arguments after it.
-    fn git_lists(&self) -> Vec<(String, Vec<Argument>)> {
+    /// The position of the bracket that the one at `at` is directly inside of.
+    fn enclosing(&self, at: usize) -> Option<usize> {
+        let mut depth = 0usize;
+        for (index, byte) in self.mask.bytes().enumerate().take(at).rev() {
+            match byte {
+                b')' | b']' | b'}' => depth += 1,
+                b'(' | b'[' | b'{' if depth == 0 => return Some(index),
+                b'(' | b'[' | b'{' => depth -= 1,
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// Whether the list or the one argument that opens at `open` is what a git call starts
+    /// with: the first `.args(..)` or `.arg(..)` on a new git command, or the first list
+    /// given to a function whose name says git.
+    fn starts_a_git_call(&self, open: usize) -> bool {
+        let is_argument = self.mask[..open].ends_with(".arg");
+        let call = if is_argument {
+            Some(open)
+        } else {
+            self.enclosing(open)
+        };
+        let Some(call) = call.filter(|call| self.mask[*call..].starts_with('(')) else {
+            return false;
+        };
+        let name_end = self.mask[..call].trim_end().len();
+        let name = self.mask[..name_end]
+            .trim_end_matches(|c: char| c.is_alphanumeric() || c == '_')
+            .len();
+        let (before, name) = (&self.mask[..name], &self.mask[name..name_end]);
+        if matches!(name, "arg" | "args") {
+            let made = before.trim_end_matches('.').trim_end();
+            let Some(made_open) = made
+                .ends_with(')')
+                .then(|| self.enclosing(made.len() - 1))
+                .flatten()
+            else {
+                return false;
+            };
+            return self.mask[..made_open].ends_with("git_command")
+                || (self.mask[..made_open].ends_with("hermetic_command")
+                    && self.code[made_open..].starts_with("(\"git\""));
+        }
+        let says_git = name == "git" || name.starts_with("git_") || name.ends_with("_git");
+        let is_list = |argument: &Argument| {
+            let text = self.mask[argument.at.clone()].trim_start_matches('&');
+            text.starts_with('[') || text.starts_with("vec![")
+        };
+        says_git
+            && !before.ends_with("fn ")
+            && self
+                .arguments(call)
+                .iter()
+                .find(|argument| is_list(argument))
+                .is_some_and(|argument| argument.at.contains(&open))
+    }
+
+    /// Every argument list in the source that starts with a git verb, and every other list
+    /// that is given to git.
+    fn git_lists(&self) -> Vec<GitList> {
         let mut lists = Vec::new();
         let opens = self
             .mask
@@ -388,13 +529,22 @@ impl Production {
             .filter(|(at, open)| *open == "[" || self.mask[..*at].ends_with(".arg"));
         for (open, _) in opens {
             let mut arguments = self.arguments(open);
-            let Some(verb) = git_verb(&arguments) else {
+            let given_to_git = self.starts_a_git_call(open);
+            let Some(verb) = verb_position(&arguments) else {
                 continue;
             };
+            let name = arguments[verb].literal.as_deref();
+            if !given_to_git && !name.is_some_and(is_git_verb) {
+                continue;
+            }
             arguments.extend(self.chained(self.closing(open) + 1));
             arguments.extend(self.added_later(open));
-            let name = arguments[verb].literal.clone().unwrap_or_default();
-            lists.push((name, arguments.split_off(verb + 1)));
+            let after = arguments.split_off(verb + 1);
+            let verb = arguments.swap_remove(verb);
+            lists.push(GitList {
+                verb,
+                arguments: after,
+            });
         }
         lists
     }
@@ -438,14 +588,20 @@ impl Production {
             return self.is_revision_text(at.start + "format!".len());
         }
         if !text.is_empty() && text.bytes().all(is_word) {
-            let constant = text.bytes().all(|byte| !byte.is_ascii_lowercase());
-            return if constant {
-                !matches!(text, "DEVELOP" | "MAIN" | "FEATURE_PREFIX")
-            } else {
-                self.is_bound_to_a_revision(text, at.start)
-            };
+            return self.is_a_revisions_name(text, at.start);
         }
         false
+    }
+
+    /// Whether `name`, used at `at`, is a constant that is no branch's name, or is bound to a
+    /// `Revision`.
+    fn is_a_revisions_name(&self, name: &str, at: usize) -> bool {
+        let is_constant = name.starts_with(|c: char| c.is_ascii_uppercase())
+            && !name.contains(|c: char| c.is_ascii_lowercase());
+        if !is_constant {
+            return self.is_bound_to_a_revision(name, at);
+        }
+        !matches!(name, "DEVELOP" | "MAIN" | "FEATURE_PREFIX")
     }
 
     /// Whether the last binding of `name` before `at`, in the function around it, is a
@@ -475,8 +631,84 @@ impl Production {
             if before.ends_with("MeasureStart::At {") {
                 return true;
             }
+            if self.is_in_a_pattern(start, found, found + name.len()) {
+                return false;
+            }
         }
         false
+    }
+
+    /// Whether the name at `from..to`, in the function that starts at `start`, is bound
+    /// there by a pattern: of a `let`, a `for`, a closure or a `match` arm. What it is
+    /// bound to is not known.
+    fn is_in_a_pattern(&self, start: usize, from: usize, to: usize) -> bool {
+        let since = |word: &str| {
+            let last = self.words(word, start..from).pop()?;
+            Some(&self.mask[last + word.len()..from])
+        };
+        let in_let = since("let").is_some_and(|text| !text.contains(['=', ';']));
+        let in_for = since("for").is_some_and(|text| {
+            let mut words = text.split(|c: char| !(c.is_alphanumeric() || c == '_'));
+            !text.contains(['{', ';']) && !words.any(|word| word == "in")
+        });
+        in_let || in_for || self.is_in_closure_parameters(from, to) || self.is_in_an_arm(to)
+    }
+
+    /// Whether the name at `from..to` stands between the bars of a closure's parameters.
+    fn is_in_closure_parameters(&self, from: usize, to: usize) -> bool {
+        let is_pattern = |c: char| c.is_alphanumeric() || "_&,.:<>() \n".contains(c);
+        let before = self.mask[..from].trim_end_matches(is_pattern);
+        let after = self.mask[to..].trim_start_matches(is_pattern);
+        let Some(outside) = before.strip_suffix('|') else {
+            return false;
+        };
+        // The first bar of a closure follows a bracket, a comma or an equals sign. After a
+        // value or a second bar it is an operator.
+        let outside = outside.trim_end();
+        after.starts_with('|')
+            && (outside.ends_with(['(', ',', '=', '{', ';']) || outside.ends_with("move"))
+    }
+
+    /// Whether the name that ends at `to` is in the pattern of a `match` arm: from there to
+    /// the `=>` come only the rest of the pattern and a guard. A comma or a new word outside
+    /// the brackets around the name starts the next arm.
+    fn is_in_an_arm(&self, to: usize) -> bool {
+        let mut at = to;
+        // Whether a comma was passed that no closing bracket came after.
+        let mut comma = false;
+        loop {
+            let rest = &self.mask[at..];
+            let space = rest.len() - rest.trim_start().len();
+            let rest = rest.trim_start();
+            at += space;
+            if rest.starts_with("=>") {
+                return !comma;
+            }
+            if rest.starts_with("if ") && !comma {
+                let ends = |byte| matches!(byte, b'{' | b';' | b',');
+                let end = self.next_at_depth_0(at, ends);
+                return self.mask[at..end].contains("=>");
+            }
+            let Some(next) = rest.chars().next() else {
+                return false;
+            };
+            match next {
+                ')' | ']' | '}' => comma = false,
+                ',' => comma = true,
+                '|' | '&' => {}
+                // The rest of a pattern after a comma or in an alternative.
+                '(' | '[' | '{' => at = self.closing(at),
+                '.' | ':' | '@' if at > to => {}
+                c if at > to && (c.is_alphanumeric() || c == '_') => {
+                    let before = self.mask[..at].trim_end();
+                    if before.ends_with([')', ']', '}']) {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+            at += next.len_utf8();
+        }
     }
 
     /// Whether every revision that the `format!` opening at `open` writes is certain: each
@@ -515,38 +747,103 @@ impl Production {
             };
             match given {
                 Some(at) => self.is_revision(at),
-                None => self.is_bound_to_a_revision(name, open),
+                None => self.is_a_revisions_name(name, open),
             }
         };
         let mut bare = Vec::new();
         for side in sides(&text) {
             let revision = &side[..path_start(&side)];
+            let value = option_value(revision).unwrap_or(revision);
             let full = ["refs/heads/", "refs/remotes/", "refs/tags/"]
                 .iter()
-                .any(|prefix| revision.starts_with(prefix));
+                .any(|prefix| value.starts_with(prefix));
             // Every placeholder is asked, so that a positional value is not left over.
             let certain: Vec<bool> = placeholders(&side)
                 .into_iter()
                 .map(|(at, name)| is_certain(name) || at >= revision.len())
                 .collect();
-            if names_a_branch(revision) || !(full || certain.iter().all(|one| *one)) {
+            if names_a_branch(value) || !(full || certain.iter().all(|one| *one)) {
                 bare.push(side);
             }
         }
         bare
     }
+
+    /// The arguments of `git <verb>` that git reads as a revision. The verb is one that
+    /// [`is_classified`] knows.
+    fn revision_slots(&self, verb: &str, arguments: &[Argument]) -> Vec<Argument> {
+        let is = |argument: &Argument, texts: &[&str]| {
+            let text = argument.literal.as_deref();
+            text.is_some_and(|text| texts.contains(&text))
+        };
+        // `-m` takes a value with these alone; `git log -m <revision>` has none.
+        let message = matches!(verb, "cherry-pick" | "merge" | "notes" | "revert" | "tag");
+        let before_paths = arguments.iter().take_while(|a| !is(a, &["--"]));
+        let mut values = Vec::new();
+        let mut after_value_option = false;
+        for argument in before_paths.clone() {
+            let option = argument.literal.as_deref().unwrap_or_default();
+            if !std::mem::take(&mut after_value_option) && !option.starts_with('-') {
+                values.push(argument.clone());
+            }
+            after_value_option = option == "--git-path" || (option == "-m" && message);
+        }
+        let has = |options: &[&str]| before_paths.clone().any(|argument| is(argument, options));
+        let has_paths = arguments.iter().any(|argument| is(argument, &["--"]));
+        // `&format!("--merged={..}")`.
+        let has_built_option = values.iter().any(|value| {
+            let text = self.code[value.at.clone()].trim_start_matches('&');
+            text.starts_with("format!(\"--")
+        });
+        let start_after = |names: usize| values.iter().skip(names).cloned().collect();
+        match verb {
+            "branch" | "tag" if has(FILTERS) || has_built_option => values,
+            "branch" if has(&["-d", "-D", "-m", "-M", "--delete"]) => Vec::new(),
+            "branch" | "tag" => start_after(1),
+            "checkout" | "switch" if has(&["-b", "-B", "-c", "-C"]) => start_after(1),
+            "checkout" | "switch" if has_paths || has(&["--detach", "-d"]) => values,
+            // `add -b <branch> <path> <start>`, `add --detach <path> <start>`.
+            "worktree" if has(&["-b", "-B"]) => start_after(3),
+            "worktree" if has(&["--detach", "-d"]) => start_after(2),
+            // The plain name of a branch to check out.
+            "checkout" | "switch" | "worktree" => Vec::new(),
+            verb if REVISION_VERBS.contains(&verb) => values,
+            _ => Vec::new(),
+        }
+    }
 }
 
 /// The position of the git verb in `arguments`: the first one that is no global option.
-fn git_verb(arguments: &[Argument]) -> Option<usize> {
+fn verb_position(arguments: &[Argument]) -> Option<usize> {
     let mut at = 0;
     loop {
-        let text = arguments.get(at)?.literal.as_deref()?;
-        match GLOBAL_OPTIONS.iter().find(|(option, _)| *option == text) {
+        let text = arguments.get(at)?.literal.as_deref();
+        match GLOBAL_OPTIONS
+            .iter()
+            .find(|(option, _)| Some(*option) == text)
+        {
             Some((_, takes_value)) => at += 1 + usize::from(*takes_value),
             None => return Some(at),
         }
     }
+}
+
+/// Whether a list here names the verb `text`.
+fn is_git_verb(text: &str) -> bool {
+    is_classified(text) || UNSUPPORTED_VERBS.contains(&text)
+}
+
+/// Whether the scan knows where the verb `text` takes a revision.
+fn is_classified(text: &str) -> bool {
+    [REVISION_VERBS, NO_REVISION_VERBS, VERBS_WITH_FORMS]
+        .iter()
+        .any(|verbs| verbs.contains(&text))
+}
+
+/// The value in the option `text`, as in `--merged=<value>`.
+fn option_value(text: &str) -> Option<&str> {
+    let (_, value) = text.strip_prefix("--")?.split_once('=')?;
+    Some(value)
 }
 
 /// Whether one side of the literal `text` is the name of the integration or production
@@ -610,38 +907,8 @@ fn is_range(text: &str) -> bool {
     !text.contains(char::is_whitespace) && text.match_indices("..").any(|(at, _)| is_joined(at))
 }
 
-/// The arguments of `git <verb>` that git reads as a revision.
-fn revision_slots(verb: &str, arguments: &[Argument]) -> Vec<Argument> {
-    let is = |argument: &Argument, texts: &[&str]| {
-        let text = argument.literal.as_deref();
-        text.is_some_and(|text| texts.contains(&text))
-    };
-    let before_paths = arguments.iter().take_while(|a| !is(a, &["--"]));
-    let mut values = Vec::new();
-    let mut after_value_option = false;
-    for argument in before_paths.clone() {
-        let option = argument.literal.as_deref().unwrap_or_default();
-        if !std::mem::take(&mut after_value_option) && !option.starts_with('-') {
-            values.push(argument.clone());
-        }
-        after_value_option = matches!(option, "--git-path" | "-m" | "-p");
-    }
-    let has = |options: &[&str]| before_paths.clone().any(|argument| is(argument, options));
-    let start_after = |names: usize| values.iter().skip(names).cloned().collect();
-    match verb {
-        "branch" if has(&["--merged", "--no-merged", "--contains", "--no-contains"]) => values,
-        "branch" if has(&["-d", "-D", "-m", "-M", "--delete"]) => Vec::new(),
-        "branch" | "tag" => start_after(1),
-        "checkout" | "switch" if has(&["-b", "-B", "-c", "-C"]) => start_after(1),
-        // `add -b <branch> <path> <start>`.
-        "worktree" if has(&["-b", "-B"]) => start_after(3),
-        verb if REVISION_VERBS.contains(&verb) => values,
-        _ => Vec::new(),
-    }
-}
-
-/// The bare revision arguments in the production part of `source`: a revision slot of a
-/// git verb, an argument of a [`SINKS`] function or a side of a formatted range that is not
+/// The bare revision arguments in the production part of `source`: a verb the scan does not
+/// know, a revision slot of a git verb, an argument of a [`SINKS`] function or a side of a formatted range that is not
 /// traced to a `Revision`, and a listing that shortens ref names, which git prints as
 /// `heads/<name>` beside a tag of that name.
 fn bare_revisions(source: &str) -> Vec<Finding> {
@@ -656,8 +923,12 @@ fn bare_revisions(source: &str) -> Vec<Finding> {
         );
     };
     let lists = production.git_lists();
-    for (verb, arguments) in &lists {
-        check(revision_slots(verb, arguments));
+    let mut unknown = Vec::new();
+    for GitList { verb, arguments } in &lists {
+        match verb.literal.as_deref().filter(|name| is_classified(name)) {
+            Some(name) => check(production.revision_slots(name, arguments)),
+            None => unknown.push(verb.at.clone()),
+        }
     }
     for (sink, positions) in SINKS {
         for at in production.words(sink, 0..production.mask.len()) {
@@ -678,15 +949,20 @@ fn bare_revisions(source: &str) -> Vec<Finding> {
             bare.push(at..production.closing(open) + 1);
         }
     }
-    for (verb, arguments) in &lists {
+    bare.extend(unknown);
+    for GitList { verb, arguments } in &lists {
+        let verb = verb.literal.as_deref().unwrap_or_default();
+        let names = |text: &str| option_value(text).is_some_and(names_a_branch);
         let shortens = |text: &str| {
             text.contains("refname:short")
                 || text.starts_with("--abbrev-ref")
                 || (verb == "symbolic-ref" && text == "--short")
         };
-        let short = arguments
-            .iter()
-            .filter(|a| a.literal.as_deref().is_some_and(shortens));
+        let short = arguments.iter().filter(|a| {
+            a.literal
+                .as_deref()
+                .is_some_and(|text| shortens(text) || names(text))
+        });
         bare.extend(short.map(|argument| argument.at.clone()));
     }
     bare.sort_by_key(|at| at.start);
