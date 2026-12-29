@@ -674,7 +674,9 @@ fn another_value_way_on(root: &Path, set: &str, base: &str, again: &str) -> Stri
 /// names, when it can be a base, else `develop` when it has the planning files, else the
 /// only branch that has them. The checked-out branch gets no preference, because every
 /// topic branch has those files too. More than one is a question for the operator, and so
-/// is a lone one while `develop` waits at origin.
+/// is a lone one while `develop` waits at origin. While a local `develop` only lacks the merge
+/// that brings it those files, that merge comes before any other branch (#656), but not before
+/// a `set` that is only at origin, which is a branch the operator named.
 fn choose_base(root: &Path, flag: Option<&str>, set: Option<&str>) -> Result<String, Refusal> {
     use devflow_core::config::{DEVELOP, MAIN, validate_base_branch};
     let is_branch = |name: &str| setup::ref_exists(root, &Revision::local_branch(name));
@@ -699,6 +701,28 @@ fn choose_base(root: &Path, flag: Option<&str>, set: Option<&str>) -> Result<Str
     if tracks_planning_config(root, &Revision::local_branch(DEVELOP)) {
         return Ok(DEVELOP.to_string());
     }
+    // A `develop` that is not here yet is the branch the texts below are about.
+    let with_note = |mut refusal: Refusal| {
+        if let Some(note) = set
+            .filter(|name| *name != DEVELOP)
+            .and_then(|name| unusable(root, name, &rerun(flag)))
+        {
+            refusal.way_on = format!("{} {note}", refusal.way_on);
+        }
+        refusal
+    };
+    let config = setup::CONFIG_PATH;
+    let set_from_origin = set.and_then(|name| Some((name, setup::branch_from_origin(root, name)?)));
+    if set_from_origin.is_none()
+        && let Some(merge) = merge_for_planning_files(root, "devflow init")
+    {
+        return Err(with_note(Refusal::new(
+            format!("`{DEVELOP}` has no `{config}`, and `origin/{DEVELOP}` has it"),
+            format!(
+                "{merge} To start phases from another branch, run `devflow init --base <branch>`."
+            ),
+        )));
+    }
 
     let mut candidates = candidates(root)?;
     let develop_from_origin = setup::branch_from_origin(root, DEVELOP);
@@ -707,11 +731,8 @@ fn choose_base(root: &Path, flag: Option<&str>, set: Option<&str>) -> Result<Str
     }
     // No base. A branch that waits at origin comes before anything else `init` could say:
     // a new `develop` could diverge from that one (D-11).
-    let from_origin = set
-        .and_then(|name| Some((name, setup::branch_from_origin(root, name)?)))
-        .or(develop_from_origin.map(|command| (DEVELOP, command)));
-    let config = setup::CONFIG_PATH;
-    let mut refusal = if !candidates.is_empty() {
+    let from_origin = set_from_origin.or(develop_from_origin.map(|command| (DEVELOP, command)));
+    let refusal = if !candidates.is_empty() {
         let names: Vec<_> = candidates.iter().map(|name| format!("`{name}`")).collect();
         let why = format!(
             "which branch phases start from is not clear: `{config}` is on {}",
@@ -730,9 +751,6 @@ fn choose_base(root: &Path, flag: Option<&str>, set: Option<&str>) -> Result<Str
             format!("`{name}`, the branch phases start from, is only at origin in this clone"),
             format!("Run `{command}`, then `devflow init`."),
         )
-    } else if let Some(way_on) = merge_for_planning_files(root, "devflow init") {
-        let why = format!("`{DEVELOP}` has no `{config}`, and `origin/{DEVELOP}` has it");
-        Refusal::new(why, way_on)
     } else if !tracks_planning_config(root, &Revision::local_branch(MAIN)) {
         Refusal::new(
             format!("no local branch that phases can start from holds GSD's `{config}`"),
@@ -761,14 +779,7 @@ fn choose_base(root: &Path, flag: Option<&str>, set: Option<&str>) -> Result<Str
             ),
         )
     };
-    // A `develop` that is not here yet is the branch the text above is about.
-    if let Some(note) = set
-        .filter(|name| *name != DEVELOP)
-        .and_then(|name| unusable(root, name, &rerun(flag)))
-    {
-        refusal.way_on = format!("{} {note}", refusal.way_on);
-    }
-    Err(refusal)
+    Err(with_note(refusal))
 }
 
 /// Why the `name` that `devflow.toml` sets cannot be the base, and `doctor`'s repair with
@@ -801,13 +812,13 @@ fn candidates(root: &Path) -> Result<Vec<String>, Refusal> {
         .collect())
 }
 
-/// The way on when a merge is all that `develop` needs to have GSD's planning files, and no
-/// local branch that could be the base has them (#655). To set GSD up here would make a second
-/// setup. `doctor` prints the same text where it would name `init`.
+/// The way on when a merge is all that `develop` needs to have GSD's planning files (#655),
+/// also while another local branch has them: that one is likely a topic branch (#656). To set
+/// GSD up here would make a second setup. `doctor` prints the same text where it would name
+/// `init`.
 pub(crate) fn merge_for_planning_files(root: &Path, again: &str) -> Option<String> {
     use devflow_core::config::DEVELOP;
-    let waits = tracks_planning_config(root, &Revision::origin_branch(DEVELOP))
-        && candidates(root).is_ok_and(|names| names.is_empty());
+    let waits = tracks_planning_config(root, &Revision::origin_branch(DEVELOP));
     let merge = waits.then(|| setup::merge_from_origin(root, DEVELOP, again));
     merge?.ok()?
 }
@@ -1244,10 +1255,10 @@ mod tests {
         git(root, &["commit", "-q", "-m", "config"]);
     }
 
-    /// D-02: `--base`, then the `base_branch` that is set, then `develop`, then the only
-    /// branch with the planning files. The checked-out branch gets no preference, a phase
-    /// branch and `main` are never offered, and a `develop` that waits at origin is asked
-    /// about before a lone branch is taken for it.
+    /// D-02: `--base`, then the `base_branch` that is set, then `develop`, then the merge that
+    /// brings the planning files to it (#656), then the only branch with those files. The
+    /// checked-out branch gets no preference, a phase branch and `main` are never offered, and a
+    /// `develop` that waits at origin is asked about before a lone branch is taken for it.
     #[test]
     fn the_base_choice_follows_the_order() {
         let repo = tempfile::tempdir().unwrap();
@@ -1274,6 +1285,30 @@ mod tests {
         assert_eq!(choose(None, None), chosen("topic"));
         assert_eq!(choose(None, Some("bare")), chosen("bare"));
         assert_eq!(choose(Some("develop"), Some("bare")), chosen("develop"));
+
+        // Origin's `develop` has them, so a merge is asked for before any other branch.
+        let merge = "`git merge --ff-only refs/remotes/origin/develop`";
+        let waiting = "refs/remotes/origin/develop";
+        git(root, &["update-ref", waiting, "main"]);
+        for (set, named) in [(None, "--base <branch>"), (Some("gone"), "`gone`")] {
+            let text = refusal(None, set);
+            assert!(text.contains(merge) && text.contains(named), "{text}");
+        }
+        assert_eq!(choose(Some("topic"), None), chosen("topic"));
+        for set in ["topic", "bare"] {
+            assert_eq!(choose(None, Some(set)), chosen(set));
+        }
+        git(root, &["branch", "other"]);
+        assert!(refusal(None, None).contains(merge), "with several others");
+        git(root, &["branch", "-q", "-D", "other"]);
+        // A `base_branch` that is only at origin is the branch the operator named.
+        git(root, &["update-ref", "refs/remotes/origin/away", "main"]);
+        assert_eq!(choose(None, Some("away")), chosen("topic"));
+        git(root, &["update-ref", "-d", "refs/remotes/origin/away"]);
+        // Control: a `develop` that has origin's commits and deleted the files gets none back.
+        git(root, &["update-ref", waiting, "develop"]);
+        assert_eq!(choose(None, None), chosen("topic"));
+        git(root, &["update-ref", "-d", waiting]);
 
         // A second one makes it a question.
         git(root, &["branch", "other"]);
