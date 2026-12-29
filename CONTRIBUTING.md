@@ -27,7 +27,8 @@ pin, lock and nextest install, run in a container named by `FLAKE_CONTAINER_NAME
 `FLAKE_*` variable forwarded and the `FLAKE_SCRATCH` directory mounted at its own path.
 
 A `scripts/check-in-container.sh` container may use 8 GB of memory and no swap, where Docker can enforce it. A run that
-needs more is killed, and the output says `OUT OF MEMORY`. Set `DEVFLOW_CI_MEMORY=12g` for a higher cap, or `DEVFLOW_CI_MEMORY=none` for no cap.
+needs more is killed, and the output says `OUT OF MEMORY`. Set `DEVFLOW_CI_MEMORY=12g` for a higher cap, or `DEVFLOW_CI_MEMORY=none` for no cap. If a `buildq`
+command is on `PATH`, the check waits there for its turn among the machine's other builds first; `BUILDQ=off` skips that.
 
 ### Pre-push hook (optional, recommended)
 

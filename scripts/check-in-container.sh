@@ -18,7 +18,18 @@
 # not passed, because insta changes its snapshot-update default under CI.
 #
 # The container's memory is capped at DEVFLOW_CI_MEMORY, 8g by default.
+#
+# Where a `buildq` command is on PATH, a run waits for its turn there first, so
+# that it does not compete with another repository's builds. BUILDQ=off skips it.
 set -euo pipefail
+
+# `buildq run` becomes this script again once it is its turn. Not for `exec`: a
+# flake campaign runs for hours and would keep every other build waiting.
+if [ "${1:-}" != exec ] && [ -z "${DEVFLOW_CI_QUEUED:-}" ] \
+    && command -v buildq >/dev/null 2>&1; then
+    export DEVFLOW_CI_QUEUED=1
+    exec buildq run -- bash "$0" "$@"
+fi
 
 # Flatpak sandboxes (e.g. GitHub Desktop) bundle git under resources or rely on host tools
 if ! command -v git >/dev/null 2>&1; then

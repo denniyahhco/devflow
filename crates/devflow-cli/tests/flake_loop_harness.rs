@@ -1298,6 +1298,39 @@ fn container_gate_memory_cap_can_be_raised_or_turned_off() {
     assert!(!off.contains("--memory"), "{off}");
 }
 
+/// The gate waits for its turn in a `buildq` on PATH, once, with its arguments
+/// intact. A flake row (`exec`) does not: a campaign would hold the turn for hours.
+#[test]
+fn container_gate_takes_a_turn_in_the_build_queue() {
+    for (args, queued) in [(&["test"][..], true), (&["exec", "true"][..], false)] {
+        let stub = Stub::new("exit 0");
+        stub.write_binary("docker", "exit 0");
+        // Runs what follows `run --`, as buildq does.
+        stub.write_binary("buildq", "shift 2; exec \"$@\"");
+        fs::write(
+            stub.path().join("home/.gitconfig"),
+            format!("[safe]\n\tdirectory = {}\n", repo_root().display()),
+        )
+        .expect("write stub gitconfig");
+        let out = stub
+            .command("scripts/check-in-container.sh")
+            .args(args)
+            .current_dir(repo_root())
+            .env("XDG_RUNTIME_DIR", stub.path().join("tmp"))
+            .env("FLAKE_CONTAINER_NAME", "devflow-flake-test")
+            .output()
+            .expect("spawn check-in-container.sh");
+        assert_eq!(out.status.code(), Some(0), "{}", describe(&out));
+        let log = stub.argv_log();
+        assert!(log.contains("run --rm "), "{args:?}: {log}");
+        let turns: Vec<_> = log.lines().filter(|l| l.starts_with("run -- ")).collect();
+        assert_eq!(turns.len(), usize::from(queued), "{args:?}: {log}");
+        if let [turn] = turns[..] {
+            assert!(turn.ends_with("check-in-container.sh test"), "{turn}");
+        }
+    }
+}
+
 /// Runs `scripts/run-noting-oom.sh` on a shell `body`, with `files` planted as
 /// the container's cgroup directory.
 fn run_noting_oom(body: &str, files: &[(&str, &str)]) -> Output {
