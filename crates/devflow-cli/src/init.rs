@@ -951,10 +951,12 @@ fn head_commit(root: &Path) -> Option<String> {
     Some(id.trim().to_string())
 }
 
-/// The full name of the checked-out branch, or `None` when `HEAD` is detached.
+/// The full name of the checked-out branch, or `None` when `HEAD` is detached. Only git's
+/// newline is cut off, because a name can end in white space beyond ASCII (#658).
 fn checked_out(root: &Path) -> Option<String> {
     let name = setup::git_read(root, &["symbolic-ref", "--quiet", "HEAD"]).ok()?;
-    Some(String::from_utf8_lossy(&name).trim_end().to_string())
+    let name = String::from_utf8_lossy(&name);
+    Some(name.trim_end_matches('\n').to_string())
 }
 
 /// `<branch> as <short id>` of the commit `HEAD` is on now, which is where git put `init`'s.
@@ -1990,5 +1992,41 @@ mod tests {
             matches!(control, Err(TestError::Fail(..))),
             "the control found no counterexample: {control:?}"
         );
+    }
+
+    /// Finding 17 of #658: a branch name is legal with Unicode white space at either end, and
+    /// each reader of the checked-out branch gives it back as git has it. One that cut it off
+    /// would name a branch that is not there, or count a base that is checked out as free.
+    #[test]
+    fn a_branch_name_is_read_back_as_git_has_it() {
+        const SPACES: [char; 11] = [
+            '\u{85}', '\u{a0}', '\u{1680}', '\u{2000}', '\u{2003}', '\u{200a}', '\u{2028}',
+            '\u{2029}', '\u{202f}', '\u{205f}', '\u{3000}',
+        ];
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        crate::test_support::init_repo(root);
+        let commit = head_commit(root).unwrap();
+        let git = |args: &[&str]| setup::git_read(root, args).is_ok();
+        let spaces = || proptest::collection::vec(proptest::sample::select(&SPACES[..]), 0..3);
+        let spaces = || spaces().prop_map(String::from_iter);
+        let name = (spaces(), "[a-z]{1,4}", spaces());
+        let name = name.prop_map(|(before, name, after)| format!("{before}{name}{after}"));
+        let config = proptest::test_runner::Config {
+            failure_persistence: None,
+            ..proptest::test_runner::Config::with_cases(64)
+        };
+        proptest!(config, |(name in name)| {
+            let full = format!("refs/heads/{name}");
+            prop_assume!(git(&["check-ref-format", &full]));
+            prop_assert!(git(&["update-ref", &full, &commit]));
+            prop_assert!(git(&["symbolic-ref", "HEAD", &full]));
+            let read = (
+                checked_out(root),
+                crate::run_ownership::current_checkout(root),
+                crate::preflight::base_is_checked_out_anywhere(root, &name),
+            );
+            prop_assert_eq!(read, (Some(full), Some(name), true));
+        });
     }
 }
