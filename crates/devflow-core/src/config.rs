@@ -92,14 +92,10 @@ pub struct DevflowConfig {
     /// constant, which is what every project resolved before this key
     /// existed.
     ///
-    /// **This is the project's whole integration trunk, not merely a
-    /// worktree start point.** A phase worktree forks FROM this branch and
-    /// the git-flow lifecycle merges back INTO it; both resolve from this
-    /// one value via [`git_flow_for_project`], so they can never disagree.
-    /// The rejected alternative — a separate start-point key with `develop`
-    /// still the merge target — produces a feature branch forked from a
-    /// personal branch and merged into `develop`, dragging unrelated history
-    /// into the integration branch.
+    /// A phase worktree forks from this branch, and the phase's own work is
+    /// measured against it: its commits, its review, and whether `cleanup` may
+    /// remove its branch as merged. All of them resolve from this one value, so
+    /// they cannot disagree. DevFlow does not merge the phase into it.
     ///
     /// Its reason for existing: `preflight_unattended_launch_check` reads
     /// `.planning/config.json` from the WORKTREE, and a worktree forked from
