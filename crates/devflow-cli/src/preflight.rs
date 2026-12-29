@@ -506,10 +506,9 @@ pub(crate) enum BaseRefCurrency {
 /// a bare name as a tag first, so a tag with the base's name could hide a moved
 /// branch (D-14, #207).
 ///
-/// The fetch updates ONLY the remote-tracking ref (`git fetch <remote>
-/// refs/heads/<base>`) — it never touches the local branch or the working tree, so it
-/// cannot fail with a "branch is checked out" error the way a refspec fetch
-/// into the local branch would. On spawn error or non-zero exit the fetch
+/// The fetch updates ONLY the remote-tracking ref, which it names itself ([`fetch_within`])
+/// — it never touches the local branch or the working tree, so it cannot fail with a
+/// "branch is checked out" error the way a refspec fetch into the local branch would. On spawn error or non-zero exit the fetch
 /// fails SOFT: a warning is printed and the comparison proceeds against
 /// whatever the remote-tracking ref currently holds (Phase 24's inherited
 /// D-06 precedent — a new code path must not introduce a false hard-block
@@ -539,16 +538,22 @@ fn base_ref_currency_to(
 /// How often a bounded fetch is polled for its exit.
 const FETCH_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
-/// Run `git fetch --quiet origin refs/heads/<base>` and report whether it succeeded within
-/// `bound`. Only the exit status is read, so every stream is null and no pipe can
+/// Run `git fetch --quiet origin +refs/heads/<base>:refs/remotes/origin/<base>` and report
+/// whether it succeeded within `bound`. The destination is named because a clone's
+/// `remote.origin.fetch` may leave the base out, and git then moves no remote-tracking ref;
+/// the `+` lets that ref follow a branch that was rewritten at origin (#658).
+///
+/// Only the exit status is read, so every stream is null and no pipe can
 /// hold the call. The fetch runs in its own process group, so on expiry the group
 /// (git and the ssh or helper it spawned) is killed and reaped, and the fetch counts
 /// as failed. A spawn error is a failed fetch.
 fn fetch_within(project_root: &Path, base: &str, bound: Duration) -> bool {
     use std::os::unix::process::CommandExt as _;
+    let at_origin = Revision::local_branch(base);
+    let tracking = Revision::origin_branch(base);
     let spawned = git_command(project_root)
         .args(["fetch", "--quiet", ORIGIN])
-        .arg(Revision::local_branch(base).as_str())
+        .arg(format!("+{at_origin}:{tracking}"))
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -3358,27 +3363,74 @@ mod tests {
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
-    /// A clone of another branch only: no refspec covers the base, so the fetch updates no
-    /// remote-tracking ref and the answer stays "cannot be determined".
+    /// #658: the check moves `origin/<base>` itself, so the base reads as what it is while the
+    /// clone's `remote.origin.fetch` leaves it out: in a clone of another branch only, with the
+    /// refspec removed, and after the remote's branch was rewritten, which needs the `+`.
+    /// Control: the fetch without a destination succeeds and moves no remote-tracking ref.
     #[test]
-    fn currency_is_undeterminable_in_a_single_branch_clone_of_another_branch() {
+    fn a_moved_base_is_seen_when_the_fetch_refspec_leaves_it_out() {
+        const TRACKING: &str = "refs/remotes/origin/develop";
+        for (case, expected) in [
+            ("one branch", BaseRefCurrency::Behind { count: 1 }),
+            ("no refspec", BaseRefCurrency::Behind { count: 1 }),
+            ("rewritten", BaseRefCurrency::Diverged),
+        ] {
+            let (remote, local) = currency_fixture();
+            let single = tempfile::tempdir().unwrap();
+            let root = if case == "one branch" {
+                run_git(remote.path(), &["branch", "other"]);
+                let url = format!("file://{}", remote.path().display());
+                let clone = ["clone", "-q", "--single-branch", "-b", "other", &url, "."];
+                run_git(single.path(), &clone);
+                run_git(single.path(), &["branch", "develop"]);
+                single.path()
+            } else {
+                let refspecs = ["config", "--unset-all", "remote.origin.fetch"];
+                run_git(local.path(), &refspecs);
+                local.path()
+            };
+            if case == "rewritten" {
+                let amend = ["commit", "-q", "--amend", "--allow-empty", "-m", "again"];
+                run_git(remote.path(), &amend);
+            } else {
+                advance_remote(remote.path(), "f2.txt");
+            }
+
+            let tracking = || {
+                let shown = devflow_core::test_support::git_command(root)
+                    .args(["for-each-ref", "--format=%(objectname)", TRACKING])
+                    .output();
+                String::from_utf8(shown.unwrap().stdout).unwrap()
+            };
+            let before = tracking();
+            run_git(root, &["fetch", "-q", "origin", "refs/heads/develop"]);
+            assert_eq!(tracking(), before, "control, {case}");
+
+            assert_eq!(base_ref_currency(root, "develop"), expected, "{case}");
+            assert_eq!(
+                commit_of(root, TRACKING),
+                commit_of(remote.path(), "refs/heads/develop"),
+                "{case}"
+            );
+        }
+    }
+
+    /// The base is gone at origin and this clone never had it from there: the answer stays
+    /// "cannot be determined", also beside a local tag named `origin/develop`, which is not
+    /// the remote's branch.
+    #[test]
+    fn currency_is_undeterminable_when_origin_does_not_have_the_base() {
         let (remote, _local) = currency_fixture();
-        run_git(remote.path(), &["branch", "other"]);
-        let single = tempfile::tempdir().unwrap();
-        let root = single.path();
-        let url = format!("file://{}", remote.path().display());
-        run_git(
-            root,
-            &["clone", "-q", "--single-branch", "-b", "other", &url, "."],
-        );
+        run_git(remote.path(), &["checkout", "-q", "-b", "other"]);
+        run_git(remote.path(), &["branch", "-q", "-D", "develop"]);
+        let clone = tempfile::tempdir().unwrap();
+        let root = clone.path();
+        run_git(root, &["clone", "-q", remote.path().to_str().unwrap(), "."]);
         run_git(root, &["branch", "develop"]);
-        advance_remote(remote.path(), "f2.txt");
         assert_eq!(
             base_ref_currency(root, "develop"),
             BaseRefCurrency::Undeterminable
         );
-
-        // A local tag named `origin/develop` is not the remote's branch.
         run_git(root, &["update-ref", "refs/tags/origin/develop", "HEAD"]);
         assert_eq!(
             base_ref_currency(root, "develop"),
