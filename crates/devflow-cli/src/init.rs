@@ -1028,6 +1028,171 @@ mod tests {
         }
     }
 
+    /// D-07, T-56-36: `.gitignore` is accepted, in the index and on disk, only as the base
+    /// has it or as `init` would write it. Every row is a state of a real repository, and a
+    /// refused one is still there afterwards.
+    #[test]
+    fn only_the_committed_or_target_bytes_are_accepted() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        const COMMITTED: &str = "target/\n";
+        const TARGET: &str = "target/\n.planning/state.json\n.planning/milestone.lock\n\
+                              .worktrees/\n.devflow/\ndevflow.toml\n";
+        /// The target where the base has no file.
+        const NEW: &str = ".planning/state.json\n.planning/milestone.lock\n.worktrees/\n\
+                           .devflow/\ndevflow.toml\n";
+        const MINE: &str = "target/\nmine/\n";
+        fn put(root: &Path, text: &str) {
+            std::fs::write(root.join(ROOT_IGNORE), text).unwrap();
+        }
+        fn stage(root: &Path, text: &str) {
+            put(root, text);
+            git(root, &["add", ROOT_IGNORE]);
+        }
+        fn remove(root: &Path) {
+            std::fs::remove_file(root.join(ROOT_IGNORE)).unwrap();
+        }
+        fn make_executable(root: &Path) {
+            let mode = std::fs::Permissions::from_mode(0o755);
+            std::fs::set_permissions(root.join(ROOT_IGNORE), mode).unwrap();
+        }
+        /// A link to a file with `text`, which is where the new rules cover it.
+        fn link(root: &Path, text: &str) {
+            std::fs::create_dir_all(root.join(".devflow")).unwrap();
+            std::fs::write(root.join(".devflow/rules"), text).unwrap();
+            let _ = std::fs::remove_file(root.join(ROOT_IGNORE));
+            symlink(".devflow/rules", root.join(ROOT_IGNORE)).unwrap();
+        }
+        /// The three stages of a conflict, each with the committed bytes.
+        fn unmerge(root: &Path) {
+            let entry = setup::git_read(root, &["ls-files", "--stage", ROOT_IGNORE]).unwrap();
+            let entry = String::from_utf8(entry).unwrap();
+            let stages = [1, 2, 3].map(|n| entry.replace(" 0\t", &format!(" {n}\t")));
+            let input = tempfile::NamedTempFile::new().unwrap();
+            std::fs::write(input.path(), stages.concat()).unwrap();
+            git(root, &["rm", "-q", "--cached", ROOT_IGNORE]);
+            let status = devflow_core::test_support::git_command(root)
+                .args(["update-index", "--index-info"])
+                .stdin(std::fs::File::open(input.path()).unwrap())
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+        fn hide(root: &Path, flag: &str) {
+            git(root, &["update-index", flag, ROOT_IGNORE]);
+            put(root, MINE);
+        }
+
+        type Edit = fn(&Path);
+        // (the state, whether the base has the file, whether it is accepted, how it is made)
+        let rows: [(&str, bool, bool, Edit); 23] = [
+            ("untouched", true, true, |_| {}),
+            ("no file", false, true, |_| {}),
+            ("the target staged", true, true, |root| stage(root, TARGET)),
+            ("the target on disk", true, true, |root| put(root, TARGET)),
+            (
+                "the target staged under the committed file",
+                true,
+                true,
+                |root| {
+                    stage(root, TARGET);
+                    put(root, COMMITTED);
+                },
+            ),
+            ("the target untracked", false, true, |root| put(root, NEW)),
+            ("the target staged as a new file", false, true, |root| {
+                stage(root, NEW);
+            }),
+            ("an edit staged", true, false, |root| stage(root, MINE)),
+            (
+                "an edit staged under the committed file",
+                true,
+                false,
+                |root| {
+                    stage(root, MINE);
+                    put(root, COMMITTED);
+                },
+            ),
+            ("an edit on disk", true, false, |root| put(root, MINE)),
+            ("an edit on the staged target", true, false, |root| {
+                stage(root, TARGET);
+                put(root, MINE);
+            }),
+            (
+                "an untracked file of the operator's",
+                false,
+                false,
+                |root| {
+                    put(root, MINE);
+                },
+            ),
+            (
+                "an empty new file staged under the target",
+                false,
+                false,
+                |root| {
+                    stage(root, "");
+                    put(root, NEW);
+                },
+            ),
+            ("deleted on disk", true, false, remove),
+            ("deleted in the index", true, false, |root| {
+                git(root, &["rm", "-q", "--cached", ROOT_IGNORE]);
+            }),
+            ("deleted in both", true, false, |root| {
+                git(root, &["rm", "-q", ROOT_IGNORE]);
+            }),
+            ("unmerged", true, false, unmerge),
+            ("a link to the target", true, false, |root| {
+                link(root, TARGET)
+            }),
+            ("an untracked link to the target", false, false, |root| {
+                link(root, NEW);
+            }),
+            ("executable", true, false, make_executable),
+            ("the target staged as executable", true, false, |root| {
+                put(root, TARGET);
+                make_executable(root);
+                git(root, &["add", ROOT_IGNORE]);
+            }),
+            ("hidden by skip-worktree", true, false, |root| {
+                hide(root, "--skip-worktree");
+            }),
+            ("hidden by assume-unchanged", true, false, |root| {
+                hide(root, "--assume-unchanged");
+            }),
+        ];
+        let state = |root: &Path| {
+            let path = root.join(ROOT_IGNORE);
+            let mode = std::fs::symlink_metadata(&path).map(|file| file.permissions().mode());
+            let index = setup::git_read(root, &["ls-files", "-v", "--stage"]).unwrap();
+            (index, mode.ok(), std::fs::read(&path).ok())
+        };
+        for (name, on_the_base, accepted, edit) in rows {
+            let repo = project_with(b"");
+            let root = repo.path();
+            if on_the_base {
+                stage(root, COMMITTED);
+                git(root, &["commit", "-q", "-m", "rules"]);
+            }
+            edit(root);
+            let before = state(root);
+            match decide(root, None, None) {
+                Ok(plan) => {
+                    assert!(accepted, "{name}: accepted");
+                    let target = if on_the_base { TARGET } else { NEW };
+                    assert_eq!(plan.ignore.as_deref(), Some(target.as_bytes()), "{name}");
+                }
+                Err(why) => {
+                    let why = why.to_string();
+                    assert!(!accepted, "{name}: {why}");
+                    let named = "`.gitignore` is not as `develop` has it";
+                    assert!(why.contains(named), "{name}: {why}");
+                }
+            }
+            assert_eq!(state(root), before, "{name}");
+        }
+    }
+
     /// What `git check-ignore` says of each of `paths` under a root `.gitignore` in `root`.
     fn ignored_by_git(root: &Path, paths: &[String]) -> Vec<bool> {
         let paths_file = root.join("paths");

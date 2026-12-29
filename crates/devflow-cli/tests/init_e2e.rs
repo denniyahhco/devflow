@@ -607,6 +607,9 @@ fn init_prints_the_push_line_when_the_base_is_ahead() {
 
         let text = init_ok(&home, &[], root);
         assert_says(&text, &[PUSH, "diverged", "pull request"]);
+        // As long as nobody pushes, also when there is nothing left to set up.
+        let text = init_ok(&home, &[], root);
+        assert_says(&text, &["already set up", PUSH]);
         assert_eq!(git_answer(origin, &["for-each-ref"]), at_origin, "a push");
 
         follow(root, &text, "git push -u origin develop");
@@ -1060,4 +1063,238 @@ fn init_refuses_while_a_run_is_live() {
     drop(hold);
     let text = refused(&home, &[], root);
     assert_says(&text, &["`git switch develop`"]);
+}
+
+/// D-08: a commit that a hook refuses leaves the new `.gitignore` staged. `init` gives the
+/// hook's words and the line to run again, and that run commits each rule once.
+#[test]
+fn a_rejecting_hook_then_a_second_init_ends_set_up() {
+    let home = HermeticHome::new();
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    gsd_repo(root, "develop");
+    commit(root, ".gitignore", "target/");
+    let hooks = tempfile::tempdir().unwrap();
+    let body = "echo 'no commits today' >&2; exit 1";
+    install_hook(root, hooks.path(), "pre-commit", body);
+    let commits = commit_count(root);
+
+    // The line to run again has the flag that was given. A second refusal adds nothing.
+    for (args, again) in [
+        (&["--base", "develop"][..], "`devflow init --base develop`"),
+        (&[], "`devflow init`"),
+    ] {
+        let (ok, text) = init(&home, args, root);
+        assert!(!ok, "{text}");
+        let again = format!("run {again} again");
+        assert_says(
+            &text,
+            &["no commits today", "nothing was committed", &again],
+        );
+        assert_eq!(commit_count(root), commits, "{text}");
+        assert!(!root.join("devflow.toml").exists(), "{text}");
+        let staged = git_answer(root, &["diff", "--cached", "--name-only"]);
+        assert_eq!(staged, ".gitignore\n");
+    }
+
+    git(root, &["config", "core.hooksPath", "/dev/null"]);
+    init_ok(&home, &[], root);
+    assert_eq!(commit_count(root), commits + 1);
+    let committed = git_answer(root, &["show", "HEAD:.gitignore"]);
+    assert_eq!(committed, format!("target/\n{RULES}"));
+    for rule in RULES.lines() {
+        let times = committed.lines().filter(|line| *line == rule).count();
+        assert_eq!(times, 1, "{rule}: {committed}");
+    }
+    assert_eq!(git_answer(root, &["status", "--porcelain"]), "");
+    assert_eq!(doctor_problems(&home, root), Vec::<String>::new());
+}
+
+/// D-07: only a `.gitignore` that `init` itself left there is accepted.
+#[test]
+fn a_gitignore_with_other_edits_is_still_dirty() {
+    let home = HermeticHome::new();
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    gsd_repo(root, "develop");
+    commit(root, ".gitignore", "target/\n");
+    let ours = format!("target/\n{RULES}");
+    for edited in [
+        format!("{ours}mine/\n"),
+        ours.replace("target/", "dist/"),
+        ours.replace(".worktrees/\n", ""),
+    ] {
+        write(root, ".gitignore", &edited);
+        let text = refused(&home, &[], root);
+        assert_says(&text, &["`.gitignore` is not as `develop` has it"]);
+    }
+    // Control: `init`'s own lines and nothing else.
+    write(root, ".gitignore", &ours);
+    init_ok(&home, &[], root);
+}
+
+/// T-56-36: the commit would take a staged version with it, so a file on disk that looks
+/// right says nothing about the one in the index.
+#[test]
+fn a_staged_custom_gitignore_is_refused_under_a_matching_file() {
+    const MINE: &str = "mine/\n";
+    let home = HermeticHome::new();
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    gsd_repo(root, "develop");
+    write(root, ".gitignore", MINE);
+    git(root, &["add", ".gitignore"]);
+    write(root, ".gitignore", RULES);
+
+    let text = refused(&home, &[], root);
+    assert_says(&text, &["`.gitignore` is not as `develop` has it"]);
+    assert_eq!(git_answer(root, &["show", ":.gitignore"]), MINE);
+    // Control: the same with `init`'s own version staged.
+    git(root, &["add", ".gitignore"]);
+    init_ok(&home, &[], root);
+}
+
+/// D-05, D-07: a `devflow.toml` that nothing ignores yet is what the new rules are for, so
+/// it is not in the way.
+#[test]
+fn a_hand_written_devflow_toml_is_accepted() {
+    const MINE: &str = "# mine\ncapture_retention = 7\n";
+    let home = HermeticHome::new();
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    gsd_repo(root, "develop");
+    write(root, "devflow.toml", MINE);
+    let listed = git_answer(root, &["status", "--porcelain"]);
+    assert_eq!(listed, "?? devflow.toml\n", "control: git lists it");
+
+    init_ok(&home, &[], root);
+    assert_eq!(
+        std::fs::read_to_string(root.join("devflow.toml")).unwrap(),
+        format!("base_branch = \"develop\"\n{MINE}")
+    );
+    assert_eq!(git_answer(root, &["status", "--porcelain"]), "");
+}
+
+/// D-08: with nothing left to do `init` says so and writes nothing, whatever the checkout
+/// is busy with. A `devflow.toml` that `start` would refuse is not a finished setup.
+#[test]
+fn a_set_up_project_is_left_alone() {
+    let home = HermeticHome::new();
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    gsd_repo(root, "develop");
+    init_ok(&home, &[], root);
+    write(root, ".devflow/state-01.json", "{}\n");
+    let left_alone = |what: &str| {
+        let before = snapshot(root);
+        let text = init_ok(&home, &[], root);
+        assert!(text.contains("already set up"), "{what}: {text}");
+        assert_eq!(snapshot(root), before, "{what}: {text}");
+    };
+    left_alone("run files");
+
+    write(root, "README.md", "changed\n");
+    git(root, &["switch", "-q", "-c", "topic"]);
+    left_alone("a changed file on another branch");
+    let phase = devflow_core::phase_id::PhaseId::new(1);
+    let hold = devflow_core::liveness::claim_runner_lock(root, phase).expect("hold the lock");
+    left_alone("a live run");
+    drop(hold);
+
+    let broken = "base_branch = \"develop\"\ncapture_retention = \"5\"\n";
+    write(root, "devflow.toml", broken);
+    let text = refused(&home, &[], root);
+    assert_says(&text, &["correct devflow.toml"]);
+    assert_never_says(&text, &["already set up"]);
+}
+
+/// D-09: a base with a config that `start` refuses is not set up, and an `init` that is run
+/// again does not commit on it. Control: with the config repaired each state goes on.
+#[test]
+fn a_broken_planning_config_is_refused_before_set_up_and_before_a_retry() {
+    /// Commit `text` as the config of `develop`, and nothing else that is staged.
+    fn commit_config(root: &Path, text: &str) {
+        let branch = git_answer(root, &["branch", "--show-current"]);
+        git(root, &["switch", "-q", "develop"]);
+        write(root, CONFIG, text);
+        git(root, &["commit", "-q", "-m", "config", "--", CONFIG]);
+        git(root, &["switch", "-q", branch.trim()]);
+    }
+    for (state, repaired) in [
+        ("set up", "already set up"),
+        ("rejected commit", "committed .gitignore"),
+        ("topic", "`git switch develop`"),
+    ] {
+        let home = HermeticHome::new();
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        let hooks = tempfile::tempdir().unwrap();
+        if state == "topic" {
+            rules_on_topic_only(root);
+        } else {
+            gsd_repo(root, "develop");
+        }
+        if state == "rejected commit" {
+            install_hook(root, hooks.path(), "pre-commit", "exit 1");
+            let (ok, text) = init(&home, &[], root);
+            assert!(!ok, "{text}");
+            git(root, &["config", "core.hooksPath", "/dev/null"]);
+        } else if state == "set up" {
+            init_ok(&home, &[], root);
+        }
+
+        commit_config(root, "[]\n");
+        let text = refused(&home, &[], root);
+        assert_says(&text, &["`develop`", CONFIG, "not a JSON object"]);
+        assert_never_says(&text, &["already set up", "git switch"]);
+        commit_config(root, "{}\n");
+        let (_, text) = init(&home, &[], root);
+        assert!(text.contains(repaired), "{state}: {text}");
+    }
+}
+
+/// D-24: the operator sees the rules in the checkout, but phases start from a branch that
+/// lacks them.
+#[test]
+fn rules_only_on_a_topic_checkout_do_not_count_as_set_up() {
+    let home = HermeticHome::new();
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    rules_on_topic_only(root);
+    write(root, "devflow.toml", "base_branch = \"develop\"\n");
+
+    let text = refused(&home, &[], root);
+    assert_says(&text, &["`develop` lacks ignore rules"]);
+    assert_never_says(&text, &["already set up"]);
+    // Control: the same checkout once the base has them.
+    git(root, &["branch", "-q", "-f", "develop", "topic"]);
+    assert_says(&init_ok(&home, &[], root), &["already set up"]);
+}
+
+/// D-08, T-56-50: two at once may get in each other's way and one of them may stop, but
+/// there is never a second commit or a second line.
+#[test]
+fn two_inits_at_once_leave_one_commit_and_one_line() {
+    let home = HermeticHome::new();
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    gsd_repo(root, "develop");
+    let commits = commit_count(root);
+    let both = [(); 2].map(|()| {
+        let mut command = devflow(&home, &["init"], root);
+        command.stdout(std::process::Stdio::null());
+        command.stderr(std::process::Stdio::null());
+        command.spawn().expect("spawn devflow")
+    });
+    for mut one in both {
+        one.wait().unwrap();
+    }
+
+    let text = init_ok(&home, &[], root);
+    assert_eq!(commit_count(root), commits + 1, "{text}");
+    assert_eq!(git_answer(root, &["show", "HEAD:.gitignore"]), RULES);
+    assert_eq!(
+        std::fs::read_to_string(root.join("devflow.toml")).unwrap(),
+        "base_branch = \"develop\"\n"
+    );
 }
