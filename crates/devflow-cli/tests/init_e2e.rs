@@ -683,6 +683,203 @@ fn a_remote_commit_after_init_makes_start_refuse_as_diverged() {
     assert_says(&text, &["diverged", "`develop`"]);
 }
 
+/// Where the base is checked out in a test: in the project, nowhere, or in a worktree
+/// below or outside it.
+const HOLDERS: [&str; 4] = ["here", "nowhere", "below", "outside"];
+
+/// Each way to be behind origin: whether the base also has a commit of its own, and its
+/// holder.
+fn behind_cases() -> impl Iterator<Item = (bool, &'static str)> {
+    let holders = HOLDERS.into_iter();
+    holders.flat_map(|holder| [(false, holder), (true, holder)])
+}
+
+/// A commit of origin's that has nothing to do with the setup.
+const OTHER_WORK: (&str, &str) = ("another.txt", "someone else's work\n");
+
+/// A project below `dir` whose `develop` is behind its `origin/develop`, which has the
+/// commit of `theirs`, and with `ahead` has a commit of its own too. Both have `rules`, a
+/// `.gitignore`. `holder` is one of [`HOLDERS`]; where it is not `here`, `topic` is checked out. Gives the project and the
+/// directory that has `develop`.
+fn behind_origin(
+    dir: &Path,
+    ahead: bool,
+    holder: &str,
+    rules: Option<&str>,
+    theirs: (&str, &str),
+) -> (std::path::PathBuf, std::path::PathBuf) {
+    let (origin, root) = (dir.join("origin"), dir.join("project"));
+    std::fs::create_dir(&origin).unwrap();
+    gsd_repo(&origin, "develop");
+    if let Some(rules) = rules {
+        commit(&origin, ".gitignore", rules);
+    }
+    clone(&origin, &root);
+    commit(&origin, theirs.0, theirs.1);
+    git(&root, &["fetch", "-q", "origin"]);
+    if ahead {
+        commit(&root, "ours.txt", "not pushed\n");
+    }
+    if holder == "here" {
+        return (root.clone(), root);
+    }
+    git(&root, &["switch", "-q", "-c", "topic"]);
+    let at = match holder {
+        "nowhere" => return (root.clone(), root),
+        "below" => root.join(".worktrees/the base"),
+        _ => dir.join("outside"),
+    };
+    git(
+        &root,
+        &["worktree", "add", "-q", at.to_str().unwrap(), "develop"],
+    );
+    (root, at)
+}
+
+/// Run each command that `text` names in backquotes and that starts with `git` or `echo`,
+/// as a shell in `dir` does with a copied line.
+fn follow_all(dir: &Path, text: &str) {
+    let named = text.split('`').skip(1).step_by(2);
+    let commands: Vec<_> = named
+        .filter(|command| command.starts_with("git ") || command.starts_with("echo "))
+        .collect();
+    assert!(!commands.is_empty(), "no command to follow in: {text}");
+    for command in commands {
+        let out = devflow_core::git::hermetic_command("sh", dir)
+            .args(["-c", command])
+            .env("GIT_EDITOR", "true")
+            .output()
+            .expect("spawn sh");
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success(),
+            "`{command}` failed: {said}\nnamed in: {text}"
+        );
+    }
+}
+
+/// `doctor`'s finding on how the base stands to origin.
+fn doctor_unpushed(home: &HermeticHome, root: &Path) -> serde_json::Value {
+    let findings = doctor_setup(home, root).into_iter();
+    let mut found = findings.filter(|finding| finding["check"] == "unpushed commits");
+    found.next().expect("an unpushed commits check")
+}
+
+/// WR-51: a commit on a base that lacks commits of origin's would make the two diverge. So
+/// `init` refuses and names the merge, wherever the base is checked out, and what it names
+/// leads to a set-up project whose commits origin takes.
+#[test]
+fn init_does_not_commit_on_a_base_that_is_behind_origin() {
+    let home = HermeticHome::new();
+    for (ahead, holder) in behind_cases() {
+        let case = format!("ahead: {ahead}, develop is checked out {holder}");
+        let dir = tempfile::tempdir().unwrap();
+        let theirs = (".gitignore", RULES);
+        let (root, at) = &behind_origin(dir.path(), ahead, holder, None, theirs);
+
+        let text = refused(&home, &[], root);
+        let merge = if ahead {
+            "merge origin/develop`"
+        } else {
+            "merge --ff-only origin/develop`"
+        };
+        assert!(text.contains(merge), "{case}: {text}");
+        assert_says(&text, &["last fetched `origin/develop` has 1 commit"]);
+        assert_never_says(&text, &["git push"]);
+
+        follow_all(if holder == "outside" { at } else { root }, &text);
+        let lacks = git_answer(
+            root,
+            &[
+                "rev-list",
+                "refs/heads/develop..refs/remotes/origin/develop",
+            ],
+        );
+        assert_eq!(lacks, "", "{case}: the merge did not take origin's commit");
+        let text = init_ok(&home, &[], root);
+        assert_eq!(text.contains("git push"), ahead, "{case}: {text}");
+        if ahead {
+            git(&dir.path().join("origin"), &["switch", "-q", "--detach"]);
+            follow_all(root, &text);
+        }
+        assert_eq!(doctor_problems(&home, root), [""; 0], "{case}");
+        assert_eq!(doctor_unpushed(&home, root)["severity"], "ok", "{case}");
+    }
+
+    // Origin's commit has no rules, so one of `init`'s own is still to come after it.
+    let dir = tempfile::tempdir().unwrap();
+    let (root, _) = &behind_origin(dir.path(), false, "here", None, OTHER_WORK);
+    follow_all(root, &refused(&home, &[], root));
+    assert_says(&init_ok(&home, &[], root), &["committed .gitignore", PUSH]);
+}
+
+/// WR-51: other refusals send the operator to commit on the base too. While it is behind
+/// they name the merge first, which here brings the repair.
+#[test]
+fn a_repair_by_commit_waits_for_the_merge() {
+    let home = HermeticHome::new();
+    for (path, broken, repaired) in [
+        (CONFIG, "[]\n", Some("{}\n")),
+        (".planning/state.json", "{}\n", None),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (origin, root) = (&dir.path().join("origin"), &dir.path().join("project"));
+        std::fs::create_dir(origin).unwrap();
+        gsd_repo(origin, "develop");
+        commit(origin, path, broken);
+        clone(origin, root);
+        let own = refused(&home, &[], root);
+        assert_never_says(&own, &["git merge"]);
+        match repaired {
+            Some(text) => commit(origin, path, text),
+            None => {
+                git(origin, &["rm", "-q", path]);
+                git(origin, &["commit", "-q", "-m", "untrack"]);
+            }
+        }
+        git(root, &["fetch", "-q", "origin"]);
+
+        let text = refused(&home, &[], root);
+        assert_says(&text, &[path, "`git merge --ff-only origin/develop`"]);
+        assert_never_says(&text, &["git rm", "and commit"]);
+        follow_all(root, &text);
+        init_ok(&home, &[], root);
+    }
+}
+
+/// WR-51, IN-55: an `init` with nothing to commit goes on behind origin, since it cannot
+/// make the two diverge. It and `doctor` name the merge and not a push git would reject.
+#[test]
+fn a_set_up_base_that_is_behind_is_told_to_merge() {
+    let home = HermeticHome::new();
+    for (ahead, holder) in behind_cases() {
+        let case = format!("ahead: {ahead}, develop is checked out {holder}");
+        let dir = tempfile::tempdir().unwrap();
+        let (root, at) = &behind_origin(dir.path(), ahead, holder, Some(RULES), OTHER_WORK);
+        let there = if holder == "outside" { at } else { root };
+
+        let text = init_ok(&home, &[], root);
+        assert_says(&text, &["devflow.toml names `develop`", "`git "]);
+        let finding = doctor_unpushed(&home, root);
+        assert_eq!(finding["severity"], "warn", "{case}: {finding}");
+        let repair = finding["repair"].as_str().unwrap();
+        for text in [&*text, repair] {
+            let merge = text.find("merge ");
+            let push = text.find("git push");
+            assert!(merge.is_some(), "{case}: {text}");
+            assert_eq!(push.is_some(), ahead, "{case}: {text}");
+            assert!(push.is_none() || merge < push, "{case}: {text}");
+        }
+        assert_says(&init_ok(&home, &[], root), &["already set up", "merge "]);
+
+        git(&dir.path().join("origin"), &["switch", "-q", "--detach"]);
+        follow_all(there, repair);
+        assert_eq!(doctor_unpushed(&home, root)["severity"], "ok", "{case}");
+        let text = init_ok(&home, &[], root);
+        assert_never_says(&text, &["merge", "git push"]);
+    }
+}
+
 /// D-09, D-11: `doctor`, `start` and `init` send the operator the same way, and that way
 /// works: each command they name is run and the next answer shows it.
 #[test]
