@@ -745,6 +745,8 @@ pub(crate) fn stale_base_message(
 /// The refusal for a `Diverged` result, under the rules of
 /// [`stale_base_message`]. Where a worktree holds the base it names the merge
 /// that keeps both sides, and the pull request a protected base needs instead.
+/// Where none does, no command may move another branch: `git branch -f` moves the
+/// base alone, and git refuses it once a worktree has the base (#658).
 pub(crate) fn diverged_base_message(base: &str, remote_ref: &str, holder: &BaseHolder) -> String {
     let (base_word, remote_word) = (shell_word(base), shell_word(remote_ref));
     let way_on = match holder.run_there(base, &format!("merge {remote_word}")) {
@@ -752,10 +754,14 @@ pub(crate) fn diverged_base_message(base: &str, remote_ref: &str, holder: &BaseH
             "It is checked out, so to join the two {there}, or, where `{base}` is protected, \
              push its local commits through a pull request instead"
         ),
-        None => format!(
-            "Resolve manually (e.g. `git checkout {base_word} && git rebase {remote_word}`, or \
-             `git reset --hard {remote_word}` if `{base}`'s local commits are disposable)"
-        ),
+        None => {
+            let remote_word = shell_word(Revision::origin_branch(base).as_str());
+            format!(
+                "Resolve manually (e.g. `git checkout {base_word} && git rebase {remote_word}`, \
+                 or `git branch -f {base_word} {remote_word}` if `{base}`'s local commits are \
+                 disposable)"
+            )
+        }
     };
     format!(
         "`{base}` and `{remote_ref}` have diverged — neither is an ancestor of the other, so \
@@ -4181,6 +4187,58 @@ mod tests {
         }
     }
 
+    /// T-az5-03 (#658): while no worktree has the diverged base, each command the refusal
+    /// prints moves the base and nothing else. The checkout is on `topic`, with a commit of
+    /// its own, or detached at it, there with tags that have the names of the base and of its
+    /// remote branch. The first command keeps the base's commit and the second drops it;
+    /// `topic` stays where it was after both.
+    #[test]
+    fn the_diverged_refusal_moves_only_the_base_while_nothing_holds_it() {
+        for detached in [false, true] {
+            for number in 0..2 {
+                let (remote, local) = currency_fixture();
+                let root = local.path();
+                advance_remote(remote.path(), "remote.txt");
+                advance_remote(root, "local.txt");
+                run_git(root, &["checkout", "-q", "-b", "topic"]);
+                advance_remote(root, "topic.txt");
+                if detached {
+                    run_git(root, &["checkout", "-q", "--detach"]);
+                    for tag in ["refs/tags/develop", "refs/tags/origin/develop"] {
+                        run_git(root, &["update-ref", tag, "refs/heads/topic"]);
+                    }
+                }
+                let topic = commit_of(root, "refs/heads/topic");
+
+                let message = refusal(root);
+                assert!(message.contains("have diverged"), "{message}");
+                let named = message.split('`').skip(1).step_by(2);
+                let commands: Vec<_> = named.filter(|quoted| quoted.starts_with("git ")).collect();
+                assert_eq!(commands.len(), 2, "{message}");
+                let command = commands[number];
+                let out = run_copied(root, command);
+                assert!(out.status.success(), "{command}: {out:?}");
+
+                assert_eq!(
+                    commit_of(root, "refs/heads/topic"),
+                    topic,
+                    "detached: {detached}; `topic` was moved by: {command}"
+                );
+                let at_origin = commit_of(remote.path(), "refs/heads/develop");
+                // The base is origin's commit, with its own on top for the first command.
+                let expected = ["refs/heads/develop^", "refs/heads/develop"][number];
+                assert_eq!(commit_of(root, expected), at_origin, "{command}");
+                if number == 1 {
+                    assert_eq!(commit_of(root, "HEAD"), topic, "{command}");
+                }
+                assert!(
+                    ensure_base_ref_current(root, "develop").is_ok(),
+                    "{command}"
+                );
+            }
+        }
+    }
+
     /// WR-52: a worktree whose directory was deleted still holds the base, and no command can
     /// run there. The refusals name the prune first, and all their commands work in turn.
     #[test]
@@ -4291,8 +4349,10 @@ mod tests {
         for (plain, special) in plain.iter().zip(&special) {
             assert!(!plain.contains('\''), "control: {plain}");
             let quoted = plain
+                .replace("refs/remotes/origin/trunk", "FULL")
                 .replace("origin/trunk", "'origin/wip;$x'")
-                .replace("trunk", "'wip;$x'");
+                .replace("trunk", "'wip;$x'")
+                .replace("FULL", "'refs/remotes/origin/wip;$x'");
             assert_eq!(special, &quoted);
         }
     }
