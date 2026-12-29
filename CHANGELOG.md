@@ -44,6 +44,8 @@
   a run forks from, is measured against or counts as merged (#207)
 - `devflow start` finds a zero-padded phase heading in the ROADMAP, such as `### Phase 07.1:` (#478, #556)
 - `devflow start` no longer asks for a `.gsd/` ignore rule, which GSD writes itself (#479)
+- `devflow start` leaves no phase branch or worktree behind when git creates them and then reports a failure, as it does
+  when a `post-checkout` hook fails. One that holds a commit or an uncommitted file is kept and named (#655)
 
 ## 4.0.0-alpha.4 — 2026-12-14
 

@@ -179,7 +179,9 @@ pub(crate) fn ensure_base_is_a_local_branch(
             "base branch `{base}` (from {source}) is not a local branch in this repository. \
              DevFlow forks the run from it and measures the run against it, so it must be a \
              branch — not a remote-tracking name, a `refs/heads/` path, `HEAD`, or a \
-             commit SHA. Create it locally (e.g. `git branch {base} origin/{base}`) and re-run."
+             commit SHA. Create it locally (e.g. `git branch {} {}`) and re-run.",
+            crate::preflight::shell_word(base),
+            crate::preflight::shell_word(&format!("origin/{base}"))
         )));
     }
 
@@ -1293,7 +1295,6 @@ fn start_reserved(
     // that is not one is no base (46-02, D-07).
     let resolved_base = crate::preflight::resolve_start_base(project_root, base_flag)?;
     let base = resolved_base.value.as_str();
-    fork.base = resolved_base.value.clone();
     // CR-02 (45-REVIEW.md): persist the resolved trunk before
     // `create_run_state`, because `advance`, `resume` and the checkout hooks
     // that merge this phase branch all run in SEPARATE processes whose
@@ -1335,6 +1336,7 @@ fn start_reserved(
     let git = GitFlow::new(project_root);
     let fork_point = git.resolve_local_branch(base)?;
     state.base_fork_commit = Some(fork_point.to_string());
+    fork.fork_point = Some(fork_point.clone());
     #[cfg(test)]
     if let Some(effect) = AFTER_BASE_RESOLVE.with_borrow_mut(Option::take) {
         effect();
@@ -3490,7 +3492,8 @@ pub(crate) fn merge_not_checked(existing: &workflow::Existing, base: &str) -> St
 /// fork commit is not where its work was merged, so it is not offered as one.
 pub(crate) fn recreate_base(base: &str) -> String {
     format!(
-        "recreate `{base}` where this phase's work was merged, with `git branch {base} <commit>`"
+        "recreate `{base}` where this phase's work was merged, with `git branch {} <commit>`",
+        crate::preflight::shell_word(base)
     )
 }
 
@@ -4326,7 +4329,10 @@ fn refuse_discard_of_a_checked_out_branch(
         let switch = if items.merge == BranchMerge::BaseGone {
             "Switch that checkout to another branch".to_string()
         } else {
-            format!("Run `git switch {base}` there")
+            format!(
+                "Run `git switch {}` there",
+                crate::preflight::shell_word(base)
+            )
         };
         format!(
             "discard refused: phase {phase}'s branch {branch} is checked out in the primary \
@@ -4363,8 +4369,9 @@ fn refuse_discard_of_branch(
     match items.merge {
         BranchMerge::BaseGone => Err(CliError::Message(format!(
             "discard refused: phase {phase}'s branch {branch} {}; nothing was removed. Recreate \
-             `{base}` with `git branch {base} <commit>`, then run the same command again",
+             `{base}` with `git branch {} <commit>`, then run the same command again",
             merge_not_checked(existing, &items.base),
+            crate::preflight::shell_word(&items.base),
             base = items.base
         ))),
         BranchMerge::Unmerged(count) if count > 0 && named.is_none() => {
@@ -10052,7 +10059,8 @@ pub(crate) fn tag_exists_and_reachable(project_root: &Path, tag: &str, base_bran
         .is_ok_and(|o| o.status.success());
     exists
         && git_command(project_root)
-            .args(["merge-base", "--is-ancestor", tag, base_branch])
+            .args(["merge-base", "--is-ancestor", &format!("refs/tags/{tag}")])
+            .arg(Revision::local_branch(base_branch).as_str())
             .output()
             .is_ok_and(|o| o.status.success())
 }
@@ -20333,6 +20341,17 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             init_tagged_repo(dir.path());
             assert!(tag_exists_and_reachable(dir.path(), "v1.7.0", "main"));
+        }
+
+        /// IN-03 (#655): the base is the local branch, also when a tag of its name sits on
+        /// a commit that does reach the release tag.
+        #[test]
+        fn tag_exists_and_reachable_reads_the_base_as_a_branch() {
+            let dir = tempfile::tempdir().unwrap();
+            init_tagged_repo(dir.path());
+            git_out(dir.path(), &["tag", "main", "side"]);
+            assert!(!tag_exists_and_reachable(dir.path(), "v9.9.9", "main"));
+            assert!(tag_exists_and_reachable(dir.path(), "v9.9.9", "side"));
         }
 
         #[test]
