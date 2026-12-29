@@ -402,6 +402,7 @@ configuration.
 | `--reviewers <list>` | Override reviewer names for the run |
 | `--review-rounds <n>` | Override the review round cap for the run |
 | `--no-worktree` | Run in the primary checkout instead of an isolated worktree |
+| `--base <branch>` | Local branch this run forks from and is measured against, instead of the configured base |
 | `--dry-run` | Print the pipeline that would run without launching anything |
 
 `start` removes nothing: over a leftover phase worktree, branch or run state it

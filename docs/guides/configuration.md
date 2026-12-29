@@ -1,14 +1,30 @@
 # Configuration
 
-DevFlow requires no initialization step. Workflow options are supplied as
-flags to `devflow start`; an optional `devflow.toml` configures reliability and external review.
+Run `devflow init` once in each checkout: it names the project's base branch in
+`devflow.toml` and commits the ignore rules a run needs. Workflow options are
+flags to `devflow start`; the other keys of `devflow.toml` are optional and
+configure reliability, auto-answer and external review.
 
 ```toml
+base_branch = "develop"             # written by `devflow init`
 capture_retention = 5
 external_verify_enabled = true
 fallback_agents = ["codex", "pi"]   # optional: the rate-limit fallback rotation, in order
 rotate_at_utilization = 0.9         # optional: move on before a denial at this quota utilization
 ```
+
+`base_branch` is the local branch every run forks from and is measured against.
+`devflow start` takes the first of these that is set: `--base` (for that run
+only, and never written to the file), `DEVFLOW_BASE_BRANCH`, `base_branch`,
+`develop`. It never follows the branch you have checked out. `main`, a blank name
+and a name with no local branch are refused, not replaced by `develop`.
+
+`devflow.toml` belongs to one checkout: `init` adds it to `.gitignore` unless git
+already tracks it, so a second clone runs `devflow init` itself. Runs read it
+from the project root, so phase worktrees need no copy. When the file exists
+already, `init` adds the one `base_branch` line at the top and leaves the rest as
+it is. See the `devflow init` row in the
+[operator reference](../../OPERATIONS.md#commands) for what it refuses.
 
 `fallback_agents` is the run's fallback rotation: the agents that take over, in
 order, when a stage (Plan, Code or Validate) is denied by a quota. Each is used
@@ -236,6 +252,7 @@ auto-answer learns how you answer.
 | `--reviewers <list>` | Override the reviewer names for this run |
 | `--review-rounds <n>` | Override the review round cap for this run |
 | `--no-worktree` | Run directly in the primary checkout instead of an isolated worktree (worktree is the default) |
+| `--base <branch>` | Fork this run from another local branch than the configured base, and measure it against that branch. Applies to this run only |
 | `--dry-run` | Check, read-only, what a real start would refuse, then print the pipeline that would run; launches and writes nothing and names the start checks it skips |
 
 `start` removes nothing: over a leftover phase worktree, branch or run state it
@@ -257,6 +274,7 @@ environment variables, not config file fields:
 | `DEVFLOW_GATE_NOTIFY_CMD` | unset | Shell command fired once at every stop point `devflow wait` reports: a gate or question, a run's end, a stop, a failure stop or an abort (e.g. an `ntfy.sh`/desktop-notification call). Read only from the environment of the runner that `start`/`resume` launch, never from a file: a resume without it runs without notification, and a state file's `gate_notify_cmd` is ignored; empty turns it off (see OPERATIONS.md) |
 | `DEVFLOW_GATE_TIMEOUT_SECS` | 259200 (3 days) | How long a supervisor waits at a gate, registered as its waiter and holding no lock. Not a deadline for answering — the gate file never expires. Past the timeout the run ends at that gate, and `devflow resume` reruns the stage and asks again, setting any unused answer aside |
 | `DEVFLOW_GATE_MAX_UNATTENDED_AGE_SECS` | 259200 (3 days) | Age threshold `devflow gate sweep` uses to call a gate abandoned. Held equal to `DEVFLOW_GATE_TIMEOUT_SECS`, never shorter |
+| `DEVFLOW_BASE_BRANCH` | unset | The base branch; outranks `base_branch` in `devflow.toml` and is outranked by `--base`. `devflow init` refuses while it names another branch than the one it would write |
 | `DEVFLOW_CAPTURE_RETENTION` | 5 | Override capture generations retained per phase |
 | `DEVFLOW_EXTERNAL_VERIFY_ENABLED` | true | Enable or disable PLAN-declared external probes |
 | `DEVFLOW_TRUST_EXTERNAL_VERIFY` | unset | Exact reviewed PLAN probe commands as a JSON string array; required in addition to enabling probes |
@@ -276,9 +294,9 @@ bytes change after review, evaluation fails closed without executing them.
 
 ## Git-flow branch names
 
-Branch naming (`main`, `develop`, `feature/` prefix) is hardcoded, not
-configurable — DevFlow assumes a standard git-flow layout rather than
-reading it from a config field.
+The production branch `main` and the `feature/phase-NN` names of phase branches
+are fixed. The base branch is `develop` unless `base_branch`,
+`DEVFLOW_BASE_BRANCH` or `--base` names another; it cannot be `main`.
 
 ## The full operator reference
 
