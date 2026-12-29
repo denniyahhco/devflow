@@ -71,7 +71,7 @@ pub(crate) fn init(project: &Path, base: Option<&str>) -> Result<(), CliError> {
         .canonicalize()
         .map_err(|err| CliError::Message(format!("project path {}: {err}", project.display())))?;
     // Without the note below: this one sends the operator to another directory.
-    ensure_top_of_main_work_tree(&root)
+    ensure_top_of_main_work_tree(&root, &rerun(base))
         .map_err(|refusal| CliError::Message(refusal.to_string()))?;
     let note = directory_note(project, &root);
     let noted = |text: String| match &note {
@@ -107,12 +107,17 @@ pub(crate) fn init(project: &Path, base: Option<&str>) -> Result<(), CliError> {
     Ok(())
 }
 
-/// Where the commands `init` prints are to be run, when that is not here: `project`, as it was
-/// given, is `root`, and the operator is in another directory.
-fn directory_note(project: &Path, root: &Path) -> Option<String> {
+/// Where the commands `init` and `doctor` print are to be run, when that is not here. `project`
+/// is the path as it was given and `root` the project's top directory, which for `doctor` can
+/// be another one. That one is not named, because `doctor` prints no path it was not given.
+pub(crate) fn directory_note(project: &Path, root: &Path) -> Option<String> {
     let here = std::env::current_dir().and_then(|here| here.canonicalize());
     if here.is_ok_and(|here| here == root) {
         return None;
+    }
+    if project.canonicalize().is_ok_and(|project| project != root) {
+        let note = "The commands are for the project's top directory, so change to it first.";
+        return Some(note.to_string());
     }
     let project = shell_word(&project.to_string_lossy());
     Some(format!(
@@ -151,7 +156,7 @@ fn decide(root: &Path, flag: Option<&str>, env: Option<&OsStr>) -> Result<Plan, 
     // file whatever branch it would name.
     let settings = setup::read_settings(root).map_err(|why| {
         let way_on = format!(
-            "To fix it, {}, then run `devflow init` again.",
+            "To fix it, {}, then run `{again}` again.",
             setup::CORRECT_SETTINGS
         );
         Refusal::new(format!("devflow.toml {why}"), way_on)
@@ -183,7 +188,7 @@ fn decide(root: &Path, flag: Option<&str>, env: Option<&OsStr>) -> Result<Plan, 
     } else {
         StartBaseSource::Flag
     };
-    ensure_planning_config(root, &base, source).map_err(merge_first)?;
+    ensure_planning_config(root, &base, source, &again).map_err(merge_first)?;
     // 6. No derived file is tracked, because an ignore rule does nothing for such a file.
     let tracked = setup::tracked_derived_files(root, &at).map_err(Refusal::unanswered)?;
     if !tracked.is_empty() {
@@ -195,7 +200,8 @@ fn decide(root: &Path, flag: Option<&str>, env: Option<&OsStr>) -> Result<Plan, 
         )));
     }
     // 7. devflow.toml names the base or can take it.
-    let settings = decide_settings(root, settings.as_ref().map(|(text, _)| &**text), set, &base)?;
+    let text = settings.as_ref().map(|(text, _)| &**text);
+    let settings = decide_settings(root, text, set, &base, &again)?;
     // 8. Already set up (D-08). What is left only protects a write.
     let missing = setup::missing_ignore_lines(root, &at, None).map_err(Refusal::unanswered)?;
     if missing.is_empty() && settings.is_none() {
@@ -213,7 +219,9 @@ fn decide(root: &Path, flag: Option<&str>, env: Option<&OsStr>) -> Result<Plan, 
         && let Some(operation) = operation_in_progress(root).map_err(Refusal::unanswered)?
     {
         return Err(Refusal::new(
-            format!("a {operation} is in progress, and a commit of init's would fail or end it"),
+            format!(
+                "a git {operation} is in progress, and a commit of init's would get in its way"
+            ),
             format!(
                 "Finish it, or undo it with `git {operation} --abort`, then run `{again}` again."
             ),
@@ -237,7 +245,7 @@ fn decide(root: &Path, flag: Option<&str>, env: Option<&OsStr>) -> Result<Plan, 
     let ignore = if missing.is_empty() {
         None
     } else {
-        Some(decide_ignore_file(root, &base, &missing)?)
+        Some(decide_ignore_file(root, &base, &missing, &again)?)
     };
     // 13. The commit lands on the base.
     if ignore.is_some() && checked_out != at.as_str() {
@@ -303,13 +311,15 @@ fn base_not_checked_out(root: &Path, base: &str, missing: &[&str], again: &str) 
     )
 }
 
-/// The operation git is in the middle of, by the file it keeps for it. Git commits no single
-/// path during a merge or a cherry-pick, and any commit ends a revert.
+/// The git command that is in the middle of its work, by the file git keeps for it. Git commits
+/// no single path during a merge or a cherry-pick, any commit ends a revert, and `git am
+/// --abort` goes back over no commit that is not its own.
 fn operation_in_progress(root: &Path) -> Result<Option<&'static str>, String> {
     for (marker, operation) in [
         ("MERGE_HEAD", "merge"),
         ("CHERRY_PICK_HEAD", "cherry-pick"),
         ("REVERT_HEAD", "revert"),
+        ("rebase-apply/applying", "am"),
     ] {
         let path = setup::git_read(root, &["rev-parse", "--git-path", marker])?;
         let path = path.strip_suffix(b"\n").unwrap_or(&path);
@@ -342,10 +352,10 @@ fn rerun(flag: Option<&str>) -> String {
 }
 
 /// D-07: `root`, a canonical path, is the top directory of a repository's main work tree.
-fn ensure_top_of_main_work_tree(root: &Path) -> Result<(), Refusal> {
+fn ensure_top_of_main_work_tree(root: &Path, again: &str) -> Result<(), Refusal> {
     let refuse = |why: String| {
-        let way_on = "Run `devflow init` in the top directory of the project's main work tree.";
-        Refusal::new(why, way_on)
+        let place = "in the top directory of the project's main work tree";
+        Refusal::new(why, format!("Run `{again}` {place}."))
     };
     let ask = |what: &str| {
         setup::git_read(root, &["rev-parse", what])
@@ -426,7 +436,7 @@ fn ensure_clean(
     let entries = crate::pipeline_outcomes::raw_tree_entries(root).map_err(Refusal::unanswered)?;
     let in_the_way: Vec<_> = entries
         .into_iter()
-        .filter(|(state, path)| !(state == "??" && is_covered(path)))
+        .filter(|(state, path)| !(state == "??" && is_covered(path, &[])))
         .filter(|(_, path)| change.is_none() || path != ROOT_IGNORE)
         .collect();
     if !in_the_way.is_empty() {
@@ -515,12 +525,13 @@ fn is_below_gsd(path: &str) -> bool {
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
-/// Whether one of [`setup::SETUP_IGNORE_LINES`] in the root `.gitignore` covers the
-/// untracked `path`, as `git status` prints it.
-fn is_covered(path: &str) -> bool {
+/// Whether one of [`setup::SETUP_IGNORE_LINES`] in the root `.gitignore`, which lacks the
+/// `missing` ones, covers the untracked `path`, as `git status` prints it.
+pub(crate) fn is_covered(path: &str, missing: &[&str]) -> bool {
     let path = unquoted(path);
-    let mut lines = setup::SETUP_IGNORE_LINES.iter();
-    lines.any(|(_, line)| match line.strip_suffix('/') {
+    let lines = setup::SETUP_IGNORE_LINES.iter().map(|(_, line)| line);
+    let mut lines = lines.filter(|line| !missing.contains(line));
+    lines.any(|line| match line.strip_suffix('/') {
         // A directory of that name, at any depth.
         Some(dir) => path.split('/').rev().skip(1).any(|part| part == dir),
         // With a slash inside, a path from the root.
@@ -538,11 +549,12 @@ fn decide_settings(
     text: Option<&str>,
     set: Option<&str>,
     base: &str,
+    again: &str,
 ) -> Result<Option<Vec<u8>>, Refusal> {
     let edited = settings_with_base(text.unwrap_or_default().as_bytes(), base);
     let edited = edited.map_err(|why| {
         let way_on = match set {
-            Some(set) => another_value_way_on(root, set, base),
+            Some(set) => another_value_way_on(root, set, base, again),
             None => String::new(),
         };
         Refusal::new(format!("devflow.toml {why}"), way_on)
@@ -555,9 +567,7 @@ fn decide_settings(
     if std::fs::symlink_metadata(path).is_ok_and(|file| file.is_symlink()) {
         return Err(Refusal::new(
             "devflow.toml is a symbolic link, which init would replace with a file",
-            format!(
-                "Add `{line}` at the top of the file it points to, then run `devflow init` again."
-            ),
+            format!("Add `{line}` at the top of the file it points to, then run `{again}` again."),
         ));
     }
     let at = Revision::local_branch(base);
@@ -565,8 +575,7 @@ fn decide_settings(
         return Err(Refusal::new(
             "git tracks devflow.toml, and init would leave its edit of it uncommitted",
             format!(
-                "Add `{line}` at the top of devflow.toml and commit it, then run `devflow init` \
-                 again."
+                "Add `{line}` at the top of devflow.toml and commit it, then run `{again}` again."
             ),
         ));
     }
@@ -601,13 +610,13 @@ fn settings_with_base(bytes: &[u8], base: &str) -> Result<Option<Vec<u8>>, Strin
 
 /// What to do when `devflow.toml` sets `set` and the base would be `base`. Which of the two
 /// is right is for the operator to say.
-fn another_value_way_on(root: &Path, set: &str, base: &str) -> String {
+fn another_value_way_on(root: &Path, set: &str, base: &str, again: &str) -> String {
     if let Some(command) = setup::branch_from_origin(root, set) {
         return format!(
             "To keep `{set}`, run `{command}`, then `devflow init`. Or change that line to `{base}`."
         );
     }
-    unusable(root, set).unwrap_or_else(|| {
+    unusable(root, set, again).unwrap_or_else(|| {
         format!(
             "Change that line to `{base}`, or run `devflow init` without `--base` to keep `{set}`."
         )
@@ -706,23 +715,23 @@ fn choose_base(root: &Path, flag: Option<&str>, set: Option<&str>) -> Result<Str
     // A `develop` that is not here yet is the branch the text above is about.
     if let Some(note) = set
         .filter(|name| *name != DEVELOP)
-        .and_then(|name| unusable(root, name))
+        .and_then(|name| unusable(root, name, &rerun(flag)))
     {
         refusal.way_on = format!("{} {note}", refusal.way_on);
     }
     Err(refusal)
 }
 
-/// Why the `name` that `devflow.toml` sets cannot be the base, and `doctor`'s repair. `None`
-/// when it can, or when it only has to be made from origin.
-fn unusable(root: &Path, name: &str) -> Option<String> {
+/// Why the `name` that `devflow.toml` sets cannot be the base, and `doctor`'s repair with
+/// `again` as the `init` to run. `None` when it can, or when it only has to be made from origin.
+fn unusable(root: &Path, name: &str, again: &str) -> Option<String> {
     let why = match devflow_core::config::validate_base_branch(name) {
         Err(why) => why,
         Ok(()) if setup::ref_exists(root, &Revision::local_branch(name)) => return None,
         Ok(()) if setup::branch_from_origin(root, name).is_some() => return None,
         Ok(()) => format!("`{name}` is not a local branch"),
     };
-    let repair = setup::another_base_repair(crate::preflight::StartBaseSource::File);
+    let repair = setup::change_settings_repair(again);
     Some(format!(
         "The `base_branch` in devflow.toml has to change: {why}. To do that, {repair}."
     ))
@@ -755,8 +764,18 @@ pub(crate) fn merge_for_planning_files(root: &Path, again: &str) -> Option<Strin
 }
 
 /// D-09: refuse a base whose planning config `start` and `doctor` would not accept.
-/// `source` says whether devflow.toml names it.
-fn ensure_planning_config(root: &Path, base: &str, source: StartBaseSource) -> Result<(), Refusal> {
+/// `source` says whether devflow.toml names it. Then the repair may be another name there, and
+/// a `--base` with this one would be in its way.
+fn ensure_planning_config(
+    root: &Path,
+    base: &str,
+    source: StartBaseSource,
+    again: &str,
+) -> Result<(), Refusal> {
+    let again = match source {
+        StartBaseSource::File => "devflow init",
+        _ => again,
+    };
     let config = setup::base_config(root, &Revision::local_branch(base));
     let config = config.map_err(Refusal::unanswered)?;
     match setup::config_fault(&config) {
@@ -764,7 +783,7 @@ fn ensure_planning_config(root: &Path, base: &str, source: StartBaseSource) -> R
         Some(fault) => Err(Refusal::new(
             format!("`{base}` {fault}"),
             format!(
-                "To fix it, {}, then run `devflow init` again.",
+                "To fix it, {}, then run `{again}` again.",
                 setup::unusable_config_repair(base, &config, source)
             ),
         )),
@@ -790,7 +809,12 @@ struct IgnoreChange {
 
 /// The root `.gitignore` that gives `base` the lines it is `missing` (D-05). Refuses when
 /// that file would not do it.
-fn decide_ignore_file(root: &Path, base: &str, missing: &[&str]) -> Result<IgnoreChange, Refusal> {
+fn decide_ignore_file(
+    root: &Path,
+    base: &str,
+    missing: &[&str],
+    again: &str,
+) -> Result<IgnoreChange, Refusal> {
     let at = Revision::local_branch(base);
     let files = setup::committed_ignore_files(root, &at).map_err(Refusal::unanswered)?;
     let committed = files.into_iter().find(|file| file.path == ROOT_IGNORE);
@@ -803,7 +827,7 @@ fn decide_ignore_file(root: &Path, base: &str, missing: &[&str]) -> Result<Ignor
         Some(_) => {
             return Err(Refusal::new(
                 format!("`{ROOT_IGNORE}` on `{base}` is not a regular file"),
-                format!("Commit a regular `{ROOT_IGNORE}` there, then run `devflow init` again."),
+                format!("Commit a regular `{ROOT_IGNORE}` there, then run `{again}` again."),
             ));
         }
     };
@@ -819,7 +843,7 @@ fn decide_ignore_file(root: &Path, base: &str, missing: &[&str]) -> Result<Ignor
                 "`{line}` would still not be ignored on `{base}`, because a rule in `{nested}` \
                  takes it back"
             ),
-            format!("Remove that rule from `{nested}`, commit it, then run `devflow init` again."),
+            format!("Remove that rule from `{nested}`, commit it, then run `{again}` again."),
         ));
     }
     Ok(IgnoreChange { committed, target })
@@ -1310,6 +1334,75 @@ mod tests {
         );
     }
 
+    /// IN-87: `init --base <branch>` that refuses names itself as the command to run again.
+    /// Without the flag that could set the project up on another branch.
+    #[test]
+    fn a_refusal_of_a_named_base_keeps_the_name_in_the_rerun() {
+        const LINK: &str = "a link";
+        let commit = |root: &Path, path: &str, text: &str| {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            if text == LINK {
+                std::os::unix::fs::symlink("elsewhere", path).unwrap();
+            } else {
+                std::fs::write(path, text).unwrap();
+            }
+            git(root, &["add", "-A", "-f"]);
+            git(root, &["commit", "-q", "-m", "a change"]);
+        };
+        type Break<'a> = &'a dyn Fn(&Path);
+        let rows: [(&str, Break); 7] = [
+            ("does not parse", &|root| {
+                std::fs::write(root.join(DEVFLOW_TOML), "base_branch = \n").unwrap();
+            }),
+            ("not a local branch", &|root| {
+                std::fs::write(root.join(DEVFLOW_TOML), "base_branch = \"gone\"\n").unwrap();
+            }),
+            ("symbolic link", &|root| {
+                std::os::unix::fs::symlink("elsewhere", root.join(DEVFLOW_TOML)).unwrap();
+            }),
+            ("git tracks devflow.toml", &|root| {
+                commit(root, DEVFLOW_TOML, "")
+            }),
+            ("not a JSON object", &|root| {
+                commit(root, setup::CONFIG_PATH, "[]")
+            }),
+            ("not a regular file", &|root| {
+                commit(root, ROOT_IGNORE, LINK)
+            }),
+            ("takes it back", &|root| {
+                commit(root, ".planning/.gitignore", "!state.json\n");
+            }),
+        ];
+        for (why, break_it) in rows {
+            let repo = tempfile::tempdir().unwrap();
+            let root = repo.path();
+            crate::test_support::init_repo(root);
+            commit_config(root);
+            git(root, &["switch", "-q", "-c", "trunk"]);
+            break_it(root);
+            let text = decide(root, Some("trunk"), None)
+                .expect_err(why)
+                .to_string();
+            for part in [why, "`devflow init --base trunk`"] {
+                assert!(text.contains(part), "no {part:?} in: {text}");
+            }
+            assert!(!text.contains("`devflow init`"), "{text}");
+        }
+
+        // Dropped where that is the point: to keep the branch that devflow.toml names, and
+        // where devflow.toml names the same one and is what may have to change.
+        let repo = project_with(b"base_branch = \"develop\"\n");
+        let root = repo.path();
+        git(root, &["branch", "topic"]);
+        let refusal = |flag| decide(root, Some(flag), None).expect_err(flag).to_string();
+        assert!(refusal("topic").contains("run `devflow init` without `--base`"));
+        git(root, &["rm", "-q", setup::CONFIG_PATH]);
+        git(root, &["commit", "-q", "-m", "no config"]);
+        let text = refusal("develop");
+        assert!(text.contains("then run `devflow init` again"), "{text}");
+    }
+
     /// T-56-34: a link is not replaced by a file, not even one that points nowhere.
     #[test]
     fn a_symlinked_devflow_toml_is_refused() {
@@ -1536,7 +1629,7 @@ mod tests {
             .prop_map(|(line, below)| format!("{}/{}", line.trim_end_matches('/'), below[0]));
         let path = prop_oneof![any_path.prop_map(|parts| parts.join("/")), near];
         let paths = prop::collection::vec(path, 1..40);
-        let check = |rule: fn(&str) -> bool| {
+        let check = |rule: &dyn Fn(&str) -> bool| {
             let config = Config {
                 cases: 64,
                 failure_persistence: None,
@@ -1550,13 +1643,17 @@ mod tests {
                 Ok(())
             })
         };
-        check(is_covered).unwrap();
-        let by_start: fn(&str) -> bool = |path| {
+        check(&|path| is_covered(path, &[])).unwrap();
+        let control = check(&|path| {
             let path = path.trim_matches('"');
-            let mut lines = setup::SETUP_IGNORE_LINES.iter();
-            lines.any(|(_, line)| path.starts_with(line))
-        };
-        let control = check(by_start);
+            lines.iter().any(|line| path.starts_with(line))
+        });
+        // Of a base that lacks one of the lines, that one covers nothing.
+        for missing in lines {
+            let kept: Vec<_> = lines.into_iter().filter(|line| *line != missing).collect();
+            std::fs::write(root.join(ROOT_IGNORE), kept.join("\n")).unwrap();
+            check(&|path| is_covered(path, &[missing])).unwrap();
+        }
         assert!(
             matches!(control, Err(TestError::Fail(..))),
             "the control found no counterexample: {control:?}"

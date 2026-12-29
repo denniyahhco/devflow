@@ -509,8 +509,8 @@ pub(crate) fn setup_findings(root: &Path) -> Option<Vec<SetupFinding>> {
     }
     let settings = check_settings(root);
     let (base_finding, base) = check_base(root, settings.severity == Severity::Ok);
-    let (rules, unpushed) = match base {
-        Some(base) => (check_ignore_rules(root, &base), check_unpushed(root, &base)),
+    let (rules, unpushed) = match &base {
+        Some(base) => (check_ignore_rules(root, base), check_unpushed(root, base)),
         None => {
             let not_checked = |check| SetupFinding {
                 check,
@@ -522,7 +522,7 @@ pub(crate) fn setup_findings(root: &Path) -> Option<Vec<SetupFinding>> {
             (not_checked(IGNORE_CHECK), not_checked(UNPUSHED_CHECK))
         }
     };
-    let checkout = check_checkout(root);
+    let checkout = check_checkout(root, base.as_deref());
     Some(vec![base_finding, settings, rules, unpushed, checkout])
 }
 
@@ -627,15 +627,20 @@ fn check_base(root: &Path, settings_ok: bool) -> (SetupFinding, Option<String>) 
 pub(crate) fn another_base_repair(source: crate::preflight::StartBaseSource) -> String {
     use crate::preflight::StartBaseSource as Source;
     match source {
-        Source::Default => "run `devflow init`",
-        Source::Environment => "run `unset DEVFLOW_BASE_BRANCH`",
+        Source::Default => "run `devflow init`".to_string(),
+        Source::Environment => "run `unset DEVFLOW_BASE_BRANCH`".to_string(),
         // `doctor` has no `--base`; the flag is `start`'s alone.
-        Source::File | Source::Flag => {
-            "set `base_branch` in devflow.toml to the branch that holds the planning files, or \
-             remove that line and run `devflow init`"
-        }
+        Source::File | Source::Flag => change_settings_repair("devflow init"),
     }
-    .to_string()
+}
+
+/// What to do about a `base_branch` that is the wrong name. `init` is the command that names
+/// another once the line is gone.
+pub(crate) fn change_settings_repair(init: &str) -> String {
+    format!(
+        "set `base_branch` in devflow.toml to the branch that holds the planning files, or remove \
+         that line and run `{init}`"
+    )
 }
 
 /// The command that makes the local branch `base` from the one at origin, when that is the
@@ -753,9 +758,20 @@ fn check_unpushed(root: &Path, base: &str) -> SetupFinding {
     finding(Severity::Warn, detail, Some(repair))
 }
 
-/// D-09.5: nothing is uncommitted. Only a warning, since that is normal between runs.
-fn check_checkout(root: &Path) -> SetupFinding {
-    let (severity, detail, repair) = match crate::commands::uncommitted_changes(root) {
+/// D-09.5: nothing is uncommitted. Only a warning, since that is normal between runs. An
+/// untracked file that the rules of `base` cover is none, also while a branch without them is
+/// checked out: `init` leaves it out too, and its own `devflow.toml` is one.
+fn check_checkout(root: &Path, base: Option<&str>) -> SetupFinding {
+    let read = crate::pipeline_outcomes::raw_tree_entries(root);
+    let count = read.map(|entries| {
+        let absent = base.and_then(|base| lines_without_effect(root, base).ok());
+        let absent = absent.unwrap_or(SETUP_IGNORE_LINES.map(|(_, line)| line).to_vec());
+        let covered =
+            |state: &str, path: &str| state == "??" && crate::init::is_covered(path, &absent);
+        let left = entries.iter().filter(|(state, path)| !covered(state, path));
+        left.count()
+    });
+    let (severity, detail, repair) = match count {
         Ok(0) => (Severity::Ok, "nothing is uncommitted".to_string(), None),
         Ok(count) => (
             Severity::Warn,
@@ -774,6 +790,17 @@ fn check_checkout(root: &Path) -> SetupFinding {
         detail,
         repair,
     }
+}
+
+/// The [`SETUP_IGNORE_LINES`] that do nothing on `base`: the missing ones, and the one for a
+/// `devflow.toml` that it tracks.
+fn lines_without_effect(root: &Path, base: &str) -> Result<Vec<&'static str>, String> {
+    let at = Revision::local_branch(base);
+    let mut lines = missing_ignore_lines(root, &at, None)?;
+    if has_settings(root, &at)? {
+        lines.push(DEVFLOW_TOML);
+    }
+    Ok(lines)
 }
 
 /// D-09.3: the base's committed tree ignores GSD's and DevFlow's own files and the
@@ -1579,6 +1606,43 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// IN-83: the checkout check leaves out exactly the untracked files that the base's own
+    /// rules cover, whatever branch is checked out. A change of a tracked file always counts.
+    #[test]
+    fn what_the_bases_rules_cover_is_not_uncommitted() {
+        let repo = set_up_project();
+        let root = repo.path();
+        git(root, &["switch", "-q", "-c", "topic"]);
+        git(root, &["rm", "-q", "--cached", ".gitignore"]);
+        git(root, &["commit", "-q", "-m", "no rules"]);
+        std::fs::remove_file(root.join(".gitignore")).unwrap();
+        write_settings(root, "");
+        let count = |base| {
+            let finding = check_checkout(root, base);
+            let count = finding.detail.split(' ').next().unwrap();
+            count.parse::<usize>().unwrap_or(0)
+        };
+        assert_eq!(count(Some("develop")), 0);
+        assert_eq!(count(Some("topic")), 1, "topic has no rules");
+        assert_eq!(count(None), 1, "no base is known");
+        std::fs::write(root.join("new.txt"), "").unwrap();
+        assert_eq!(count(Some("develop")), 1);
+        std::fs::remove_file(root.join("new.txt")).unwrap();
+
+        // Tracked here, so its change is one, whatever the rules say.
+        git(root, &["add", "-f", DEVFLOW_TOML]);
+        assert_eq!(count(Some("develop")), 1);
+        git(root, &["commit", "-q", "-m", "settings"]);
+        assert_eq!(count(Some("develop")), 0);
+
+        // A base that tracks the file does not ignore it, and git would not switch to it.
+        git(root, &["branch", "tracks"]);
+        git(root, &["rm", "-q", "--cached", DEVFLOW_TOML]);
+        git(root, &["commit", "-q", "-m", "no settings"]);
+        assert_eq!(count(Some("tracks")), 1);
+        assert_eq!(count(Some("develop")), 0);
     }
 
     /// The order of check 1's repairs where more than one could apply, and the settings a

@@ -1918,10 +1918,11 @@ fn tree_entries(evidence_root: &Path) -> Result<Vec<(String, String)>, String> {
 /// pinned on (`core.quotePath=true`) whatever the user or the repository
 /// configures, so a path git quotes (a non-ASCII or non-UTF-8 name, a quote, a
 /// backslash, a control character) keeps its quotes and every unquoted path is
-/// plain ASCII.
+/// plain ASCII. Git may not refresh the index for it, because `doctor` reads only.
 pub(crate) fn raw_tree_entries(evidence_root: &Path) -> Result<Vec<(String, String)>, String> {
     let output = devflow_core::git::hermetic_command("git", evidence_root)
         .args([
+            "--no-optional-locks",
             "-c",
             "core.quotePath=true",
             "status",

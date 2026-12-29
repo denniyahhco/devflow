@@ -2135,6 +2135,35 @@ fn a_start_refused_by_a_failing_checkout_hook_keeps_what_holds_work() {
     }
 }
 
+/// IN-81 (#655): where git keeps no reflog, `start` cannot tell that the branch is its own,
+/// so it keeps it. It names the worktree git made with it too, and `discard` removes both.
+#[test]
+fn a_start_that_cannot_prove_its_branch_names_all_it_kept() {
+    for mode in FORK_MODES {
+        let home = common::HermeticHome::new();
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        init_repo(root);
+        git(root, &["config", "core.logAllRefUpdates", "false"]);
+        let _hooks = set_post_checkout_hook(root, "exit 1");
+
+        let (out, _reaper) = start_phase(&home, root, mode);
+        let text = combined(&out);
+        assert!(!out.status.success(), "{mode:?}: {text}");
+        assert!(branch_tip(root, &phase_branch()).is_some(), "{text}");
+        let kept = text.lines().find(|line| line.contains("start: kept the"));
+        let kept = kept.unwrap_or_else(|| panic!("{mode:?}: nothing kept: {text}"));
+        assert!(kept.contains("`feature/phase-12`"), "{mode:?}: {kept}");
+        let worktree = root.join(".worktrees/phase-12");
+        assert_eq!(
+            kept.contains(".worktrees/phase-12"),
+            worktree.exists(),
+            "{mode:?}: {kept}"
+        );
+        assert_eq!(worktree.exists(), mode.is_empty(), "{mode:?}: {text}");
+    }
+}
+
 /// WR-01 (#655): `git worktree add -b` creates the branch first, so it is left also when
 /// git then cannot create the worktree. That branch is undone too.
 #[test]

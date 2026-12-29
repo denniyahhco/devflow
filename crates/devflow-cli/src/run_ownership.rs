@@ -378,11 +378,7 @@ pub(crate) fn record_failed_fork(
         return err;
     }
     let path = worktree::phase_path(project_root, phase);
-    let listed = worktree::list(project_root).unwrap_or_default();
-    created.worktree = listed
-        .iter()
-        .any(|entry| entry.branch.as_deref() == Some(&*branch) && same_path(&entry.path, &path))
-        .then_some(path);
+    created.worktree = worktree_is_on(project_root, &path, &branch).then_some(path);
     let checked_out = created.worktree.is_some()
         || current_checkout(project_root).as_deref() == Some(branch.as_str());
     created.branch = Some(branch);
@@ -394,6 +390,14 @@ pub(crate) fn record_failed_fork(
          this, which is what a failing `post-checkout` hook does. Repair the hook, then run \
          this start again"
     ))
+}
+
+/// Whether git lists a worktree at `path` that is on `branch`.
+fn worktree_is_on(project_root: &Path, path: &Path, branch: &str) -> bool {
+    let listed = worktree::list(project_root).unwrap_or_default();
+    listed
+        .iter()
+        .any(|entry| entry.branch.as_deref() == Some(branch) && same_path(&entry.path, path))
 }
 
 /// Whether the oldest reflog entry of the local `branch` is its creation from `commit`,
@@ -418,9 +422,16 @@ pub(crate) fn undo_refused_start(
     let git = GitFlow::new(project_root);
     let mut lines = Vec::new();
     if let Some(branch) = created.unproven_branch.as_deref() {
+        let path = worktree::phase_path(project_root, phase);
+        let (kept, them) = if worktree_is_on(project_root, &path, branch) {
+            let path = path.display();
+            (format!("the worktree {path} and branch `{branch}`"), "them")
+        } else {
+            (format!("the branch `{branch}`"), "it")
+        };
         lines.push(format!(
-            "start: kept the branch `{branch}`, which appeared while this start failed and \
-             may not be its own; run `devflow discard --phase {phase}` to remove it"
+            "start: kept {kept}, which appeared while this start failed and may not be its own; \
+             run `devflow discard --phase {phase}` to remove {them}"
         ));
     }
     if let Some(prior) = created.prior_checkout.as_deref() {

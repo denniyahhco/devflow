@@ -1318,6 +1318,19 @@ fn init_names_a_way_when_a_worktree_holds_the_base() {
             init_ok(&home, &[], root);
             let after = git_answer(root, &["rev-list", "--count", "--all"]);
             assert_eq!(after, commits, "{case}: init made a commit");
+            // IN-83: `doctor` does not ask to remove what the base's rules cover, which here
+            // is `devflow.toml` and the worktree below. Control: another file still counts.
+            let clean = || {
+                let findings = doctor_setup(&home, root).into_iter();
+                let mut found = findings.filter(|finding| finding["check"] == "clean checkout");
+                found.next().expect("a clean checkout check")
+            };
+            let status = git_answer(root, &["status", "--porcelain"]);
+            assert!(status.contains("?? devflow.toml"), "control: {status}");
+            assert_eq!(clean()["severity"], "ok", "{case}: {}", clean());
+            write(root, "new.txt", "");
+            let one = "1 uncommitted or untracked file(s)";
+            assert_eq!(clean()["detail"], one, "{case}");
         }
         assert_eq!(doctor_problems(&home, root), [""; 0], "{case}");
     }
@@ -1722,12 +1735,20 @@ fn a_named_base_without_planning_files_may_be_the_wrong_name() {
     assert_eq!(doctor_problems(&home, root), Vec::<String>::new());
 }
 
-/// IN-52: during a merge, a cherry-pick or a revert git refuses to commit one path, or the
-/// commit would end the revert. So `init` says so before it writes. Control: with nothing to
+/// IN-52, IN-85: during a merge, a cherry-pick or a revert git refuses to commit one path, or
+/// the commit would end the revert, and `git am --abort` does not go back over one. So `init` says so before it writes. Control: with nothing to
 /// commit it goes on, and leaves the merge as it is.
 #[test]
-fn init_makes_no_commit_during_a_merge_a_pick_or_a_revert() {
-    let begin: [(&str, &str, Edit); 3] = [
+fn init_makes_no_commit_during_a_merge_a_pick_a_revert_or_an_am() {
+    let begin: [(&str, &str, Edit); 4] = [
+        ("rebase-apply/applying", "`git am --abort`", |root| {
+            // Of a file that is not here, so git stops and exits 128.
+            let patch = "From: A <a@example.com>\nSubject: change\n\n---\n\
+                         diff --git a/gone.txt b/gone.txt\n--- a/gone.txt\n+++ b/gone.txt\n\
+                         @@ -1 +1 @@\n-old\n+new\n";
+            write(root, ".git/change.patch", patch);
+            git_answer(root, &["am", ".git/change.patch"]);
+        }),
         ("MERGE_HEAD", "`git merge --abort`", |root| {
             git(root, &["merge", "-q", "--no-commit", "--no-ff", "side"]);
         }),
@@ -1900,6 +1921,35 @@ fn init_from_another_directory_says_where_its_commands_run() {
     let (ok, text) = run(from(&elsewhere, "../my project"));
     assert!(ok, "{text}");
     assert_says(&text, &[PUSH, there]);
+
+    // IN-86: `doctor` too, in its text and not in its JSON.
+    let doctor = |dir: &Path, args: &[&str]| {
+        let mut command = common::hermetic_devflow(&home);
+        command.arg("doctor").args(args).current_dir(dir);
+        command.env("DEVFLOW_BASE_BRANCH", "");
+        let (ok, text) = run(command);
+        assert!(ok, "{text}");
+        text
+    };
+    let text = doctor(&elsewhere, &["../my project"]);
+    assert_says(&text, &["`git push origin develop`", there]);
+    assert_never_says(&doctor(root, &[]), &["`cd "]);
+    let json = ["--json", "../my project"];
+    assert_never_says(&doctor(&elsewhere, &json), &["`cd "]);
+    // It also takes a directory below the project, where `cd` to that is not enough.
+    std::fs::create_dir(root.join("below")).unwrap();
+    for (dir, args) in [
+        (&elsewhere, &["../my project/below"][..]),
+        (&root.join("below"), &[]),
+    ] {
+        let text = doctor(dir, args);
+        assert_says(&text, &["the project's top directory"]);
+        assert_never_says(&text, &["`cd "]);
+    }
+    // With no repair there is no command to run there.
+    git(origin, &["switch", "-q", "--detach"]);
+    follow_all(root, &doctor(root, &[]));
+    assert_never_says(&doctor(&elsewhere, &["../my project"]), &["`cd "]);
 
     // Where it is no project directory, going there does not help.
     std::fs::create_dir(root.join("sub")).unwrap();

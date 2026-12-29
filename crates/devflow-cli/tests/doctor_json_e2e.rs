@@ -27,7 +27,8 @@ fn doctor(home: &common::HermeticHome, root: &Path, args: &[&str]) -> std::proce
         .env("DEVFLOW_BASE_BRANCH", "")
         .arg("doctor")
         .args(args)
-        .arg(root);
+        .arg(root)
+        .current_dir(root);
     command
 }
 
