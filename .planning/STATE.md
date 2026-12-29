@@ -4,17 +4,17 @@ milestone: v4.0
 milestone_name: milestone (ACTIVE — Session Continuity)
 current_phase: 56
 current_phase_name: devflow init and run chaining
-status: executing
-stopped_at: Completed 56-16-PLAN.md
-last_updated: "2026-12-29T02:15:45.813Z"
+status: verifying
+stopped_at: Completed 56-17-PLAN.md
+last_updated: "2026-12-29T02:58:08.028Z"
 last_activity: 2026-12-28
 last_activity_desc: Phase 56 execution started
-state_head: 91e495bdb18f07127401ad692ce538596b3f9c43
+state_head: c8c03b43bc3d1f3a69af21bcaaf78b6186f0e929
 progress:
   total_phases: 20
   completed_phases: 1
   total_plans: 328
-  completed_plans: 327
+  completed_plans: 328
   percent: 95
 last_gate_trip: 54.8-43/1
 ---
@@ -181,7 +181,7 @@ change earns 2.0.
 
 Phase: 56 (devflow init and run chaining) — EXECUTING
 Plan: 18 of 18
-Status: In progress
+Status: Phase complete — ready for verification
 Last activity: 2026-12-28 — Phase 56 execution started
 ## Recently Shipped
 
@@ -1485,6 +1485,8 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 56]: [auto] 56-16: the revision scan reports every git revision argument it cannot trace to a Revision, not only the three base names, because a parameter called base hides where it came from
 - [Phase 56]: [auto] 56-16: the scan's allowlist names file, function and argument with a reason, not the function alone, so another bare name in an allowed function is still reported
 - [Phase 56]: [auto] 56-16: the collision property's fork control resolves the bare name first, because git worktree add refuses some ambiguous names instead of forking from the wrong commit
+- [Phase 56]: [auto] 56-17: the base branch has its own section in OPERATIONS.md, because start, cleanup, discard and the environment table need the same rules
+- [Phase 56]: [auto] 56-17: the changelog lists start's new refusals under Breaking, since a start that passed before can now be refused
 
 ## Roadmap Evolution
 
@@ -1916,11 +1918,12 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 56 P14 | 40min | 3 tasks | 8 files |
 | Phase 56 P15 | 45min | 2 tasks | 6 files |
 | Phase 56 P16 | 35min | 2 tasks | 2 files |
+| Phase 56 P17 | 35min | 2 tasks | 8 files |
 
 ## Session
 
-**Last session:** 2026-12-29T02:15:37.122Z
-**Stopped at:** Completed 56-16-PLAN.md
+**Last session:** 2026-12-29T02:57:58.997Z
+**Stopped at:** Completed 56-17-PLAN.md
 **Resume file:** None
 
 ## Operator Next Steps
