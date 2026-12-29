@@ -129,14 +129,18 @@ pub(crate) fn base_config_problem(base: &str, source: &str, config: &BaseConfig)
 
 /// The output of a read-only `git <args>` at `project_root`, or git's error.
 pub(crate) fn git_read(project_root: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
+    // An option before the verb is not it. The only one given here, `--literal-pathspecs`, takes
+    // no value; one that does would have to be skipped with its value.
+    let verb = args.iter().find(|arg| !arg.starts_with('-'));
+    let verb = verb.copied().unwrap_or_default();
     let out = git_command(project_root)
         .args(args)
         .output()
-        .map_err(|err| format!("git {}: {err}", args[0]))?;
+        .map_err(|err| format!("git {verb}: {err}"))?;
     if out.status.success() {
         return Ok(out.stdout);
     }
-    Err(git_failure(args[0], &out))
+    Err(git_failure(verb, &out))
 }
 
 /// What a `git <verb>` that failed said, without the absolute paths in it (T-56-30).
@@ -1525,6 +1529,26 @@ mod tests {
             }
         }
         assert_eq!(wrong, [""; 0]);
+    }
+
+    /// Finding 10 of #659: the error of a git that failed names its verb and not an option that
+    /// stands before it.
+    #[test]
+    fn a_git_error_names_the_verb() {
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        crate::test_support::init_repo(root);
+        for args in [
+            &["ls-tree", "gone"][..],
+            &["--literal-pathspecs", "ls-tree", "gone"],
+        ] {
+            let why = git_read(root, args).expect_err("there is no such branch");
+            assert!(why.starts_with("git ls-tree: "), "{args:?}: {why}");
+        }
+        let asked = BTreeSet::from(["a/b".to_string()]);
+        let gone = Revision::local_branch("gone");
+        let why = ignored_paths(root, &gone, None, &asked).expect_err("there is no such branch");
+        assert!(why.starts_with("git ls-tree: "), "{why}");
     }
 
     /// T-56-29: the scratch directory is gone after an answer, after a git that refused and
