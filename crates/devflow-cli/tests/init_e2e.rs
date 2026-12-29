@@ -1986,6 +1986,26 @@ fn printed_commands_quote_the_branch_name() {
     assert_eq!(doctor_unpushed(&home, root)["severity"], "ok");
 }
 
+/// Finding 17 of #658: git allows a branch whose name ends in a no-break space, and `init`
+/// takes it as it is. With the space cut off it would ask to switch to the branch that is
+/// checked out.
+#[test]
+fn init_takes_a_base_whose_name_ends_in_a_no_break_space() {
+    const NAME: &str = "trunk\u{a0}";
+    let home = HermeticHome::new();
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    gsd_repo(root, NAME);
+
+    let text = init_ok(&home, &["--base", NAME], root);
+    let committed = format!("committed .gitignore on {NAME} as ");
+    assert_says(
+        &text,
+        &[&committed, &format!("devflow.toml names `{NAME}`")],
+    );
+    assert_eq!(doctor_problems(&home, root), Vec::<String>::new());
+}
+
 /// IN-54: `init` takes the project's path, and the commands it prints are for that
 /// directory. Run from another one, it says to go there.
 #[test]

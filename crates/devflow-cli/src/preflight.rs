@@ -794,7 +794,8 @@ pub(crate) fn diverged_base_message(base: &str, remote_ref: &str, holder: &BaseH
 /// Parses `git worktree list --porcelain`, whose output is one stanza per
 /// worktree; an attached worktree's stanza carries a line reading exactly
 /// `branch refs/heads/<name>` (a detached worktree emits `detached`, a bare
-/// main repository emits `bare`). A worktree that is registered but
+/// main repository emits `bare`). The line is compared as it is, since a name can
+/// end in white space beyond ASCII (#658). A worktree that is registered but
 /// `prunable` (its directory has been deleted but not yet pruned) still
 /// counts as checked out here, matching `git branch -f`'s own behaviour —
 /// deliberately conservative.
@@ -812,7 +813,7 @@ pub(crate) fn base_is_checked_out_anywhere(project_root: &Path, base: &str) -> b
             let needle = format!("branch refs/heads/{base}");
             String::from_utf8_lossy(&out.stdout)
                 .lines()
-                .any(|line| line.trim() == needle)
+                .any(|line| line == needle)
         }
         _ => true,
     }
