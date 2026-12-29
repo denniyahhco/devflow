@@ -1505,6 +1505,52 @@ fn init_refuses_a_derived_file_tracked_on_the_base() {
     assert_eq!(doctor_problems(&home, root), Vec::<String>::new());
 }
 
+/// D-05, #658: a base must not track what is in a phase worktree either. Neither a file there
+/// nor a worktree that was added by mistake, which git tracks as one entry, is ignored by the
+/// new rules.
+#[test]
+fn a_base_that_tracks_a_file_under_worktrees_is_refused() {
+    for a_worktree in [false, true] {
+        let home = HermeticHome::new();
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        gsd_repo(root, "develop");
+        if a_worktree {
+            git(
+                root,
+                &["worktree", "add", "-q", "-b", "p1", ".worktrees/p1"],
+            );
+            git(root, &["add", ".worktrees/p1"]);
+            git(root, &["commit", "-q", "-m", "a worktree"]);
+        } else {
+            commit(root, ".worktrees/notes.txt", "mine\n");
+        }
+
+        let text = refused(&home, &[], root);
+        assert_says(
+            &text,
+            &["`develop` tracks files that GSD or DevFlow writes"],
+        );
+        let command = "git rm -r --cached .worktrees";
+        let findings = doctor_setup(&home, root);
+        let rules = findings.iter().find(|one| one["check"] == "ignore rules");
+        let repair = rules.unwrap()["repair"].as_str().unwrap();
+        assert_says(repair, &[&format!("`{command}`")]);
+
+        follow(root, &text, command);
+        git(root, &["commit", "-q", "-m", "untrack"]);
+        init_ok(&home, &[], root);
+        assert_eq!(doctor_problems(&home, root), Vec::<String>::new());
+        assert_eq!(git_answer(root, &["status", "--porcelain"]), "");
+        let kept = if a_worktree {
+            "p1/README.md"
+        } else {
+            "notes.txt"
+        };
+        assert!(root.join(".worktrees").join(kept).exists());
+    }
+}
+
 /// WR-53: once untracked, a file under `.gsd/` is one that no rule of `init` covers (D-27)
 /// and that must not be committed again. Following each text ends in a set-up project, with
 /// the files kept or removed.
