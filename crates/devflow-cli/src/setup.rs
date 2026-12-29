@@ -339,12 +339,12 @@ impl Drop for ScratchDir {
     }
 }
 
-/// The paths a base must not track: [`GSD_TRACKED_PATHS`] and DevFlow's run files, without
-/// the closing slash, which would hide a symbolic link of that name.
+/// The paths a base must not track: [`GSD_TRACKED_PATHS`], the phase worktrees and DevFlow's
+/// run files, without the closing slash, which would hide a symbolic link of that name.
 fn derived_paths() -> impl Iterator<Item = &'static str> {
     GSD_TRACKED_PATHS
         .iter()
-        .chain(&[".devflow/"])
+        .chain(&[".worktrees/", ".devflow/"])
         .map(|path| path.trim_end_matches('/'))
 }
 
