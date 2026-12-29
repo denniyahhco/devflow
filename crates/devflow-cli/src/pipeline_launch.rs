@@ -3195,6 +3195,8 @@ fn re_mark_stopped_after_failed_launch(
             "resume_launch_failed",
             serde_json::json!({
                 "launch_id": state.launch_id,
+                // For `wait` once the state is gone (#659).
+                "stage": state.stage.to_string(),
                 "reviews": reviews,
                 "error": failure,
             }),
@@ -10725,6 +10727,45 @@ mod tests {
         );
     }
 
+    /// Finding 8 of #659: once the state of a run whose resume did not launch is gone, `wait`
+    /// has the stage from its event alone, on both branches that write a stop.
+    #[test]
+    fn a_failed_resume_launch_records_its_stage() {
+        for (number, stage, reviews) in [
+            (5568, Stage::Plan, true),
+            (5569, Stage::Plan, false),
+            (5570, Stage::Code, false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let phase = PhaseId::new(number);
+            let mut state = State::new(phase, AgentKind::Codex, Mode::Supervise, root.into());
+            state.stage = stage;
+            state.reviews_pass = reviews;
+            state.launch_id = Some("00000000000000f9".to_string());
+            workflow::save_state(&state).unwrap();
+            let written = serde_json::to_value(&state).ok();
+
+            re_mark_stopped_after_failed_launch(
+                &mut state,
+                phase,
+                "no unit",
+                reviews,
+                written.as_ref(),
+                None,
+            );
+            std::fs::remove_file(workflow::state_path(root, phase)).unwrap();
+
+            let failed = events_named(root, "resume_launch_failed");
+            assert_eq!(failed.len(), 1, "{stage}: {failed:?}");
+            assert_eq!(failed[0]["stage"], stage.to_string(), "{}", failed[0]);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let outcome = crate::wait::wait(root, phase, &crate::wait::WaitFrom::Now, deadline);
+            assert_eq!(outcome.stage, Some(stage), "{outcome:?}");
+            assert_eq!(outcome.kind.name(), "failed", "{outcome:?}");
+        }
+    }
+
     /// 54.3 R2-M2, R3-M1: both failed-launch branches that write a stop persist the
     /// failure in that commit and record `resume_launch_failed` after it; the branch that
     /// keeps the runner's own stop does neither.
@@ -17663,7 +17704,7 @@ mod tests {
     /// D-05, carried from `a_stop_after_a_gate_answer_loses_to_a_permitted_finish`: the
     /// same late stop at `after_commit` on a Validate approve whose finish is permitted
     /// (a fresh `passed`) loses to the finish. The run reads finished with the finish's
-    /// reason, one `workflow_finished` `{"reason":"finished","shipped":false}`, no stop is
+    /// reason, one `workflow_finished` `{"reason":"finished","stage":"validate","shipped":false}`, no stop is
     /// written, and the runner exits 0.
     #[test]
     fn a_permitted_finish_wins_over_a_late_stop() {
