@@ -1034,6 +1034,89 @@ fn discard_of_a_checked_out_branch_names_a_possible_switch_when_the_base_is_gone
     }
 }
 
+/// Finding 7 of #658: the base of a stacked run is another phase's branch, and a worktree may
+/// have it checked out. Git switches no second checkout to it, so the refusal over a phase
+/// branch in the primary checkout names `git switch <base>` only where git accepts it, and
+/// after a prune where that worktree is gone. What it names is run, and discard then goes on.
+/// Control: a base that no worktree has is named as before.
+#[test]
+fn discard_of_a_stacked_run_names_a_switch_git_accepts() {
+    const BASE: &str = "feature/phase-07";
+    for holder in ["nowhere", "below", "outside", "gone", "itself"] {
+        let case = Case::new(PhaseId::new(84));
+        let (root, branch) = (&case.root, case.branch());
+        git(root, &["branch", BASE, "develop"]);
+        git(root, &["checkout", "-q", "-b", &branch, BASE]);
+        let outside = tempfile::tempdir().unwrap();
+        let at = match holder {
+            "below" | "gone" => Some(root.join(".worktrees/phase-07")),
+            "outside" => Some(outside.path().join("phase-07")),
+            _ => None,
+        };
+        if let Some(at) = &at {
+            git(root, &["worktree", "add", "-q", at.to_str().unwrap(), BASE]);
+        }
+        if holder == "gone" {
+            fs::remove_dir_all(at.unwrap()).unwrap();
+        }
+        let mut state = devflow_core::state::State::new(
+            case.phase,
+            devflow_core::state::AgentKind::Claude,
+            devflow_core::mode::Mode::Auto,
+            root.clone(),
+        );
+        state.stopped = true;
+        let base = if holder == "itself" { &branch } else { BASE };
+        state.base_branch = Some(base.to_string());
+        devflow_core::workflow::save_state(&state).unwrap();
+        let switch = ["switch", "-q", BASE];
+        let accepted = |args: &[&str]| {
+            let out = devflow_core::test_support::git_command(root)
+                .args(args)
+                .output();
+            out.expect("spawn git").status.success()
+        };
+        if ["below", "outside", "gone"].contains(&holder) {
+            assert!(!accepted(&switch), "premise: git switches to it, {holder}");
+        }
+        let before = case.work();
+
+        let out = case.discard_naming(None);
+        case.assert_kept(&out, &before, holder);
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        let named: Vec<_> = stderr.split('`').skip(1).step_by(2).collect();
+        let named: Vec<_> = named
+            .into_iter()
+            .filter(|c| c.starts_with("git "))
+            .collect();
+        let to_base = format!("git switch {BASE}");
+        let expected = match holder {
+            "nowhere" => vec![&*to_base],
+            "gone" => vec!["git worktree prune", &to_base],
+            _ => vec![],
+        };
+        assert_eq!(named, expected, "{holder}: {stderr}");
+        if expected.is_empty() {
+            assert!(
+                stderr.contains("witch that checkout to another branch"),
+                "{holder}: {stderr}"
+            );
+            let says_why = stderr.contains(&format!("`{BASE}` is checked out in another worktree"));
+            assert_eq!(says_why, holder != "itself", "{holder}: {stderr}");
+            git(root, &["switch", "-q", "develop"]);
+        }
+        for command in expected {
+            git(root, &command.split(' ').skip(1).collect::<Vec<_>>());
+        }
+        if holder == "itself" {
+            continue;
+        }
+        let out = case.discard_naming(None);
+        assert!(out.status.success(), "{holder}: {}", text(&out));
+        assert_eq!(case.work(), (None, None, None), "{holder}: {}", text(&out));
+    }
+}
+
 /// D-13.5: with the run's state gone, discard compares against the project's base and
 /// names it on a line of its own; once that base is gone too, the refusal names it.
 /// Control: a base the run recorded is not called the project's.

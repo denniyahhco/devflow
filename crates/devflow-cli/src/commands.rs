@@ -3013,7 +3013,7 @@ pub(crate) fn discard(
             named_base(&existing, &items.base)
         );
     }
-    refuse_discard_of_a_checked_out_branch(phase, &items)?;
+    refuse_discard_of_a_checked_out_branch(project_root, phase, &items)?;
     refuse_discard_of_branch(phase, &items, &existing, delete_unmerged_branch)?;
     let recorded = record_run_discarded(project_root, phase, &existing)?;
     if let Some(warning) = finished_discard_warning(phase, &existing) {
@@ -4315,8 +4315,11 @@ fn print_discard_listing(phase: PhaseId, items: &DiscardItems, debris: &DiscardD
 /// D-09.2: a phase branch that a checkout other than the phase worktree holds is not
 /// discard's to delete, and git would refuse it after the worktree and the state were
 /// gone. For the primary checkout (`start --no-worktree`) the refusal names the base as the
-/// branch to switch to, unless that base is gone; discard never switches a branch itself.
+/// branch to switch to, unless that base is gone, is the phase's own branch, or is checked
+/// out in another worktree, where git makes no such switch (#658); discard never switches a
+/// branch itself.
 fn refuse_discard_of_a_checked_out_branch(
+    project_root: &Path,
     phase: PhaseId,
     items: &DiscardItems,
 ) -> Result<(), CliError> {
@@ -4326,13 +4329,22 @@ fn refuse_discard_of_a_checked_out_branch(
     let (branch, base, path) = (&items.branch, &items.base, path.display());
     let again = format!("then run `devflow discard --phase {phase}` again");
     Err(CliError::Message(if *primary {
-        let switch = if items.merge == BranchMerge::BaseGone {
-            "Switch that checkout to another branch".to_string()
+        use crate::preflight::{BaseHolder, base_holder, shell_word};
+        let to_another = "Switch that checkout to another branch";
+        let switch = if items.merge == BranchMerge::BaseGone || base == branch {
+            to_another.to_string()
         } else {
-            format!(
-                "Run `git switch {}` there",
-                crate::preflight::shell_word(base)
-            )
+            let to_base = format!("`git switch {}` there", shell_word(base));
+            match base_holder(project_root, base) {
+                BaseHolder::Nowhere => format!("Run {to_base}"),
+                BaseHolder::Gone => format!(
+                    "Run `git worktree prune`, since the worktree that has `{base}` checked out \
+                     is gone, then {to_base}"
+                ),
+                BaseHolder::UnderRoot(_) | BaseHolder::Elsewhere => {
+                    format!("{to_another}, because `{base}` is checked out in another worktree")
+                }
+            }
         };
         format!(
             "discard refused: phase {phase}'s branch {branch} is checked out in the primary \
