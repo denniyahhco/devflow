@@ -4463,6 +4463,10 @@ mod tests {
         crate::test_support::init_repo(dir.path());
         let commands = |base: &str| {
             let remote = format!("origin/{base}");
+            // The first refusal names a command only for a branch this clone has from origin.
+            let tracking = Revision::origin_branch(base);
+            let tracked = ["update-ref", tracking.as_str(), "refs/heads/develop"];
+            run_git(dir.path(), &tracked);
             [
                 crate::commands::ensure_base_is_a_local_branch(dir.path(), base, "a test")
                     .unwrap_err()
