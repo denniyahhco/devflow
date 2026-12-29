@@ -1918,6 +1918,87 @@ fn nested_run_files_that_an_anchored_rule_misses_are_named() {
     named(root, &["sub/devflow.toml"]);
 }
 
+/// Finding 5 of #659: a rule for files called `x` says nothing of the run directories. Alone in
+/// the base's `.gitignore` it leaves all five lines to commit, and beside rules that hold at the
+/// root alone it covers no nested run file.
+#[test]
+fn a_rule_named_x_hides_no_run_file() {
+    let home = HermeticHome::new();
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    gsd_repo(root, "develop");
+    commit(root, ".gitignore", "x\n");
+    init_ok(&home, &[], root);
+    let rules = std::fs::read_to_string(root.join(".gitignore")).unwrap();
+    assert_eq!(rules, format!("x\n{RULES}"));
+
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    gsd_repo(root, "develop");
+    let anchored: String = RULES.lines().map(|line| format!("/{line}\n")).collect();
+    commit(root, ".gitignore", &format!("x\n{anchored}"));
+    init_ok(&home, &[], root);
+    write(root, "sub/.devflow/notes", "mine\n");
+    std::fs::remove_file(root.join("devflow.toml")).unwrap();
+    assert_says(&refused(&home, &[], root), &["`sub/.devflow/notes`"]);
+    let count = "1 uncommitted or untracked file(s)";
+    assert_eq!(doctor_checkout(&home, root)["detail"], count);
+}
+
+/// Findings 6 and 7 of #659: git judges each run file by its own path. Nested rules of the base
+/// cover GSD's files at any depth and DevFlow's in a directory whose name git escapes, so `init`
+/// on a topic checkout and `doctor` count none of them. Without those rules both name or count
+/// each, by the name it has on disk, with a control character in it escaped.
+#[test]
+fn nested_and_unusual_names_are_judged_by_the_bases_rules() {
+    let home = HermeticHome::new();
+    let files = [
+        "sub/.planning/state.json",
+        "sub/.planning/milestone.lock",
+        "caf\u{e9}/.devflow/x.txt",
+    ];
+    for has_rules in [true, false] {
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        gsd_repo(root, "develop");
+        git(root, &["branch", "topic"]);
+        let anchored: String = RULES.lines().map(|line| format!("/{line}\n")).collect();
+        commit(root, ".gitignore", &anchored);
+        if has_rules {
+            let of_gsd = ".planning/state.json\n.planning/milestone.lock\n";
+            commit(root, "sub/.gitignore", of_gsd);
+            commit(root, "caf\u{e9}/.gitignore", ".devflow/\n");
+        }
+        git(root, &["switch", "-q", "topic"]);
+        for path in files {
+            write(root, path, "mine\n");
+        }
+        if has_rules {
+            init_ok(&home, &[], root);
+            let detail = doctor_checkout(&home, root)["detail"].to_string();
+            assert_eq!(detail, "\"nothing is uncommitted\"");
+        } else {
+            let text = refused(&home, &[], root);
+            for path in files {
+                assert_says(&text, &[&format!("`{path}`")]);
+            }
+            let detail = doctor_checkout(&home, root)["detail"].to_string();
+            assert_eq!(detail, "\"3 uncommitted or untracked file(s)\"");
+            write(root, "a\n\u{1b}[31mb \"c\"", "mine\n");
+            let text = refused(&home, &[], root);
+            assert_says(&text, &[r#"`a\n\u{1b}[31mb "c"`"#]);
+            assert_never_says(&text, &["\u{1b}"]);
+        }
+    }
+}
+
+/// `doctor`'s finding on the files of the primary checkout.
+fn doctor_checkout(home: &HermeticHome, root: &Path) -> serde_json::Value {
+    let findings = doctor_setup(home, root).into_iter();
+    let mut found = findings.filter(|finding| finding["check"] == "clean checkout");
+    found.next().expect("a clean checkout check")
+}
+
 /// A checkout of `topic`, whose own `.gitignore` has the rules that `develop` lacks.
 fn rules_on_topic_only(root: &Path) {
     gsd_repo(root, "develop");
@@ -2153,7 +2234,7 @@ fn a_tracked_gsd_file_does_not_lead_in_a_circle() {
             write(root, also, "mine\n");
         }
         let text = refused(&home, &[], root);
-        assert_says(&text, &["`\".gsd/a b.json\"`", "GSD writes"]);
+        assert_says(&text, &["`.gsd/a b.json`", "GSD writes"]);
         // Control: another file is one to commit, and only then is that word there.
         assert_eq!(text.contains("Commit or remove"), also.is_some(), "{text}");
         if let Some(also) = also {

@@ -1918,17 +1918,63 @@ fn tree_entries(evidence_root: &Path) -> Result<Vec<(String, String)>, String> {
 /// pinned on (`core.quotePath=true`) whatever the user or the repository
 /// configures, so a path git quotes (a non-ASCII or non-UTF-8 name, a quote, a
 /// backslash, a control character) keeps its quotes and every unquoted path is
-/// plain ASCII. Git may not refresh the index for it, because `doctor` reads only.
+/// plain ASCII, as [`validate_artifacts_to_commit`] and [`read_tree`] need it.
+/// To ask git about a path or to name a file, use [`exact_tree_entries`].
 pub(crate) fn raw_tree_entries(evidence_root: &Path) -> Result<Vec<(String, String)>, String> {
-    let output = devflow_core::git::hermetic_command("git", evidence_root)
-        .args([
-            "--no-optional-locks",
-            "-c",
-            "core.quotePath=true",
-            "status",
-            "--porcelain",
-            "--untracked-files=all",
-        ])
+    let status = porcelain_status(evidence_root, false)?;
+    Ok(String::from_utf8_lossy(&status)
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(status_entry)
+        .collect())
+}
+
+/// The entries of [`raw_tree_entries`] with each path as git has it, without quotes and
+/// escapes, and of a rename or a copy the new path alone (#659). A name that is not UTF-8 is
+/// read with replacement characters.
+pub(crate) fn exact_tree_entries(evidence_root: &Path) -> Result<Vec<(String, String)>, String> {
+    let status = porcelain_status(evidence_root, true)?;
+    let mut fields = status.split(|byte| *byte == 0);
+    let mut entries = Vec::new();
+    while let Some(field) = fields.next() {
+        if field.is_empty() {
+            continue;
+        }
+        let entry = status_entry(&String::from_utf8_lossy(field));
+        if entry.0.contains(['R', 'C']) {
+            // The next field is the path it was.
+            fields.next();
+        }
+        entries.push(entry);
+    }
+    Ok(entries)
+}
+
+/// `<columns> <path>`, one entry of `git status --porcelain`, as its two parts.
+fn status_entry(entry: &str) -> (String, String) {
+    let columns = entry.get(..2).unwrap_or("");
+    (
+        columns.to_string(),
+        entry.get(3..).unwrap_or(entry).to_string(),
+    )
+}
+
+/// The output of `git status --porcelain --untracked-files=all`, with `-z` where `exact`, or
+/// git's error. Git may not refresh the index for it, because `doctor` reads only.
+fn porcelain_status(evidence_root: &Path, exact: bool) -> Result<Vec<u8>, String> {
+    let mut command = devflow_core::git::hermetic_command("git", evidence_root);
+    command.args([
+        "--no-optional-locks",
+        "-c",
+        "core.quotePath=true",
+        "status",
+        "--porcelain",
+        "--untracked-files=all",
+    ]);
+    if exact {
+        command.arg("-z");
+    }
+    let output = command
         .output()
         .map_err(|error| format!("git status could not run: {error}"))?;
     if !output.status.success() {
@@ -1938,12 +1984,7 @@ pub(crate) fn raw_tree_entries(evidence_root: &Path) -> Result<Vec<(String, Stri
             String::from_utf8_lossy(&output.stderr).trim()
         ));
     }
-    Ok(String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .filter(|line| !line.trim().is_empty())
-        .map(|line| (line.get(..2).unwrap_or(""), line.get(3..).unwrap_or(line)))
-        .map(|(xy, path)| (xy.to_string(), path.to_string()))
-        .collect())
+    Ok(output.stdout)
 }
 
 /// The status columns of an entry DevFlow may commit for a passing Validate:
@@ -18156,6 +18197,38 @@ exec '{}' "$@"
 
     /// Control: a lock left by an interrupted GSD process still blocks a pass
     /// and is named.
+    #[test]
+    fn the_exact_read_names_paths_as_git_has_them() {
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        crate::test_support::init_repo(root);
+        std::fs::write(root.join("old \u{e9}"), "a file that is moved\n").unwrap();
+        git_in(root, &["add", "."]);
+        git_in(root, &["commit", "-q", "-m", "a file"]);
+        git_in(root, &["mv", "old \u{e9}", "new name"]);
+        let untracked = ["a b", "caf\u{e9}/x", "d\"q", "new\nline"];
+        for path in untracked {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "").unwrap();
+        }
+        let entry = |xy: &str, path: &str| (xy.to_string(), path.to_string());
+
+        let mut exact = vec![entry("R ", "new name")];
+        exact.extend(untracked.map(|path| entry("??", path)));
+        assert_eq!(exact_tree_entries(root), Ok(exact));
+        assert_eq!(
+            raw_tree_entries(root),
+            Ok(vec![
+                entry("R ", "\"old \\303\\251\" -> \"new name\""),
+                entry("??", "\"a b\""),
+                entry("??", "\"caf\\303\\251/x\""),
+                entry("??", "\"d\\\"q\""),
+                entry("??", "\"new\\nline\""),
+            ])
+        );
+    }
+
     #[test]
     fn read_tree_still_reports_a_left_over_gsd_lock() {
         for lock in [".planning/.lock", ".planning/STATE.md.lock"] {
