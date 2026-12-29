@@ -481,9 +481,12 @@ pub(crate) fn undo_refused_start(
 }
 
 /// The `--no-worktree` half of [`undo_refused_start`]: check `prior` out again, then
-/// delete the branch `feature_start_at` created under the no-commits rule. A checkout that
-/// left HEAD elsewhere keeps the branch, since it may still be the one checked out; one git
-/// reports as failed with HEAD on `prior` is done (a failing `post-checkout` hook, #655).
+/// delete the branch `feature_start_at` created under the no-commits rule. A fork that git
+/// refused before it moved HEAD leaves nothing to restore. Otherwise where HEAD is
+/// afterwards decides, not git's exit status: a failing `post-checkout` hook reports a
+/// checkout that was done as failed (#655), and `git checkout @` succeeds and moves nothing
+/// (#658). A checkout that left HEAD elsewhere keeps the branch, since it may still be the
+/// one checked out.
 fn undo_checkout_start(
     project_root: &Path,
     phase: PhaseId,
@@ -492,26 +495,31 @@ fn undo_checkout_start(
     prior: &str,
 ) -> Vec<String> {
     let mut lines = Vec::new();
-    if let Err(err) = git.checkout(prior)
-        && let on = current_checkout(project_root)
-        && on.as_deref() != Some(prior)
-    {
-        let on = on.unwrap_or_else(|| "an unreadable HEAD".into());
-        lines.push(match created.branch.as_deref() {
-            Some(branch) => format!(
-                "start: kept the branch `{branch}` that this refused start created (the \
-                 checkout could not be restored to `{prior}`: {err}; it is on `{on}`); run \
-                 `devflow discard --phase {phase}` to remove it"
-            ),
-            None => format!(
-                "start: could not restore the checkout to `{prior}` ({err}); it is on `{on}`"
-            ),
-        });
-        return lines;
+    if current_checkout(project_root).as_deref() != Some(prior) {
+        let answer = git.checkout(prior);
+        let on = current_checkout(project_root);
+        if on.as_deref() != Some(prior) {
+            let on = on.unwrap_or_else(|| "an unreadable HEAD".into());
+            let why = match answer {
+                Err(err) => err.to_string(),
+                Ok(()) => "git reported success without switching".to_string(),
+            };
+            lines.push(match created.branch.as_deref() {
+                Some(branch) => format!(
+                    "start: kept the branch `{branch}` that this refused start created (the \
+                     checkout could not be restored to `{prior}`: {why}; it is on `{on}`); run \
+                     `devflow discard --phase {phase}` to remove it"
+                ),
+                None => format!(
+                    "start: could not restore the checkout to `{prior}` ({why}); it is on `{on}`"
+                ),
+            });
+            return lines;
+        }
+        lines.push(format!(
+            "start: restored the checkout to `{prior}`, where this refused start found it"
+        ));
     }
-    lines.push(format!(
-        "start: restored the checkout to `{prior}`, where this refused start found it"
-    ));
     if let Some(branch) = created.branch.as_deref() {
         lines.push(undo_created_branch(
             project_root,
@@ -754,6 +762,112 @@ mod tests {
             "HEAD",
             "control: checking the shortened name out detaches HEAD"
         );
+    }
+
+    /// Finding 6 of #658: `git checkout @` reports success and moves nothing, so the undo of
+    /// a start from a branch named `@` looks where HEAD is. It says that the checkout is not
+    /// restored and keeps the branch HEAD is on. Control: `topic` is restored.
+    #[test]
+    fn a_refused_start_from_a_branch_named_at_is_not_called_restored() {
+        for (prior, restored) in [("@", false), ("topic", true)] {
+            for recorded in [true, false] {
+                let case = format!("from `{prior}`, the branch is recorded: {recorded}");
+                let dir = tempfile::tempdir().unwrap();
+                let (root, phase) = (dir.path(), PhaseId::new(5603));
+                crate::test_support::init_repo(root);
+                let full = format!("refs/heads/{prior}");
+                git_out(root, &["update-ref", &full, "refs/heads/develop"]);
+                git_out(root, &["symbolic-ref", "HEAD", &full]);
+                assert_eq!(current_checkout(root).as_deref(), Some(prior), "{case}");
+
+                let git = GitFlow::new(root);
+                let start = git.resolve_local_branch("develop").unwrap();
+                let branch = git.feature_start_at(phase, &start).unwrap();
+                let created = StartCreated {
+                    branch: recorded.then(|| branch.clone()),
+                    fork_point: Some(start),
+                    prior_checkout: Some(prior.to_string()),
+                    ..StartCreated::default()
+                };
+                let lines = undo_refused_start(root, phase, &created).join("\n");
+                let on = if restored {
+                    &full
+                } else {
+                    &format!("refs/heads/{branch}")
+                };
+                assert_eq!(&git_out(root, &["symbolic-ref", "HEAD"]), on, "{case}");
+                assert_eq!(
+                    lines.contains("restored the checkout"),
+                    restored,
+                    "{case}: {lines}"
+                );
+                if !restored {
+                    let says = [
+                        if recorded {
+                            "kept the branch"
+                        } else {
+                            "could not restore"
+                        },
+                        "git reported success without switching",
+                        &format!("it is on `{branch}`"),
+                    ];
+                    for part in says {
+                        assert!(lines.contains(part), "{case}, no {part:?}: {lines}");
+                    }
+                }
+                let kept = !(restored && recorded);
+                assert_eq!(git.branch_exists(&branch), kept, "{case}: {lines}");
+            }
+        }
+    }
+
+    /// Finding 16 of #658: a fork that git refused before HEAD moved leaves nothing to
+    /// restore, so the undo runs no checkout and claims none. A branch the start did create
+    /// goes all the same.
+    #[test]
+    fn a_fork_that_never_moved_head_restores_nothing() {
+        for made_branch in [false, true] {
+            for detached in [false, true] {
+                let case = format!("made a branch: {made_branch}, detached: {detached}");
+                let dir = tempfile::tempdir().unwrap();
+                let (root, phase) = (dir.path(), PhaseId::new(5604));
+                crate::test_support::init_repo(root);
+                git_out(root, &["checkout", "-q", "-b", "tracks"]);
+                std::fs::write(root.join("settings"), "theirs").unwrap();
+                git_out(root, &["add", "settings"]);
+                git_out(root, &["commit", "-q", "-m", "settings"]);
+                git_out(root, &["checkout", "-q", "develop"]);
+                if detached {
+                    git_out(root, &["checkout", "-q", "--detach"]);
+                }
+                std::fs::write(root.join("settings"), "mine").unwrap();
+
+                let git = GitFlow::new(root);
+                let start = git.resolve_local_branch("tracks").unwrap();
+                let prior_checkout = current_checkout(root);
+                git.feature_start_at(phase, &start)
+                    .expect_err("the fork replaced an untracked file");
+                let branch = phase_branch(phase);
+                if made_branch {
+                    git_out(root, &["branch", &branch, start.as_str()]);
+                }
+                let created = StartCreated {
+                    branch: made_branch.then(|| branch.clone()),
+                    fork_point: Some(start),
+                    prior_checkout: prior_checkout.clone(),
+                    ..StartCreated::default()
+                };
+                let moves = || git_out(root, &["log", "-g", "--format=%gs", "HEAD", "--"]);
+                let before = moves();
+
+                let lines = undo_refused_start(root, phase, &created);
+                assert_eq!(moves(), before, "a checkout ran, {case}");
+                assert_eq!(current_checkout(root), prior_checkout, "{case}");
+                assert_eq!(lines.len(), usize::from(made_branch), "{case}: {lines:?}");
+                assert!(!lines.concat().contains("restored"), "{case}: {lines:?}");
+                assert!(!git.branch_exists(&branch), "{case}: {lines:?}");
+            }
+        }
     }
 
     /// A detached HEAD is read as its commit, so the undo can put it back there.
