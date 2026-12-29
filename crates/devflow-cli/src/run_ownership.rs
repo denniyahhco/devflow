@@ -2,7 +2,8 @@
 //! forking its run (the stale-build refusal is the case that strands one) removes the
 //! phase worktree and `feature/phase-NN` branch it recorded creating, and puts the
 //! primary checkout back where a `--no-worktree` start found it, so the next start is not
-//! refused as a leftover. It removes only what this call recorded in [`StartCreated`],
+//! refused as a leftover. That holds too when git creates them and then reports a failure
+//! ([`record_failed_fork`], #655). It removes only what this call recorded in [`StartCreated`],
 //! never anything chosen by name or ancestry, and deletes a branch only while it has no
 //! commit beyond the base, measured just before. Whatever it does not remove it keeps and
 //! names with `devflow discard --phase N`.
@@ -23,7 +24,7 @@
 //! ([`dead_reservation_removed_line`], [`kept_state_keep_reason`], WR-01).
 
 use devflow_core::config::GitFlowConfig;
-use devflow_core::git::GitFlow;
+use devflow_core::git::{GitFlow, Revision};
 use devflow_core::phase_id::PhaseId;
 use devflow_core::state::State;
 use devflow_core::{registry, workflow, worktree};
@@ -36,8 +37,8 @@ use crate::phase_worktree::unmerged_commits;
 use crate::staleness::run_git_stdout;
 
 /// What one `start` call created before it could fail, filled by `start_reserved` as
-/// each step succeeds. Empty fields mean the step did not run or did not succeed, so
-/// there is nothing of it to undo.
+/// each step succeeds, and by [`record_failed_fork`] when git created something and then
+/// reported a failure. Empty fields mean there is nothing of it to undo.
 #[derive(Debug, Default)]
 pub(crate) struct StartCreated {
     /// The resolved base the phase branch was cut from: a created branch is deleted
@@ -47,6 +48,9 @@ pub(crate) struct StartCreated {
     pub(crate) worktree: Option<PathBuf>,
     /// The phase branch this call created (in the worktree, or by `feature_start_at`).
     pub(crate) branch: Option<String>,
+    /// A phase branch that appeared while this call's fork failed, with nothing to show
+    /// that this call made it: named, never removed.
+    pub(crate) unproven_branch: Option<String>,
     /// What the primary checkout had checked out before a `--no-worktree` start's
     /// `feature_start_at` switched it: a branch name, or a commit when HEAD was detached.
     pub(crate) prior_checkout: Option<String>,
@@ -344,6 +348,67 @@ pub(crate) fn current_checkout(project_root: &Path) -> Option<String> {
         .filter(|out| !out.is_empty())
 }
 
+/// Whether `phase`'s branch is known not to exist, asked just before `start` forks. False
+/// when git cannot say, so an old branch is never taken for a new one.
+pub(crate) fn phase_branch_is_absent(project_root: &Path, phase: PhaseId) -> bool {
+    local_branch_exists(project_root, &recorded_branch(phase)) == Ok(false)
+}
+
+/// Record in `created` what a fork from `fork_point` left although it failed with `err`,
+/// and return the error `start` reports (#655). Git creates the branch, and the worktree,
+/// before the step that fails: it exits with a failing `post-checkout` hook's status once
+/// everything is in place. Only for a branch [`phase_branch_is_absent`] answered for just
+/// before the fork.
+///
+/// The branch is this call's when its reflog says it was created from `fork_point` by its
+/// full commit id, which is how `start` names it; anyone else's `git branch` names a
+/// branch, a tag or `HEAD` there. The worktree is this call's when git lists it at the
+/// phase's path on that branch.
+pub(crate) fn record_failed_fork(
+    project_root: &Path,
+    phase: PhaseId,
+    fork_point: &Revision,
+    created: &mut StartCreated,
+    err: CliError,
+) -> CliError {
+    let branch = recorded_branch(phase);
+    if local_branch_exists(project_root, &branch) == Ok(false) {
+        return err;
+    }
+    if !was_created_from(project_root, &branch, fork_point) {
+        created.unproven_branch = Some(branch);
+        return err;
+    }
+    let path = worktree::phase_path(project_root, phase);
+    let listed = worktree::list(project_root).unwrap_or_default();
+    created.worktree = listed
+        .iter()
+        .any(|entry| entry.branch.as_deref() == Some(&*branch) && same_path(&entry.path, &path))
+        .then_some(path);
+    let checked_out = created.worktree.is_some()
+        || current_checkout(project_root).as_deref() == Some(branch.as_str());
+    created.branch = Some(branch);
+    if !checked_out {
+        return err;
+    }
+    CliError::Message(format!(
+        "{err}\ngit had already created the phase branch and checked it out when it reported \
+         this, which is what a failing `post-checkout` hook does. Repair the hook, then run \
+         this start again"
+    ))
+}
+
+/// Whether the oldest reflog entry of the local `branch` is its creation from `commit`,
+/// named by its id. False when git keeps no reflog.
+fn was_created_from(project_root: &Path, branch: &str, commit: &Revision) -> bool {
+    let branch = Revision::local_branch(branch);
+    run_git_stdout(
+        project_root,
+        &["log", "-g", "--format=%gs", branch.as_str(), "--"],
+    )
+    .is_some_and(|log| log.lines().last() == Some(&*format!("branch: Created from {commit}")))
+}
+
 /// Undo what `created` records, for a `start` of `phase` that returned an error. Returns
 /// the lines `start` prints on stderr: one per removal or restore, and one naming
 /// `devflow discard --phase N` for anything kept.
@@ -359,11 +424,28 @@ pub(crate) fn undo_refused_start(
             ..GitFlowConfig::default()
         },
     );
-    if let Some(prior) = created.prior_checkout.as_deref() {
-        return undo_checkout_start(project_root, phase, created, &git, prior);
-    }
     let mut lines = Vec::new();
-    let (Some(wt), Some(branch)) = (created.worktree.as_deref(), created.branch.as_deref()) else {
+    if let Some(branch) = created.unproven_branch.as_deref() {
+        lines.push(format!(
+            "start: kept the branch `{branch}`, which appeared while this start failed and \
+             may not be its own; run `devflow discard --phase {phase}` to remove it"
+        ));
+    }
+    if let Some(prior) = created.prior_checkout.as_deref() {
+        lines.extend(undo_checkout_start(
+            project_root,
+            phase,
+            created,
+            &git,
+            prior,
+        ));
+        return lines;
+    }
+    let Some(branch) = created.branch.as_deref() else {
+        return lines;
+    };
+    let Some(wt) = created.worktree.as_deref() else {
+        lines.push(undo_created_branch(&git, phase, branch, &created.base));
         return lines;
     };
     let keep = |why: String| {
@@ -390,8 +472,9 @@ pub(crate) fn undo_refused_start(
 }
 
 /// The `--no-worktree` half of [`undo_refused_start`]: check `prior` out again, then
-/// delete the branch `feature_start_at` created under the no-commits rule. A failed
-/// checkout keeps the branch, since it may still be the one checked out.
+/// delete the branch `feature_start_at` created under the no-commits rule. A checkout that
+/// left HEAD elsewhere keeps the branch, since it may still be the one checked out; one git
+/// reports as failed with HEAD on `prior` is done (a failing `post-checkout` hook, #655).
 fn undo_checkout_start(
     project_root: &Path,
     phase: PhaseId,
@@ -400,8 +483,11 @@ fn undo_checkout_start(
     prior: &str,
 ) -> Vec<String> {
     let mut lines = Vec::new();
-    if let Err(err) = git.checkout(prior) {
-        let on = current_checkout(project_root).unwrap_or_else(|| "an unreadable HEAD".into());
+    if let Err(err) = git.checkout(prior)
+        && let on = current_checkout(project_root)
+        && on.as_deref() != Some(prior)
+    {
+        let on = on.unwrap_or_else(|| "an unreadable HEAD".into());
         lines.push(match created.branch.as_deref() {
             Some(branch) => format!(
                 "start: kept the branch `{branch}` that this refused start created (the \
@@ -417,17 +503,21 @@ fn undo_checkout_start(
     lines.push(format!(
         "start: restored the checkout to `{prior}`, where this refused start found it"
     ));
-    let Some(branch) = created.branch.as_deref() else {
-        return lines;
-    };
-    match no_commits_beyond_base(git, branch, &created.base) {
-        Ok(()) => lines.push(delete_created_branch(git, phase, branch)),
-        Err(why) => lines.push(format!(
-            "start: kept the branch `{branch}` that this refused start created ({why}); run \
-             `devflow discard --phase {phase}` to remove it"
-        )),
+    if let Some(branch) = created.branch.as_deref() {
+        lines.push(undo_created_branch(git, phase, branch, &created.base));
     }
     lines
+}
+
+/// Delete the created `branch`, checked out nowhere, unless it has commits of its own.
+fn undo_created_branch(git: &GitFlow, phase: PhaseId, branch: &str, base: &str) -> String {
+    match no_commits_beyond_base(git, branch, base) {
+        Ok(()) => delete_created_branch(git, phase, branch),
+        Err(why) => format!(
+            "start: kept the branch `{branch}` that this refused start created ({why}); run \
+             `devflow discard --phase {phase}` to remove it"
+        ),
+    }
 }
 
 /// `Ok` when `branch` has no commit beyond `base`, else why it is kept.
@@ -457,7 +547,6 @@ fn delete_created_branch(git: &GitFlow, phase: PhaseId, branch: &str) -> String 
 mod tests {
     use super::*;
     use crate::phase_worktree::ensure_phase_worktree;
-    use devflow_core::git::Revision;
 
     /// `git` in `root`, asserting success, returning its trimmed stdout.
     fn git_out(root: &Path, args: &[&str]) -> String {
@@ -519,7 +608,7 @@ mod tests {
             base: "develop".to_string(),
             worktree: Some(wt.clone()),
             branch: Some(branch.clone()),
-            prior_checkout: None,
+            ..StartCreated::default()
         };
         let lines = undo_refused_start(root, phase, &created);
 
@@ -539,6 +628,55 @@ mod tests {
                 .any(|line| line.contains("devflow discard --phase 5805")),
             "{lines:?}"
         );
+    }
+
+    /// WR-01 (#655): a branch that appeared during a failed fork is this start's only when
+    /// its reflog names the fork commit by its id. Another's branch at that same commit, and
+    /// any branch where git keeps no reflog, is named and kept. Control: git's own
+    /// `worktree add -b` from the commit id is recorded and removed.
+    #[test]
+    fn a_failed_fork_removes_only_a_branch_it_can_prove_it_made() {
+        let phase = PhaseId::new(5807);
+        let branch = phase_branch(phase);
+        for (case, reflogs, by_id, ours) in [
+            ("control", "true", true, true),
+            ("another's branch", "true", false, false),
+            ("no reflog", "false", true, false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            crate::test_support::init_repo(root);
+            git_out(root, &["config", "core.logAllRefUpdates", reflogs]);
+            let fork_point = GitFlow::new(root).resolve_local_branch("develop").unwrap();
+            assert!(phase_branch_is_absent(root, phase), "{case}");
+            let start = if by_id {
+                fork_point.as_str()
+            } else {
+                "develop"
+            };
+            git_out(root, &["branch", &branch, start]);
+            assert!(!phase_branch_is_absent(root, phase), "{case}");
+
+            let mut created = StartCreated {
+                base: "develop".to_string(),
+                ..StartCreated::default()
+            };
+            let failure = CliError::Message("the fork failed".into());
+            let err = record_failed_fork(root, phase, &fork_point, &mut created, failure);
+            assert_eq!(err.to_string(), "the fork failed", "{case}");
+            let lines = undo_refused_start(root, phase, &created);
+            assert_eq!(
+                phase_branch_is_absent(root, phase),
+                ours,
+                "{case}: {lines:?}"
+            );
+            assert_eq!(lines.len(), 1, "{case}: {lines:?}");
+            assert_eq!(
+                lines[0].contains("devflow discard --phase 5807"),
+                !ours,
+                "{case}: {lines:?}"
+            );
+        }
     }
 
     /// D-14 (T-56-19): with a tag of the checked-out branch's name, the checkout is read as
@@ -565,9 +703,9 @@ mod tests {
         let start = git.resolve_local_branch("develop").unwrap();
         let created = StartCreated {
             base: "develop".to_string(),
-            worktree: None,
             branch: Some(git.feature_start_at(phase, &start).unwrap()),
             prior_checkout: prior,
+            ..StartCreated::default()
         };
         let lines = undo_refused_start(root, phase, &created);
         assert_eq!(
@@ -628,9 +766,9 @@ mod tests {
         );
         let created = StartCreated {
             base: "trunk".to_string(),
-            worktree: None,
             branch: Some(branch.clone()),
             prior_checkout: Some("develop".to_string()),
+            ..StartCreated::default()
         };
         let lines = undo_refused_start(root, phase, &created);
         assert!(git.branch_exists(&branch), "the work is gone: {lines:?}");
