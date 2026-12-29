@@ -6,7 +6,9 @@
 //! an `Err`, never a "no", and no text here holds an absolute path.
 
 use crate::commands::{GSD_IGNORE_LINES, GSD_TRACKED_PATHS, Severity};
-use crate::preflight::{BaseHolder, base_checkout, shell_word};
+use crate::preflight::{
+    BaseHolder, base_checkout, join_in_a_worktree, shell_word, switches_by_name,
+};
 use devflow_core::git::{Revision, git_command};
 use std::collections::BTreeSet;
 use std::os::unix::fs::DirBuilderExt;
@@ -374,6 +376,10 @@ pub(crate) fn place_to_join(
     let (holder, checkout) = base_checkout(root, base);
     let mut incoming = vec![joined.clone()];
     if matches!(holder, BaseHolder::Nowhere | BaseHolder::Gone) {
+        if !switches_by_name(base) {
+            // What is named then changes no checkout.
+            return (holder, None);
+        }
         incoming.insert(0, Revision::local_branch(base));
     }
     let aside = settings_aside(&checkout, &holder.place(base), &incoming);
@@ -561,8 +567,18 @@ pub(crate) fn merge_step(
         format!("run `git {args}`")
     } else {
         holder.run_there(base, &args).unwrap_or_else(|| {
-            let base = shell_word(base);
-            format!("run `git switch {base}` and then `git {args}`")
+            if switches_by_name(base) {
+                let base = shell_word(base);
+                return format!("run `git switch {base}` and then `git {args}`");
+            }
+            let step = if standing.ahead == 0 {
+                // Nothing is lost by moving a base that is only behind.
+                let (base, origin) = (shell_word(base), shell_word(origin.as_str()));
+                format!("run `git branch -f {base} {origin}`")
+            } else {
+                join_in_a_worktree(base)
+            };
+            holder.after_prune(base, &step)
         })
     };
     Some(after(aside, &step))
@@ -2154,7 +2170,8 @@ mod tests {
     /// WR-51, for any counts, name and holder: a merge is named exactly when origin has
     /// commits the base lacks, it only goes forward exactly when the base has none of its
     /// own, it names origin's branch by its full ref (#658), and the shell reads the names in
-    /// it as one word each.
+    /// it as one word each. For a base named `@` that no worktree has, no checkout or switch is
+    /// named, and a command only while nothing is lost by moving the base (#659).
     #[test]
     fn a_merge_is_named_exactly_when_the_base_is_behind() {
         let config = proptest::test_runner::Config {
@@ -2168,17 +2185,26 @@ mod tests {
             Just(BaseHolder::UnderRoot(".".into())),
             "[a-z ;$]{1,8}".prop_map(|path| BaseHolder::UnderRoot(path.into())),
         ];
-        proptest!(config, |(ahead in 0..3usize, behind in 0..3usize, base in "[a-z;$&]{1,8}",
+        // `@` is the one name git makes a branch of and does not switch to (#659).
+        let base = prop_oneof![1 => Just("@".to_string()), 3 => "[a-z;$&]{1,8}"];
+        proptest!(config, |(ahead in 0..3usize, behind in 0..3usize, base in base,
                             holder in holder)| {
             let step = merge_step(&base, Standing { ahead, behind }, &holder, None);
             prop_assert_eq!(step.is_some(), behind > 0);
-            if let Some(step) = step {
+            let to_switch = [BaseHolder::Nowhere, BaseHolder::Gone].contains(&holder);
+            if let Some(step) = step.as_ref().filter(|_| base == "@" && to_switch) {
+                prop_assert!(!step.contains("git switch") && !step.contains("git checkout"));
+                prop_assert!(!step.contains("git merge") && !step.contains("push"), "{}", step);
+                let moves = step.contains("`git branch -f '@' 'refs/remotes/origin/@'`");
+                prop_assert_eq!(moves, ahead == 0, "{}", step);
+                let prunes = step.contains("`git worktree prune`");
+                prop_assert_eq!(prunes, holder == BaseHolder::Gone, "{}", step);
+            } else if let Some(step) = step {
                 let origin = shell_word(&format!("refs/remotes/origin/{base}"));
                 prop_assert_eq!(step.contains(" --ff-only "), ahead == 0, "{}", step);
                 prop_assert!(step.contains(&format!(" {origin}`")), "{}", step);
                 prop_assert!(!step.contains("push"), "{}", step);
                 let switch = format!("`git switch {}`", shell_word(&base));
-                let to_switch = [BaseHolder::Nowhere, BaseHolder::Gone].contains(&holder);
                 prop_assert_eq!(step.contains(&switch), to_switch, "{}", step);
                 let prunes = step.contains("`git worktree prune`");
                 prop_assert_eq!(prunes, holder == BaseHolder::Gone, "{}", step);

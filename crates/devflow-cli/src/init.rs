@@ -7,7 +7,9 @@
 //! succeeded they find nothing wrong.
 
 use crate::CliError;
-use crate::preflight::{BaseHolder, StartBaseSource, base_holder, shell_word};
+use crate::preflight::{
+    BaseHolder, StartBaseSource, base_holder, no_switch_to, shell_word, switches_by_name,
+};
 use crate::setup::{self, CommittedIgnoreFile, DEVFLOW_TOML, ROOT_IGNORE};
 use devflow_core::git::{GitFlow, Revision, git_command};
 use devflow_core::workflow::{devflow_dir, ensure_devflow_dir};
@@ -309,6 +311,16 @@ fn base_not_checked_out(root: &Path, base: &str, missing: &[&str], again: &str) 
     let to_base = [Revision::local_branch(base)];
     let aside = || setup::settings_aside(root, IN_THE_PROJECT, &to_base);
     let place = match base_holder(root, base) {
+        BaseHolder::Nowhere | BaseHolder::Gone if !switches_by_name(base) => {
+            return Refusal::new(
+                format!("`{base}` lacks ignore rules, and `{base}` is not checked out"),
+                format!(
+                    "init commits them on the branch that is, and {}. Start phases from another \
+                     branch with `devflow init --base <branch>`, or give this one another name.",
+                    no_switch_to(base)
+                ),
+            );
+        }
         BaseHolder::Nowhere => {
             return Refusal::new(
                 format!("`{base}` lacks ignore rules, and `{base}` is not checked out"),

@@ -724,8 +724,9 @@ impl BaseHolder {
         }
     }
 
-    /// The instruction to run `git <args>` where `base` is checked out, or
-    /// `None` when no worktree has it.
+    /// The instruction to run `git <args>` where `base` is checked out, after a prune and a
+    /// switch when that worktree is gone. `None` when no worktree has it, or when git does not
+    /// switch to it ([`switches_by_name`]).
     pub(crate) fn run_there(&self, base: &str, args: &str) -> Option<String> {
         match self {
             Self::Nowhere => None,
@@ -736,11 +737,23 @@ impl BaseHolder {
             Self::Elsewhere => Some(format!(
                 "run `git {args}` in the worktree that has `{base}` checked out"
             )),
-            Self::Gone => Some(format!(
+            Self::Gone if !switches_by_name(base) => None,
+            Self::Gone => {
+                let step = format!("`git switch {}` and `git {args}`", shell_word(base));
+                Some(self.after_prune(base, &step))
+            }
+        }
+    }
+
+    /// `step`, an instruction that git refuses while a worktree that is gone still counts as
+    /// having `base`, after the prune that ends that.
+    pub(crate) fn after_prune(&self, base: &str, step: &str) -> String {
+        match self {
+            Self::Gone => format!(
                 "run `git worktree prune`, since the worktree that has `{base}` checked out is \
-                 gone, then `git switch {}` and `git {args}`",
-                shell_word(base)
-            )),
+                 gone, then {step}"
+            ),
+            _ => step.to_string(),
         }
     }
 }
@@ -785,6 +798,19 @@ pub(crate) fn shell_word(text: &str) -> String {
     format!("'{}'", text.replace('\'', r"'\''"))
 }
 
+/// Whether git switches to the branch `name` when it is given that name. It takes a branch named
+/// `@` and reads the name as `HEAD`: `git switch @` fails, and `git checkout @` exits 0 and
+/// switches nothing, so a merge or a rebase after it changes the branch that is checked out
+/// (#659). No other name that `validate_base_branch` accepts is read so.
+pub(crate) fn switches_by_name(name: &str) -> bool {
+    name != "@"
+}
+
+/// Why no command here switches to a branch that [`switches_by_name`] is not true for.
+pub(crate) fn no_switch_to(name: &str) -> String {
+    format!("git reads `{name}` as `HEAD` and switches to no branch of that name")
+}
+
 /// Builds the operator-facing refusal message for a `Behind` result that
 /// could not be safely fast-forwarded — modelled on `unreachable_message`:
 /// self-contained, actionable, naming the exact repair command for where the
@@ -811,16 +837,23 @@ pub(crate) fn stale_base_message(
         ),
         None => {
             let refspec = shell_word(&format!("+{local}:{remote}"));
-            let update = format!(
-                "run `git fetch {ORIGIN} {refspec} && git checkout {base_word} && git merge \
-                 --ff-only {remote_word}`"
-            );
-            (
-                "it is currently checked out, or the fast-forward itself failed",
+            let fetch = format!("git fetch {ORIGIN} {refspec}");
+            let way_on = if switches_by_name(base) {
+                let update = format!(
+                    "run `{fetch} && git checkout {base_word} && git merge --ff-only {remote_word}`"
+                );
                 format!(
                     "Switch off `{base}` if it is currently checked out, then {}",
                     after(aside, &update)
-                ),
+                )
+            } else {
+                // It is only behind, so to move it loses nothing.
+                let update = format!("run `{fetch} && git branch -f {base_word} {remote_word}`");
+                format!("To update it, {}", holder.after_prune(base, &update))
+            };
+            (
+                "it is currently checked out, or the fast-forward itself failed",
+                way_on,
             )
         }
     };
@@ -828,6 +861,15 @@ pub(crate) fn stale_base_message(
         "`{base}` is {count} commit(s) behind `{remote_ref}` and could not be safely \
          fast-forwarded ({why}) — `devflow start` refuses to fork a phase worktree from a \
          stale base. {way_on}, then re-run `devflow start`."
+    )
+}
+
+/// How to join origin's commits to a `base` that git does not switch to and no worktree has: a
+/// worktree can have such a branch, and in words, because no one command does it.
+pub(crate) fn join_in_a_worktree(base: &str) -> String {
+    format!(
+        "check `{base}` out in a worktree of its own and merge `{ORIGIN}/{base}` there, because {}",
+        no_switch_to(base)
     )
 }
 
@@ -852,14 +894,21 @@ pub(crate) fn diverged_base_message(
              local commits through a pull request instead",
             after(aside, &there)
         ),
-        None => format!(
-            "To keep `{base}`'s local commits, {}. If they are disposable, run `git branch -f \
-             {base_word} {remote_word}` instead",
-            after(
-                aside,
-                &format!("run `git checkout {base_word} && git rebase {remote_word}`")
+        None => {
+            let keep = if switches_by_name(base) {
+                after(
+                    aside,
+                    &format!("run `git checkout {base_word} && git rebase {remote_word}`"),
+                )
+            } else {
+                join_in_a_worktree(base)
+            };
+            let drop = format!("run `git branch -f {base_word} {remote_word}`");
+            format!(
+                "To keep `{base}`'s local commits, {keep}. If they are disposable, {} instead",
+                holder.after_prune(base, &drop)
             )
-        ),
+        }
     };
     format!(
         "`{base}` and `{remote_ref}` have diverged — neither is an ancestor of the other, so \
@@ -4740,6 +4789,111 @@ mod tests {
         let (holder, aside) = crate::setup::place_to_join(root, "develop", &origin);
         assert_eq!(holder, BaseHolder::Nowhere);
         stale_base_message("develop", "origin/develop", 1, &holder, aside.as_deref())
+    }
+
+    /// Finding 4 of #659: git takes a branch named `@`, and reads that name as `HEAD` where it
+    /// would switch to it. So for such a base each command of the stale and the diverged refusal
+    /// is run while `topic`, which has a commit of its own, is checked out: `topic` and `HEAD`
+    /// stay where they are, and where a command was named for it the base gets origin's commit.
+    /// Control: the commands for any other base, with `@` in them, move `topic` or fail.
+    #[test]
+    fn the_currency_commands_for_a_base_named_at_move_only_that_base() {
+        const AT: &str = "refs/heads/@";
+        for (diverged, holder) in [
+            (false, "nowhere"),
+            (true, "nowhere"),
+            (false, "below"),
+            (true, "below"),
+            (false, "gone"),
+            (true, "gone"),
+        ] {
+            let case = format!("diverged: {diverged}, held {holder}");
+            let fixture = || {
+                let (remote, local) = currency_fixture();
+                let root = local.path();
+                run_git(root, &["update-ref", AT, "develop"]);
+                advance_remote(remote.path(), "remote.txt");
+                run_git(remote.path(), &["update-ref", AT, "develop"]);
+                if diverged {
+                    advance_remote(root, "local.txt");
+                    run_git(root, &["update-ref", AT, "develop"]);
+                }
+                run_git(root, &["checkout", "-q", "-b", "topic"]);
+                advance_remote(root, "topic.txt");
+                if holder != "nowhere" {
+                    let at = root.join(".worktrees/at");
+                    run_git(root, &["worktree", "add", "-q", at.to_str().unwrap(), "@"]);
+                    if holder == "gone" {
+                        std::fs::remove_dir_all(at).unwrap();
+                    }
+                }
+                run_git(root, &["fetch", "-q", "origin"]);
+                (remote, local)
+            };
+            let (remote, local) = fixture();
+            let root = local.path();
+            let stands = |root: &Path| {
+                let head = named_ref(root, "HEAD");
+                (
+                    commit_of(root, "refs/heads/topic"),
+                    commit_of(root, "HEAD"),
+                    head,
+                )
+            };
+            let before = stands(root);
+
+            let origin = Revision::origin_branch("@");
+            let (held, aside) = crate::setup::place_to_join(root, "@", &origin);
+            let message = if diverged {
+                diverged_base_message("@", "origin/@", &held, aside.as_deref())
+            } else {
+                stale_base_message("@", "origin/@", 1, &held, aside.as_deref())
+            };
+            let named = message.split('`').skip(1).step_by(2);
+            let commands: Vec<_> = named.filter(|quoted| quoted.starts_with("git ")).collect();
+            for command in &commands {
+                let out = run_copied(root, command);
+                assert!(out.status.success(), "{case}: {command}: {out:?}");
+                assert_eq!(stands(root), before, "{case}: `topic` moved by: {command}");
+            }
+            let tip = commit_of(remote.path(), AT);
+            let has_tip = devflow_core::test_support::git_command(root)
+                .args(["merge-base", "--is-ancestor", &tip, AT])
+                .status();
+            assert!(has_tip.unwrap().success(), "{case}: {message}");
+            if diverged && holder != "below" {
+                assert!(message.contains("disposable"), "{case}: {message}");
+                assert!(message.contains("as `HEAD`"), "{case}: {message}");
+            }
+
+            // Control: what a base with any other name gets.
+            if holder == "below" {
+                continue;
+            }
+            let (_remote, local) = fixture();
+            let root = local.path();
+            let before = stands(root);
+            let then = if diverged {
+                "git rebase 'refs/remotes/origin/@'"
+            } else {
+                "git merge --ff-only 'refs/remotes/origin/@'"
+            };
+            run_git(root, &["worktree", "prune"]);
+            let out = run_copied(root, &format!("git checkout '@' && {then}"));
+            assert!(
+                !out.status.success() || stands(root) != before,
+                "{case}: control: {out:?}"
+            );
+        }
+    }
+
+    /// The full name of the ref that `HEAD` or another symbolic ref is.
+    fn named_ref(root: &Path, name: &str) -> String {
+        let out = devflow_core::test_support::git_command(root)
+            .args(["symbolic-ref", name])
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap()
     }
 
     /// IN-02 (#655): the git commands the refusals and `cleanup` and `discard` print hold a

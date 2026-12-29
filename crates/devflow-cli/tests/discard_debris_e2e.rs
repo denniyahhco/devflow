@@ -1184,6 +1184,51 @@ fn discard_names_the_devflow_toml_its_switch_would_replace() {
     }
 }
 
+/// Finding 4 of #659: git switches to no branch named `@`, so for a run whose base is that one
+/// the refusal over a phase branch in the primary checkout asks for another branch. Control: git
+/// refuses the switch that any other base gets.
+#[test]
+fn discard_names_no_switch_to_a_base_named_at() {
+    for gone in [false, true] {
+        let case = Case::new(PhaseId::new(87));
+        let root = &case.root;
+        git(root, &["update-ref", "refs/heads/@", "develop"]);
+        git(root, &["checkout", "-q", "-b", &case.branch()]);
+        if gone {
+            let at = root.join(".worktrees/at");
+            git(root, &["worktree", "add", "-q", at.to_str().unwrap(), "@"]);
+            fs::remove_dir_all(at).unwrap();
+        }
+        let mut state = devflow_core::state::State::new(
+            case.phase,
+            devflow_core::state::AgentKind::Claude,
+            devflow_core::mode::Mode::Auto,
+            root.clone(),
+        );
+        state.stopped = true;
+        state.base_branch = Some("@".to_string());
+        devflow_core::workflow::save_state(&state).unwrap();
+        let before = case.work();
+
+        let out = case.discard_naming(None);
+        case.assert_kept(&out, &before, "a base named `@`");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !stderr.contains("git switch") && stderr.contains("Switch that checkout to another"),
+            "gone: {gone}: {stderr}"
+        );
+        git(root, &["worktree", "prune"]);
+        let switch = devflow_core::test_support::git_command(root)
+            .args(["switch", "@"])
+            .output();
+        assert!(!switch.expect("spawn git").status.success(), "control");
+        git(root, &["switch", "-q", "develop"]);
+        let out = case.discard_naming(None);
+        assert!(out.status.success(), "gone: {gone}: {}", text(&out));
+        assert_eq!(case.work(), (None, None, None), "{}", text(&out));
+    }
+}
+
 /// D-13.5: with the run's state gone, discard compares against the project's base and
 /// names it on a line of its own; once that base is gone too, the refusal names it.
 /// Control: a base the run recorded is not called the project's.

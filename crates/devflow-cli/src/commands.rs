@@ -4321,8 +4321,9 @@ fn print_discard_listing(phase: PhaseId, items: &DiscardItems, debris: &DiscardD
 /// D-09.2: a phase branch that a checkout other than the phase worktree holds is not
 /// discard's to delete, and git would refuse it after the worktree and the state were
 /// gone. For the primary checkout (`start --no-worktree`) the refusal names the base as the
-/// branch to switch to, unless that base is gone, is the phase's own branch, or is checked
-/// out in another worktree, where git makes no such switch (#658). Where that switch could
+/// branch to switch to, unless that base is gone, is the phase's own branch, has a name git
+/// switches to no branch by (#659), or is checked out in another worktree, where git makes no
+/// such switch (#658). Where that switch could
 /// replace an untracked `devflow.toml`, the refusal says to move it out first (#659). discard
 /// never switches a branch itself.
 fn refuse_discard_of_a_checked_out_branch(
@@ -4336,10 +4337,11 @@ fn refuse_discard_of_a_checked_out_branch(
     let (branch, base, path) = (&items.branch, &items.base, path.display());
     let again = format!("then run `devflow discard --phase {phase}` again");
     Err(CliError::Message(if *primary {
-        use crate::preflight::{BaseHolder, base_holder, shell_word};
+        use crate::preflight::{BaseHolder, base_holder, shell_word, switches_by_name};
         use crate::setup::{after, sentence, settings_aside};
         let to_another = "Switch that checkout to another branch";
-        let switch = if items.merge == BranchMerge::BaseGone || base == branch {
+        let no_switch = items.merge == BranchMerge::BaseGone || base == branch;
+        let switch = if no_switch || !switches_by_name(base) {
             to_another.to_string()
         } else {
             let to_base = format!("`git switch {}` there", shell_word(base));
