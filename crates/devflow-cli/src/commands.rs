@@ -1391,10 +1391,20 @@ fn start_reserved(
         );
     }
 
+    // #655: git can create the branch and the worktree and still report a failure, so a
+    // failed fork is undone by what it left, when the branch is known to be new.
+    let new_branch = crate::run_ownership::phase_branch_is_absent(project_root, phase);
+    let fork_failed = |err: CliError, fork: &mut crate::run_ownership::StartCreated| {
+        if !new_branch {
+            return err;
+        }
+        crate::run_ownership::record_failed_fork(project_root, phase, &fork_point, fork, err)
+    };
     // 52.1 D-24: no check of how far the primary checkout is behind the base runs
     // here: both forks start at `fork_point`, whatever is checked out.
     if worktree {
-        let wt = ensure_phase_worktree(project_root, phase, base, &fork_point)?;
+        let wt = ensure_phase_worktree(project_root, phase, base, &fork_point)
+            .map_err(|err| fork_failed(err, fork))?;
         fork.worktree = Some(wt.clone());
         fork.branch = Some(format!(
             "{FEATURE_PREFIX}phase-{padded}",
@@ -1418,7 +1428,9 @@ fn start_reserved(
         fork.prior_checkout = crate::run_ownership::current_checkout(project_root);
         // 56 D-13.2: never checks the base out, which git refuses while another
         // worktree holds it.
-        let branch = git.feature_start_at(phase, &fork_point)?;
+        let branch = git
+            .feature_start_at(phase, &fork_point)
+            .map_err(|err| fork_failed(err.into(), fork))?;
         fork.branch = Some(branch.clone());
         eprintln!("created feature branch: {branch}");
     }
@@ -20958,6 +20970,53 @@ mod tests {
                 .status()
                 .unwrap();
             assert!(status.success(), "git {args:?} failed");
+        }
+    }
+
+    /// WR-01 (#655): a phase branch another process makes after the guards ran, at the very
+    /// commit this start forks from and named by its id, is not taken for this start's own:
+    /// both fork modes refuse over it, and it and its worktree stay.
+    #[test]
+    fn a_branch_that_appears_after_the_guards_is_refused_and_kept() {
+        const NAME: &str =
+            "commands::tests::a_branch_that_appears_after_the_guards_is_refused_and_kept";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            let path_dir = crate::test_support::go_waiting_agent_dir("codex");
+            let output =
+                crate::test_support::run_hermetic_test_in_child(NAME, path_dir.path(), &[]);
+            devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
+            return;
+        }
+        for (phase, worktree, with_its_worktree) in [
+            (PhaseId::new(5603), false, false),
+            (PhaseId::new(5604), true, false),
+            (PhaseId::new(5605), true, true),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            init_start_repo(root, phase);
+            let git = GitFlow::new(root);
+            let commit = git.resolve_local_branch(DEVELOP).unwrap();
+            let branch = format!("{FEATURE_PREFIX}phase-{}", phase.padded());
+            let wt = worktree::phase_path(root, phase);
+            let (other, name, path) = (root.to_path_buf(), branch.clone(), wt.clone());
+            set_after_base_resolve(move || {
+                if with_its_worktree {
+                    worktree::add(&other, &path, &name, commit.as_str(), true).unwrap();
+                } else {
+                    git_out(&other, &["branch", &name, commit.as_str()]);
+                }
+            });
+
+            let start = if worktree {
+                start_as_refusal_names
+            } else {
+                start_for_test
+            };
+            let err = start(root, phase).expect_err("a leftover is refused");
+            assert!(err.contains("left from an earlier run"), "{phase}: {err}");
+            assert!(git.branch_exists(&branch), "{phase}: the branch is gone");
+            assert_eq!(wt.exists(), with_its_worktree, "{phase}: {err}");
         }
     }
 
