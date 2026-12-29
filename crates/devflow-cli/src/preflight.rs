@@ -640,7 +640,7 @@ fn base_ref_currency_within(
     }
 }
 
-/// Where a base branch is checked out, for the two refusals that tell an
+/// Where a base branch is checked out, for the texts that tell an
 /// operator how to move it (D-13.3): git does not check a branch out a second
 /// time, so the command has to run where the branch already is.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -657,7 +657,7 @@ pub(crate) enum BaseHolder {
 impl BaseHolder {
     /// The instruction to run `git <args>` where `base` is checked out, or
     /// `None` when no worktree has it.
-    fn run_there(&self, base: &str, args: &str) -> Option<String> {
+    pub(crate) fn run_there(&self, base: &str, args: &str) -> Option<String> {
         match self {
             Self::Nowhere => None,
             Self::UnderRoot(path) => Some(format!(
@@ -673,7 +673,7 @@ impl BaseHolder {
 
 /// The worktree of the repository at `project_root` that has `base` checked out.
 /// Git lists real paths, so the root is resolved before the two are compared.
-fn base_holder(project_root: &Path, base: &str) -> BaseHolder {
+pub(crate) fn base_holder(project_root: &Path, base: &str) -> BaseHolder {
     let holder = worktree::list(project_root)
         .unwrap_or_default()
         .into_iter()

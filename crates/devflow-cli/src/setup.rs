@@ -6,6 +6,7 @@
 //! an `Err`, never a "no", and no text here holds an absolute path.
 
 use crate::commands::{GSD_IGNORE_LINES, GSD_TRACKED_PATHS, Severity};
+use crate::preflight::{BaseHolder, base_holder, shell_word};
 use devflow_core::git::{Revision, git_command};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
@@ -379,19 +380,64 @@ pub(crate) fn untrack_repair(base: &str, files: &[String]) -> String {
     format!("on `{base}`, run `{command}` and commit")
 }
 
-/// How many commits the local branch `base` has that `origin/base` has not, by the last
-/// fetched state: this asks no remote. `None` when either branch is not in this clone.
-pub(crate) fn commits_ahead_of_origin(root: &Path, base: &str) -> Result<Option<usize>, String> {
+/// How the local branch `base` stands to `origin/base`, by the last fetched state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Standing {
+    /// How many commits only `base` has.
+    pub(crate) ahead: usize,
+    /// How many commits only `origin/base` has.
+    pub(crate) behind: usize,
+}
+
+/// The [`Standing`] of `base`. This asks no remote. `None` when either branch is not in this
+/// clone.
+pub(crate) fn standing_to_origin(root: &Path, base: &str) -> Result<Option<Standing>, String> {
     let (local, origin) = (Revision::local_branch(base), Revision::origin_branch(base));
     if !ref_exists(root, &origin) || !ref_exists(root, &local) {
         return Ok(None);
     }
-    let count = git_read(root, &["rev-list", "--count", &origin.range_to(&local)])?;
-    let count = String::from_utf8_lossy(&count);
-    let count = count.trim().parse();
-    count
-        .map(Some)
-        .map_err(|err| format!("git rev-list: {err}"))
+    let count = |from: &Revision, to: &Revision| {
+        let count = git_read(root, &["rev-list", "--count", &from.range_to(to)])?;
+        let count = String::from_utf8_lossy(&count).trim().parse();
+        count.map_err(|err| format!("git rev-list: {err}"))
+    };
+    Ok(Some(Standing {
+        ahead: count(&origin, &local)?,
+        behind: count(&local, &origin)?,
+    }))
+}
+
+/// The step that takes the commits only `origin/base` has into `base`, where `holder` has
+/// it checked out. `None` when there are none. With them missing git rejects a push, and one
+/// more commit on `base` makes the two diverge.
+pub(crate) fn merge_step(base: &str, standing: Standing, holder: &BaseHolder) -> Option<String> {
+    if standing.behind == 0 {
+        return None;
+    }
+    let only_forward = if standing.ahead == 0 {
+        "--ff-only "
+    } else {
+        ""
+    };
+    let args = format!(
+        "merge {only_forward}{}",
+        shell_word(&format!("origin/{base}"))
+    );
+    if matches!(holder, BaseHolder::UnderRoot(path) if path == Path::new(".")) {
+        return Some(format!("run `git {args}`"));
+    }
+    Some(holder.run_there(base, &args).unwrap_or_else(|| {
+        let base = shell_word(base);
+        format!("run `git switch {base}` and then `git {args}`")
+    }))
+}
+
+/// That `origin/base` has commits which `base` lacks, to go before [`merge_step`].
+pub(crate) fn behind_origin(base: &str, standing: Standing) -> String {
+    format!(
+        "the last fetched `origin/{base}` has {} commit(s) that `{base}` lacks",
+        standing.behind
+    )
 }
 
 /// Whether the branch `at` names exists in this clone. A git that cannot run reads as a no.
@@ -612,8 +658,9 @@ pub(crate) fn parse_settings(text: &str) -> Result<devflow_core::config::Devflow
     })
 }
 
-/// D-09.4: the base has no commit `origin` lacks. A run forks from the local base and is
-/// refused once the two have diverged (D-03).
+/// D-09.4: neither the base nor `origin` has a commit the other lacks. A run forks from the
+/// local base and is refused once the two have diverged (D-03), or while the base is behind
+/// and checked out.
 fn check_unpushed(root: &Path, base: &str) -> SetupFinding {
     let finding = |severity, detail, repair| SetupFinding {
         check: UNPUSHED_CHECK,
@@ -622,25 +669,48 @@ fn check_unpushed(root: &Path, base: &str) -> SetupFinding {
         detail,
         repair,
     };
-    match commits_ahead_of_origin(root, base) {
+    let standing = match standing_to_origin(root, base) {
+        Ok(Some(standing)) => standing,
         Ok(None) => {
             let detail = format!("this clone has no `origin/{base}` to compare with");
-            finding(Severity::Ok, detail, None)
+            return finding(Severity::Ok, detail, None);
         }
-        Ok(Some(0)) => {
+        Err(why) => {
+            let detail = format!("could not be checked: {why}");
+            return finding(Severity::Warn, detail, None);
+        }
+    };
+    let ahead = standing.ahead;
+    let push = format!("`git push origin {}`", shell_word(base));
+    let merge = merge_step(base, standing, &base_holder(root, base));
+    let (detail, repair) = match merge {
+        None if ahead == 0 => {
             let detail = format!("none, by the last fetched `origin/{base}`");
-            finding(Severity::Ok, detail, None)
+            return finding(Severity::Ok, detail, None);
         }
-        Ok(Some(ahead)) => finding(
-            Severity::Warn,
+        None => (
             format!(
                 "{ahead} not on the last fetched `origin/{base}`; once `origin` moves on too, \
                  `devflow start` refuses the base as diverged"
             ),
-            Some(format!("run `git push origin {base}`")),
+            format!("run {push}"),
         ),
-        Err(why) => finding(Severity::Warn, format!("could not be checked: {why}"), None),
-    }
+        Some(merge) if ahead == 0 => (
+            format!(
+                "none, but {}; `devflow start` refuses the base as behind while it is checked out",
+                behind_origin(base, standing)
+            ),
+            merge,
+        ),
+        Some(merge) => (
+            format!(
+                "{ahead}, and {}; `devflow start` refuses the base as diverged",
+                behind_origin(base, standing)
+            ),
+            format!("{merge}, then run {push}"),
+        ),
+    };
+    finding(Severity::Warn, detail, Some(repair))
 }
 
 /// D-09.5: nothing is uncommitted. Only a warning, since that is normal between runs.
@@ -1398,6 +1468,31 @@ mod tests {
                 repair: "run `git push origin develop`",
             },
             Broken {
+                name: "the base is behind origin",
+                break_it: |root| {
+                    git(root, &["commit", "-q", "--allow-empty", "-m", "theirs"]);
+                    level_with_origin(root);
+                    git(root, &["reset", "-q", "--hard", "HEAD~1"]);
+                },
+                fails: &[AHEAD],
+                severity: warn,
+                read_from: DEVELOP,
+                repair: "run `git merge --ff-only origin/develop`",
+            },
+            Broken {
+                name: "the base has diverged from origin",
+                break_it: |root| {
+                    git(root, &["commit", "-q", "--allow-empty", "-m", "theirs"]);
+                    level_with_origin(root);
+                    git(root, &["reset", "-q", "--hard", "HEAD~1"]);
+                    git(root, &["commit", "-q", "--allow-empty", "-m", "ours"]);
+                },
+                fails: &[AHEAD],
+                severity: warn,
+                read_from: DEVELOP,
+                repair: "run `git merge origin/develop`, then run `git push origin develop`",
+            },
+            Broken {
                 name: "the checkout is dirty",
                 break_it: |root| std::fs::write(root.join("new.txt"), "").unwrap(),
                 fails: &[CLEAN],
@@ -1540,25 +1635,69 @@ mod tests {
         assert_eq!(find(BASE).severity, Severity::Ok, "{:?}", find(BASE));
     }
 
-    /// A project that was never pushed has nothing to be ahead of, and says so.
+    /// A project that was never pushed has nothing to compare with, and says so. A tag with
+    /// the base's name changes no count.
     #[test]
-    fn a_base_without_a_remote_branch_is_not_ahead() {
+    fn the_standing_to_origin_counts_both_ways() {
         let repo = set_up_project();
         let root = repo.path();
-        assert_eq!(commits_ahead_of_origin(root, "develop"), Ok(Some(0)));
-        for _ in 0..2 {
-            git(root, &["commit", "-q", "--allow-empty", "-m", "ahead"]);
-        }
+        let stands = |ahead, behind| Ok(Some(Standing { ahead, behind }));
+        // The message keeps the commits of the two sides apart, whatever the clock says.
+        let commit_twice = |message| {
+            for _ in 0..2 {
+                git(root, &["commit", "-q", "--allow-empty", "-m", message]);
+            }
+        };
+        assert_eq!(standing_to_origin(root, "develop"), stands(0, 0));
+        commit_twice("theirs");
         git(root, &["tag", "develop", "develop~2"]);
-        assert_eq!(commits_ahead_of_origin(root, "develop"), Ok(Some(2)));
+        assert_eq!(standing_to_origin(root, "develop"), stands(2, 0));
+        level_with_origin(root);
+        git(root, &["reset", "-q", "--hard", "refs/heads/develop~2"]);
+        assert_eq!(standing_to_origin(root, "develop"), stands(0, 2));
+        commit_twice("ours");
+        git(root, &["reset", "-q", "--hard", "HEAD~1"]);
+        assert_eq!(standing_to_origin(root, "develop"), stands(1, 2));
+
         git(root, &["update-ref", "-d", "refs/remotes/origin/develop"]);
-        assert_eq!(commits_ahead_of_origin(root, "develop"), Ok(None));
+        assert_eq!(standing_to_origin(root, "develop"), Ok(None));
         assert_eq!(check_unpushed(root, "develop").severity, Severity::Ok);
 
         level_with_origin(root);
         git(root, &["update-ref", "refs/remotes/origin/trunk", "main"]);
-        let trunk = commits_ahead_of_origin(root, "trunk");
+        let trunk = standing_to_origin(root, "trunk");
         assert_eq!(trunk, Ok(None), "only origin has it");
+    }
+
+    /// WR-51, for any counts, name and holder: a merge is named exactly when origin has
+    /// commits the base lacks, it only goes forward exactly when the base has none of its
+    /// own, and the shell reads the names in it as one word each.
+    #[test]
+    fn a_merge_is_named_exactly_when_the_base_is_behind() {
+        let config = proptest::test_runner::Config {
+            failure_persistence: None,
+            ..proptest::test_runner::Config::with_cases(256)
+        };
+        let holder = prop_oneof![
+            Just(BaseHolder::Nowhere),
+            Just(BaseHolder::Elsewhere),
+            Just(BaseHolder::UnderRoot(".".into())),
+            "[a-z ;$]{1,8}".prop_map(|path| BaseHolder::UnderRoot(path.into())),
+        ];
+        proptest!(config, |(ahead in 0..3usize, behind in 0..3usize, base in "[a-z;$&]{1,8}",
+                            holder in holder)| {
+            let step = merge_step(&base, Standing { ahead, behind }, &holder);
+            prop_assert_eq!(step.is_some(), behind > 0);
+            if let Some(step) = step {
+                let origin = shell_word(&format!("origin/{base}"));
+                prop_assert_eq!(step.contains(" --ff-only "), ahead == 0, "{}", step);
+                prop_assert!(step.contains(&format!("{origin}`")), "{}", step);
+                prop_assert!(!step.contains("push"), "{}", step);
+                let switch = format!("`git switch {}`", shell_word(&base));
+                let nowhere = holder == BaseHolder::Nowhere;
+                prop_assert_eq!(step.contains(&switch), nowhere, "{}", step);
+            }
+        });
     }
 
     /// Outside a repository there is no setup section. A git that cannot run is not that
