@@ -707,7 +707,7 @@ status the gate was opened over:
 | `passed` | yes | [route on review status](#external-review-before-a-run-finishes) | [route on review status](#external-review-before-a-run-finishes) |
 | `passed` | no | gate | run Validate again |
 | `gaps_found` | any | the gap-closure loop | the gap-closure loop: Plan `--gaps`, Code `--gaps-only`, then Validate. It does not finish the run |
-| `stale` or `missing` | any | the re-verify Code pass | the re-verify Code pass |
+| `stale` or `missing` | any | Code: the plans not yet executed, else [the re-verify pass](#how-validate-decides) | the same |
 | `human_needed` | any | gate | read again; the gate reopens with the fresh facts |
 | no answer (a reader failure) | any | gate | read again; the gate reopens with the fresh facts |
 
@@ -715,7 +715,10 @@ The gate's text says the same in words, for the status the gate opened over
 (#541). At `gaps_found` it reads: "approve: GSD's status is `gaps_found` (gaps
 remain), so approve runs a gap-closure pass (Plan `--gaps`, Code `--gaps-only`,
 then Validate) and does not finish the run (approve reads GSD's status again; if
-it has changed, the new status decides)". Where no status could be read, and at
+it has changed, the new status decides)". At `stale` and `missing` it says that
+approve relaunches Code for the plans not yet executed, or for a re-verify pass
+when there are none, or opens a gate if the plans cannot be read (#655). Where no
+status could be read, and at
 a `no_gap_closure_plan` gate, it says that approve "does not accept this result"
 and continues from what GSD's status then is. `gate show`, `gate list` and the
 pending-gate block of `status` print this text. `devflow wait` prints a short
@@ -1142,8 +1145,11 @@ The re-verify pass. A `stale` or `missing` status says the phase's report is
 out of date or was never written, not that the code has gaps. DevFlow
 relaunches Code with `/gsd-execute-phase N`, telling the agent to resume at the
 phase gates and re-run the verifier, and the prompt quotes GSD's status, route
-and next action as GSD gave them. DevFlow does not read GSD's status when that
-pass ends: Validate runs after it as after any Code pass, and that Validate's
+and next action as GSD gave them. First it reads the phase's plans through GSD: when
+one is not executed yet, or its SUMMARY is `status: blocked`, Code runs as the full
+execute pass instead, and when the plans cannot be read the run stops at a
+`stage_failure` gate. DevFlow does not read GSD's status when the
+re-verify pass ends: Validate runs after it as after any Code pass, and that Validate's
 own read decides. A report that is still `stale` takes the re-verify pass
 again, and the run finishes only over `passed`. A `devflow stop` keeps the
 pass: a stopped re-verify pass resumes as the re-verify pass, and one taken in

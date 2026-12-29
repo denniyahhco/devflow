@@ -1384,7 +1384,12 @@ pub(crate) fn step_phrase(step: &Step) -> &'static str {
         Step::GapLoop => {
             "runs the gap loop (Plan `--gaps`, then Code's gaps-only pass, then Validate)"
         }
-        Step::Reverify => "relaunches Code for a re-verify pass, then Validate",
+        // #655: `reverify_route` reads the plans only once the step runs, so the words
+        // name each of its three ways.
+        Step::Reverify => {
+            "relaunches Code (plans not yet executed, else a re-verify pass), then Validate, or \
+             opens a gate if the plans cannot be read"
+        }
         Step::Reopen => "opens a new gate with the fresh evidence",
         Step::Quick(_) => "runs `/gsd-quick` with the note, then Validate",
         Step::VerifyWork(_) => {
@@ -1484,7 +1489,11 @@ fn approve_text(kind: GateKind, evidence: &Evidence) -> ApproveText {
                 .to_string(),
             "runs a gap-closure pass; it does not finish the run",
         ),
-        Step::Reverify => (phrase.to_string(), "runs a re-verify pass, then Validate"),
+        Step::Reverify => (
+            phrase.to_string(),
+            "relaunches Code (plans not yet executed, else a re-verify pass), or opens a gate if \
+             the plans cannot be read",
+        ),
         Step::Reopen => (phrase.to_string(), "opens a new gate; it does not sign off"),
         Step::Review { acknowledge } if acknowledge.is_empty() => {
             (phrase.to_string(), "runs the external review round")
@@ -2331,8 +2340,8 @@ fn emit_verification_read(
 /// with a build installed to a separate root while the gate waits, then answer
 /// with `devflow gate signoff N --stage validate --gate-id <this gate's id> --note
 /// "<sign-offs done and results>"`, which runs `/gsd-verify-work` with the note
-/// and Validate again; if GSD then reads `stale`, the re-verify pass runs before
-/// the gate opens (#389). The context is written before the gate's id exists, so
+/// and Validate again; if GSD then reads `stale`, Code runs before the gate opens
+/// (#389, [`Step::Reverify`]). The context is written before the gate's id exists, so
 /// it holds a slot and names `devflow wait` and `devflow status`, which print the
 /// command with the id filled in (R2-M5). It names `gate signoff` (#484, D-15)
 /// because that is the one answer that records sign-offs: a reject runs the
@@ -2345,7 +2354,7 @@ fn post_run_sign_off_route(phase: PhaseId) -> String {
          answer with `devflow gate signoff {phase} --stage {stage} --gate-id <this gate's id> \
          --note \"<sign-offs done and results>\"`: `/gsd-verify-work` records them, a check that \
          can only run after this run ends as a skip whose reason starts `Deferred follow-up:`, GSD \
-         sets the report's status, and Validate runs again; if GSD then reads `stale`, the re-verify pass runs before the gate opens.{filled}",
+         sets the report's status, and Validate runs again; if GSD then reads `stale`, Code runs before the gate opens (plans not yet executed, else a re-verify pass).{filled}",
         stage = Stage::Validate,
         filled = filled_in_command_pointer(phase),
     )
