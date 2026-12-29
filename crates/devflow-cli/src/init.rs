@@ -464,9 +464,10 @@ fn ensure_clean(
             steps.push(format!("Commit or remove {which}"));
         }
         if count > 0 {
+            // The first newline ends a last line that has none (#658).
             steps.push(
                 "GSD writes the files under `.gsd/`, and the base must not track them: remove \
-                 them, or keep them and run `echo '*' >> .gsd/.gitignore`"
+                 them, or keep them and run `printf '\\n*\\n' >> .gsd/.gitignore`"
                     .to_string(),
             );
         }
