@@ -56,8 +56,11 @@ curl -fsSL https://raw.githubusercontent.com/denniyahh/devflow/main/scripts/inst
 # Or build from source
 cargo install devflow
 
-# Start working on Phase 3 with Claude Code in auto mode — no init step required
+# Set the project up, once per checkout
 cd your-project
+devflow init
+
+# Start working on Phase 3 with Claude Code in auto mode
 devflow start --phase 3 --agent claude --mode auto
 
 # Check status and watch the agent, from any shell
@@ -137,12 +140,13 @@ In Claude's stream, DevFlow checks the final turn's latest top-level `rate_limit
 
 | Command | Description |
 |---|---|
+| `devflow init [--base <branch>]` | Set a GSD project up for DevFlow: commit the ignore rules its runs need and name its base branch in `devflow.toml` |
 | `devflow discard --phase N` | Remove a phase's worktree, run state, branch, and the gate files and hold temps a killed run left, after listing them; refuses a live run |
 | `devflow doctor` | Check that required tools and agents are installed |
 
 ## Configuration
 
-DevFlow stores runtime state per-phase in `.devflow/state-NN.json` (git-ignored). No init step is required. Workflow choices remain CLI flags; an optional minimal `devflow.toml` configures reliability knobs only.
+DevFlow stores runtime state per-phase in `.devflow/state-NN.json` (git-ignored). Run `devflow init` once in each checkout: it names the project's base branch in `devflow.toml` and commits the ignore rules a run needs. Workflow choices remain CLI flags; an optional minimal `devflow.toml` configures reliability knobs only.
 
 ```toml
 capture_retention = 5

@@ -1,17 +1,358 @@
-//! `devflow init` (#261): set a GSD project up for DevFlow.
+//! `devflow init` (#261): set a GSD project up for DevFlow. It picks the base branch,
+//! commits the ignore rules a run needs on it, and names it in `devflow.toml`.
+//!
+//! Gather, decide, write: [`decide`] reads the project and holds every check, so a refusal
+//! has changed nothing, and [`write`] makes the changes. It judges a project with the
+//! checks of [`crate::setup`], as `doctor` and `start` do, so after an `init` that
+//! succeeded they find nothing wrong.
 
 use crate::CliError;
+use crate::setup::{self, CommittedIgnoreFile, DEVFLOW_TOML, ROOT_IGNORE};
+use devflow_core::git::{GitFlow, Revision, git_command};
+use devflow_core::workflow::{devflow_dir, ensure_devflow_dir};
+use std::io::Write as _;
 use std::path::Path;
 
-/// `devflow init [--base <branch>] [PROJECT]`.
-pub(crate) fn init(_project: &Path, _base: Option<&str>) -> Result<(), CliError> {
-    let _ = gitignore_target(b"", &[]);
-    Err(CliError::Message("init is not built yet".to_string()))
+/// The subject of the one commit `init` makes.
+const COMMIT_SUBJECT: &str = "chore: ignore DevFlow and GSD run files";
+
+/// Why `init` stopped before its first change, and what to do about it.
+#[derive(Debug)]
+struct Refusal {
+    why: String,
+    way_on: String,
 }
 
-/// What the base's root `.gitignore` becomes.
-fn gitignore_target(_committed: &[u8], _missing: &[&str]) -> Vec<u8> {
-    Vec::new()
+impl Refusal {
+    fn new(why: impl Into<String>, way_on: impl Into<String>) -> Self {
+        Self {
+            why: why.into(),
+            way_on: way_on.into(),
+        }
+    }
+
+    /// A git that could not answer. There is no repair to name.
+    fn unanswered(why: String) -> Self {
+        Self::new(format!("the project could not be read: {why}"), "")
+    }
+}
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let text = format!(
+            "init refused: {}; nothing was changed. {}",
+            self.why, self.way_on
+        );
+        f.write_str(text.trim_end())
+    }
+}
+
+/// What `init` will do, decided before it changes anything.
+#[derive(Debug)]
+struct Plan {
+    /// The branch phases will start from.
+    base: String,
+    /// The new root `.gitignore`. `None` when the base needs no line.
+    ignore: Option<Vec<u8>>,
+    /// The new `devflow.toml`.
+    settings: Vec<u8>,
+    /// The commit `HEAD` is on, which tells afterwards whether git made one.
+    head: Option<String>,
+}
+
+/// `devflow init [--base <branch>] [PROJECT]`. `project` is the path as given, because
+/// `project_root` would turn a linked worktree or a directory below the project into the
+/// main checkout, and `init` commits where it runs.
+pub(crate) fn init(project: &Path, base: Option<&str>) -> Result<(), CliError> {
+    let root = project
+        .canonicalize()
+        .map_err(|err| CliError::Message(format!("project path {}: {err}", project.display())))?;
+    let plan = decide(&root, base).map_err(|refusal| CliError::Message(refusal.to_string()))?;
+    write(&root, &plan, base).map_err(CliError::Message)
+}
+
+/// Every check of `init`, in order, and what they leave to write. It changes nothing.
+fn decide(root: &Path, flag: Option<&str>) -> Result<Plan, Refusal> {
+    if std::fs::symlink_metadata(root.join(DEVFLOW_TOML)).is_ok() {
+        return Err(Refusal::new(
+            "devflow.toml is there already",
+            "Set `base_branch` in it to the branch that holds the planning files.",
+        ));
+    }
+    let base = choose_base(root, flag)?;
+    Ok(Plan {
+        ignore: decide_ignore_file(root, &base)?,
+        settings: format!("base_branch = {}\n", toml::Value::String(base.clone())).into_bytes(),
+        head: head_commit(root),
+        base,
+    })
+}
+
+/// The branch phases start from: `flag`, else `develop`.
+fn choose_base(root: &Path, flag: Option<&str>) -> Result<String, Refusal> {
+    if let Some(name) = flag {
+        devflow_core::config::validate_base_branch(name)
+            .map_err(|why| Refusal::new(format!("--base: {why}"), ""))?;
+        if !setup::ref_exists(root, &Revision::local_branch(name)) {
+            return Err(Refusal::new(
+                format!("`{name}` (from --base) is not a local branch"),
+                "",
+            ));
+        }
+        return Ok(name.to_string());
+    }
+    let develop = devflow_core::config::DEVELOP;
+    if tracks_planning_config(root, develop) {
+        return Ok(develop.to_string());
+    }
+    Err(Refusal::new(
+        "only `main` holds the planning files, and DevFlow needs an integration branch other \
+         than `main`, the production branch",
+        "Making one changes this repository's branching model. To do it, run \
+         `git switch -c develop main`, then `devflow init`.",
+    ))
+}
+
+/// Whether the tip of the local branch `name` has a planning config, of whatever content.
+fn tracks_planning_config(root: &Path, name: &str) -> bool {
+    let config = format!("{}:{}", Revision::local_branch(name), setup::CONFIG_PATH);
+    git_command(root)
+        .args(["cat-file", "-e", &config])
+        .output()
+        .is_ok_and(|out| out.status.success())
+}
+
+/// The root `.gitignore` that gives `base` every line it lacks (D-05), or `None` when it
+/// lacks none. Refuses when that file would not do it, and when writing it would lose an
+/// edit nobody committed.
+fn decide_ignore_file(root: &Path, base: &str) -> Result<Option<Vec<u8>>, Refusal> {
+    let at = Revision::local_branch(base);
+    let files = setup::committed_ignore_files(root, &at).map_err(Refusal::unanswered)?;
+    let committed = files.iter().find(|file| file.path == ROOT_IGNORE);
+    let bytes = match committed {
+        None => &[][..],
+        Some(CommittedIgnoreFile {
+            bytes: Some(bytes), ..
+        }) => bytes,
+        // Git reads no rules through a link, and the write would follow it.
+        Some(_) => {
+            return Err(Refusal::new(
+                format!("`{ROOT_IGNORE}` on `{base}` is not a regular file"),
+                format!("Commit a regular `{ROOT_IGNORE}` there, then run `devflow init` again."),
+            ));
+        }
+    };
+    let missing = setup::missing_ignore_lines(root, &at, None).map_err(Refusal::unanswered)?;
+    if missing.is_empty() {
+        return Ok(None);
+    }
+    let target = gitignore_target(bytes, &missing);
+    let beaten = setup::missing_ignore_lines(root, &at, Some(&target));
+    if let Some(line) = beaten.map_err(Refusal::unanswered)?.first() {
+        // The new lines are the last of the root file, so only a file nearer to the path
+        // can take one back.
+        let nested = Path::new(line).with_file_name(ROOT_IGNORE);
+        let nested = nested.display();
+        return Err(Refusal::new(
+            format!(
+                "`{line}` would still not be ignored on `{base}`, because a rule in `{nested}` \
+                 takes it back"
+            ),
+            format!("Remove that rule from `{nested}`, commit it, then run `devflow init` again."),
+        ));
+    }
+    ensure_as_committed(root, base, committed)?;
+    Ok(Some(target))
+}
+
+/// Refuse unless `.gitignore` is, in the index and on disk, what `base` has committed. The
+/// file is replaced as a whole, so any other content would be lost (T-56-51).
+fn ensure_as_committed(
+    root: &Path,
+    base: &str,
+    committed: Option<&CommittedIgnoreFile>,
+) -> Result<(), Refusal> {
+    let read = |args: &[&str]| {
+        setup::git_read(root, args)
+            .map(|out| String::from_utf8_lossy(&out).into_owned())
+            .map_err(Refusal::unanswered)
+    };
+    // `H <mode> <blob> <stage>`. The tag counts: git hides an edit to a file tagged `S`
+    // (skip-worktree) or with a lower-case letter (assume-unchanged).
+    let entry = read(&["ls-files", "-v", "--stage", "-z", "--", ROOT_IGNORE])?;
+    let as_committed = match committed {
+        Some(CommittedIgnoreFile { mode, blob, .. }) => {
+            entry == format!("H {mode} {blob} 0\t{ROOT_IGNORE}\0")
+                && read(&["diff", "--raw", "--", ROOT_IGNORE])?.is_empty()
+        }
+        None => {
+            let on_disk = std::fs::symlink_metadata(root.join(ROOT_IGNORE));
+            entry.is_empty() && on_disk.is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
+        }
+    };
+    if as_committed {
+        return Ok(());
+    }
+    Err(Refusal::new(
+        format!("`{ROOT_IGNORE}` is not as `{base}` has it"),
+        format!("Commit the change on `{base}` or undo it, then run `devflow init` again."),
+    ))
+}
+
+/// What the base's root `.gitignore` becomes: its committed bytes, a newline when they do
+/// not end in one, then a line for each missing rule. The file on disk is no input, so an
+/// `init` that is run again computes the same file and adds no line twice (D-08).
+fn gitignore_target(committed: &[u8], missing: &[&str]) -> Vec<u8> {
+    let mut target = committed.to_vec();
+    if !target.is_empty() && !target.ends_with(b"\n") {
+        target.push(b'\n');
+    }
+    for line in missing {
+        target.extend_from_slice(line.as_bytes());
+        target.push(b'\n');
+    }
+    target
+}
+
+/// The commit `HEAD` is on, or `None` when there is none.
+fn head_commit(root: &Path) -> Option<String> {
+    let id = setup::git_read(root, &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]);
+    let id = String::from_utf8(id.ok()?).ok()?;
+    Some(id.trim().to_string())
+}
+
+/// `<branch> as <short id>` of the commit `HEAD` is on now, which is where git put `init`'s.
+fn commit_name(root: &Path) -> String {
+    let read = |args: &[&str]| {
+        let out = setup::git_read(root, args).ok()?;
+        Some(String::from_utf8_lossy(&out).trim().to_string())
+    };
+    let branch = read(&["symbolic-ref", "--quiet", "HEAD"]);
+    let branch = branch
+        .as_deref()
+        .and_then(|full| full.strip_prefix("refs/heads/"));
+    let id = read(&["rev-parse", "--short", "HEAD"]);
+    format!(
+        "{} as {}",
+        branch.unwrap_or("a detached HEAD"),
+        id.as_deref().unwrap_or("HEAD")
+    )
+}
+
+/// Carry `plan` out (D-08): `.gitignore` first and `devflow.toml` last, because that file is
+/// what says the project is set up. The error says how far `init` got; only a [`Refusal`]
+/// says that nothing was changed.
+fn write(root: &Path, plan: &Plan, flag: Option<&str>) -> Result<(), String> {
+    // First, while nothing else has changed: a new project has no `.devflow/`, and the temp
+    // file below needs it.
+    let run_files = devflow_dir(root);
+    ensure_devflow_dir(&run_files).map_err(|err| {
+        format!(
+            "init could not make .devflow/: {err}. .gitignore and devflow.toml were not written, \
+             and nothing was committed."
+        )
+    })?;
+
+    let mut committed = None;
+    if let Some(target) = &plan.ignore {
+        commit_ignore_file(root, target).map_err(|why| {
+            if head_commit(root) == plan.head {
+                format!(
+                    "init wrote .gitignore, but {why}; nothing was committed, and devflow.toml was \
+                     not written."
+                )
+            } else {
+                stopped_after_commit(root, &why, flag)
+            }
+        })?;
+        // `commit_path` also succeeds when git had nothing to commit, and the commit is
+        // wherever `HEAD` was. So the base itself is asked.
+        let why = match setup::missing_ignore_lines(root, &Revision::local_branch(&plan.base), None)
+        {
+            Ok(missing) if missing.is_empty() => None,
+            Ok(missing) => Some(format!(
+                "`{}` still does not ignore `{}`",
+                plan.base,
+                missing.join("`, `")
+            )),
+            Err(why) => Some(format!(
+                "the rules of `{}` could not be read: {why}",
+                plan.base
+            )),
+        };
+        let made = head_commit(root) != plan.head;
+        match why {
+            None => {}
+            Some(why) if made => return Err(stopped_after_commit(root, &why, flag)),
+            Some(why) => {
+                return Err(format!(
+                    "init wrote .gitignore, but git had nothing to commit and {why}; nothing was \
+                     committed, and devflow.toml was not written."
+                ));
+            }
+        }
+        if made {
+            committed = Some(commit_name(root));
+        }
+    }
+
+    replace_settings(root, &run_files, &plan.settings).map_err(|err| {
+        let why = format!("devflow.toml could not be replaced ({err})");
+        match committed {
+            Some(_) => stopped_after_commit(root, &why, flag),
+            None => format!(
+                "init stopped: {why}, so devflow.toml was not written. Nothing was committed."
+            ),
+        }
+    })?;
+
+    if let Some(name) = committed {
+        println!("committed .gitignore on {name}");
+    }
+    println!(
+        "wrote base_branch to devflow.toml: phases start from `{}`",
+        plan.base
+    );
+    println!("`devflow doctor` checks the setup");
+    Ok(())
+}
+
+/// The text of an `init` that stopped after its commit: the commit stays, so it is named.
+fn stopped_after_commit(root: &Path, why: &str, flag: Option<&str>) -> String {
+    let again = match flag {
+        Some(base) => format!("devflow init --base {base}"),
+        None => "devflow init".to_string(),
+    };
+    format!(
+        "init committed .gitignore on {}, then stopped: {why}. devflow.toml was not written. Once \
+         that is fixed, run `{again}` again.",
+        commit_name(root)
+    )
+}
+
+/// Write `target` to `.gitignore`, in place so that the file keeps its mode, and commit that
+/// one path.
+fn commit_ignore_file(root: &Path, target: &[u8]) -> Result<(), String> {
+    std::fs::write(root.join(ROOT_IGNORE), target)
+        .map_err(|err| format!("not all of it ({err})"))?;
+    GitFlow::new(root)
+        .commit_path(ROOT_IGNORE, COMMIT_SUBJECT)
+        .map_err(|err| format!("git did not commit it ({err})"))
+}
+
+/// Replace `devflow.toml` with `bytes` in one step (T-56-34), through a temp file in
+/// `run_files`, where the ignore rules cover it if this process dies.
+fn replace_settings(root: &Path, run_files: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let temp = run_files.join(format!(".{DEVFLOW_TOML}.{}.tmp", std::process::id()));
+    let written = std::fs::File::create(&temp).and_then(|mut file| {
+        file.write_all(bytes)?;
+        file.sync_all()
+    });
+    let replaced = written.and_then(|()| std::fs::rename(&temp, root.join(DEVFLOW_TOML)));
+    if replaced.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    replaced
 }
 
 #[cfg(test)]
