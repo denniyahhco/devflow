@@ -1310,6 +1310,45 @@ fn init_refuses_a_derived_file_tracked_on_the_base() {
     assert_eq!(doctor_problems(&home, root), Vec::<String>::new());
 }
 
+/// WR-53: once untracked, a file under `.gsd/` is one that no rule of `init` covers (D-27)
+/// and that must not be committed again. Following each text ends in a set-up project, with
+/// the files kept or removed.
+#[test]
+fn a_tracked_gsd_file_does_not_lead_in_a_circle() {
+    for (keep, also) in [(true, None), (false, None), (true, Some("notes.txt"))] {
+        let home = HermeticHome::new();
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        gsd_repo(root, "develop");
+        commit(root, ".gsd/a b.json", "{}\n");
+
+        follow(root, &refused(&home, &[], root), "git rm -r --cached .gsd");
+        git(root, &["commit", "-q", "-m", "untrack"]);
+        if let Some(also) = also {
+            write(root, also, "mine\n");
+        }
+        let text = refused(&home, &[], root);
+        assert_says(&text, &["`\".gsd/a b.json\"`", "GSD writes"]);
+        // Control: another file is one to commit, and only then is that word there.
+        assert_eq!(text.contains("Commit or remove"), also.is_some(), "{text}");
+        if let Some(also) = also {
+            assert_says(&text, &[&format!("`{also}`")]);
+            commit(root, also, "mine\n");
+        }
+        if keep {
+            follow_all(root, &text);
+            assert!(root.join(".gsd/a b.json").exists(), "{text}");
+        } else {
+            assert_says(&text, &["remove"]);
+            std::fs::remove_dir_all(root.join(".gsd")).unwrap();
+        }
+        init_ok(&home, &[], root);
+        assert_eq!(doctor_problems(&home, root), Vec::<String>::new());
+        assert_eq!(git_answer(root, &["status", "--porcelain"]), "");
+        assert_eq!(git_answer(root, &["ls-files", ".gsd"]), "");
+    }
+}
+
 /// D-07, T-56-37: no commit under a live run. A `--no-worktree` run has its phase branch
 /// checked out, and `git switch` would take the checkout from under it.
 #[test]
