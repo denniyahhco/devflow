@@ -18507,13 +18507,13 @@ mod tests {
         fn fork_and_measure(&self, name: &str, worktree: bool, bare: BareAt) -> Result<(), String> {
             let root = self.dir.path();
             let mode = if worktree { "worktree" } else { "checkout" };
-            let git = GitFlow::new(root);
-            let start = fork_point(&git, name, bare)?;
+            let start = fork_point(root, name, bare)?;
             let tree = if worktree {
                 ensure_phase_worktree(root, Self::PHASE, name, &start)
                     .map_err(|err| err.to_string())?
             } else {
-                git.feature_start_at(Self::PHASE, &start)
+                GitFlow::new(root)
+                    .feature_start_at(Self::PHASE, &start)
                     .map_err(|err| err.to_string())?;
                 root.to_path_buf()
             };
@@ -18537,11 +18537,15 @@ mod tests {
     }
 
     /// The commit a run on the base `name` forks from, as `start` resolves it.
-    fn fork_point(git: &GitFlow, name: &str, bare: BareAt) -> Result<Revision, String> {
+    fn fork_point(root: &Path, name: &str, bare: BareAt) -> Result<Revision, String> {
         if bare == BareAt::Fork {
-            return Ok(Revision::commit(name));
+            // Resolved first: given the bare name, `git worktree add -b` can also refuse it
+            // as ambiguous, and that is not the break this control is for.
+            let commit = ["rev-parse", "--verify", &format!("{name}^{{commit}}")];
+            return Collisions::git(root, &commit).map(|id| Revision::commit(&id));
         }
-        git.resolve_local_branch(name)
+        GitFlow::new(root)
+            .resolve_local_branch(name)
             .map_err(|err| err.to_string())
     }
 
