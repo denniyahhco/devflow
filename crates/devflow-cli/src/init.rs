@@ -7,6 +7,7 @@
 //! succeeded they find nothing wrong.
 
 use crate::CliError;
+use crate::preflight::{base_holder, shell_word};
 use crate::setup::{self, CommittedIgnoreFile, DEVFLOW_TOML, ROOT_IGNORE};
 use devflow_core::git::{GitFlow, Revision, git_command};
 use devflow_core::workflow::{devflow_dir, ensure_devflow_dir};
@@ -95,11 +96,11 @@ pub(crate) fn init(project: &Path, base: Option<&str>) -> Result<(), CliError> {
 /// Every check of `init`, in order, and what they leave to write. It changes nothing.
 /// `env` is `DEVFLOW_BASE_BRANCH`.
 ///
-/// The numbers are the order of plan 56-15. Checks 1 to 7 ask whether this setup can work,
-/// and 10 to 12 protect a write. 10 is before 11 because a `--no-worktree` run has its
-/// phase branch checked out, and `git switch` would take the checkout from under it. 11 is
-/// before 12 because 12 compares `.gitignore` with the base's, which says something only
-/// while the base is checked out.
+/// Checks 1 to 7 ask whether this setup can work, and 9 to 13 protect a write. 9 is before
+/// 10 and 12 because a `--no-worktree` run has its phase branch checked out, and `git switch`
+/// would take the checkout from under it. 10 is before 11 because the repair of 11 is a
+/// commit on the base. 12 is before 13 because 13 compares `.gitignore` with the base's,
+/// which says something only while the base is checked out.
 fn decide(root: &Path, flag: Option<&str>, env: Option<&OsStr>) -> Result<Plan, Refusal> {
     let again = rerun(flag);
     // 1. The place.
@@ -144,16 +145,21 @@ fn decide(root: &Path, flag: Option<&str>, env: Option<&OsStr>) -> Result<Plan, 
         ));
     }
     // 5. The base's planning config.
-    ensure_planning_config(root, &base)?;
+    // The repair of this one and the next is a commit on the base, so a merge comes first.
+    let merge_first = |refusal: Refusal| match merge_from_origin(root, &base, &again) {
+        Ok(Some(way_on)) => Refusal { way_on, ..refusal },
+        _ => refusal,
+    };
+    ensure_planning_config(root, &base).map_err(merge_first)?;
     // 6. No derived file is tracked, because an ignore rule does nothing for such a file.
     let tracked = setup::tracked_derived_files(root, &at).map_err(Refusal::unanswered)?;
     if !tracked.is_empty() {
         let files = setup::quoted_list(&tracked);
         let repair = setup::untrack_repair(&base, &tracked);
-        return Err(Refusal::new(
+        return Err(merge_first(Refusal::new(
             format!("`{base}` tracks files that GSD or DevFlow writes: {files}"),
             format!("To fix it, {repair}, then run `{again}` again."),
-        ));
+        )));
     }
     // 7. devflow.toml names the base or can take it.
     let settings = decide_settings(root, settings.as_ref().map(|(text, _)| &**text), set, &base)?;
@@ -167,15 +173,28 @@ fn decide(root: &Path, flag: Option<&str>, env: Option<&OsStr>) -> Result<Plan, 
             head,
         });
     }
-    // 9. The new .gitignore, which has to do its job.
+    // 9. No run is live.
+    ensure_no_live_run(root, &again)?;
+    // 10. A commit would not make the base and origin diverge. With none to make, being
+    // behind is no reason to stop.
+    if !missing.is_empty()
+        && let Some(way_on) = merge_from_origin(root, &base, &again).map_err(Refusal::unanswered)?
+    {
+        return Err(Refusal::new(
+            format!(
+                "`{base}` lacks ignore rules, and with a commit of them it would diverge from \
+                 `origin/{base}`"
+            ),
+            way_on,
+        ));
+    }
+    // 11. The new .gitignore, which has to do its job.
     let ignore = if missing.is_empty() {
         None
     } else {
         Some(decide_ignore_file(root, &base, &missing)?)
     };
-    // 10. No run is live.
-    ensure_no_live_run(root, &again)?;
-    // 11. The commit lands on the base.
+    // 12. The commit lands on the base.
     if ignore.is_some() && checked_out != at.as_str() {
         return Err(Refusal::new(
             format!("`{base}` lacks ignore rules, and `{base}` is not checked out"),
@@ -185,7 +204,7 @@ fn decide(root: &Path, flag: Option<&str>, env: Option<&OsStr>) -> Result<Plan, 
             ),
         ));
     }
-    // 12. The tree is clean.
+    // 13. The tree is clean.
     ensure_clean(root, &base, ignore.as_ref(), &again)?;
     Ok(Plan {
         ignore: ignore.map(|change| change.target),
@@ -193,6 +212,19 @@ fn decide(root: &Path, flag: Option<&str>, env: Option<&OsStr>) -> Result<Plan, 
         head,
         base,
     })
+}
+
+/// The way on when `base` lacks commits that the last fetched `origin/base` has, and `None`
+/// when it lacks none.
+fn merge_from_origin(root: &Path, base: &str, again: &str) -> Result<Option<String>, String> {
+    let Some(standing) = setup::standing_to_origin(root, base)? else {
+        return Ok(None);
+    };
+    let step = setup::merge_step(base, standing, &base_holder(root, base));
+    Ok(step.map(|step| {
+        let behind = setup::behind_origin(base, standing);
+        format!("First, {step}, because {behind}. Then run `{again}` again.")
+    }))
 }
 
 /// The command to run again after a stop.
@@ -780,20 +812,43 @@ fn write(root: &Path, plan: &Plan, flag: Option<&str>) -> Result<(), String> {
 }
 
 /// D-03: the command that pushes `base`, and why it matters, when origin lacks a commit of it
-/// or the branch. `init` pushes nothing itself. `None` without an `origin`, where there is
-/// nothing to push to and nothing to diverge from.
+/// or the branch. When `base` lacks commits of origin's, the merge comes first, because git
+/// would reject the push. `init` runs none of this itself. `None` without an `origin`, where
+/// there is nothing to push to and nothing to diverge from.
 fn push_notice(root: &Path, base: &str) -> Option<String> {
     let remotes = setup::git_read(root, &["remote"]).ok()?;
     let has_origin = String::from_utf8_lossy(&remotes)
         .lines()
         .any(|name| name == "origin");
+    if !has_origin {
+        return None;
+    }
+    let standing = setup::standing_to_origin(root, base).ok().flatten();
+    let push = format!("`git push -u origin {}`", shell_word(base));
+    let by_request =
+        format!("If `{base}` is protected, take the commit there with a pull request.");
+    if let Some(standing) = standing
+        && let Some(step) = setup::merge_step(base, standing, &base_holder(root, base))
+    {
+        let behind = setup::behind_origin(base, standing);
+        return Some(if standing.ahead == 0 {
+            format!(
+                "{behind}: {step}. `devflow start` refuses a base that is behind while it is \
+                 checked out."
+            )
+        } else {
+            format!(
+                "{behind}, and the reverse: {step}, then push it: {push}. `devflow start` refuses \
+                 the two as diverged. {by_request}"
+            )
+        });
+    }
     // A count git could not give is no reason to say nothing.
-    let level = setup::commits_ahead_of_origin(root, base) == Ok(Some(0));
-    (has_origin && !level).then(|| {
+    let level = standing.is_some_and(|standing| standing.ahead == 0);
+    (!level).then(|| {
         format!(
-            "push `{base}` now: `git push -u origin {base}`. Once `origin/{base}` has a commit \
-             that `{base}` lacks, `devflow start` refuses the two as diverged. If `{base}` is \
-             protected, take the commit there with a pull request."
+            "push `{base}` now: {push}. Once `origin/{base}` has a commit that `{base}` lacks, \
+             `devflow start` refuses the two as diverged. {by_request}"
         )
     })
 }
