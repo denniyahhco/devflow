@@ -117,15 +117,17 @@ pub(crate) fn init(project: &Path, base: Option<&str>) -> Result<(), CliError> {
 }
 
 /// Where the commands `init` and `doctor` print are to be run, when that is not here. `project`
-/// is the path as it was given and `root` the project's top directory, which for `doctor` can
-/// be another one. That one is not named, because `doctor` prints no path it was not given.
+/// is the path as it was given and `root` the top directory of the project's main checkout,
+/// which for `doctor` can be another one. That one is not named, because `doctor` prints no path
+/// it was not given.
 pub(crate) fn directory_note(project: &Path, root: &Path) -> Option<String> {
     let here = std::env::current_dir().and_then(|here| here.canonicalize());
     if here.is_ok_and(|here| here == root) {
         return None;
     }
     if project.canonicalize().is_ok_and(|project| project != root) {
-        let note = "The commands are for the project's top directory, so change to it first.";
+        let note = "The commands are for the project's main checkout, so change to its top \
+                    directory first.";
         return Some(note.to_string());
     }
     let project = shell_word(&project.to_string_lossy());
