@@ -799,13 +799,10 @@ fn no_base(root: &Path) -> Result<Refusal, Refusal> {
          `devflow init`."
             .to_string()
     } else if is_here {
-        let main = Revision::local_branch(MAIN);
-        let (_, aside) = setup::place_to_join(root, DEVELOP, &main);
-        let merge = format!("run `git switch {DEVELOP}` and `git merge {main}`");
+        let merge = setup::merge_local(root, DEVELOP, &Revision::local_branch(MAIN));
         format!(
-            "Only `{MAIN}` has it. To bring the planning files to `{DEVELOP}`, you can {}. Then \
-             run `devflow init`.",
-            setup::after(aside.as_deref(), &merge)
+            "Only `{MAIN}` has it. To bring the planning files to `{DEVELOP}`, you can {merge}. \
+             Then run `devflow init`."
         )
     } else {
         let main = Revision::local_branch(MAIN);
