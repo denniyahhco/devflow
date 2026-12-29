@@ -493,7 +493,9 @@ pub(crate) enum BaseRefCurrency {
     /// The remote-tracking ref could not be resolved at all (no remote
     /// configured, offline clone, or the fetch failed and the ref never
     /// existed locally either) — the guard fails open in this case, per the
-    /// module's existing fail-open-where-blind contract.
+    /// module's existing fail-open-where-blind contract. Also when the
+    /// remote-tracking ref is a symbolic ref: it then holds another ref's
+    /// commit and not origin's, so nothing is fetched or compared (#659).
     Undeterminable,
 }
 
@@ -546,7 +548,9 @@ const FETCH_POLL_INTERVAL: Duration = Duration::from_millis(50);
 /// Run `git fetch --quiet origin +refs/heads/<base>:refs/remotes/origin/<base>` and report
 /// whether it succeeded within `bound`. The destination is named because a clone's
 /// `remote.origin.fetch` may leave the base out, and git then moves no remote-tracking ref;
-/// the `+` lets that ref follow a branch that was rewritten at origin (#658).
+/// the `+` lets that ref follow a branch that was rewritten at origin (#658). Git writes
+/// through a symbolic ref, so with a destination that is one this would move the branch it
+/// points to. The caller asks [`tracking_ref_kind`] first (#659).
 ///
 /// Only the exit status is read, so every stream is null and no pipe can
 /// hold the call. The fetch runs in its own process group, so on expiry the group
@@ -587,6 +591,33 @@ fn fetch_within(project_root: &Path, base: &str, bound: Duration) -> bool {
     false
 }
 
+/// What a remote-tracking ref is, for the fetch that writes it.
+#[derive(Debug, PartialEq, Eq)]
+enum TrackingRef {
+    /// A ref with a commit of its own, or none yet.
+    Plain,
+    /// A symbolic ref to this ref, which need not exist.
+    PointsTo(String),
+    /// Git gave no answer.
+    Unknown,
+}
+
+/// The kind of the ref `at`, by `git symbolic-ref`, which exits 1 for one that is not symbolic
+/// and for one that is not there.
+fn tracking_ref_kind(project_root: &Path, at: &Revision) -> TrackingRef {
+    let out = git_command(project_root)
+        .args(["symbolic-ref", "-q", at.as_str()])
+        .output();
+    match out {
+        Ok(out) if out.status.success() => {
+            let target = String::from_utf8_lossy(&out.stdout);
+            TrackingRef::PointsTo(target.trim_end_matches('\n').to_string())
+        }
+        Ok(out) if out.status.code() == Some(1) => TrackingRef::Plain,
+        _ => TrackingRef::Unknown,
+    }
+}
+
 /// [`base_ref_currency_to`] with the fetch bounded by `bound`.
 fn base_ref_currency_within(
     out: &mut dyn std::io::Write,
@@ -599,7 +630,22 @@ fn base_ref_currency_within(
     let local = Revision::local_branch(base);
     let remote = Revision::origin_branch(base);
 
-    let fetch_ok = fetch_within(project_root, base, bound);
+    let fetch_ok = match tracking_ref_kind(project_root, &remote) {
+        TrackingRef::Plain => fetch_within(project_root, base, bound),
+        TrackingRef::PointsTo(target) => {
+            let _ = writeln!(
+                out,
+                "warning: `{remote}` only points to `{target}`, so a fetch into it would change \
+                 `{target}`, and it does not say what `{ORIGIN}` has. Nothing was fetched or \
+                 compared. Run `git symbolic-ref -d {}`, which removes the pointer and not the \
+                 branch it points to; the next `devflow start` then compares `{base}` with \
+                 `{ORIGIN}` again",
+                shell_word(remote.as_str())
+            );
+            return BaseRefCurrency::Undeterminable;
+        }
+        TrackingRef::Unknown => false,
+    };
     if !fetch_ok {
         let _ = writeln!(
             out,
@@ -4145,6 +4191,93 @@ mod tests {
             !printed.contains("no `origin` remote"),
             "a configured remote must not be reported missing: {printed:?}"
         );
+    }
+
+    /// Finding 3 of #659: git fetches through a symbolic ref, so with `origin/develop` one the
+    /// fetch would move the branch it points to and drop what only that branch has. The check
+    /// then fetches and compares nothing and names the command that removes the pointer. No ref
+    /// but the tracking one moves, a worktree stays clean, and after that command the base reads
+    /// as behind. Controls: a plain tracking ref and a missing one are fetched into.
+    #[test]
+    fn a_symbolic_tracking_ref_is_not_fetched_into() {
+        const TRACKING: &str = "refs/remotes/origin/develop";
+        for target in [
+            Some("refs/heads/work"),
+            Some("refs/remotes/origin/other"),
+            Some("refs/heads/not-there"),
+            None,
+        ] {
+            let (remote, local) = currency_fixture();
+            let root = local.path();
+            // It points to the tracking ref, so it would show that one's commit.
+            run_git(root, &["symbolic-ref", "-d", "refs/remotes/origin/HEAD"]);
+            let worktrees = tempfile::tempdir().unwrap();
+            let work = worktrees.path().join("work");
+            let to = work.to_str().unwrap();
+            run_git(root, &["worktree", "add", "-q", "-b", "work", to]);
+            advance_remote(&work, "unpushed.txt");
+            run_git(
+                root,
+                &["update-ref", "refs/remotes/origin/other", "develop"],
+            );
+            advance_remote(remote.path(), "remote.txt");
+            match target {
+                Some(target) => run_git(root, &["symbolic-ref", TRACKING, target]),
+                None => run_git(root, &["update-ref", "-d", TRACKING]),
+            }
+            // Every ref but the tracking one, and what the worktree's files are to its commit.
+            let others = || {
+                let read = |dir: &Path, args: &[&str]| {
+                    let out = devflow_core::test_support::git_command(dir)
+                        .args(args)
+                        .output()
+                        .unwrap();
+                    String::from_utf8(out.stdout).unwrap()
+                };
+                let refs = read(root, &["for-each-ref", "--format=%(refname) %(objectname)"]);
+                let refs: Vec<_> = refs
+                    .lines()
+                    .filter(|line| !line.starts_with(TRACKING))
+                    .map(str::to_string)
+                    .collect();
+                (refs, read(&work, &["status", "--porcelain"]))
+            };
+            let before = others();
+            assert_eq!(before.1, "", "premise: the worktree is clean");
+
+            let mut out = Vec::new();
+            let currency = base_ref_currency_to(&mut out, root, "develop");
+            let printed = String::from_utf8(out).unwrap();
+            assert_eq!(others(), before, "{target:?}: {printed}");
+            if let Some(target) = target {
+                assert_eq!(
+                    currency,
+                    BaseRefCurrency::Undeterminable,
+                    "{target}: {printed}"
+                );
+                assert_eq!(printed.matches("warning").count(), 1, "{printed}");
+                for part in [TRACKING, target, "not the branch"] {
+                    assert!(printed.contains(part), "no {part}: {printed}");
+                }
+                assert!(ensure_base_ref_current(root, "develop").is_ok(), "{target}");
+                let command = named_command(&printed);
+                let out = run_copied(root, command);
+                assert!(out.status.success(), "{command}: {out:?}");
+                assert_eq!(others(), before, "{target}: {command}");
+                assert_eq!(
+                    base_ref_currency(root, "develop"),
+                    BaseRefCurrency::Behind { count: 1 },
+                    "{target}"
+                );
+            } else {
+                assert_eq!(currency, BaseRefCurrency::Behind { count: 1 }, "{printed}");
+            }
+            // The base is checked out, so `start` refuses it.
+            assert!(refusal(root).contains("1 commit(s) behind"), "{target:?}");
+            assert_eq!(others(), before, "{target:?}");
+            let (tracked, tip) = (commit_of(root, TRACKING), "refs/heads/develop");
+            assert_eq!(tracked, commit_of(remote.path(), tip), "{target:?}");
+        }
     }
 
     /// The fetch subprocess failing must not itself fail the check — the
