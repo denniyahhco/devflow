@@ -72,7 +72,24 @@ pub(crate) fn init(project: &Path, base: Option<&str>) -> Result<(), CliError> {
     let env = std::env::var_os("DEVFLOW_BASE_BRANCH");
     let plan = decide(&root, base, env.as_deref())
         .map_err(|refusal| CliError::Message(refusal.to_string()))?;
-    write(&root, &plan, base).map_err(CliError::Message)
+    if plan.ignore.is_none() && plan.settings.is_none() {
+        println!(
+            "already set up: devflow.toml names `{0}`, the branch phases start from, and `{0}` has \
+             the ignore rules",
+            plan.base
+        );
+    } else {
+        write(&root, &plan, base).map_err(CliError::Message)?;
+        println!(
+            "devflow.toml names `{}`, the branch phases start from; `devflow doctor` checks the \
+             setup",
+            plan.base
+        );
+    }
+    if let Some(notice) = push_notice(&root, &plan.base) {
+        println!("{notice}");
+    }
+    Ok(())
 }
 
 /// Every check of `init`, in order, and what they leave to write. It changes nothing.
@@ -140,8 +157,17 @@ fn decide(root: &Path, flag: Option<&str>, env: Option<&OsStr>) -> Result<Plan, 
     }
     // 7. devflow.toml names the base or can take it.
     let settings = decide_settings(root, settings.as_ref().map(|(text, _)| &**text), set, &base)?;
-    // 9. The new .gitignore, which has to do its job.
+    // 8. Already set up (D-08). What is left only protects a write.
     let missing = setup::missing_ignore_lines(root, &at, None).map_err(Refusal::unanswered)?;
+    if missing.is_empty() && settings.is_none() {
+        return Ok(Plan {
+            base,
+            ignore: None,
+            settings: None,
+            head,
+        });
+    }
+    // 9. The new .gitignore, which has to do its job.
     let ignore = if missing.is_empty() {
         None
     } else {
@@ -273,10 +299,15 @@ fn ensure_clean(
             format!("Commit or remove them, then run `{again}` again."),
         ));
     }
-    match change {
-        Some(change) => ensure_as_committed(root, base, change.committed.as_ref()),
-        None => Ok(()),
+    if let Some(change) = change
+        && !is_committed_or_target(root, change).map_err(Refusal::unanswered)?
+    {
+        return Err(Refusal::new(
+            format!("`{ROOT_IGNORE}` is not as `{base}` has it"),
+            format!("Commit the change on `{base}` or undo it, then run `{again}` again."),
+        ));
     }
+    Ok(())
 }
 
 /// Whether one of [`setup::SETUP_IGNORE_LINES`] in the root `.gitignore` covers the
@@ -577,38 +608,69 @@ fn decide_ignore_file(root: &Path, base: &str, missing: &[&str]) -> Result<Ignor
     Ok(IgnoreChange { committed, target })
 }
 
-/// Refuse unless `.gitignore` is, in the index and on disk, what `base` has committed. The
-/// file is replaced as a whole, so any other content would be lost (T-56-51).
-fn ensure_as_committed(
-    root: &Path,
-    base: &str,
-    committed: Option<&CommittedIgnoreFile>,
-) -> Result<(), Refusal> {
-    let read = |args: &[&str]| {
-        setup::git_read(root, args)
-            .map(|out| String::from_utf8_lossy(&out).into_owned())
-            .map_err(Refusal::unanswered)
+/// Whether `.gitignore` is, in the index and on disk, what the base has or what `init` would
+/// write, which a commit that failed leaves behind (D-07, D-08). The file is replaced as a
+/// whole and its staged version goes with it, so anything else would be lost (T-56-36,
+/// T-56-51). The base is checked out here. The columns of `git status` prove none of this.
+fn is_committed_or_target(root: &Path, change: &IgnoreChange) -> Result<bool, String> {
+    let committed = change.committed.as_ref();
+    // No file is as committed only where the base has none; elsewhere it is a deletion.
+    let is_ours = |bytes: Option<&[u8]>| {
+        bytes == committed.and_then(|file| file.bytes.as_deref())
+            || bytes == Some(change.target.as_slice())
     };
-    // `H <mode> <blob> <stage>`. The tag counts: git hides an edit to a file tagged `S`
-    // (skip-worktree) or with a lower-case letter (assume-unchanged).
-    let entry = read(&["ls-files", "-v", "--stage", "-z", "--", ROOT_IGNORE])?;
-    let as_committed = match committed {
-        Some(CommittedIgnoreFile { mode, blob, .. }) => {
-            entry == format!("H {mode} {blob} 0\t{ROOT_IGNORE}\0")
-                && read(&["diff", "--raw", "--", ROOT_IGNORE])?.is_empty()
-        }
-        None => {
-            let on_disk = std::fs::symlink_metadata(root.join(ROOT_IGNORE));
-            entry.is_empty() && on_disk.is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
-        }
+
+    let entry = setup::git_read(
+        root,
+        &["ls-files", "-v", "--stage", "-z", "--", ROOT_IGNORE],
+    )?;
+    let staged = if entry.is_empty() {
+        None
+    } else {
+        // `<tag> <mode> <blob> <stage>`. Stages 1 to 3 are a conflict. Git hides an edit to
+        // a file tagged `S` (skip-worktree) or with a lower-case letter (assume-unchanged).
+        let entry = String::from_utf8_lossy(&entry);
+        let one = entry
+            .strip_prefix("H ")
+            .and_then(|entry| entry.strip_suffix(&format!(" 0\t{ROOT_IGNORE}\0")))
+            .and_then(|entry| entry.split_once(' '));
+        let Some((_, blob)) = one else {
+            return Ok(false);
+        };
+        Some(setup::git_read(root, &["cat-file", "blob", blob])?)
     };
-    if as_committed {
-        return Ok(());
+    if !is_ours(staged.as_deref()) {
+        return Ok(false);
     }
-    Err(Refusal::new(
-        format!("`{ROOT_IGNORE}` is not as `{base}` has it"),
-        format!("Commit the change on `{base}` or undo it, then run `devflow init` again."),
-    ))
+
+    // `:<old mode> <new mode> <old id> <new id> <state>`. Another mode is a link, a deletion
+    // or a changed executable bit; whether that bit counts is `core.fileMode`'s to say.
+    let mode = committed.map_or("100644", |file| &file.mode);
+    let keeps_mode =
+        |diff: &str| diff.is_empty() || diff.split(' ').nth(1).is_some_and(|new| new == mode);
+    let diff = |args: &[&str]| {
+        setup::git_read(root, args).map(|out| String::from_utf8_lossy(&out).into_owned())
+    };
+    let in_index = diff(&["diff", "--cached", "--raw", "--", ROOT_IGNORE])?;
+    let on_disk = diff(&["diff", "--raw", "--", ROOT_IGNORE])?;
+    if !keeps_mode(&in_index) || !keeps_mode(&on_disk) {
+        return Ok(false);
+    }
+    if staged.is_some() && on_disk.is_empty() {
+        // Git compared them, with its own rules for line endings.
+        return Ok(true);
+    }
+    let path = root.join(ROOT_IGNORE);
+    let unread = |err: std::io::Error| format!("{ROOT_IGNORE}: {err}");
+    match std::fs::symlink_metadata(&path) {
+        Ok(file) if file.is_file() => {
+            let bytes = std::fs::read(&path).map_err(unread)?;
+            Ok(is_ours(Some(&bytes)))
+        }
+        Ok(_) => Ok(false),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(is_ours(None)),
+        Err(err) => Err(unread(err)),
+    }
 }
 
 /// What the base's root `.gitignore` becomes: its committed bytes, a newline when they do
@@ -677,7 +739,8 @@ fn write(root: &Path, plan: &Plan, flag: Option<&str>) -> Result<(), String> {
             } else {
                 format!(
                     "init wrote .gitignore, but {why}; nothing was committed, and devflow.toml was \
-                     not written."
+                     not written. Once that is fixed, run `{}` again.",
+                    rerun(flag)
                 )
             }
         };
@@ -712,13 +775,6 @@ fn write(root: &Path, plan: &Plan, flag: Option<&str>) -> Result<(), String> {
 
     if let Some(name) = committed {
         println!("committed .gitignore on {name}");
-    }
-    println!(
-        "devflow.toml names `{}`, the branch phases start from; `devflow doctor` checks the setup",
-        plan.base
-    );
-    if let Some(notice) = push_notice(root, &plan.base) {
-        println!("{notice}");
     }
     Ok(())
 }
@@ -1051,9 +1107,8 @@ mod tests {
         fn remove(root: &Path) {
             std::fs::remove_file(root.join(ROOT_IGNORE)).unwrap();
         }
-        fn make_executable(root: &Path) {
-            let mode = std::fs::Permissions::from_mode(0o755);
-            std::fs::set_permissions(root.join(ROOT_IGNORE), mode).unwrap();
+        fn put_executable(root: &Path, text: &str) {
+            devflow_core::test_support::write_executable(&root.join(ROOT_IGNORE), text);
         }
         /// A link to a file with `text`, which is where the new rules cover it.
         fn link(root: &Path, text: &str) {
@@ -1148,10 +1203,11 @@ mod tests {
             ("an untracked link to the target", false, false, |root| {
                 link(root, NEW);
             }),
-            ("executable", true, false, make_executable),
+            ("executable", true, false, |root| {
+                put_executable(root, COMMITTED)
+            }),
             ("the target staged as executable", true, false, |root| {
-                put(root, TARGET);
-                make_executable(root);
+                put_executable(root, TARGET);
                 git(root, &["add", ROOT_IGNORE]);
             }),
             ("hidden by skip-worktree", true, false, |root| {
