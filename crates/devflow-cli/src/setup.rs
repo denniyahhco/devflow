@@ -440,6 +440,24 @@ pub(crate) fn behind_origin(base: &str, standing: Standing) -> String {
     )
 }
 
+/// The way on when `base` lacks commits that the last fetched `origin/base` has, and `None`
+/// when it lacks none. It goes before any repair that is a commit on `base`, and `again` is
+/// the command that then says what is left. `init` and `doctor` print the same text.
+pub(crate) fn merge_from_origin(
+    root: &Path,
+    base: &str,
+    again: &str,
+) -> Result<Option<String>, String> {
+    let Some(standing) = standing_to_origin(root, base)? else {
+        return Ok(None);
+    };
+    let step = merge_step(base, standing, &base_holder(root, base));
+    Ok(step.map(|step| {
+        let behind = behind_origin(base, standing);
+        format!("First, {step}, because {behind}. Then run `{again}` again.")
+    }))
+}
+
 /// Whether the branch `at` names exists in this clone. A git that cannot run reads as a no.
 pub(crate) fn ref_exists(root: &Path, at: &Revision) -> bool {
     git_command(root)
@@ -507,6 +525,9 @@ pub(crate) fn setup_findings(root: &Path) -> Option<Vec<SetupFinding>> {
     let checkout = check_checkout(root);
     Some(vec![base_finding, settings, rules, unpushed, checkout])
 }
+
+/// The command that says what is left after a repair.
+const DOCTOR: &str = "devflow doctor";
 
 /// The names of the setup checks, in `doctor`'s text and in its JSON.
 const BASE_CHECK: &str = "base branch";
@@ -588,7 +609,14 @@ fn check_base(root: &Path, settings_ok: bool) -> (SetupFinding, Option<String>) 
     let repair = if settings_broken {
         CORRECT_SETTINGS.to_string()
     } else {
-        unusable_config_repair(&base, &config, source)
+        let merge = match (&config, source) {
+            // The repair is `init`, which may find another base.
+            (BaseConfig::Missing, Source::Default) => {
+                crate::init::merge_for_planning_files(root, DOCTOR)
+            }
+            _ => merge_from_origin(root, &base, DOCTOR).ok().flatten(),
+        };
+        merge.unwrap_or_else(|| unusable_config_repair(&base, &config, source))
     };
     let detail = format!("{named} {fault}");
     let finding = finding(read_from, Severity::Problem, detail, Some(repair));
@@ -788,11 +816,13 @@ fn check_ignore_rules(root: &Path, base: &str) -> SetupFinding {
         let detail = "GSD's and DevFlow's own files are ignored and untracked".to_string();
         return finding(Severity::Ok, detail, None);
     }
-    finding(
-        Severity::Problem,
-        wrong.join(", and "),
-        Some(steps.join(", then ")),
-    )
+    // To untrack a file is a commit on the base. `init` makes one too, and refuses by itself.
+    let merge = match &tracked[..] {
+        [] => None,
+        _ => merge_from_origin(root, base, DOCTOR).ok().flatten(),
+    };
+    let repair = merge.unwrap_or_else(|| steps.join(", then "));
+    finding(Severity::Problem, wrong.join(", and "), Some(repair))
 }
 
 /// The first five of `items` in backquotes, and how many more there are.
