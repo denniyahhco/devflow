@@ -4322,8 +4322,9 @@ fn print_discard_listing(phase: PhaseId, items: &DiscardItems, debris: &DiscardD
 /// discard's to delete, and git would refuse it after the worktree and the state were
 /// gone. For the primary checkout (`start --no-worktree`) the refusal names the base as the
 /// branch to switch to, unless that base is gone, is the phase's own branch, or is checked
-/// out in another worktree, where git makes no such switch (#658); discard never switches a
-/// branch itself.
+/// out in another worktree, where git makes no such switch (#658). Where that switch could
+/// replace an untracked `devflow.toml`, the refusal says to move it out first (#659). discard
+/// never switches a branch itself.
 fn refuse_discard_of_a_checked_out_branch(
     project_root: &Path,
     phase: PhaseId,
@@ -4336,17 +4337,23 @@ fn refuse_discard_of_a_checked_out_branch(
     let again = format!("then run `devflow discard --phase {phase}` again");
     Err(CliError::Message(if *primary {
         use crate::preflight::{BaseHolder, base_holder, shell_word};
+        use crate::setup::{after, sentence, settings_aside};
         let to_another = "Switch that checkout to another branch";
         let switch = if items.merge == BranchMerge::BaseGone || base == branch {
             to_another.to_string()
         } else {
             let to_base = format!("`git switch {}` there", shell_word(base));
+            let incoming = [Revision::local_branch(base)];
+            let first = |step: String| {
+                let aside = settings_aside(project_root, "that checkout", &incoming);
+                sentence(after(aside.as_deref(), &step))
+            };
             match base_holder(project_root, base) {
-                BaseHolder::Nowhere => format!("Run {to_base}"),
-                BaseHolder::Gone => format!(
-                    "Run `git worktree prune`, since the worktree that has `{base}` checked out \
+                BaseHolder::Nowhere => first(format!("run {to_base}")),
+                BaseHolder::Gone => first(format!(
+                    "run `git worktree prune`, since the worktree that has `{base}` checked out \
                      is gone, then {to_base}"
-                ),
+                )),
                 BaseHolder::UnderRoot(_) | BaseHolder::Elsewhere => {
                     format!("{to_another}, because `{base}` is checked out in another worktree")
                 }

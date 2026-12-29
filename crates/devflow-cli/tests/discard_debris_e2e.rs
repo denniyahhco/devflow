@@ -1117,6 +1117,73 @@ fn discard_of_a_stacked_run_names_a_switch_git_accepts() {
     }
 }
 
+/// #659 B: the switch that discard names for the primary checkout can bring in a `devflow.toml`
+/// of the base's over one that git does not track and ignores. The refusal says to move that
+/// file out first, and whoever does keeps it and finishes the discard. Controls: without the
+/// move the same switch loses the bytes, and a base without the file gets no such words.
+#[test]
+fn discard_names_the_devflow_toml_its_switch_would_replace() {
+    const MINE: &str = "capture_retention = 7\n";
+    for (base_has_one, heeds) in [(true, true), (true, false), (false, false)] {
+        for gone in [false, true] {
+            let why = format!("base has one: {base_has_one}, moved: {heeds}, gone: {gone}");
+            let case = Case::new(PhaseId::new(86));
+            let root = &case.root;
+            git(root, &["checkout", "-q", "-b", &case.branch()]);
+            git(root, &["branch", TRUNK, "develop"]);
+            let at = root.join(".worktrees/trunk");
+            git(
+                root,
+                &["worktree", "add", "-q", at.to_str().unwrap(), TRUNK],
+            );
+            if base_has_one {
+                fs::write(at.join("devflow.toml"), "capture_retention = 3\n").unwrap();
+                git(&at, &["add", "devflow.toml"]);
+                git(&at, &["commit", "-q", "-m", "settings"]);
+            }
+            if gone {
+                fs::remove_dir_all(&at).unwrap();
+            } else {
+                git(root, &["worktree", "remove", at.to_str().unwrap()]);
+            }
+            let mut state = devflow_core::state::State::new(
+                case.phase,
+                devflow_core::state::AgentKind::Claude,
+                devflow_core::mode::Mode::Auto,
+                root.clone(),
+            );
+            state.stopped = true;
+            state.base_branch = Some(TRUNK.to_string());
+            devflow_core::workflow::save_state(&state).unwrap();
+            fs::write(root.join(".git/info/exclude"), "devflow.toml\n").unwrap();
+            let file = root.join("devflow.toml");
+            fs::write(&file, MINE).unwrap();
+            let before = case.work();
+
+            let out = case.discard_naming(None);
+            case.assert_kept(&out, &before, &why);
+            let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+            let says_so = stderr.contains("ove `devflow.toml` out of ");
+            let elsewhere = tempfile::tempdir().unwrap();
+            let kept_at = elsewhere.path().join("kept.toml");
+            if says_so && heeds {
+                fs::rename(&file, &kept_at).unwrap();
+            }
+            let named = stderr.split('`').skip(1).step_by(2);
+            for command in named.filter(|quoted| quoted.starts_with("git ")) {
+                git(root, &command.split(' ').skip(1).collect::<Vec<_>>());
+            }
+            let has_mine = |path: &Path| fs::read_to_string(path).is_ok_and(|text| text == MINE);
+            let kept = has_mine(&file) || has_mine(&kept_at);
+            assert_eq!(kept, heeds || !base_has_one, "{why}: {stderr}");
+            assert_eq!(says_so, base_has_one, "{why}: {stderr}");
+            let out = case.discard_naming(None);
+            assert!(out.status.success(), "{why}: {}", text(&out));
+            assert_eq!(case.work(), (None, None, None), "{why}: {}", text(&out));
+        }
+    }
+}
+
 /// D-13.5: with the run's state gone, discard compares against the project's base and
 /// names it on a line of its own; once that base is gone too, the refusal names it.
 /// Control: a base the run recorded is not called the project's.

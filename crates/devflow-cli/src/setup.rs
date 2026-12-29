@@ -6,7 +6,7 @@
 //! an `Err`, never a "no", and no text here holds an absolute path.
 
 use crate::commands::{GSD_IGNORE_LINES, GSD_TRACKED_PATHS, Severity};
-use crate::preflight::{BaseHolder, base_holder, shell_word};
+use crate::preflight::{BaseHolder, base_checkout, shell_word};
 use devflow_core::git::{Revision, git_command};
 use std::collections::BTreeSet;
 use std::os::unix::fs::DirBuilderExt;
@@ -333,6 +333,69 @@ pub(crate) fn tracks_settings(root: &Path, at: &Revision) -> Result<bool, String
     Ok(in_index || has_settings(root, at)?)
 }
 
+/// Whether `checkout` has something at `devflow.toml` that git does not track there. An index
+/// git cannot read counts as one that lacks it, because the answer decides on a warning.
+pub(crate) fn has_untracked_settings(checkout: &Path) -> bool {
+    std::fs::symlink_metadata(checkout.join(DEVFLOW_TOML)).is_ok()
+        && git_read(checkout, &["ls-files", "--", DEVFLOW_TOML])
+            .map_or(true, |entry| entry.is_empty())
+}
+
+/// What goes before a printed git command that brings the commits of `incoming` into
+/// `checkout`, which the text calls `place`: to move `devflow.toml` out of it, when git does
+/// not track that file there and one of the commits has its own (#659). Git replaces an ignored
+/// file without a word, and a merge of diverged branches does so whatever flag it is given.
+/// "Out of" the checkout, because a copy left in it is an untracked file `init` refuses over.
+pub(crate) fn settings_aside(
+    checkout: &Path,
+    place: &str,
+    incoming: &[Revision],
+) -> Option<String> {
+    if !has_untracked_settings(checkout) {
+        return None;
+    }
+    let has_one = |at: &&Revision| has_settings(checkout, at).unwrap_or(false);
+    let theirs = incoming.iter().find(has_one)?;
+    Some(format!(
+        "move `{DEVFLOW_TOML}` out of {place} (git does not track it there, `{theirs}` has its \
+         own, and git can replace yours without asking; what you still want of its settings you \
+         can take over afterwards)"
+    ))
+}
+
+/// Where a printed command that joins `joined` to `base` runs, and what [`settings_aside`] says
+/// goes before it. Where no worktree has `base`, the command switches the project's checkout to
+/// it first.
+pub(crate) fn place_to_join(
+    root: &Path,
+    base: &str,
+    joined: &Revision,
+) -> (BaseHolder, Option<String>) {
+    let (holder, checkout) = base_checkout(root, base);
+    let mut incoming = vec![joined.clone()];
+    if matches!(holder, BaseHolder::Nowhere | BaseHolder::Gone) {
+        incoming.insert(0, Revision::local_branch(base));
+    }
+    let aside = settings_aside(&checkout, &holder.place(base), &incoming);
+    (holder, aside)
+}
+
+/// `step`, an instruction, after `aside` where there is one.
+pub(crate) fn after(aside: Option<&str>, step: &str) -> String {
+    match aside {
+        Some(aside) => format!("{aside}, then {step}"),
+        None => step.to_string(),
+    }
+}
+
+/// `text` with its first letter, an ASCII one, as a capital.
+pub(crate) fn sentence(mut text: String) -> String {
+    if let Some(first) = text.get_mut(..1) {
+        first.make_ascii_uppercase();
+    }
+    text
+}
+
 /// The `lines` whose probe no rule in `files` ignores, asked of git in a repository of its
 /// own below `parent` that holds only those files and is removed again.
 fn missing_in_scratch(
@@ -476,8 +539,14 @@ pub(crate) fn standing_to_origin(root: &Path, base: &str) -> Result<Option<Stand
 /// The step that takes the commits only `origin/base` has into `base`, where `holder` has
 /// it checked out. `None` when there are none. With them missing git rejects a push, and one
 /// more commit on `base` makes the two diverge. The merge names the full ref: beside a tag
-/// `origin/base` git would merge that and report success (#658).
-pub(crate) fn merge_step(base: &str, standing: Standing, holder: &BaseHolder) -> Option<String> {
+/// `origin/base` git would merge that and report success (#658). `aside` goes before it, and
+/// [`place_to_join`] gives both it and the holder.
+pub(crate) fn merge_step(
+    base: &str,
+    standing: Standing,
+    holder: &BaseHolder,
+    aside: Option<&str>,
+) -> Option<String> {
     if standing.behind == 0 {
         return None;
     }
@@ -488,13 +557,21 @@ pub(crate) fn merge_step(base: &str, standing: Standing, holder: &BaseHolder) ->
     };
     let origin = Revision::origin_branch(base);
     let args = format!("merge {only_forward}{}", shell_word(origin.as_str()));
-    if matches!(holder, BaseHolder::UnderRoot(path) if path == Path::new(".")) {
-        return Some(format!("run `git {args}`"));
-    }
-    Some(holder.run_there(base, &args).unwrap_or_else(|| {
-        let base = shell_word(base);
-        format!("run `git switch {base}` and then `git {args}`")
-    }))
+    let step = if matches!(holder, BaseHolder::UnderRoot(path) if path == Path::new(".")) {
+        format!("run `git {args}`")
+    } else {
+        holder.run_there(base, &args).unwrap_or_else(|| {
+            let base = shell_word(base);
+            format!("run `git switch {base}` and then `git {args}`")
+        })
+    };
+    Some(after(aside, &step))
+}
+
+/// [`merge_step`] for `base` as it is in the project at `root`.
+pub(crate) fn merge_step_at(root: &Path, base: &str, standing: Standing) -> Option<String> {
+    let (holder, aside) = place_to_join(root, base, &Revision::origin_branch(base));
+    merge_step(base, standing, &holder, aside.as_deref())
 }
 
 /// That `origin/base` has commits which `base` lacks, to go before [`merge_step`].
@@ -516,7 +593,7 @@ pub(crate) fn merge_from_origin(
     let Some(standing) = standing_to_origin(root, base)? else {
         return Ok(None);
     };
-    let step = merge_step(base, standing, &base_holder(root, base));
+    let step = merge_step_at(root, base, standing);
     Ok(step.map(|step| {
         let behind = behind_origin(base, standing);
         format!("First, {step}, because {behind}. Then run `{again}` again.")
@@ -799,7 +876,7 @@ fn check_unpushed(root: &Path, base: &str) -> SetupFinding {
     // The full ref: git rejects the plain name beside a tag of that name (#658).
     let branch = Revision::local_branch(base);
     let push = format!("`git push origin {}`", shell_word(branch.as_str()));
-    let merge = merge_step(base, standing, &base_holder(root, base));
+    let merge = merge_step_at(root, base, standing);
     let (detail, repair) = match merge {
         None if ahead == 0 => {
             let detail = format!("none, by the last fetched `origin/{base}`");
@@ -1945,6 +2022,101 @@ mod tests {
         assert_eq!(wrong, [""; 0]);
     }
 
+    /// The invariant of #659 B, over every state: a text that names a merge says to move
+    /// `devflow.toml` aside exactly when it is untracked where the merge runs and the incoming
+    /// commit has one. Without those words the merge leaves the operator's bytes as they are, a
+    /// tracked file's uncommitted edit included. With them the merge refuses or replaces what is
+    /// there.
+    #[test]
+    fn an_untracked_devflow_toml_is_named_exactly_when_git_would_replace_it() {
+        const MINE: &str = "capture_retention = 7\n";
+        let states = [
+            "nothing",
+            "ignored",
+            "untracked",
+            "tracked",
+            "link",
+            "directory",
+        ];
+        for (state, incoming, diverged) in states.into_iter().flat_map(|state| {
+            let rest = [(false, false), (false, true), (true, false), (true, true)];
+            rest.map(|(incoming, diverged)| (state, incoming, diverged))
+        }) {
+            let case = format!("{state}, incoming has one: {incoming}, diverged: {diverged}");
+            let repo = tempfile::tempdir().unwrap();
+            let elsewhere = tempfile::tempdir().unwrap();
+            let root = repo.path();
+            crate::test_support::init_repo(root);
+            let commit = |path: &str, text: &str| {
+                std::fs::write(root.join(path), text).unwrap();
+                git(root, &["add", "-f", path]);
+                git(root, &["commit", "-q", "-m", path]);
+            };
+            if state == "tracked" {
+                commit(DEVFLOW_TOML, "capture_retention = 1\n");
+            }
+            git(root, &["branch", "-q", "ours"]);
+            commit("theirs.txt", "theirs\n");
+            if incoming {
+                commit(DEVFLOW_TOML, "capture_retention = 3\n");
+            } else if state == "tracked" {
+                git(root, &["rm", "-q", DEVFLOW_TOML]);
+                git(root, &["commit", "-q", "-m", "gone"]);
+            }
+            level_with_origin(root);
+            git(root, &["reset", "-q", "--hard", "ours"]);
+            if diverged {
+                commit("ours.txt", "ours\n");
+            }
+            let file = root.join(DEVFLOW_TOML);
+            match state {
+                "nothing" => {}
+                "link" => {
+                    let target = elsewhere.path().join("mine.toml");
+                    std::fs::write(&target, MINE).unwrap();
+                    std::os::unix::fs::symlink(target, &file).unwrap();
+                }
+                "directory" => {
+                    std::fs::create_dir(&file).unwrap();
+                    std::fs::write(file.join("mine"), MINE).unwrap();
+                }
+                _ => std::fs::write(&file, MINE).unwrap(),
+            }
+            if ["ignored", "link", "directory"].contains(&state) {
+                std::fs::write(root.join(".git/info/exclude"), "devflow.toml\n").unwrap();
+            }
+            let here = || match state {
+                "link" => format!("{:?}", std::fs::read_link(&file).ok()),
+                "directory" => format!("{:?}", std::fs::read(file.join("mine")).ok()),
+                _ => format!("{:?}", std::fs::read(&file).ok()),
+            };
+            let before = here();
+
+            let text = merge_from_origin(root, "develop", DOCTOR).unwrap().unwrap();
+            let named = text.contains("move `devflow.toml` out of the project's directory");
+            let merge = text.split('`').find(|part| part.starts_with("git merge "));
+            let words: Vec<_> = merge.unwrap().split(' ').skip(1).collect();
+            let out = devflow_core::test_support::git_command(root)
+                .args(words)
+                .env("GIT_EDITOR", "true")
+                .output()
+                .unwrap();
+            let kept = here() == before;
+            // With nothing there, the file the merge brings replaces none.
+            let replaces = state != "nothing" && (!kept || !out.status.success());
+            let is_untracked = !["nothing", "tracked"].contains(&state);
+            if named {
+                assert!(replaces, "{case}: git left it alone: {out:?}");
+            } else {
+                assert!(
+                    kept || state == "nothing",
+                    "{case}: lost without a word: {text}"
+                );
+            }
+            assert_eq!(named, is_untracked && incoming, "{case}: {text}");
+        }
+    }
+
     /// A project that was never pushed has nothing to compare with, and says so. A tag with
     /// the base's name changes no count.
     #[test]
@@ -1998,7 +2170,7 @@ mod tests {
         ];
         proptest!(config, |(ahead in 0..3usize, behind in 0..3usize, base in "[a-z;$&]{1,8}",
                             holder in holder)| {
-            let step = merge_step(&base, Standing { ahead, behind }, &holder);
+            let step = merge_step(&base, Standing { ahead, behind }, &holder, None);
             prop_assert_eq!(step.is_some(), behind > 0);
             if let Some(step) = step {
                 let origin = shell_word(&format!("refs/remotes/origin/{base}"));

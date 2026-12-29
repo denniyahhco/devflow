@@ -869,6 +869,13 @@ fn doctor_unpushed(home: &HermeticHome, root: &Path) -> serde_json::Value {
     found.next().expect("an unpushed commits check")
 }
 
+/// `doctor`'s finding on the ignore rules.
+fn doctor_rules(home: &HermeticHome, root: &Path) -> serde_json::Value {
+    let findings = doctor_setup(home, root).into_iter();
+    let mut found = findings.filter(|finding| finding["check"] == "ignore rules");
+    found.next().expect("an ignore rules check")
+}
+
 /// WR-51: a commit on a base that lacks commits of origin's would make the two diverge. So
 /// `init` refuses and names the merge, wherever the base is checked out, and what it names
 /// leads to a set-up project whose commits origin takes.
@@ -1296,6 +1303,232 @@ fn a_set_up_base_that_is_behind_is_told_to_merge() {
         assert_eq!(doctor_unpushed(&home, root)["severity"], "ok", "{case}");
         let text = init_ok(&home, &[], root);
         assert_never_says(&text, &["merge", "git push"]);
+    }
+}
+
+/// The operator's `devflow.toml`, which git ignores, and the one an incoming commit tracks.
+const MINE: &str = "base_branch = \"develop\"\ncapture_retention = 7\n";
+const THEIRS: &str = "base_branch = \"develop\"\ncapture_retention = 3\n";
+
+/// Whether `text` says to move `devflow.toml` out of the checkout first.
+fn says_to_move(text: &str) -> bool {
+    text.contains("ove `devflow.toml` out of ")
+}
+
+/// Do what `text` says about the checkout `there`, whose `devflow.toml` is the operator's: move
+/// it out where the text says so and the operator `heeds` that, then run the commands in `from`.
+/// Gives whether the operator still has `mine`, moved or in place.
+fn keeps_settings(from: &Path, there: &Path, text: &str, heeds: bool, mine: &str) -> bool {
+    let elsewhere = tempfile::tempdir().unwrap();
+    let (file, moved) = (
+        there.join("devflow.toml"),
+        elsewhere.path().join("mine.toml"),
+    );
+    if heeds && says_to_move(text) {
+        std::fs::rename(&file, &moved).unwrap();
+    }
+    follow_all(from, text);
+    let is_mine = |path: &Path| std::fs::read_to_string(path).is_ok_and(|text| text == mine);
+    is_mine(&file) || is_mine(&moved)
+}
+
+/// A place where `init` or `doctor` names a merge of origin's `develop`.
+#[derive(Debug, Clone, Copy)]
+enum MergeSite {
+    /// The planning config of `develop` cannot be used, and origin has commits.
+    Config,
+    /// `develop` tracks a derived file, and origin has commits.
+    Derived,
+    /// `develop` lacks the ignore rules, and origin has commits.
+    Rules,
+    /// Nothing is to be set up: `init`'s notice.
+    Notice,
+    /// Origin has the planning files.
+    PlanningFiles,
+}
+
+/// The project of `site` below `dir`, as [`behind_origin`] gives it, where origin's last commit
+/// tracks [`THEIRS`] and the repository ignores a `devflow.toml` by a rule of its own.
+fn merge_project(
+    dir: &Path,
+    site: MergeSite,
+    ahead: bool,
+    holder: &str,
+) -> (std::path::PathBuf, std::path::PathBuf) {
+    let origin = dir.join("origin");
+    let (root, there) = match site {
+        MergeSite::PlanningFiles => choice_project(dir, Some(true), "behind", &[], holder),
+        MergeSite::Rules => behind_origin(dir, ahead, holder, None, OTHER_WORK),
+        MergeSite::Notice => behind_origin(dir, ahead, holder, Some(RULES), OTHER_WORK),
+        MergeSite::Config | MergeSite::Derived => {
+            std::fs::create_dir(&origin).unwrap();
+            gsd_repo(&origin, "develop");
+            commit(&origin, ".gitignore", RULES);
+            match site {
+                MergeSite::Config => commit(&origin, CONFIG, "[]\n"),
+                _ => commit(&origin, ".planning/state.json", "{}\n"),
+            }
+            behind_this_origin(dir, ahead, holder, OTHER_WORK)
+        }
+    };
+    commit(&origin, "devflow.toml", THEIRS);
+    git(&root, &["fetch", "-q", "origin"]);
+    write(&root, ".git/info/exclude", "devflow.toml\n");
+    (root, there)
+}
+
+/// #659 B, finding 1: git replaces an ignored `devflow.toml` in silence when a merge or a switch
+/// brings one, and no flag stops it for diverged branches. So where `init` or `doctor` names
+/// such a command, whoever does what the text says keeps the file. The file is the operator's
+/// all along and never removed here. Controls: without the move the same commands lose it; and
+/// one that is only in the project's directory is not named for a merge in another worktree.
+#[test]
+fn no_command_of_init_or_doctor_replaces_an_untracked_devflow_toml() {
+    use MergeSite as Site;
+    let sites = [
+        Site::Config,
+        Site::Derived,
+        Site::Rules,
+        Site::Notice,
+        Site::PlanningFiles,
+    ];
+    let merges = |site: Site| {
+        let home = HermeticHome::new();
+        for (ahead, holder) in behind_cases() {
+            // No merge is named for a diverged `develop` without the files.
+            if ahead && matches!(site, Site::PlanningFiles) {
+                continue;
+            }
+            for by_doctor in [false, true] {
+                for heeds in [true, false] {
+                    let case = format!(
+                        "{site:?}, ahead: {ahead}, develop is checked out {holder}, by doctor: \
+                         {by_doctor}, moved: {heeds}"
+                    );
+                    let dir = tempfile::tempdir().unwrap();
+                    let (root, there) = &merge_project(dir.path(), site, ahead, holder);
+                    let from = if holder == "outside" { there } else { root };
+                    // For the files that wait at origin no base may be named.
+                    let mine = match site {
+                        Site::PlanningFiles => "capture_retention = 7\n",
+                        _ => MINE,
+                    };
+                    let answer = || {
+                        if !by_doctor {
+                            return match site {
+                                Site::Notice => init_ok(&home, &[], root),
+                                _ => refused(&home, &[], root),
+                            };
+                        }
+                        let finding = match site {
+                            Site::Config | Site::PlanningFiles => doctor_base(&home, root),
+                            Site::Derived => doctor_rules(&home, root),
+                            Site::Rules | Site::Notice => doctor_unpushed(&home, root),
+                        };
+                        finding["repair"].as_str().unwrap().to_string()
+                    };
+                    write(root, "devflow.toml", mine);
+                    if there != root {
+                        let text = answer();
+                        assert!(!says_to_move(&text), "{case}: {text}");
+                        write(there, "devflow.toml", mine);
+                    }
+                    let mut text = answer();
+                    // A push of `doctor`'s or of the notice's is not what this is about.
+                    if let Some(push) = text.find("then run `git push").or(text.find("push it: `"))
+                    {
+                        text.truncate(push);
+                    }
+                    let kept = keeps_settings(from, there, &text, heeds, mine);
+                    assert_eq!(kept, heeds, "{case}: {text}");
+                }
+            }
+        }
+    };
+    std::thread::scope(|scope| {
+        for site in sites {
+            scope.spawn(move || merges(site));
+        }
+    });
+
+    let home = HermeticHome::new();
+    // `develop` has the file and lacks the rules, and is checked out nowhere or in a worktree
+    // that is gone.
+    for (holder, heeds) in [
+        ("nowhere", true),
+        ("nowhere", false),
+        ("gone", true),
+        ("gone", false),
+    ] {
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        gsd_repo(root, "develop");
+        git(root, &["branch", "topic"]);
+        commit(root, "devflow.toml", THEIRS);
+        git(root, &["switch", "-q", "topic"]);
+        if holder == "gone" {
+            let at = root.join(".worktrees/base");
+            git(
+                root,
+                &["worktree", "add", "-q", at.to_str().unwrap(), "develop"],
+            );
+            std::fs::remove_dir_all(&at).unwrap();
+        }
+        write(root, ".git/info/exclude", "devflow.toml\n");
+        write(root, "devflow.toml", MINE);
+        let text = refused(&home, &[], root);
+        assert_says(&text, &["`git switch develop`"]);
+        assert_eq!(
+            keeps_settings(root, root, &text, heeds, MINE),
+            heeds,
+            "{holder}: {text}"
+        );
+    }
+
+    // Only `main` has the planning files, and it has the file too, with and without a `develop`.
+    const NO_BASE: &str = "capture_retention = 7\n";
+    for (has_develop, heeds) in [(true, true), (true, false), (false, true), (false, false)] {
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        plain_repo(root, "main");
+        git(root, &["branch", "topic"]);
+        if has_develop {
+            git(root, &["branch", "develop"]);
+        }
+        commit_planning_files(root);
+        commit(root, "devflow.toml", "capture_retention = 3\n");
+        git(root, &["switch", "-q", "topic"]);
+        write(root, ".git/info/exclude", "devflow.toml\n");
+        write(root, "devflow.toml", NO_BASE);
+        let text = refused(&home, &[], root);
+        let kept = keeps_settings(root, root, &text, heeds, NO_BASE);
+        assert_eq!(kept, heeds, "develop is there: {has_develop}: {text}");
+    }
+
+    // No branch is checked out, and which one to check out is the operator's choice.
+    for heeds in [true, false] {
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        gsd_repo(root, "develop");
+        git(root, &["branch", "topic"]);
+        commit(root, "devflow.toml", THEIRS);
+        git(root, &["switch", "-q", "--detach", "topic"]);
+        write(root, ".git/info/exclude", "devflow.toml\n");
+        write(root, "devflow.toml", MINE);
+        let text = refused(&home, &[], root);
+        assert_says(&text, &["`git switch <branch>`"]);
+        let text = text.replace("<branch>", "develop");
+        assert_eq!(
+            keeps_settings(root, root, &text, heeds, MINE),
+            heeds,
+            "{text}"
+        );
+        // Control: no branch has the file.
+        git(root, &["switch", "-q", "--detach", "topic"]);
+        git(root, &["branch", "-q", "-D", "develop"]);
+        write(root, "devflow.toml", MINE);
+        let text = refused(&home, &[], root);
+        assert!(!says_to_move(&text), "{text}");
     }
 }
 
