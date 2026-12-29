@@ -1094,7 +1094,9 @@ fn run() -> Result<(), CliError> {
         // linked worktree, into the main checkout, and `init` commits where it runs.
         Command::Init { base, project } => init::init(&project, base.as_deref()),
         Command::Status { verbose, project } => status(&project_root(project)?, verbose),
-        Command::Doctor { json, project } => doctor(&project_root(project)?, json),
+        Command::Doctor { json, project } => {
+            doctor(&project_root(project.clone())?, &project, json)
+        }
         Command::Pause {
             phase,
             root,

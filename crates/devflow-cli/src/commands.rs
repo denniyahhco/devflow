@@ -9094,8 +9094,9 @@ fn rust_log_line(c: &Check, colour: bool) -> String {
     mark_line(mark, &text, "", 0, colour)
 }
 
-/// Audit the environment and report what's installed, missing, or broken.
-pub(crate) fn doctor(project_root: &Path, json: bool) -> Result<(), CliError> {
+/// Audit the environment and report what's installed, missing, or broken. `given` is the
+/// project's path as the operator gave it.
+pub(crate) fn doctor(project_root: &Path, given: &Path, json: bool) -> Result<(), CliError> {
     let checks = doctor_checks();
 
     let facts = collect_phase_facts(project_root);
@@ -9133,6 +9134,8 @@ pub(crate) fn doctor(project_root: &Path, json: bool) -> Result<(), CliError> {
             serde_json::to_string_pretty(&body).expect("doctor --json body must serialize")
         );
     } else {
+        let colour = crate::render::colour_for_stdout();
+        let note = crate::init::directory_note(given, project_root);
         print!(
             "{}",
             doctor_text(
@@ -9141,8 +9144,8 @@ pub(crate) fn doctor(project_root: &Path, json: bool) -> Result<(), CliError> {
                 &set_aside,
                 &doc_findings,
                 &stray_findings,
-                setup.as_deref(),
-                crate::render::colour_for_stdout(),
+                &render_setup_text(setup.as_deref(), note.as_deref(), colour),
+                colour,
             )
         );
     }
@@ -9151,15 +9154,16 @@ pub(crate) fn doctor(project_root: &Path, json: bool) -> Result<(), CliError> {
 }
 
 /// `doctor`'s text report: the environment checks, then the setup, reconciliation,
-/// set-aside, planning-docs and stray-process sections. A pure string builder so a
-/// test can read the whole report without capturing stdout.
+/// set-aside, planning-docs and stray-process sections. `setup` is
+/// [`render_setup_text`]'s. A pure string builder so a test can read the whole report
+/// without capturing stdout.
 fn doctor_text(
     checks: &[Check],
     facts: &[PhaseFacts],
     set_aside: &[PhaseFinding],
     doc_findings: &[PlanningDocFinding],
     stray_findings: &[StrayProcessFinding],
-    setup: Option<&[SetupFinding]>,
+    setup: &str,
     colour: bool,
 ) -> String {
     let mut out = String::new();
@@ -9167,7 +9171,7 @@ fn doctor_text(
         out.push_str(&check_line(c, colour));
         out.push('\n');
     }
-    out.push_str(&render_setup_text(setup, colour));
+    out.push_str(setup);
     out.push_str(&render_reconciliation_text(facts, colour));
     out.push_str(&render_set_aside_findings_text(set_aside, colour));
     out.push_str(&render_planning_doc_text(doc_findings, colour));
@@ -9903,8 +9907,13 @@ fn doctor_json_body(
 }
 
 /// `doctor`'s setup section in text (#261, D-09), printed after the environment checks.
-/// Nothing outside a git project.
-fn render_setup_text(findings: Option<&[SetupFinding]>, colour: bool) -> String {
+/// Nothing outside a git project. `directory_note` says where the repairs are to be run, and is
+/// printed when there is one.
+fn render_setup_text(
+    findings: Option<&[SetupFinding]>,
+    directory_note: Option<&str>,
+    colour: bool,
+) -> String {
     let Some(findings) = findings else {
         return String::new();
     };
@@ -9921,6 +9930,11 @@ fn render_setup_text(findings: Option<&[SetupFinding]>, colour: bool) -> String 
         if let Some(repair) = &finding.repair {
             out.push_str(&format!("    repair: {repair}\n"));
         }
+    }
+    if let Some(note) = directory_note
+        && findings.iter().any(|finding| finding.repair.is_some())
+    {
+        out.push_str(&format!("  {note}\n"));
     }
     out
 }
@@ -19467,7 +19481,7 @@ mod tests {
         }
 
         /// `doctor`'s idle-project path (Task 2, 18a): the exact code path
-        /// `doctor(root, false)` runs for its reconciliation section is
+        /// `doctor(root, root, false)` runs for its reconciliation section is
         /// `collect_phase_facts` + `render_reconciliation_text` — asserted
         /// directly here rather than capturing process stdout, since this
         /// codebase has no stdout-capture dependency and this phase adds no
@@ -19636,8 +19650,8 @@ mod tests {
                 .lines()
                 .count();
 
-            doctor(root, false).unwrap();
-            doctor(root, false).unwrap();
+            doctor(root, root, false).unwrap();
+            doctor(root, root, false).unwrap();
 
             let after_len = std::fs::metadata(&state_path).unwrap().len();
             let after_modified = std::fs::metadata(&state_path).unwrap().modified().unwrap();
@@ -19845,9 +19859,9 @@ mod tests {
 
             // Also exercise doctor() itself, end to end, twice — not just
             // the pure finding collector — proving the full read-only path.
-            doctor(dir.path(), false).unwrap();
+            doctor(dir.path(), dir.path(), false).unwrap();
             assert!(agent::agent_running(pid), "doctor() itself must not signal");
-            doctor(dir.path(), false).unwrap();
+            doctor(dir.path(), dir.path(), false).unwrap();
             assert!(
                 agent::agent_running(pid),
                 "doctor() must remain read-only across repeated runs"
@@ -20667,7 +20681,7 @@ mod tests {
             .collect();
         checks.push(pi_subagent_dispatch_check_for(true));
         let facts = vec![doctor_reconciliation::agreeing_facts(PhaseId::new(7))];
-        let text = doctor_text(&checks, &facts, &[], &[], &[], None, false);
+        let text = doctor_text(&checks, &facts, &[], &[], &[], "", false);
 
         let environment: Vec<&str> = text.lines().take_while(|l| !l.is_empty()).collect();
         assert_eq!(environment.len(), checks.len(), "{text}");
@@ -20812,7 +20826,7 @@ mod tests {
             check_row("git", "ok", Some("git version 2.56.1"), None),
             rust_log_check(None),
         ];
-        let text = doctor_text(&checks, &[], &[], &[], &[], None, false);
+        let text = doctor_text(&checks, &[], &[], &[], &[], "", false);
         let line = text
             .lines()
             .find(|l| l.contains("debug tracing:"))
@@ -20831,7 +20845,7 @@ mod tests {
     fn doctor_labels_explain_themselves() {
         let checks = vec![pi_subagent_dispatch_check_for(true)];
         let facts = vec![doctor_reconciliation::agreeing_facts(PhaseId::new(7))];
-        let text = doctor_text(&checks, &facts, &[], &[], &[], None, false);
+        let text = doctor_text(&checks, &facts, &[], &[], &[], "", false);
         for wanted in [
             "  ✓ pi: typed subagents (optional, for GSD stages that dispatch subagents)\n",
             "  ✓ run records agree (state, gates, runner) — phase 7\n",
