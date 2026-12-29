@@ -683,9 +683,9 @@ fn a_remote_commit_after_init_makes_start_refuse_as_diverged() {
     assert_says(&text, &["diverged", "`develop`"]);
 }
 
-/// Where the base is checked out in a test: in the project, nowhere, or in a worktree
-/// below or outside it.
-const HOLDERS: [&str; 4] = ["here", "nowhere", "below", "outside"];
+/// Where the base is checked out in a test: in the project, nowhere, in a worktree below or
+/// outside it, or in one whose directory is gone.
+const HOLDERS: [&str; 5] = ["here", "nowhere", "below", "outside", "gone"];
 
 /// Each way to be behind origin: whether the base also has a commit of its own, and its
 /// holder.
@@ -726,13 +726,17 @@ fn behind_origin(
     git(&root, &["switch", "-q", "-c", "topic"]);
     let at = match holder {
         "nowhere" => return (root.clone(), root),
-        "below" => root.join(".worktrees/the base"),
+        "below" | "gone" => root.join(".worktrees/the base"),
         _ => dir.join("outside"),
     };
     git(
         &root,
         &["worktree", "add", "-q", at.to_str().unwrap(), "develop"],
     );
+    if holder == "gone" {
+        std::fs::remove_dir_all(&at).unwrap();
+        return (root.clone(), root);
+    }
     (root, at)
 }
 
@@ -1170,6 +1174,66 @@ fn init_refuses_when_the_base_is_not_checked_out() {
     assert_says(&by_flag, &["`devflow init --base develop`"]);
     follow(root, &text, "git switch develop");
     init_ok(&home, &[], root);
+}
+
+/// WR-52: git does not check the base out a second time, so with another worktree on it the
+/// commit is made there. Each text is followed to a set-up project, also when that worktree's
+/// directory is gone and git only remembers it.
+#[test]
+fn init_names_a_way_when_a_worktree_holds_the_base() {
+    let home = HermeticHome::new();
+    for (holder, gone) in [
+        ("below", false),
+        ("outside", false),
+        ("below", true),
+        ("outside", true),
+    ] {
+        let case = format!("develop is checked out {holder}, gone: {gone}");
+        let dir = tempfile::tempdir().unwrap();
+        let root = &dir.path().join("project");
+        std::fs::create_dir(root).unwrap();
+        gsd_repo(root, "develop");
+        // It has one of the rules, so not all of them are missing.
+        commit(root, ".gitignore", "target/\n.devflow/\n");
+        git(root, &["switch", "-q", "-c", "topic"]);
+        let at = match holder {
+            "below" => root.join(".worktrees/base"),
+            _ => dir.path().join("outside"),
+        };
+        let to = at.to_str().unwrap();
+        git(root, &["worktree", "add", "-q", to, "develop"]);
+        if gone {
+            std::fs::remove_dir_all(&at).unwrap();
+        }
+
+        let text = refused(&home, &[], root);
+        assert_never_says(&text, &[dir.path().to_str().unwrap()]);
+        if gone {
+            assert_says(&text, &["`git worktree prune`"]);
+            follow_all(root, &text);
+            init_ok(&home, &[], root);
+        } else {
+            assert_says(&text, &["another worktree has `develop` checked out"]);
+            assert_never_says(&text, &["git switch", "`.devflow/`"]);
+            let place = if holder == "below" {
+                "`.worktrees/base`"
+            } else {
+                "`git worktree list`"
+            };
+            assert!(text.contains(place), "{case}: {text}");
+            let missing: Vec<_> = RULES.lines().filter(|line| *line != ".devflow/").collect();
+            for line in &missing {
+                assert_says(&text, &[&format!("`{line}`")]);
+            }
+            let rules = format!("target/\n.devflow/\n{}\n", missing.join("\n"));
+            commit(&at, ".gitignore", &rules);
+            let commits = git_answer(root, &["rev-list", "--count", "--all"]);
+            init_ok(&home, &[], root);
+            let after = git_answer(root, &["rev-list", "--count", "--all"]);
+            assert_eq!(after, commits, "{case}: init made a commit");
+        }
+        assert_eq!(doctor_problems(&home, root), [""; 0], "{case}");
+    }
 }
 
 /// D-07: with the rules on the base there is nothing to commit, so the checked-out branch
