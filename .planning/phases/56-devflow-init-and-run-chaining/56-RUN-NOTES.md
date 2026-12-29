@@ -55,3 +55,23 @@
 - Code runs with `--no-auto-answer`: this phase changes `discard` and `cleanup`, and Jev may still decide questions
   about destructive behaviour (#652). #652 is to be fixed right after this phase.
 - #653 stays out of this phase and gets its own small branch afterwards.
+
+## Code stage (2026-12-28 to 2026-12-29)
+
+- All 18 plans ran one after another on the phase worktree. No question reached `devflow_ask` during the stage.
+- Issues #207, #541 and #459 got an `## Attribution` comment first, because the commit guard refuses a `fix` that names an
+  issue without one.
+- The full suite failed once, after wave 7: init's two mode changes were missing from the core scan's list
+  (`9911d9e`). Every other full run was green, apart from a first wave 1 run spoiled by the gate script itself.
+- Exception to the working rules: the 56-12 executor ran the read-only `devflow doctor .` in this worktree, which resolves
+  to the main checkout. The main checkout was unchanged and the run was not touched.
+- The scope tool (`gsd_run check evaluation-scope`) resolved 12 of the phase's 45 files, because it could not read 16 of the
+  summaries. The review used the phase's own diff from `1b078e4` instead.
+- [auto] The review had two reviewers by area, and a third for the first round of fixes; the orchestrator read the second
+  round. The Warnings were fixed in this stage (#655), as Phase 55.2 did, because most were advice that did not work in
+  what this phase adds. Four findings are left in #656. One of them needs the operator: a lone topic branch is taken as
+  the base while `develop` waits for a merge (D-02).
+- `cargo mutants` was not run: it does not finish on this host and the Mac was unreachable. Executors made hand mutations.
+- The container check (`scripts/check-in-container.sh`) was not run in this stage; the push runs it.
+- `/gsd-ui-review` was not run: no frontend. `/gsd-mempalace-capture` was not run, because it files the whole shared stage
+  again (#351); the phase close files the artifacts.

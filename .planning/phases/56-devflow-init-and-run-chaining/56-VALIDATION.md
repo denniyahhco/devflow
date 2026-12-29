@@ -3,9 +3,9 @@ phase: "56"
 slug: "devflow-init-and-run-chaining"
 # status lifecycle: draft (seeded by plan-phase) → validated (set by validate-phase §6)
 # audit-milestone §5.5 distinguishes NOT-VALIDATED (draft) from PARTIAL (validated + nyquist_compliant: false) (#2117)
-status: draft
-nyquist_compliant: false
-wave_0_complete: false
+status: validated
+nyquist_compliant: true
+wave_0_complete: true
 created: "2026-12-28"
 ---
 
@@ -42,49 +42,49 @@ The commands live in each task's `<verify>` block, each with its `<fails_when>`;
 
 | Task ID | Plan | Wave | Requirement | Threat Ref | Test Type | Automated Command | Status |
 |---------|------|------|-------------|------------|-----------|-------------------|--------|
-| 56-01-01 | 01 | 1 | #207, #186 | T-56-01, T-56-02, T-56-03 (plan) | unit | 1 command(s) in 56-01-PLAN.md Task 1 | ⬜ pending |
-| 56-01-02 | 01 | 1 | #207, #186 | T-56-01, T-56-02, T-56-03 (plan) | unit | 1 command(s) in 56-01-PLAN.md Task 2 | ⬜ pending |
-| 56-01-03 | 01 | 1 | #207, #186 | T-56-01, T-56-02, T-56-03, T-56-44 (plan) | unit, semver | 2 command(s) in 56-01-PLAN.md Task 3 | ⬜ pending |
-| 56-02-01 | 02 | 1 | #423 | T-56-04, T-56-05, T-56-06 (plan) | e2e / integration | 1 command(s) in 56-02-PLAN.md Task 1 | ⬜ pending |
-| 56-02-02 | 02 | 1 | #423 | T-56-04, T-56-05, T-56-06 (plan) | unit | 1 command(s) in 56-02-PLAN.md Task 2 | ⬜ pending |
-| 56-02-03 | 02 | 1 | #423 | T-56-04, T-56-05, T-56-06 (plan) | e2e / integration | 2 command(s) in 56-02-PLAN.md Task 3 | ⬜ pending |
-| 56-03-01 | 03 | 1 | #478, #556, #479 | T-56-07, T-56-08 (plan) | unit, e2e / integration | 2 command(s) in 56-03-PLAN.md Task 1 | ⬜ pending |
-| 56-03-02 | 03 | 1 | #478, #556, #479 | T-56-07, T-56-08 (plan) | unit, e2e / integration | 2 command(s) in 56-03-PLAN.md Task 2 | ⬜ pending |
-| 56-04-01 | 04 | 1 | #541 | T-56-09, T-56-10, T-56-11 (plan) | unit, semver | 2 command(s) in 56-04-PLAN.md Task 1 | ⬜ pending |
-| 56-04-02 | 04 | 1 | #541 | T-56-09, T-56-10, T-56-11 (plan) | unit | 1 command(s) in 56-04-PLAN.md Task 2 | ⬜ pending |
-| 56-04-03 | 04 | 1 | #541 | T-56-09, T-56-10, T-56-11 (plan) | unit, e2e / integration, full suite | 3 command(s) in 56-04-PLAN.md Task 3 | ⬜ pending |
-| 56-18-01 | 18 | 1 | #261 | T-56-41 (plan) | e2e / integration | 2 command(s) in 56-18-PLAN.md Task 1 | ⬜ pending |
-| 56-18-02 | 18 | 1 | #261 | T-56-41 (plan) | e2e / integration | 2 command(s) in 56-18-PLAN.md Task 2 | ⬜ pending |
-| 56-05-01 | 05 | 2 | #186, #207 | T-56-12, T-56-13 (plan) | unit | 2 command(s) in 56-05-PLAN.md Task 1 | ⬜ pending |
-| 56-05-02 | 05 | 2 | #186, #207 | T-56-12, T-56-13 (plan) | unit, semver | 3 command(s) in 56-05-PLAN.md Task 2 | ⬜ pending |
-| 56-06-01 | 06 | 2 | #186 | T-56-14, T-56-15, T-56-16 (plan) | e2e / integration | 1 command(s) in 56-06-PLAN.md Task 1 | ⬜ pending |
-| 56-06-02 | 06 | 2 | #186 | T-56-14, T-56-15, T-56-16 (plan) | unit, e2e / integration | 2 command(s) in 56-06-PLAN.md Task 2 | ⬜ pending |
-| 56-07-01 | 07 | 3 | #207, #186 | T-56-17, T-56-18, T-56-19 (plan) | unit, e2e / integration | 1 command(s) in 56-07-PLAN.md Task 1 | ⬜ pending |
-| 56-07-02 | 07 | 3 | #207, #186 | T-56-17, T-56-18, T-56-19 (plan) | unit, e2e / integration | 1 command(s) in 56-07-PLAN.md Task 2 | ⬜ pending |
-| 56-07-03 | 07 | 3 | #207, #186 | T-56-17, T-56-18, T-56-19 (plan) | unit, e2e / integration | 2 command(s) in 56-07-PLAN.md Task 3 | ⬜ pending |
-| 56-08-01 | 08 | 3 | #186, #207 | T-56-20, T-56-21, T-56-40, T-56-45 (plan) | unit | 1 command(s) in 56-08-PLAN.md Task 1 | ⬜ pending |
-| 56-08-02 | 08 | 3 | #186, #207 | T-56-20, T-56-21, T-56-40 (plan) | unit | 2 command(s) in 56-08-PLAN.md Task 2 | ⬜ pending |
-| 56-09-01 | 09 | 4 | #207, #186 | T-56-22, T-56-23 (plan) | unit, e2e / integration | 1 command(s) in 56-09-PLAN.md Task 1 | ⬜ pending |
-| 56-09-02 | 09 | 4 | #207, #186 | T-56-22, T-56-23 (plan) | unit, e2e / integration | 2 command(s) in 56-09-PLAN.md Task 2 | ⬜ pending |
-| 56-10-01 | 10 | 4 | #186 | T-56-24, T-56-42 (plan) | e2e / integration | 1 command(s) in 56-10-PLAN.md Task 1 | ⬜ pending |
-| 56-10-02 | 10 | 4 | #186 | T-56-24, T-56-42 (plan) | e2e / integration | 1 command(s) in 56-10-PLAN.md Task 2 | ⬜ pending |
-| 56-10-03 | 10 | 4 | #186 | T-56-24, T-56-43 (plan) | unit, e2e / integration | 2 command(s) in 56-10-PLAN.md Task 3 | ⬜ pending |
-| 56-11-01 | 11 | 5 | #261 | T-56-26, T-56-27, T-56-28 (plan) | unit, e2e / integration | 1 command(s) in 56-11-PLAN.md Task 1 | ⬜ pending |
-| 56-11-02 | 11 | 5 | #261 | T-56-26, T-56-27, T-56-28 (plan) | unit, e2e / integration | 1 command(s) in 56-11-PLAN.md Task 2 | ⬜ pending |
-| 56-11-03 | 11 | 5 | #261 | T-56-26, T-56-27, T-56-28 (plan) | unit | 2 command(s) in 56-11-PLAN.md Task 3 | ⬜ pending |
-| 56-12-01 | 12 | 6 | #261 | T-56-29, T-56-30 (plan) | unit, e2e / integration | 1 command(s) in 56-12-PLAN.md Task 1 | ⬜ pending |
-| 56-12-02 | 12 | 6 | #261 | T-56-29, T-56-30 (plan) | unit, e2e / integration | 2 command(s) in 56-12-PLAN.md Task 2 | ⬜ pending |
-| 56-13-01 | 13 | 7 | #541, #459 | T-56-31, T-56-32 (plan) | unit | 1 command(s) in 56-13-PLAN.md Task 1 | ⬜ pending |
-| 56-13-02 | 13 | 7 | #541, #459 | T-56-31, T-56-32 (plan) | unit, e2e / integration | 2 command(s) in 56-13-PLAN.md Task 2 | ⬜ pending |
-| 56-14-01 | 14 | 7 | #261 | T-56-33, T-56-34, T-56-35, T-56-51, T-56-52, T-56-53 (plan) | unit, e2e / integration | 1 command(s) in 56-14-PLAN.md Task 1 | ⬜ pending |
-| 56-14-02 | 14 | 7 | #261 | T-56-33, T-56-34, T-56-35, T-56-51, T-56-52, T-56-53 (plan) | unit, e2e / integration | 1 command(s) in 56-14-PLAN.md Task 2 | ⬜ pending |
-| 56-14-03 | 14 | 7 | #261 | T-56-33, T-56-34, T-56-35, T-56-51, T-56-52, T-56-53 (plan) | unit, property, e2e / integration | 1 command(s) in 56-14-PLAN.md Task 3 | ⬜ pending |
-| 56-15-01 | 15 | 8 | #261 | T-56-36, T-56-37, T-56-50 (plan) | unit, e2e / integration | 1 command(s) in 56-15-PLAN.md Task 1 | ⬜ pending |
-| 56-15-02 | 15 | 8 | #261 | T-56-36, T-56-37, T-56-50 (plan) | unit, e2e / integration | 2 command(s) in 56-15-PLAN.md Task 2 | ⬜ pending |
-| 56-16-01 | 16 | 9 | #207 | T-56-38 (plan) | e2e / integration | 1 command(s) in 56-16-PLAN.md Task 1 | ⬜ pending |
-| 56-16-02 | 16 | 9 | #207 | T-56-38 (plan) | unit | 1 command(s) in 56-16-PLAN.md Task 2 | ⬜ pending |
-| 56-17-01 | 17 | 10 | #261, #423, #186, #207, #541, #459, #479, #478, #556 | T-56-39 (plan) | unit, e2e / integration | 1 command(s) in 56-17-PLAN.md Task 1 | ⬜ pending |
-| 56-17-02 | 17 | 10 | #261, #423, #186, #207, #541, #459, #479, #478, #556 | T-56-39 (plan) | semver, full suite | 2 command(s) in 56-17-PLAN.md Task 2 | ⬜ pending |
+| 56-01-01 | 01 | 1 | #207, #186 | T-56-01, T-56-02, T-56-03 (plan) | unit | 1 command(s) in 56-01-PLAN.md Task 1 | ✅ green |
+| 56-01-02 | 01 | 1 | #207, #186 | T-56-01, T-56-02, T-56-03 (plan) | unit | 1 command(s) in 56-01-PLAN.md Task 2 | ✅ green |
+| 56-01-03 | 01 | 1 | #207, #186 | T-56-01, T-56-02, T-56-03, T-56-44 (plan) | unit, semver | 2 command(s) in 56-01-PLAN.md Task 3 | ✅ green |
+| 56-02-01 | 02 | 1 | #423 | T-56-04, T-56-05, T-56-06 (plan) | e2e / integration | 1 command(s) in 56-02-PLAN.md Task 1 | ✅ green |
+| 56-02-02 | 02 | 1 | #423 | T-56-04, T-56-05, T-56-06 (plan) | unit | 1 command(s) in 56-02-PLAN.md Task 2 | ✅ green |
+| 56-02-03 | 02 | 1 | #423 | T-56-04, T-56-05, T-56-06 (plan) | e2e / integration | 2 command(s) in 56-02-PLAN.md Task 3 | ✅ green |
+| 56-03-01 | 03 | 1 | #478, #556, #479 | T-56-07, T-56-08 (plan) | unit, e2e / integration | 2 command(s) in 56-03-PLAN.md Task 1 | ✅ green |
+| 56-03-02 | 03 | 1 | #478, #556, #479 | T-56-07, T-56-08 (plan) | unit, e2e / integration | 2 command(s) in 56-03-PLAN.md Task 2 | ✅ green |
+| 56-04-01 | 04 | 1 | #541 | T-56-09, T-56-10, T-56-11 (plan) | unit, semver | 2 command(s) in 56-04-PLAN.md Task 1 | ✅ green |
+| 56-04-02 | 04 | 1 | #541 | T-56-09, T-56-10, T-56-11 (plan) | unit | 1 command(s) in 56-04-PLAN.md Task 2 | ✅ green |
+| 56-04-03 | 04 | 1 | #541 | T-56-09, T-56-10, T-56-11 (plan) | unit, e2e / integration, full suite | 3 command(s) in 56-04-PLAN.md Task 3 | ✅ green |
+| 56-18-01 | 18 | 1 | #261 | T-56-41 (plan) | e2e / integration | 2 command(s) in 56-18-PLAN.md Task 1 | ✅ green |
+| 56-18-02 | 18 | 1 | #261 | T-56-41 (plan) | e2e / integration | 2 command(s) in 56-18-PLAN.md Task 2 | ✅ green |
+| 56-05-01 | 05 | 2 | #186, #207 | T-56-12, T-56-13 (plan) | unit | 2 command(s) in 56-05-PLAN.md Task 1 | ✅ green |
+| 56-05-02 | 05 | 2 | #186, #207 | T-56-12, T-56-13 (plan) | unit, semver | 3 command(s) in 56-05-PLAN.md Task 2 | ✅ green |
+| 56-06-01 | 06 | 2 | #186 | T-56-14, T-56-15, T-56-16 (plan) | e2e / integration | 1 command(s) in 56-06-PLAN.md Task 1 | ✅ green |
+| 56-06-02 | 06 | 2 | #186 | T-56-14, T-56-15, T-56-16 (plan) | unit, e2e / integration | 2 command(s) in 56-06-PLAN.md Task 2 | ✅ green |
+| 56-07-01 | 07 | 3 | #207, #186 | T-56-17, T-56-18, T-56-19 (plan) | unit, e2e / integration | 1 command(s) in 56-07-PLAN.md Task 1 | ✅ green |
+| 56-07-02 | 07 | 3 | #207, #186 | T-56-17, T-56-18, T-56-19 (plan) | unit, e2e / integration | 1 command(s) in 56-07-PLAN.md Task 2 | ✅ green |
+| 56-07-03 | 07 | 3 | #207, #186 | T-56-17, T-56-18, T-56-19 (plan) | unit, e2e / integration | 2 command(s) in 56-07-PLAN.md Task 3 | ✅ green |
+| 56-08-01 | 08 | 3 | #186, #207 | T-56-20, T-56-21, T-56-40, T-56-45 (plan) | unit | 1 command(s) in 56-08-PLAN.md Task 1 | ✅ green |
+| 56-08-02 | 08 | 3 | #186, #207 | T-56-20, T-56-21, T-56-40 (plan) | unit | 2 command(s) in 56-08-PLAN.md Task 2 | ✅ green |
+| 56-09-01 | 09 | 4 | #207, #186 | T-56-22, T-56-23 (plan) | unit, e2e / integration | 1 command(s) in 56-09-PLAN.md Task 1 | ✅ green |
+| 56-09-02 | 09 | 4 | #207, #186 | T-56-22, T-56-23 (plan) | unit, e2e / integration | 2 command(s) in 56-09-PLAN.md Task 2 | ✅ green |
+| 56-10-01 | 10 | 4 | #186 | T-56-24, T-56-42 (plan) | e2e / integration | 1 command(s) in 56-10-PLAN.md Task 1 | ✅ green |
+| 56-10-02 | 10 | 4 | #186 | T-56-24, T-56-42 (plan) | e2e / integration | 1 command(s) in 56-10-PLAN.md Task 2 | ✅ green |
+| 56-10-03 | 10 | 4 | #186 | T-56-24, T-56-43 (plan) | unit, e2e / integration | 2 command(s) in 56-10-PLAN.md Task 3 | ✅ green |
+| 56-11-01 | 11 | 5 | #261 | T-56-26, T-56-27, T-56-28 (plan) | unit, e2e / integration | 1 command(s) in 56-11-PLAN.md Task 1 | ✅ green |
+| 56-11-02 | 11 | 5 | #261 | T-56-26, T-56-27, T-56-28 (plan) | unit, e2e / integration | 1 command(s) in 56-11-PLAN.md Task 2 | ✅ green |
+| 56-11-03 | 11 | 5 | #261 | T-56-26, T-56-27, T-56-28 (plan) | unit | 2 command(s) in 56-11-PLAN.md Task 3 | ✅ green |
+| 56-12-01 | 12 | 6 | #261 | T-56-29, T-56-30 (plan) | unit, e2e / integration | 1 command(s) in 56-12-PLAN.md Task 1 | ✅ green |
+| 56-12-02 | 12 | 6 | #261 | T-56-29, T-56-30 (plan) | unit, e2e / integration | 2 command(s) in 56-12-PLAN.md Task 2 | ✅ green |
+| 56-13-01 | 13 | 7 | #541, #459 | T-56-31, T-56-32 (plan) | unit | 1 command(s) in 56-13-PLAN.md Task 1 | ✅ green |
+| 56-13-02 | 13 | 7 | #541, #459 | T-56-31, T-56-32 (plan) | unit, e2e / integration | 2 command(s) in 56-13-PLAN.md Task 2 | ✅ green |
+| 56-14-01 | 14 | 7 | #261 | T-56-33, T-56-34, T-56-35, T-56-51, T-56-52, T-56-53 (plan) | unit, e2e / integration | 1 command(s) in 56-14-PLAN.md Task 1 | ✅ green |
+| 56-14-02 | 14 | 7 | #261 | T-56-33, T-56-34, T-56-35, T-56-51, T-56-52, T-56-53 (plan) | unit, e2e / integration | 1 command(s) in 56-14-PLAN.md Task 2 | ✅ green |
+| 56-14-03 | 14 | 7 | #261 | T-56-33, T-56-34, T-56-35, T-56-51, T-56-52, T-56-53 (plan) | unit, property, e2e / integration | 1 command(s) in 56-14-PLAN.md Task 3 | ✅ green |
+| 56-15-01 | 15 | 8 | #261 | T-56-36, T-56-37, T-56-50 (plan) | unit, e2e / integration | 1 command(s) in 56-15-PLAN.md Task 1 | ✅ green |
+| 56-15-02 | 15 | 8 | #261 | T-56-36, T-56-37, T-56-50 (plan) | unit, e2e / integration | 2 command(s) in 56-15-PLAN.md Task 2 | ✅ green |
+| 56-16-01 | 16 | 9 | #207 | T-56-38 (plan) | e2e / integration | 1 command(s) in 56-16-PLAN.md Task 1 | ✅ green |
+| 56-16-02 | 16 | 9 | #207 | T-56-38 (plan) | unit | 1 command(s) in 56-16-PLAN.md Task 2 | ✅ green |
+| 56-17-01 | 17 | 10 | #261, #423, #186, #207, #541, #459, #479, #478, #556 | T-56-39 (plan) | unit, e2e / integration | 1 command(s) in 56-17-PLAN.md Task 1 | ✅ green |
+| 56-17-02 | 17 | 10 | #261, #423, #186, #207, #541, #459, #479, #478, #556 | T-56-39 (plan) | semver, full suite | 2 command(s) in 56-17-PLAN.md Task 2 | ✅ green |
 
 *Status: ⬜ pending · ✅ green · ❌ red · ⚠️ flaky*
 
@@ -123,11 +123,11 @@ retry it is the count of each line, not the count of commits.
 
 ## Wave 0 Requirements
 
-- [ ] `tests/init_e2e.rs`: fixture for a GSD project with only `main`
-- [ ] `tests/base_revision_e2e.rs`: fixture with branch, HEAD and tag on three commits, and a phase branch held by its own worktree
-- [ ] `tests/bare_revision_scan.rs`
-- [ ] Shared fixtures gain `.planning/config.json` on the base (Pitfall 11)
-- [ ] `stop_notify_e2e`, `gate_wedge_e2e`, `gate_notify_persist_e2e` park on a human-only plan instead of a missing config (56-18)
+- [x] `tests/init_e2e.rs`: fixture for a GSD project with only `main`
+- [x] `tests/base_revision_e2e.rs`: fixture with branch, HEAD and tag on three commits, and a phase branch held by its own worktree
+- [x] `tests/bare_revision_scan.rs`
+- [x] Shared fixtures gain `.planning/config.json` on the base (Pitfall 11)
+- [x] `stop_notify_e2e`, `gate_wedge_e2e`, `gate_notify_persist_e2e` park on a human-only plan instead of a missing config (56-18)
 
 Fixtures to reuse: `base_branch_fixture` (`commands.rs` 17753), `init_start_repo` (20322), `currency_fixture` (`preflight.rs` 2647), `init_repo` in
 `start_refusals_e2e.rs` 43 (its base already has a config), `common::hermetic_devflow`, `common::fake_bin_dir`, `GsdStub` (`src/test_support.rs`
@@ -145,11 +145,24 @@ about 600) and `devflow_core::test_support::git_command`.
 
 ## Validation Sign-Off
 
-- [ ] All tasks have `<automated>` verify or Wave 0 dependencies
-- [ ] Sampling continuity: no 3 consecutive tasks without automated verify
-- [ ] Wave 0 covers all MISSING references
-- [ ] No watch-mode flags
-- [ ] Feedback latency < 360s
-- [ ] `nyquist_compliant: true` set in frontmatter
+- [x] All tasks have `<automated>` verify or Wave 0 dependencies
+- [x] Sampling continuity: no 3 consecutive tasks without automated verify
+- [x] Wave 0 covers all MISSING references
+- [x] No watch-mode flags
+- [x] Feedback latency < 360s for the task commands; the full suite took about 450 s on this host
+- [x] `nyquist_compliant: true` set in frontmatter
 
-**Approval:** pending
+**Approval:** validated 2026-12-29 by the Code stage's audit. The manual check above is still to be done.
+
+## Validation Audit 2026-12-29
+
+| Metric | Count |
+|--------|-------|
+| Gaps found | 0 |
+| Resolved | 0 |
+| Escalated | 0 |
+
+The plans name 194 distinct tests by exact path. 193 of them passed in the full suite at `1b856a8`. The other,
+`run_ownership::tests::a_branch_with_commits_is_kept_when_a_tag_shares_the_base_name`, was replaced in `f8819d5` by
+`a_branch_with_commits_is_kept_when_a_tag_shares_its_name`, because the undo now counts from the fork commit and not from
+the base's name (IN-01). That suite: 3844 passed, 0 failed, with fmt, clippy and the doctests clean. The semver checks were run by the executors (208 checks, additive).

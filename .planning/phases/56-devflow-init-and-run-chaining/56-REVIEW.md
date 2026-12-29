@@ -4,6 +4,7 @@ reviewed: 2026-12-29T03:10:00Z
 depth: deep
 diff_base: 1b078e4
 head: 811c766
+rereview_range: 8222c20..f62cf13
 files_reviewed: 45
 files_reviewed_list:
   - crates/devflow-core/src/git.rs
@@ -53,9 +54,9 @@ files_reviewed_list:
   - docs/guides/unattended-mode.md
 findings:
   critical: 0
-  warning: 7
-  info: 8
-  total: 15
+  warning: 9
+  info: 17
+  total: 26
 status: issues_found
 ---
 
@@ -63,7 +64,8 @@ status: issues_found
 
 Two reviewers split the diff by area, because it is about 15,600 added lines. Reviewer A (ids 01 and up) read the git,
 run and gate paths. Reviewer B (ids 51 and up) read `init`, `doctor`'s setup section, `wait` and the docs. The
-orchestrator joined the two reports; the findings are as each reviewer wrote them.
+orchestrator joined the two reports; the findings are as each reviewer wrote them. A third, fresh reviewer (ids 81 and up) then read the fixes for the first two
+reports, 8222c20..f62cf13. What happened to each finding is in `56-REVIEW-DISPOSITION.md`.
 
 ## Summary
 
@@ -315,6 +317,54 @@ no slot and read them. The shadowing form was not searched for in production.
 with `--` or `--detach`, `worktree add --detach`, and `--merged`/`--contains` in both spellings for `branch`, `tag` and
 `for-each-ref`. In `is_bound_to_a_revision`, treat a pattern binding of the name as unknown. Add these as planted cases.
 
+### WR-81: when `develop` is behind origin and its planning files are only there, `init` says to start GSD again, or takes a topic branch as the base
+
+**File:** `crates/devflow-cli/src/init.rs:634-720` (`choose_base`; the texts at `:689` and `:695`)
+
+**Issue:** `merge_first` runs only after a base is chosen. `choose_base` looks at local tips and treats `origin/develop`
+as a source only when there is no local `develop`. A `develop` that is merely behind counts as "has no planning files".
+
+**Failure scenario:** a clone from before the team set GSD up, after `git fetch` (`develop...origin/develop [behind 1]`).
+1. `devflow init` prints "no local branch that phases can start from holds GSD's `.planning/config.json` ... Set the
+   project up with GSD's `/gsd-new-project` and commit its `.planning/`". Doing so makes a second GSD setup and a
+   diverged `develop`. One `git merge --ff-only origin/develop` was enough. `doctor`'s base line says "run
+   `devflow init`", which leads here.
+2. With a topic branch cut from `origin/develop` checked out, `init` exits 0, commits the ignore rules on `topic` and
+   writes `base_branch = "topic"`. Later phases fork from that topic branch. `doctor` then shows no problem.
+
+`init --base develop` in the same clone does name the merge.
+
+**Reproduced:** yes, both. `/gsd-new-project` itself was not run.
+
+**Regression:** no, the old code did the same. It is a case WR-51's fix leaves out. CHANGELOG.md says of a base behind
+`origin` that `init` "names the merge", which is not true here.
+
+**Decision check:** D-02 says "else the only local branch that tracks it", so case 2 follows its letter. Its exception,
+for a `develop` that exists only at origin, has the same reason and does not name this case. Case 2 may need the
+operator's word; case 1 does not.
+
+**Fix:** in `choose_base`, when `develop` (or the `set` name) is a local branch without the file and
+`refs/remotes/origin/<name>` has it, refuse with `merge_from_origin`'s text before looking at candidates. Add an e2e case
+for each.
+
+### WR-82: on a base behind origin, `doctor`'s repairs still tell the operator to commit first, which makes the two diverge
+
+**File:** `crates/devflow-cli/src/setup.rs:778` (`untrack_repair` in `check_ignore_rules`), and
+`unusable_config_repair` as `check_base` uses it
+
+**Issue:** the fix put the merge before these two repairs in `init` (`merge_first`, `init.rs`), but `doctor` prints the
+same repairs without it. The merge comes only in the later "unpushed commits" line.
+
+**Failure scenario:** `develop` tracks `.planning/state.json` and is one commit behind. `doctor` prints, in this order:
+"on `develop`, run `git rm --cached .planning/state.json` and commit, then run `devflow init`", then "run
+`git merge --ff-only origin/develop`". Followed in order, the state is `[ahead 1, behind 1]`, and the printed
+`--ff-only` merge can no longer work. `init` then asks for a real merge.
+
+**Reproduced:** yes for the tracked file, up to `init`'s next refusal. By source for the planning config.
+
+**Fix:** in `setup_findings`, when the base's standing has `behind > 0`, put `merge_step` in front of a repair that is a
+commit on the base, as `init` does. Sharing one function would keep the two texts equal.
+
 ## Info
 
 ### IN-01: the undo of a refused start counts from the base's name, not from the commit it forked from
@@ -405,6 +455,94 @@ that is behind and checked out. D-09.4 asks only for the "ahead" direction, so t
 
 **Fix:** covered by counting both directions for WR-51.
 
+### IN-81: with reflogs off, a failed fork leaves the branch and the worktree, and the worktree is not named
+
+**File:** `crates/devflow-cli/src/run_ownership.rs` (`record_failed_fork`, `undo_refused_start`), `CHANGELOG.md:48-49`
+
+With `core.logAllRefUpdates=false` and a failing hook, `start` keeps both and prints only "kept the branch ... may not
+be its own". Keeping is the safe choice. But the line does not mention the worktree, the hint about the hook is missing,
+and the changelog's "leaves no phase branch or worktree behind" names only commits and uncommitted files as exceptions.
+`devflow discard` clears both. Reproduced.
+**Fix:** name the worktree when git lists it on that branch, and add the exception to the changelog.
+
+### IN-82: `git worktree prune` does not forget a locked worktree
+
+**File:** `crates/devflow-cli/src/init.rs:279`, `crates/devflow-cli/src/preflight.rs:673`
+
+For a locked worktree whose directory is gone (the case locking exists for, such as an unmounted disk), `init`, `start`
+and `doctor` say to prune and then switch. Prune does nothing, and `git switch develop` exits 128, "already used by
+worktree". Reproduced.
+**Fix:** read `locked` from `git worktree list --porcelain`, and name `git worktree unlock <path>` or mounting the disk.
+
+### IN-83: the route for a base held by another worktree ends with a `doctor` warning to "commit or remove" what `init` wrote
+
+**File:** `crates/devflow-cli/src/setup.rs:729` (`check_checkout`), `crates/devflow-cli/src/init.rs:7` (module doc)
+
+The checked-out branch lacks the new rules there. After the named route `init` succeeds, and `doctor` warns "1
+uncommitted or untracked file(s)", repair "commit or remove the changes". The file is `devflow.toml`. With the base in
+`.worktrees/dev`, `.worktrees/` is counted too. Removing them drops the setting or a worktree. It is a warning, not a
+failed check, so D-09 holds, but `init.rs:7` says the checks "find nothing wrong". Reproduced.
+**Fix:** in `check_checkout`, leave out untracked paths that the base's rules cover, as `ensure_clean` does.
+
+### IN-84: after a failed commit, the merge `init` names can be blocked by the `.gitignore` `init` left
+
+**File:** `crates/devflow-cli/src/init.rs` (`decide`, check 11)
+
+`init` writes and stages `.gitignore`, a hook refuses the commit, and a fetch then brings an upstream change of
+`.gitignore`. `init` says "run `git merge --ff-only origin/develop`", and git answers "Your local changes to the
+following files would be overwritten by merge: .gitignore". The operator never edited that file. Reproduced.
+**Fix:** when `.gitignore` on disk is `init`'s own leftover, name the command that undoes it before the merge.
+
+### IN-85: an unfinished `git am` is not seen as an operation in progress
+
+**File:** `crates/devflow-cli/src/init.rs:320` (`operation_in_progress`)
+
+HEAD stays on the branch during `git am`, so `init` commits in the middle of it. `git am --abort` then says "You seem to
+have moved HEAD ... Not rewinding to ORIG_HEAD". Nothing was lost in the run. Reproduced.
+**Fix:** also check `rebase-apply/applying`.
+
+### IN-86: `doctor <PROJECT>` prints commands without saying which directory they are for
+
+**File:** `crates/devflow-cli/src/setup.rs` (repair texts)
+
+IN-54's missing path was fixed for `init` only. `devflow doctor "d 1"` from the parent directory prints "run
+`git push origin develop`". Run where the operator is, it acts on another repository or fails. Reproduced (printed, not
+run).
+**Fix:** print `init`'s directory note after the setup section when a repair is shown.
+
+### IN-87: some refusals of `init --base X` say to run `devflow init` again, without `--base`
+
+**File:** `crates/devflow-cli/src/init.rs` (check 3 in `decide`, `ensure_planning_config`, `decide_settings`,
+`decide_ignore_file`)
+
+Other refusals keep the flag through `rerun(flag)`. `devflow init --base trunk` over a broken `devflow.toml` says "then
+run `devflow init` again". With the file removed, that command set the project up on `develop`. Reproduced.
+**Fix:** use `again` in these texts too, except where the text means to drop `--base`.
+
+### IN-88: the scan still passes some bare names in silence, and its header does not name them all
+
+**File:** `crates/devflow-cli/tests/bare_revision_scan.rs:481` (`starts_a_git_call`), `:610`
+(`is_bound_to_a_revision`), `:804-810`
+
+Each gave an empty list, while the control `git(["log", base])` was reported:
+- `["checkout", base, ".planning"]`, that is, paths without `--`. Not in the header;
+- an inner block's `let tip = Revision::local_branch(tip)`, after which the outer `tip: &str` passes. Not in the header;
+- an unlisted verb after another builder call (`git_command(root).env(..).args([..])`) or on a kept command
+  (`let mut cmd = git_command(root); cmd.args([..])`). The header covers this only loosely ("a list elsewhere").
+
+No production use was found by a text search for the builder form; I did not search for the other two. I found no false
+report that blocks correct code: new verbs such as `rm`, `mv` or `clean` are reported until listed, which is the design.
+**Fix:** treat a `checkout` with two or more values as taking a revision, or name these forms under "Known blind spots".
+
+### IN-89: OPERATIONS.md still promises the re-verify pass in places the fix did not reach
+
+**File:** `OPERATIONS.md:1219-1222`, also `:1130` and `:1354`
+
+"If GSD then reads `stale`, the re-verify pass runs before the gate opens" is the sentence that the fix corrected in the
+gate text (`pipeline_outcomes.rs:2357`). The route can also run the full execute pass or open a `stage_failure` gate.
+By source.
+**Fix:** use the corrected gate text's words there.
+
 ## Reviewer A: coverage
 
 ### Checked, no finding
@@ -471,3 +609,56 @@ Named tests run, all passing:
 - `phase7_cli`, `stop_notify_e2e`, `gate_wedge_e2e` and `gate_notify_persist_e2e`: diffs read, tests not run.
 - Docs about gates, review, `cleanup` and `discard` were read but not checked against the code (reviewer A's area).
 - The full test suite and `scripts/check.sh`.
+
+## Re-review of the fixes: verdicts and coverage
+
+### Summary
+
+No Critical, and no path found where `start` deletes a branch or worktree it did not create. Every original finding's
+own scenario is fixed. Two Warnings remain, both the WR-51 problem (a base behind origin) on routes the fix did not
+reach: `init`'s choice of the base, and `doctor`'s repairs that are commits on the base.
+
+"Reproduced" means run with a copy of `target/debug/devflow` that reports `f62cf13, clean`, in throwaway repositories
+with their own HOME and a fake `systemctl`/`systemd-run` whose every launch fails. No cargo command was run. The scan
+was compiled with plain `rustc` from a scratch copy.
+
+### Original findings
+
+| Id | Verdict | Note |
+|---|---|---|
+| WR-01 | covered | Run in both modes: failing hook, hook leaving a file, detached HEAD, failing smudge filter. With reflogs off the leftovers stay (IN-81) |
+| WR-02 | covered in the gate text | The words match `reverify_route`'s three branches (source). OPERATIONS.md still has the old promise elsewhere (IN-89) |
+| WR-03 | covered | `start --base other` and `discard` named the same base, also with an invalid `DEVFLOW_BASE_BRANCH` |
+| WR-51 | partly | Covered once a base is chosen: behind, diverged, held by another worktree, checked out nowhere. Not covered: WR-81, WR-82 |
+| WR-52 | covered | Outside, below the project and gone, each followed to a set-up project. Exception: a locked worktree (IN-82) |
+| WR-53 | covered | Followed to the end, also with a tracked `.gsd/.gitignore` |
+| WR-54 | covered for the forms it listed | Other silent forms remain, not all named in the header (IN-88) |
+| IN-01 | covered | By source and the new test; not run by me |
+| IN-02 | covered | `preflight.rs:207` prints the name raw, but only for the default `develop` |
+| IN-03 | covered | By source and the new tests; not run by me |
+| IN-51 | covered | `init` and `doctor` name the setting first |
+| IN-52 | partly | Merge, revert and ignored `.gitignore` are refused before a write (cherry-pick by source). `core.safecrlf` still fails on every rerun; OPERATIONS.md now says so. `git am` is not seen (IN-85) |
+| IN-53 | covered | Non-cone sparse, skip-worktree, and both flags at once, each followed to the end |
+| IN-54 | partly | Quoting is done, and `init` names the directory. `doctor <PROJECT>` does not (IN-86) |
+| IN-55 | covered | `doctor` warns and names the merge |
+
+### Coverage
+
+Checked, no finding:
+- `run_ownership.rs`: a branch is removed only when it was absent just before the fork, its oldest reflog entry names the
+  fork commit by full id, and it has no commit beyond that commit. The worktree is removed without `--force`, and only
+  when git lists it at the phase's path on that branch.
+- The `start` refusal for a base that is behind, and the new texts against the shell for names such as `a;b$(id)`.
+- OPERATIONS.md's `init` and `doctor` rows, apart from the points above.
+
+Not examined:
+- The gate's test results: its build, `fmt` and `clippy` had passed, and its tests were still running when I finished.
+- A real systemd launch, or an approve at a live `stale` gate. The clause was compared with the router by source.
+- The new tests line by line; I read the ones in `start_refusals_e2e.rs` and `run_ownership.rs`, and the names and doc
+  comments of those in `init_e2e.rs`.
+- A race in which another process creates the phase branch between the check and the fork, beyond reading the code.
+- macOS, and git versions other than the installed one.
+
+---
+
+_Reviewer: Claude (gsd-code-reviewer), depth: deep_
