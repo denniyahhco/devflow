@@ -63,6 +63,11 @@
   branch of origin's, and otherwise asks for another name or a fetch (#658)
 - `devflow start --no-worktree` no longer overwrites a file that git ignores in the checkout and the base tracks. Git
   refuses the switch and names the file (#658)
+- The refusals of a stale or diverged base, and of a `devflow discard` whose branch is checked out, no longer print a
+  command that would replace your untracked `devflow.toml`. Git does that without a word where the file is ignored and
+  the base or `origin/<base>` has one. They now ask you to move yours aside first (#659)
+- For a base named `@`, which git reads as `HEAD`, the same refusals no longer name a `git checkout` or `git switch`. A
+  merge or rebase after that checkout changed whatever branch was checked out (#659)
 
 ## 4.0.0-alpha.4 — 2026-12-14
 
