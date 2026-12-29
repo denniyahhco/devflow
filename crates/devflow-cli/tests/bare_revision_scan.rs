@@ -65,15 +65,671 @@ struct Finding {
     argument: String,
 }
 
-/// The bare revision arguments in the production part of `source`.
-fn bare_revisions(_source: &str) -> Vec<Finding> {
-    Vec::new()
+/// Functions that pass a `&str` parameter on to git as a revision, with the positions of
+/// those arguments. The parameter is in [`ALLOWED`]; what a caller passes is judged here.
+const SINKS: &[(&str, &[usize])] = &[
+    ("Revision::commit", &[0]),
+    ("blob_at", &[1]),
+    ("fast_forward_base_ref", &[2, 3]),
+    ("path_changed", &[1, 2]),
+    ("read_commit_refs", &[1]),
+    ("ref_is_ancestor", &[1, 2]),
+    ("resolve", &[0]),
+    ("rev_count", &[0]),
+    ("worktree::add", &[3]),
+];
+
+/// Global git options that can come before the verb, and whether each takes a value.
+const GLOBAL_OPTIONS: &[(&str, bool)] = &[
+    ("-c", true),
+    ("-C", true),
+    ("--literal-pathspecs", false),
+    ("--no-literal-pathspecs", false),
+    ("--no-pager", false),
+];
+
+/// Verbs whose every argument before `--` can be a revision. `show-ref` and `update-ref`
+/// take only full refs, which is what the scan asks for.
+const REVISION_VERBS: &[&str] = &[
+    "archive",
+    "cat-file",
+    "cherry-pick",
+    "describe",
+    "diff",
+    "diff-tree",
+    "fetch",
+    "log",
+    "ls-tree",
+    "merge",
+    "merge-base",
+    "merge-tree",
+    "name-rev",
+    "rebase",
+    "reset",
+    "restore",
+    "rev-list",
+    "rev-parse",
+    "revert",
+    "show",
+    "show-ref",
+    "update-ref",
+];
+
+/// The production part of a source: up to its first `mod tests {` line, twice, byte for
+/// byte the same length. `code` has its comments blanked; `mask` also the contents of its
+/// strings and character literals, so a bracket or a name in it is always code.
+struct Production {
+    code: String,
+    mask: String,
+    functions: Vec<(String, Range<usize>)>,
+}
+
+/// One argument in a git argument list: where it is, and its text when it is one literal.
+#[derive(Debug, Clone)]
+struct Argument {
+    at: Range<usize>,
+    literal: Option<String>,
+}
+
+fn is_word(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_' || !byte.is_ascii()
+}
+
+/// The end of the literal that starts at `at` in `bytes`, past its closing quote, with
+/// the range of its contents. `None` when no string or character literal starts there.
+fn literal_end(bytes: &[u8], at: usize) -> Option<(Range<usize>, usize)> {
+    let escaped_end = |from: usize, quote: u8| {
+        let mut index = from;
+        while index < bytes.len() && bytes[index] != quote {
+            index += if bytes[index] == b'\\' { 2 } else { 1 };
+        }
+        index.min(bytes.len().saturating_sub(1))
+    };
+    match bytes[at] {
+        b'"' => {
+            let end = escaped_end(at + 1, b'"');
+            Some((at + 1..end, end + 1))
+        }
+        b'r' => {
+            let hashes = bytes[at + 1..].iter().take_while(|b| **b == b'#').count();
+            let open = at + 1 + hashes;
+            let word_before = at > 0 && is_word(bytes[at - 1]) && bytes[at - 1] != b'b';
+            if word_before || bytes.get(open) != Some(&b'"') {
+                return None;
+            }
+            let close = [&b"\""[..], &vec![b'#'; hashes]].concat();
+            let length = bytes[open + 1..]
+                .windows(close.len())
+                .position(|window| window == close)
+                .expect("a raw string that ends");
+            let end = open + 1 + length;
+            Some((open + 1..end, end + close.len()))
+        }
+        // A character literal, or else a lifetime.
+        b'\'' => {
+            let end = if bytes.get(at + 1) == Some(&b'\\') {
+                escaped_end(at + 1, b'\'')
+            } else {
+                let width = (at + 2..bytes.len()).find(|i| bytes[*i] & 0xC0 != 0x80)?;
+                (bytes[width] == b'\'').then_some(width)?
+            };
+            Some((at + 1..end, end + 1))
+        }
+        _ => None,
+    }
+}
+
+impl Production {
+    fn new(source: &str) -> Self {
+        let cut = source.find("mod tests {").unwrap_or(source.len());
+        let mut code = source.as_bytes()[..cut].to_vec();
+        let mut mask = code.clone();
+        let blank = |bytes: &mut [u8], range: Range<usize>| {
+            for byte in &mut bytes[range] {
+                if *byte != b'\n' {
+                    *byte = b' ';
+                }
+            }
+        };
+        let mut at = 0;
+        while at < code.len() {
+            if code[at..].starts_with(b"//") {
+                let length = code[at..].iter().position(|b| *b == b'\n');
+                let end = length.map_or(code.len(), |length| at + length);
+                blank(&mut code, at..end);
+                blank(&mut mask, at..end);
+                at = end;
+            } else if let Some((contents, end)) = literal_end(&code, at) {
+                blank(&mut mask, contents);
+                at = end;
+            } else {
+                at += 1;
+            }
+        }
+        let mut production = Self {
+            code: String::from_utf8(code).expect("whole characters blanked"),
+            mask: String::from_utf8(mask).expect("whole characters blanked"),
+            functions: Vec::new(),
+        };
+        production.functions = production.find_functions();
+        production
+    }
+
+    /// Every function that has a body, as its name and the range from its name to the
+    /// closing brace.
+    fn find_functions(&self) -> Vec<(String, Range<usize>)> {
+        let mut functions = Vec::new();
+        for at in self.words("fn", 0..self.mask.len()) {
+            let start = at + "fn ".len();
+            let name: String = self.mask[start..]
+                .chars()
+                .take_while(|c| c.is_alphanumeric() || *c == '_')
+                .collect();
+            let end = self.next_at_depth_0(start, |byte| matches!(byte, b'{' | b';'));
+            if !name.is_empty() && self.mask.as_bytes().get(end) == Some(&b'{') {
+                functions.push((name, start..self.closing(end) + 1));
+            }
+        }
+        functions
+    }
+
+    /// The positions in `range` where `word` stands as a whole word of code.
+    fn words(&self, word: &str, range: Range<usize>) -> Vec<usize> {
+        let bytes = self.mask.as_bytes();
+        self.mask[range.clone()]
+            .match_indices(word)
+            .map(|(at, _)| at + range.start)
+            .filter(|at| *at == 0 || !is_word(bytes[at - 1]))
+            .filter(|at| !bytes.get(at + word.len()).is_some_and(|b| is_word(*b)))
+            .collect()
+    }
+
+    /// The first byte from `from` that `wanted` takes, outside brackets opened after
+    /// `from`; the end of the text when there is none.
+    fn next_at_depth_0(&self, from: usize, wanted: impl Fn(u8) -> bool) -> usize {
+        let mut depth = 0usize;
+        for (index, byte) in self.mask.bytes().enumerate().skip(from) {
+            if depth == 0 && wanted(byte) {
+                return index;
+            }
+            match byte {
+                b'(' | b'[' | b'{' => depth += 1,
+                b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+        self.mask.len()
+    }
+
+    /// The position of the bracket that closes the one at `open`.
+    fn closing(&self, open: usize) -> usize {
+        self.next_at_depth_0(open + 1, |byte| matches!(byte, b')' | b']' | b'}'))
+    }
+
+    /// The comma-separated arguments inside the brackets that open at `open`.
+    fn arguments(&self, open: usize) -> Vec<Argument> {
+        let close = self.closing(open);
+        let mut arguments = Vec::new();
+        let mut start = open + 1;
+        while start < close {
+            let end = self.next_at_depth_0(start, |byte| byte == b',').min(close);
+            arguments.extend(self.argument(start..end));
+            start = end + 1;
+        }
+        arguments
+    }
+
+    /// `range` without the space around it, or `None` when nothing is left.
+    fn argument(&self, range: Range<usize>) -> Option<Argument> {
+        let text = &self.code[range.clone()];
+        let start = range.start + (text.len() - text.trim_start().len());
+        let at = start..start + text.trim().len();
+        let bytes = self.code.as_bytes();
+        let literal = (at.start < at.end)
+            .then(|| literal_end(bytes, at.start))
+            .flatten()
+            .filter(|(_, end)| *end == at.end)
+            .map(|(contents, _)| self.code[contents].to_string());
+        (!at.is_empty()).then_some(Argument { at, literal })
+    }
+
+    fn line(&self, at: usize) -> usize {
+        self.mask[..at].matches('\n').count() + 1
+    }
+
+    /// The innermost function around `at`, or an empty name outside every function.
+    fn function(&self, at: usize) -> (&str, Range<usize>) {
+        self.functions
+            .iter()
+            .rfind(|(_, range)| range.contains(&at))
+            .map_or(("", 0..self.mask.len()), |(name, range)| {
+                (name, range.clone())
+            })
+    }
+
+    fn finding(&self, at: &Range<usize>) -> Finding {
+        let argument = self.code[at.clone()].split_whitespace();
+        Finding {
+            line: self.line(at.start),
+            function: self.function(at.start).0.to_string(),
+            argument: argument.collect::<Vec<_>>().join(" "),
+        }
+    }
+
+    /// The arguments that `.arg(..)` and `.args(..)` calls chained from `at` on add, the
+    /// closing brackets before them skipped.
+    fn chained(&self, mut at: usize) -> Vec<Argument> {
+        let mut arguments = Vec::new();
+        loop {
+            let rest = self.mask[at..].trim_start_matches(|c: char| c == ')' || c.is_whitespace());
+            at = self.mask.len() - rest.len();
+            let Some(name) = [".args(", ".arg("].iter().find(|n| rest.starts_with(**n)) else {
+                return arguments;
+            };
+            let open = at + name.len() - 1;
+            arguments.extend(self.added(open));
+            at = self.closing(open) + 1;
+        }
+    }
+
+    /// The arguments a call that opens at `open` adds to a list: the items of a list
+    /// written there, or the one value.
+    fn added(&self, open: usize) -> Vec<Argument> {
+        self.arguments(open)
+            .into_iter()
+            .flat_map(|argument| {
+                let text = &self.mask[argument.at.clone()];
+                if text.trim_start_matches('&').starts_with('[') {
+                    self.arguments(argument.at.start + text.find('[').expect("just seen"))
+                } else {
+                    vec![argument]
+                }
+            })
+            .collect()
+    }
+
+    /// The arguments added later to the variable that the statement around `at` binds or
+    /// calls: `args.push(..)`, `args.extend(..)`, `command.arg(..)`, `command.args(..)`.
+    fn added_later(&self, at: usize) -> Vec<Argument> {
+        let statement = self.mask[..at]
+            .rfind([';', '{', '}'])
+            .map_or(0, |before| before + 1);
+        let text = self.mask[statement..at].trim_start();
+        let name = text.strip_prefix("let mut ").unwrap_or(text);
+        let name = name
+            .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .next()
+            .unwrap_or_default();
+        if name.is_empty() || matches!(name, "let" | "if" | "match" | "return") {
+            return Vec::new();
+        }
+        let bytes = self.mask.as_bytes();
+        let end = self.function(at).1.end;
+        self.words(name, at..end)
+            .into_iter()
+            .flat_map(|used| {
+                let method = used + name.len();
+                [".push(", ".extend(", ".arg(", ".args("]
+                    .iter()
+                    .filter(|call| bytes[method..].starts_with(call.as_bytes()))
+                    .flat_map(|call| self.added(method + call.len() - 1))
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    /// Every argument list in the source that starts with a git verb, as that verb and
+    /// the arguments after it.
+    fn git_lists(&self) -> Vec<(String, Vec<Argument>)> {
+        let mut lists = Vec::new();
+        let opens = self
+            .mask
+            .match_indices(['[', '('])
+            .filter(|(at, open)| *open == "[" || self.mask[..*at].ends_with(".arg"));
+        for (open, _) in opens {
+            let mut arguments = self.arguments(open);
+            let Some(verb) = git_verb(&arguments) else {
+                continue;
+            };
+            arguments.extend(self.chained(self.closing(open) + 1));
+            arguments.extend(self.added_later(open));
+            let name = arguments[verb].literal.clone().unwrap_or_default();
+            lists.push((name, arguments.split_off(verb + 1)));
+        }
+        lists
+    }
+
+    /// Whether the expression at `at` is certain not to be a bare branch name.
+    fn is_revision(&self, at: Range<usize>) -> bool {
+        let Some(Argument { mut at, literal }) = self.argument(at) else {
+            return false;
+        };
+        if let Some(text) = literal {
+            return !names_a_branch(&text);
+        }
+        at.start += self.mask[at.clone()].len()
+            - self.mask[at.clone()].trim_start_matches(['&', '*']).len();
+        while let Some(plain) = [
+            ".as_str()",
+            ".clone()",
+            ".to_string()",
+            ".to_owned()",
+            ".as_ref()",
+        ]
+        .iter()
+        .find_map(|suffix| self.mask[at.clone()].strip_suffix(suffix))
+        {
+            at.end = at.start + plain.len();
+        }
+        let text = &self.mask[at.clone()];
+        let called = |name: &str| {
+            text.find(name)
+                .map(|found| at.start + found + name.len() - 1)
+                .is_some_and(|open| self.closing(open) + 1 == at.end)
+        };
+        if called(".range_to(") {
+            return true;
+        }
+        if text.starts_with("Revision::") {
+            // `Revision::commit` is a sink of its own.
+            return called("(");
+        }
+        if text.starts_with("format!(") && called("format!(") {
+            return self.is_revision_text(at.start + "format!".len());
+        }
+        if !text.is_empty() && text.bytes().all(is_word) {
+            let constant = text.bytes().all(|byte| !byte.is_ascii_lowercase());
+            return if constant {
+                !matches!(text, "DEVELOP" | "MAIN" | "FEATURE_PREFIX")
+            } else {
+                self.is_bound_to_a_revision(text, at.start)
+            };
+        }
+        false
+    }
+
+    /// Whether the last binding of `name` before `at`, in the function around it, is a
+    /// `Revision` or an expression [`Self::is_revision`] takes.
+    fn is_bound_to_a_revision(&self, name: &str, at: usize) -> bool {
+        let start = self.function(at).1.start;
+        for found in self.words(name, start..at).into_iter().rev() {
+            let before = self.mask[start..found].trim_end();
+            let after = self.mask[found + name.len()..].trim_start();
+            let kind = after.strip_prefix(':').filter(|k| !k.starts_with(':'));
+            let is_let = ["let", "let mut"].iter().any(|word| {
+                before
+                    .strip_suffix(word)
+                    .is_some_and(|rest| !rest.bytes().next_back().is_some_and(is_word))
+            });
+            if is_let {
+                let equals = self.next_at_depth_0(found, |byte| matches!(byte, b'=' | b';'));
+                let end = self.next_at_depth_0(found, |byte| byte == b';');
+                return equals < end && self.is_revision(equals + 1..end);
+            }
+            if let Some(kind) = kind {
+                let kind = kind.trim_start().trim_start_matches('&');
+                return kind
+                    .strip_prefix("Revision")
+                    .is_some_and(|rest| rest.starts_with([',', ')', '|', '\n']));
+            }
+            if before.ends_with("MeasureStart::At {") {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Whether every revision that the `format!` opening at `open` writes is certain: each
+    /// starts with a full ref, or is made of values [`Self::is_revision`] takes. What
+    /// follows a `:` is a path. A range is judged where it is written, not here.
+    fn is_revision_text(&self, open: usize) -> bool {
+        let Some(literal) = self.arguments(open).into_iter().next() else {
+            return false;
+        };
+        let text = literal.literal.unwrap_or_default();
+        is_range(&text) || self.bare_sides(open).is_empty()
+    }
+
+    /// The sides of the revision or range that the `format!` opening at `open` writes that
+    /// can be a bare branch name.
+    fn bare_sides(&self, open: usize) -> Vec<String> {
+        let mut values = self.arguments(open).into_iter();
+        let text = values.next().and_then(|value| value.literal);
+        let Some(text) = text else {
+            return vec![String::new()];
+        };
+        let (named, positional): (Vec<_>, Vec<_>) = values
+            .map(|value| {
+                let text = &self.mask[value.at.clone()];
+                let name = text.split_once('=').map(|(name, _)| name.trim());
+                (name.map(str::to_string), value.at)
+            })
+            .partition(|(name, _)| name.is_some());
+        let mut positional = positional.into_iter();
+        let mut is_certain = |name: &str| {
+            let given = if name.is_empty() {
+                positional.next().map(|(_, at)| at)
+            } else {
+                let given = named.iter().find(|(n, _)| n.as_deref() == Some(name));
+                given.map(|(_, at)| at.start + self.mask[at.clone()].find('=').unwrap() + 1..at.end)
+            };
+            match given {
+                Some(at) => self.is_revision(at),
+                None => self.is_bound_to_a_revision(name, open),
+            }
+        };
+        let mut bare = Vec::new();
+        for side in sides(&text) {
+            let revision = &side[..path_start(&side)];
+            let full = ["refs/heads/", "refs/remotes/", "refs/tags/"]
+                .iter()
+                .any(|prefix| revision.starts_with(prefix));
+            // Every placeholder is asked, so that a positional value is not left over.
+            let certain: Vec<bool> = placeholders(&side)
+                .into_iter()
+                .map(|(at, name)| is_certain(name) || at >= revision.len())
+                .collect();
+            if names_a_branch(revision) || !(full || certain.iter().all(|one| *one)) {
+                bare.push(side);
+            }
+        }
+        bare
+    }
+}
+
+/// The position of the git verb in `arguments`: the first one that is no global option.
+fn git_verb(arguments: &[Argument]) -> Option<usize> {
+    let mut at = 0;
+    loop {
+        let text = arguments.get(at)?.literal.as_deref()?;
+        match GLOBAL_OPTIONS.iter().find(|(option, _)| *option == text) {
+            Some((_, takes_value)) => at += 1 + usize::from(*takes_value),
+            None => return Some(at),
+        }
+    }
+}
+
+/// Whether one side of the literal `text` is the name of the integration or production
+/// branch.
+fn names_a_branch(text: &str) -> bool {
+    text.split("..")
+        .map(|side| side.trim_start_matches('.'))
+        .map(|side| side.split([':', '~', '^', '@']).next().unwrap_or(side))
+        .any(|side| matches!(side, "develop" | "main") || side.starts_with("feature/"))
+}
+
+/// The placeholders of the format string `text`, as their positions and names.
+fn placeholders(text: &str) -> Vec<(usize, &str)> {
+    let mut found = Vec::new();
+    let mut at = 0;
+    while let Some(open) = text[at..].find('{').map(|open| at + open) {
+        if text[open..].starts_with("{{") {
+            at = open + 2;
+            continue;
+        }
+        let close = open + text[open..].find('}').expect("a format string");
+        let name = text[open + 1..close].split(':').next().unwrap_or_default();
+        found.push((open, name));
+        at = close + 1;
+    }
+    found
+}
+
+/// Where the path in the revision `text` starts: its first `:` outside a placeholder.
+fn path_start(text: &str) -> usize {
+    let mut depth = 0;
+    for (at, c) in text.char_indices() {
+        match c {
+            '{' => depth += 1,
+            '}' => depth -= 1,
+            ':' if depth == 0 => return at,
+            _ => {}
+        }
+    }
+    text.len()
+}
+
+/// The sides of the range in the format string `text`, or `text` when it is none.
+fn sides(text: &str) -> Vec<String> {
+    if is_range(text) {
+        text.split("..")
+            .map(|side| side.trim_start_matches('.').to_string())
+            .collect()
+    } else {
+        vec![text.to_string()]
+    }
+}
+
+/// Whether the format string `text` writes a range: one word with `..` in it, next to a
+/// placeholder.
+fn is_range(text: &str) -> bool {
+    let is_joined = |at: usize| {
+        let (left, right) = (&text[..at], text[at..].trim_start_matches('.'));
+        (left.ends_with('}') && !right.is_empty()) || right.starts_with('{')
+    };
+    !text.contains(char::is_whitespace) && text.match_indices("..").any(|(at, _)| is_joined(at))
+}
+
+/// The arguments of `git <verb>` that git reads as a revision.
+fn revision_slots(verb: &str, arguments: &[Argument]) -> Vec<Argument> {
+    let is = |argument: &Argument, texts: &[&str]| {
+        let text = argument.literal.as_deref();
+        text.is_some_and(|text| texts.contains(&text))
+    };
+    let before_paths = arguments.iter().take_while(|a| !is(a, &["--"]));
+    let mut values = Vec::new();
+    let mut after_value_option = false;
+    for argument in before_paths.clone() {
+        let option = argument.literal.as_deref().unwrap_or_default();
+        if !std::mem::take(&mut after_value_option) && !option.starts_with('-') {
+            values.push(argument.clone());
+        }
+        after_value_option = matches!(option, "--git-path" | "-m" | "-p");
+    }
+    let has = |options: &[&str]| before_paths.clone().any(|argument| is(argument, options));
+    let start_after = |names: usize| values.iter().skip(names).cloned().collect();
+    match verb {
+        "branch" if has(&["--merged", "--no-merged", "--contains", "--no-contains"]) => values,
+        "branch" if has(&["-d", "-D", "-m", "-M", "--delete"]) => Vec::new(),
+        "branch" | "tag" => start_after(1),
+        "checkout" | "switch" if has(&["-b", "-B", "-c", "-C"]) => start_after(1),
+        // `add -b <branch> <path> <start>`.
+        "worktree" if has(&["-b", "-B"]) => start_after(3),
+        verb if REVISION_VERBS.contains(&verb) => values,
+        _ => Vec::new(),
+    }
+}
+
+/// The bare revision arguments in the production part of `source`: a revision slot of a
+/// git verb, an argument of a [`SINKS`] function or a side of a formatted range that is not
+/// traced to a `Revision`, and a listing that shortens ref names, which git prints as
+/// `heads/<name>` beside a tag of that name.
+fn bare_revisions(source: &str) -> Vec<Finding> {
+    let production = Production::new(source);
+    let mut bare: Vec<Range<usize>> = Vec::new();
+    let mut check = |arguments: Vec<Argument>| {
+        bare.extend(
+            arguments
+                .into_iter()
+                .filter(|argument| !production.is_revision(argument.at.clone()))
+                .map(|argument| argument.at),
+        );
+    };
+    let lists = production.git_lists();
+    for (verb, arguments) in &lists {
+        check(revision_slots(verb, arguments));
+    }
+    for (sink, positions) in SINKS {
+        for at in production.words(sink, 0..production.mask.len()) {
+            let open = at + sink.len();
+            let is_call =
+                production.mask[open..].starts_with('(') && !production.mask[..at].ends_with("fn ");
+            if is_call {
+                let arguments = production.arguments(open);
+                check(positions.iter().map(|at| arguments[*at].clone()).collect());
+            }
+        }
+    }
+    for at in production.words("format!", 0..production.mask.len()) {
+        let open = at + "format!".len();
+        let literal = production.arguments(open).into_iter().next();
+        let text = literal.and_then(|literal| literal.literal);
+        if text.is_some_and(|text| is_range(&text)) && !production.bare_sides(open).is_empty() {
+            bare.push(at..production.closing(open) + 1);
+        }
+    }
+    for (verb, arguments) in &lists {
+        let shortens = |text: &str| {
+            text.contains("refname:short")
+                || text.starts_with("--abbrev-ref")
+                || (verb == "symbolic-ref" && text == "--short")
+        };
+        let short = arguments
+            .iter()
+            .filter(|a| a.literal.as_deref().is_some_and(shortens));
+        bare.extend(short.map(|argument| argument.at.clone()));
+    }
+    bare.sort_by_key(|at| at.start);
+    bare.dedup();
+    bare.iter().map(|at| production.finding(at)).collect()
 }
 
 /// The production functions of `source` that read a base name or the phase branch
-/// prefix, each with how it uses it.
-fn base_name_readers(_source: &str) -> BTreeSet<(String, &'static str)> {
-    BTreeSet::new()
+/// prefix, each with how it uses it: `helper` when it makes a `Revision` or chooses the
+/// start of a count, and `name` when it only compares, prints or passes the name on.
+fn base_name_readers(source: &str) -> BTreeSet<(String, &'static str)> {
+    let production = Production::new(source);
+    let mask = &production.mask;
+    let mut reads = Vec::new();
+    for word in ["develop", "base_branch", "feature_prefix"] {
+        reads.extend(
+            production
+                .words(word, 0..mask.len())
+                .into_iter()
+                .filter(|at| {
+                    let after = mask[at + word.len()..].trim_start();
+                    // A field given a value or a type, an assignment, a definition.
+                    let is_field = after.starts_with(':') && !after.starts_with("::");
+                    let is_set = after.starts_with('=') && !after.starts_with("==");
+                    !is_field && !is_set && !mask[..*at].ends_with("fn ")
+                }),
+        );
+        let inline = ["}", ":"].map(|end| format!("{{{word}{end}"));
+        for inline in inline {
+            let found = production.code.match_indices(&inline);
+            reads.extend(found.map(|(at, _)| at));
+        }
+    }
+    reads
+        .into_iter()
+        .map(|at| production.function(at))
+        .filter(|(name, _)| !name.is_empty())
+        .map(|(name, range)| {
+            let body = &mask[range];
+            let qualifies = body.contains("Revision::") || body.contains("measure_start(");
+            (name.to_string(), if qualifies { "helper" } else { "name" })
+        })
+        .collect()
 }
 
 /// Arguments in production code that the scan cannot trace to a `Revision` and that are
@@ -291,6 +947,10 @@ fn no_production_code_passes_a_bare_branch_as_a_revision() {
         (
             r#"let range = format!("{}..{branch}", Revision::local_branch(base));"#,
             r#"format!("{}..{branch}", Revision::local_branch(base))"#,
+        ),
+        (
+            r#"ranges.push(format!("origin/{base}..HEAD"));"#,
+            r#"format!("origin/{base}..HEAD")"#,
         ),
         (r#"git(["rev-parse", "--verify", base]);"#, "base"),
         (
