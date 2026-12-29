@@ -418,7 +418,7 @@ pub(crate) const FINISHED_STOP_REASON: &str =
 /// [`crate::pipeline_outcomes::can_finish`] makes (D-45 rule 1), so no run is
 /// recorded finished without a fresh `passed` and a Validate pass on HEAD.
 ///
-/// It emits `workflow_finished` with `{"reason":"finished","shipped":false}`,
+/// It emits `workflow_finished` with `{"reason":"finished","stage":"validate","shipped":false}`,
 /// then runs GSD's completion, then fires the notify command once and records
 /// `notify_fired`. It does not
 /// read `stop_until`: with `--until validate` a passing Validate is a finish,
@@ -489,6 +489,8 @@ pub(crate) fn finish_run(
         "workflow_finished",
         serde_json::json!({
             "reason": "finished",
+            // For `wait` once the state is gone (#659).
+            "stage": Stage::Validate.to_string(),
             "shipped": false,
             "launch_id": state.launch_id,
         }),
@@ -3088,6 +3090,30 @@ mod tests {
             assert_eq!(outcome.stage, Some(stage), "{outcome:?}");
             assert_eq!(outcome.kind.name(), "aborted", "{outcome:?}");
         }
+    }
+
+    /// Finding 8 of #659: once the state of a finished run is gone, `wait` has the stage from
+    /// its event alone. A finish is at Validate, the last stage.
+    #[test]
+    fn a_finished_run_records_its_stage() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5567);
+        let mut state = State::new(phase, AgentKind::Claude, Mode::Auto, root.to_path_buf());
+        state.stage = Stage::Validate;
+        workflow::save_state(&state).unwrap();
+
+        finish_run(root, &mut state, test_permit()).unwrap();
+        std::fs::remove_file(workflow::state_path(root, phase)).unwrap();
+
+        let finished =
+            devflow_core::events::last_event_of_kind_for_phase(root, phase, "workflow_finished")
+                .expect("the finish is recorded");
+        assert_eq!(finished["stage"], "validate", "{finished}");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let outcome = crate::wait::wait(root, phase, &crate::wait::WaitFrom::Now, deadline);
+        assert_eq!(outcome.stage, Some(Stage::Validate), "{outcome:?}");
+        assert_eq!(outcome.kind.name(), "finished", "{outcome:?}");
     }
 
     /// R2-M4 follow-through: an abort answered at a gate, which reaches the variant that

@@ -1056,7 +1056,7 @@ fn a_completed_stream_run_reaches_its_advance_once_its_leftover_process_released
 //
 // Validate is the last stage. A passing Validate ends the run through
 // `finish_run`: one `workflow_finished` with `{"reason":"finished",
-// "shipped":false}`, one notify, the state kept and marked finished, the
+// "stage":"validate","shipped":false}`, one notify, the state kept and marked finished, the
 // worktree and branch kept. The `--until plan` halt is the opposite case.
 
 /// [`FINISHING_CLAUDE`] whose marker also reports `"verdict":"pass"`, so its
@@ -1303,7 +1303,7 @@ fn a_run_that_passes_validate_finishes_and_keeps_its_worktree() {
     let finish = &events[finished[0]];
     assert_eq!(
         payload_fields(finish),
-        serde_json::json!({"reason": "finished", "shipped": false}),
+        serde_json::json!({"reason": "finished", "stage": "validate", "shipped": false}),
         "the terminal payload; events:\n{log}"
     );
 
@@ -1463,7 +1463,7 @@ fn an_until_validate_run_that_passes_finishes_as_finished() {
 
     assert_eq!(
         finished_payloads(&rig),
-        vec![serde_json::json!({"reason": "finished", "shipped": false})],
+        vec![serde_json::json!({"reason": "finished", "stage": "validate", "shipped": false})],
         "one finish and no stopped_at; events:\n{log}"
     );
     assert_eq!(
@@ -1808,7 +1808,7 @@ fn a_gaps_found_validate_runs_plan_gaps_then_execute_gaps_only_then_passes() {
     );
     assert_eq!(
         finished_payloads(&rig),
-        vec![serde_json::json!({"reason": "finished", "shipped": false})],
+        vec![serde_json::json!({"reason": "finished", "stage": "validate", "shipped": false})],
         "the run finishes once; events:\n{log}"
     );
     assert!(
@@ -1858,7 +1858,7 @@ fn an_until_validate_run_with_gaps_runs_the_gap_loop() {
     );
     assert_eq!(
         finished_payloads(&rig),
-        vec![serde_json::json!({"reason": "finished", "shipped": false})],
+        vec![serde_json::json!({"reason": "finished", "stage": "validate", "shipped": false})],
         "exactly one finish; events:\n{log}"
     );
     // Plan 13: start writes its pre-follow notes on stderr.
@@ -2001,7 +2001,7 @@ fn always_passed() -> Vec<&'static str> {
 /// test commits one file on the phase branch in the run's worktree, then
 /// approves: no `workflow_finished`, and a second Validate launch. The second
 /// gate is approved: one `workflow_finished` `{"reason":"finished",
-/// "shipped":false}`. The first approve's `gate_resolved` names the
+/// "stage":"validate","shipped":false}`. The first approve's `gate_resolved` names the
 /// Validate-again route with `agent_pass_on_head: false`, the second names
 /// finish with `true`. Control in the same test: the second approve, over the
 /// same `passed` stub with the PASS on HEAD, finishes, so the no-finish
@@ -2049,7 +2049,7 @@ fn approving_a_clean_pass_after_a_new_commit_runs_validate_again() {
     let log = rig.events_text();
     assert_eq!(
         finished_payloads(&rig),
-        vec![serde_json::json!({"reason": "finished", "shipped": false})],
+        vec![serde_json::json!({"reason": "finished", "stage": "validate", "shipped": false})],
         "events:\n{log}"
     );
     let second = rig.resolved()[1].clone();
@@ -2145,7 +2145,7 @@ fn approving_a_clean_pass_over_an_uncommitted_change_runs_validate_again() {
     let log = rig.events_text();
     assert_eq!(
         finished_payloads(&rig),
-        vec![serde_json::json!({"reason": "finished", "shipped": false})],
+        vec![serde_json::json!({"reason": "finished", "stage": "validate", "shipped": false})],
         "events:\n{log}"
     );
     assert!(
@@ -2457,7 +2457,7 @@ fn four_surfaces_keep_the_opening_clause_and_approve_routes_on_fresh_evidence() 
     assert_eq!(resolved["route"], "finish", "{resolved}");
     assert_eq!(
         finished_payloads(&rig),
-        vec![serde_json::json!({"reason": "finished", "shipped": false})],
+        vec![serde_json::json!({"reason": "finished", "stage": "validate", "shipped": false})],
         "events:\n{}",
         rig.events_text()
     );
@@ -2600,7 +2600,7 @@ git commit -q --allow-empty -m "fake stage work""##;
 
 /// A run started with `--no-worktree` finishes the same way as a worktree
 /// run when Validate passes: one `workflow_finished` with
-/// `{"reason":"finished","shipped":false}`, `state.finished: true`,
+/// `{"reason":"finished","stage":"validate","shipped":false}`, `state.finished: true`,
 /// `notify_fired` once, no git mutation (no merge/push/tag/branch delete).
 /// `state.worktree_path` is `None`; the feature branch and HEAD are unchanged
 /// by the finish.
@@ -2621,7 +2621,7 @@ fn a_no_worktree_run_that_passes_validate_finishes_the_same_way() {
     let finish = &events[finished[0]];
     assert_eq!(
         payload_fields(finish),
-        serde_json::json!({"reason": "finished", "shipped": false}),
+        serde_json::json!({"reason": "finished", "stage": "validate", "shipped": false}),
         "the terminal payload; events:\n{log}"
     );
 

@@ -1314,7 +1314,7 @@ complete](#gsd-marks-the-phase-complete)).
 
 | `workflow_finished` payload | When | State afterwards |
 |---|---|---|
-| `{"reason":"finished","shipped":false}` | Validate passed and the [external review requirement](#external-review-before-a-run-finishes) was met. Supervise also requires approval | kept, with `stopped: true`, `finished: true` and a stop reason naming the finish |
+| `{"reason":"finished","stage":"validate","shipped":false}` | Validate passed and the [external review requirement](#external-review-before-a-run-finishes) was met. Supervise also requires approval | kept, with `stopped: true`, `finished: true` and a stop reason naming the finish |
 | `{"reason":"stopped_at","stage":"<stage>"}` | `--until plan` or `--until code` halted the run after that stage | kept, with `stopped: true`, `finished: false` |
 | `{"reason":"paused","stage":"<stage>"}` | `devflow pause` halted the run after that stage completed | kept, with `stopped: true`, `finished: false` and stop reason `paused after <stage> completed (devflow pause)` |
 
