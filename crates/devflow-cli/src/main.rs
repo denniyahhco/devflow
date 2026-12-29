@@ -76,6 +76,8 @@ mod discard_registry;
 
 mod setup;
 
+mod init;
+
 mod review;
 
 mod review_cover;
@@ -93,6 +95,20 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Set a GSD project up for DevFlow: name its base branch in `devflow.toml` and commit the ignore rules its runs need.
+    ///
+    /// It makes at most one local commit, of `.gitignore` alone, on the base branch. It
+    /// never pushes and never creates or switches a branch. When it refuses, it has
+    /// changed nothing and says what to do.
+    Init {
+        /// The branch phases start from. Without it: the `base_branch` already in
+        /// `devflow.toml`, else `develop`, else the only branch with the planning files.
+        #[arg(long, value_name = "BRANCH")]
+        base: Option<String>,
+        /// Project root: the top directory of the repository.
+        #[arg(default_value = ".")]
+        project: PathBuf,
+    },
     /// Begin a phase's run (Plan → Code → Validate) and report its next stop point,
     /// exiting like `devflow wait`.
     ///
@@ -1074,6 +1090,9 @@ fn run() -> Result<(), CliError> {
             phase,
             delete_unmerged_branch.as_deref(),
         ),
+        // The path as given: `project_root` would turn a directory below the project, or a
+        // linked worktree, into the main checkout, and `init` commits where it runs.
+        Command::Init { base, project } => init::init(&project, base.as_deref()),
         Command::Status { verbose, project } => status(&project_root(project)?, verbose),
         Command::Doctor { json, project } => doctor(&project_root(project)?, json),
         Command::Pause {
