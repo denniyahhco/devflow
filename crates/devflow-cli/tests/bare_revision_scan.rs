@@ -1203,3 +1203,140 @@ fn every_reader_of_the_base_name_is_classified() {
          only through `Revision`, then correct READERS.\nnew: {new:?}\ngone: {gone:?}"
     );
 }
+
+/// WR-54: the scan fails closed. Each planted form gives a bare name to git in a way that is
+/// not in the list above, or has a verb or a binding the scan cannot judge, and is reported.
+/// The decoys are the same forms with a `Revision`, or where git takes a plain name.
+#[test]
+fn the_scan_reports_what_it_does_not_know() {
+    let arguments = |line: &str| -> Vec<String> {
+        let source = format!(
+            "fn planted(base: &str, other: Option<&str>, tip: &Revision) {{\n    {line}\n}}\n"
+        );
+        let found = bare_revisions(&source).into_iter();
+        found.map(|finding| finding.argument).collect()
+    };
+    let mut missed = Vec::new();
+    for (line, argument) in [
+        // A verb the scan knows, in a form that takes a revision.
+        (r#"git(["checkout", base, "--", ".planning"]);"#, "base"),
+        (r#"git(["checkout", "--detach", base]);"#, "base"),
+        (r#"git(["switch", "--detach", base]);"#, "base"),
+        (
+            r#"git(["worktree", "add", "--detach", &path, base]);"#,
+            "base",
+        ),
+        (
+            r#"git(["for-each-ref", "--merged", base, "refs/heads"]);"#,
+            "base",
+        ),
+        (
+            r#"git(["for-each-ref", &format!("--contains={base}")]);"#,
+            r#"&format!("--contains={base}")"#,
+        ),
+        (
+            r#"git(["branch", &format!("--merged={base}")]);"#,
+            r#"&format!("--merged={base}")"#,
+        ),
+        (
+            r#"git(["tag", &format!("--no-merged={base}")]);"#,
+            r#"&format!("--no-merged={base}")"#,
+        ),
+        (r#"git(["tag", "--points-at", base]);"#, "base"),
+        (
+            r#"git(["branch", "--merged=develop"]);"#,
+            r#""--merged=develop""#,
+        ),
+        (r#"git(["cat-file", "-p", base]);"#, "base"),
+        (r#"git(["log", "-m", base]);"#, "base"),
+        // A verb it does not know.
+        (r#"git(["format-patch", base]);"#, r#""format-patch""#),
+        (r#"git_read(root, &["cherry", base])?;"#, r#""cherry""#),
+        (
+            r#"self.git_output(["range-diff", base, "a", "b"]);"#,
+            r#""range-diff""#,
+        ),
+        (
+            r#"git_command(root).args(["shortlog", base]);"#,
+            r#""shortlog""#,
+        ),
+        (
+            r#"hermetic_command("git", root).arg("read-tree").arg(base);"#,
+            r#""read-tree""#,
+        ),
+        (
+            r#"let args = ["diff-index", base]; run(&args);"#,
+            r#""diff-index""#,
+        ),
+        (
+            r#"let mut command = git_command(root); command.arg("grep").arg(base);"#,
+            r#""grep""#,
+        ),
+        (r#"git(["a-new-verb", base]);"#, r#""a-new-verb""#),
+        (
+            r#"git(["--a-new-option", "log", base]);"#,
+            r#""--a-new-option""#,
+        ),
+        (r#"git([verb, base]);"#, "verb"),
+        // A name that a pattern binds again, over the `Revision` of the same name.
+        (r#"if let Some(tip) = other { git(["log", tip]); }"#, "tip"),
+        (r#"for tip in names { git(["log", tip]); }"#, "tip"),
+        (r#"for (at, tip) in names { git(["log", tip]); }"#, "tip"),
+        (
+            r#"let Some(tip) = other else { return }; git(["log", tip]);"#,
+            "tip",
+        ),
+        (r#"let (tip, at) = pair; git(["log", tip]);"#, "tip"),
+        (r#"let Pair { tip, .. } = pair; git(["log", tip]);"#, "tip"),
+        (
+            r#"match other { Some(tip) => git(["log", tip]), None => done() }"#,
+            "tip",
+        ),
+        (
+            r#"match other { Some(tip) if tip.len() > 1 => { git(["log", tip]) } _ => done() }"#,
+            "tip",
+        ),
+        (
+            r#"match pair { Pair { tip, .. } => git(["log", tip]) }"#,
+            "tip",
+        ),
+        (r#"names.map(|tip| git(["log", tip]));"#, "tip"),
+        (r#"names.map(|(at, tip)| git(["log", tip]));"#, "tip"),
+    ] {
+        let found = arguments(line);
+        if found != [argument] {
+            missed.push(format!("{line} gave {found:?}"));
+        }
+    }
+    assert_eq!(missed, Vec::<String>::new(), "planted forms not reported");
+
+    let mut wrong = Vec::new();
+    for line in [
+        r#"git(["checkout", tip.as_str(), "--", path]);"#,
+        r#"git(["checkout", "--", path]);"#,
+        r#"git(["checkout", base]);"#,
+        r#"git(["worktree", "add", &path, base]);"#,
+        r#"git(["worktree", "add", "--detach", &path, tip.as_str()]);"#,
+        r#"git(["for-each-ref", "--merged", tip.as_str(), "refs/heads"]);"#,
+        r#"git(["for-each-ref", &format!("--merged={tip}")]);"#,
+        r#"git(["branch", &format!("--merged=refs/heads/{base}")]);"#,
+        r#"git(["tag", name]); git(["tag", "-m", message, name, tip.as_str()]);"#,
+        r#"git(["commit", "-m", message, "--", path]); git(["push", "origin", base]);"#,
+        r#"git_command(root).args(["log", "-1"]).args(["--no-walk", tip.as_str()]);"#,
+        // No git at all.
+        r#"run(["--user", "stop", unit]); let stage = event["stage"]; ["a", base];"#,
+        // The name is used, not bound, before the call that has it.
+        r#"for at in list(tip) { git(["log", tip]); }"#,
+        r#"if let Some(at) = first(tip) { git(["log", tip]); }"#,
+        r#"match at { 1 => first(tip), 2 => { second(tip) } _ => git(["log", tip]) }"#,
+        r#"match at { 1 => tip, _ => { git(["log", tip]) } }"#,
+        r#"let both = a || b(tip) || c; git(["log", tip]);"#,
+        r#"names.map(|at| at == tip); git(["log", tip]);"#,
+    ] {
+        let found = arguments(line);
+        if !found.is_empty() {
+            wrong.push(format!("{line} gave {found:?}"));
+        }
+    }
+    assert_eq!(wrong, Vec::<String>::new(), "decoys reported");
+}
