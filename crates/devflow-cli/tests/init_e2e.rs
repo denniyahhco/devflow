@@ -709,12 +709,23 @@ fn behind_origin(
     rules: Option<&str>,
     theirs: (&str, &str),
 ) -> (std::path::PathBuf, std::path::PathBuf) {
-    let (origin, root) = (dir.join("origin"), dir.join("project"));
+    let origin = dir.join("origin");
     std::fs::create_dir(&origin).unwrap();
     gsd_repo(&origin, "develop");
     if let Some(rules) = rules {
         commit(&origin, ".gitignore", rules);
     }
+    behind_this_origin(dir, ahead, holder, theirs)
+}
+
+/// [`behind_origin`] with the repository that is at `origin` below `dir`.
+fn behind_this_origin(
+    dir: &Path,
+    ahead: bool,
+    holder: &str,
+    theirs: (&str, &str),
+) -> (std::path::PathBuf, std::path::PathBuf) {
+    let (origin, root) = (dir.join("origin"), dir.join("project"));
     clone(&origin, &root);
     commit(&origin, theirs.0, theirs.1);
     git(&root, &["fetch", "-q", "origin"]);
@@ -845,11 +856,86 @@ fn a_repair_by_commit_waits_for_the_merge() {
         git(root, &["fetch", "-q", "origin"]);
 
         let text = refused(&home, &[], root);
-        assert_says(&text, &[path, "`git merge --ff-only origin/develop`"]);
-        assert_never_says(&text, &["git rm", "and commit"]);
-        follow_all(root, &text);
+        // WR-82: `doctor` says so too, or following it in order makes the two diverge.
+        let check = match repaired {
+            Some(_) => "base branch",
+            None => "ignore rules",
+        };
+        let found = doctor_setup(&home, root).into_iter();
+        let found = found.filter(|finding| finding["check"] == check);
+        let repair: Vec<_> = found.map(|one| one["repair"].to_string()).collect();
+        assert_says(&text, &[path]);
+        for text in [&text, &repair[0]] {
+            assert_says(text, &["`git merge --ff-only origin/develop`"]);
+            assert_never_says(text, &["git rm", "and commit"]);
+        }
+        follow_all(root, &repair[0]);
+        assert_eq!(doctor_unpushed(&home, root)["severity"], "ok");
         init_ok(&home, &[], root);
     }
+}
+
+/// WR-81: a clone from before the project was set up with GSD has a `develop` that only
+/// lacks origin's commits. `init` and `doctor` name the merge, wherever `develop` is checked
+/// out, and not a second `/gsd-new-project`; the merge is all it takes.
+#[test]
+fn planning_files_that_wait_at_origin_are_merged_and_not_made_again() {
+    let home = HermeticHome::new();
+    let old_clone = |dir: &Path, ahead, holder| {
+        let origin = dir.join("origin");
+        std::fs::create_dir(&origin).unwrap();
+        plain_repo(&origin, "develop");
+        commit(&origin, ".gitignore", RULES);
+        behind_this_origin(dir, ahead, holder, (CONFIG, "{}\n"))
+    };
+    for (ahead, holder) in behind_cases() {
+        let case = format!("ahead: {ahead}, develop is checked out {holder}");
+        let dir = tempfile::tempdir().unwrap();
+        let (root, at) = &old_clone(dir.path(), ahead, holder);
+        let there = if holder == "outside" { at } else { root };
+
+        let text = refused(&home, &[], root);
+        let repair = doctor_base_repair(&home, root);
+        for text in [&text, &repair] {
+            assert!(text.contains("merge "), "{case}: {text}");
+            assert!(text.contains("origin/develop`"), "{case}: {text}");
+            assert_never_says(text, &["/gsd-new-project", "git push"]);
+        }
+        follow_all(there, if ahead { &repair } else { &text });
+        init_ok(&home, &[], root);
+        assert_eq!(doctor_problems(&home, root), [""; 0], "{case}");
+    }
+
+    // `main` has the files too. Bringing them from there would leave `develop` behind.
+    let dir = tempfile::tempdir().unwrap();
+    let (root, _) = &old_clone(dir.path(), false, "here");
+    git(root, &["branch", "main", "origin/develop"]);
+    let text = refused(&home, &[], root);
+    assert_says(&text, &["`git merge --ff-only origin/develop`"]);
+    assert_never_says(&text, &["git merge main"]);
+
+    // With `develop` set by name.
+    write(root, "devflow.toml", "base_branch = \"develop\"\n");
+    for text in [refused(&home, &[], root), doctor_base_repair(&home, root)] {
+        assert_says(&text, &["`git merge --ff-only origin/develop`"]);
+    }
+
+    // Control, D-02: the one local branch that has the files is still the base, and `doctor`
+    // still leads there.
+    std::fs::remove_file(root.join("devflow.toml")).unwrap();
+    git(root, &["switch", "-q", "-c", "topic", "origin/develop"]);
+    assert_eq!(doctor_base_repair(&home, root), "run `devflow init`");
+    let text = init_ok(&home, &[], root);
+    assert_says(&text, &["devflow.toml names `topic`"]);
+
+    // Control: origin's commits do not bring the files.
+    let dir = tempfile::tempdir().unwrap();
+    let origin = dir.path().join("origin");
+    std::fs::create_dir(&origin).unwrap();
+    plain_repo(&origin, "develop");
+    let (root, _) = &behind_this_origin(dir.path(), false, "here", OTHER_WORK);
+    assert_says(&refused(&home, &[], root), &["`/gsd-new-project`"]);
+    assert_eq!(doctor_base_repair(&home, root), "run `devflow init`");
 }
 
 /// WR-51, IN-55: an `init` with nothing to commit goes on behind origin, since it cannot
