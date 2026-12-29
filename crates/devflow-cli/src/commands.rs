@@ -18405,6 +18405,218 @@ mod tests {
         );
     }
 
+    /// Where [`Collisions::check`] hands git the bare name instead of the branch.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum BareAt {
+        Nowhere,
+        Fork,
+        Range,
+    }
+
+    /// A branch name, and the order its refs are made in: 0 the branch, 1 the tag, 2 the
+    /// ref directly under `refs/`.
+    type Collision = (String, Vec<usize>);
+
+    /// One repository that every case of the collision property makes its refs in, with a
+    /// commit for each of the three, none an ancestor of another.
+    struct Collisions {
+        dir: tempfile::TempDir,
+        commits: [String; 3],
+    }
+
+    impl Collisions {
+        const PHASE: PhaseId = PhaseId::new(56);
+        const PHASE_BRANCH: &str = "feature/phase-56";
+
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            crate::test_support::init_repo(dir.path());
+            let commits = ["branch", "tag", "direct"].map(|text| {
+                let tree = ["commit-tree", "-p", "HEAD", "-m", text, "HEAD^{tree}"];
+                Self::git(dir.path(), &tree).unwrap()
+            });
+            Self { dir, commits }
+        }
+
+        fn git(root: &Path, args: &[&str]) -> Result<String, String> {
+            let output = devflow_core::test_support::git_command(root)
+                .args(args)
+                .output()
+                .unwrap();
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                return Err(format!("git {args:?}: {}", stderr.trim()));
+            }
+            Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+        }
+
+        /// The refs of `name`. `refs/<name>` is left out where `name` starts with a
+        /// directory git keeps under `refs/`: it would be another branch or tag, or lie on
+        /// the path to one.
+        fn refs(name: &str) -> Vec<String> {
+            let mut refs = vec![format!("refs/heads/{name}"), format!("refs/tags/{name}")];
+            let top = name.split('/').next().unwrap();
+            if !["heads", "tags", "remotes"].contains(&top) {
+                refs.push(format!("refs/{name}"));
+            }
+            refs
+        }
+
+        /// Whether git takes `name` as a branch name that does not meet a branch of the
+        /// fixture.
+        fn is_usable(name: &str) -> bool {
+            let args = ["check-ref-format", "--branch", name];
+            let top = name.split('/').next().unwrap();
+            !["main", "develop", "feature"].contains(&top)
+                && Self::git(&std::env::temp_dir(), &args).is_ok()
+        }
+
+        /// The rule for one collision, in a repository that holds no other: each fork is
+        /// on the branch's commit, and the count of a run's own commits is the one from
+        /// `refs/heads/<name>`. `bare` breaks one of the two. The refs are gone afterwards.
+        fn check(&self, (name, order): &Collision, bare: BareAt) -> Result<(), String> {
+            let root = self.dir.path();
+            let refs = Self::refs(name);
+            let checked = order
+                .iter()
+                .filter(|at| **at < refs.len())
+                .try_for_each(|at| {
+                    Self::git(root, &["update-ref", &refs[*at], &self.commits[*at]]).map(drop)
+                })
+                .and_then(|()| self.check_fork(name, true, bare))
+                .and_then(|()| self.check_fork(name, false, bare));
+            for made in refs {
+                let _ = Self::git(root, &["update-ref", "-d", &made]);
+            }
+            checked
+        }
+
+        fn check_fork(&self, name: &str, worktree: bool, bare: BareAt) -> Result<(), String> {
+            let root = self.dir.path();
+            let checked = self.fork_and_measure(name, worktree, bare);
+            if worktree {
+                let path = worktree::phase_path(root, Self::PHASE);
+                let _ = worktree::remove(root, &path, true);
+            } else {
+                Self::git(root, &["checkout", "-q", "develop"]).unwrap();
+            }
+            let _ = Self::git(root, &["branch", "-D", Self::PHASE_BRANCH]);
+            checked
+        }
+
+        fn fork_and_measure(&self, name: &str, worktree: bool, bare: BareAt) -> Result<(), String> {
+            let root = self.dir.path();
+            let mode = if worktree { "worktree" } else { "checkout" };
+            let git = GitFlow::new(root);
+            let start = fork_point(&git, name, bare)?;
+            let tree = if worktree {
+                ensure_phase_worktree(root, Self::PHASE, name, &start)
+                    .map_err(|err| err.to_string())?
+            } else {
+                git.feature_start_at(Self::PHASE, &start)
+                    .map_err(|err| err.to_string())?;
+                root.to_path_buf()
+            };
+            let head = Self::git(&tree, &["rev-parse", "HEAD"])?;
+            if head != self.commits[0] {
+                return Err(format!("the {mode} fork is not on the branch's commit"));
+            }
+            Self::git(&tree, &["commit", "-q", "--allow-empty", "-m", "work"])?;
+
+            let from = measured_from(root, name, bare)?;
+            let count = agent_result::phase_commit_count_from(root, &from, Self::PHASE_BRANCH);
+            let range = format!("refs/heads/{name}..refs/heads/{}", Self::PHASE_BRANCH);
+            let expected = Self::git(root, &["rev-list", "--count", &range])?;
+            if expected != "1" || count != Some(1) {
+                return Err(format!(
+                    "the {mode} fork counts {count:?} commits, {expected} from the branch"
+                ));
+            }
+            Ok(())
+        }
+    }
+
+    /// The commit a run on the base `name` forks from, as `start` resolves it.
+    fn fork_point(_git: &GitFlow, name: &str, _bare: BareAt) -> Result<Revision, String> {
+        Ok(Revision::commit(name))
+    }
+
+    /// The revision a run on the base `name` is measured from.
+    fn measured_from(_root: &Path, name: &str, _bare: BareAt) -> Result<Revision, String> {
+        Ok(Revision::commit(name))
+    }
+
+    /// Run the collision rule over 24 generated collisions, with persistence off so that a
+    /// control's expected counterexample writes no file.
+    fn run_collisions(
+        repo: &Collisions,
+        bare: BareAt,
+    ) -> Result<(), proptest::test_runner::TestError<Collision>> {
+        use proptest::prelude::*;
+        let part = "[a-zA-Z0-9@._éßñ日本\u{301}-]{1,6}";
+        let names = prop_oneof![
+            1 => Just("@".to_string()),
+            1 => "heads/[a-zé]{1,4}",
+            4 => part,
+            2 => (part, part).prop_map(|(top, rest)| format!("{top}/{rest}")),
+        ]
+        .prop_filter("a branch name git takes", |name| {
+            Collisions::is_usable(name)
+        });
+        let order = Just(vec![0, 1, 2]).prop_shuffle();
+        let config = proptest::test_runner::Config {
+            cases: 24,
+            failure_persistence: None,
+            max_shrink_iters: 16,
+            ..proptest::test_runner::Config::default()
+        };
+        proptest::test_runner::TestRunner::new(config).run(&(names, order), |collision| {
+            repo.check(&collision, bare).map_err(TestCaseError::fail)
+        })
+    }
+
+    /// 56 D-25 (#207), T-56-38: for a branch, a tag and a ref directly under `refs/` of one
+    /// name, made in any order on three commits, both fork modes start on the branch's
+    /// commit and a run's own commits are counted from it. Names are compared byte for
+    /// byte, as git stores them: `é` as one character is another branch than `e` with a
+    /// combining accent. Controls: with the bare name at the fork, and at the count, the
+    /// same property finds a counterexample that breaks that half of the rule.
+    #[test]
+    fn a_colliding_name_always_means_the_branch() {
+        let repo = Collisions::new();
+        assert_eq!(run_collisions(&repo, BareAt::Nowhere), Ok(()));
+        // These are in every run, not only when they are generated.
+        for name in ["@", "日本/é", "e\u{301}@x", "heads/x"] {
+            for order in [vec![0, 1, 2], vec![2, 1, 0]] {
+                let collision = (name.to_string(), order);
+                assert_eq!(
+                    repo.check(&collision, BareAt::Nowhere),
+                    Ok(()),
+                    "{collision:?}"
+                );
+            }
+        }
+        let twin = ["update-ref", "refs/heads/\u{e9}", &repo.commits[1]];
+        Collisions::git(repo.dir.path(), &twin).unwrap();
+        let decomposed = ("e\u{301}".to_string(), vec![0, 1, 2]);
+        assert_eq!(repo.check(&decomposed, BareAt::Nowhere), Ok(()));
+        let twin = ["update-ref", "-d", "refs/heads/\u{e9}"];
+        Collisions::git(repo.dir.path(), &twin).unwrap();
+
+        for (bare, broken) in [
+            (BareAt::Fork, "fork is not on the branch's commit"),
+            (BareAt::Range, "commits, 1 from the branch"),
+        ] {
+            match run_collisions(&repo, bare) {
+                Err(proptest::test_runner::TestError::Fail(why, _)) => assert!(
+                    why.message().contains(broken),
+                    "control: the bare name at {bare:?} failed for another reason: {why}"
+                ),
+                other => panic!("control: the bare name at {bare:?} was not found: {other:?}"),
+            }
+        }
+    }
+
     // -----------------------------------------------------------------
     // 17d: build provenance + self-dogfood staleness gate (D-17-D-21, Task 2)
     // -----------------------------------------------------------------
