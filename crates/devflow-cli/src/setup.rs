@@ -542,6 +542,31 @@ pub(crate) fn standing_to_origin(root: &Path, base: &str) -> Result<Option<Stand
     }))
 }
 
+/// The instruction to run `git <args>` on `base`, where `holder` has it checked out, or after a
+/// switch to it. `None` when git does not switch to it and no worktree has it.
+fn run_on_base(base: &str, args: &str, holder: &BaseHolder) -> Option<String> {
+    match holder {
+        BaseHolder::UnderRoot(path) if path == Path::new(".") => Some(format!("run `git {args}`")),
+        BaseHolder::Nowhere => switches_by_name(base).then(|| {
+            format!(
+                "run `git switch {}` and then `git {args}`",
+                shell_word(base)
+            )
+        }),
+        _ => holder.run_there(base, args),
+    }
+}
+
+/// The step that merges the branch `from` into `base`, for the project at `root`: where `base` is
+/// checked out, and with what goes before it.
+pub(crate) fn merge_local(root: &Path, base: &str, from: &Revision) -> String {
+    let (holder, aside) = place_to_join(root, base, from);
+    let args = format!("merge {}", shell_word(from.as_str()));
+    let step = run_on_base(base, &args, &holder)
+        .unwrap_or_else(|| format!("merge `{from}` in a worktree that has `{base}` checked out"));
+    after(aside.as_deref(), &step)
+}
+
 /// The step that takes the commits only `origin/base` has into `base`, where `holder` has
 /// it checked out. `None` when there are none. With them missing git rejects a push, and one
 /// more commit on `base` makes the two diverge. The merge names the full ref: beside a tag
@@ -563,24 +588,16 @@ pub(crate) fn merge_step(
     };
     let origin = Revision::origin_branch(base);
     let args = format!("merge {only_forward}{}", shell_word(origin.as_str()));
-    let step = if matches!(holder, BaseHolder::UnderRoot(path) if path == Path::new(".")) {
-        format!("run `git {args}`")
-    } else {
-        holder.run_there(base, &args).unwrap_or_else(|| {
-            if switches_by_name(base) {
-                let base = shell_word(base);
-                return format!("run `git switch {base}` and then `git {args}`");
-            }
-            let step = if standing.ahead == 0 {
-                // Nothing is lost by moving a base that is only behind.
-                let (base, origin) = (shell_word(base), shell_word(origin.as_str()));
-                format!("run `git branch -f {base} {origin}`")
-            } else {
-                join_in_a_worktree(base)
-            };
-            holder.after_prune(base, &step)
-        })
-    };
+    let step = run_on_base(base, &args, holder).unwrap_or_else(|| {
+        let step = if standing.ahead == 0 {
+            // Nothing is lost by moving a base that is only behind.
+            let (base, origin) = (shell_word(base), shell_word(origin.as_str()));
+            format!("run `git branch -f {base} {origin}`")
+        } else {
+            join_in_a_worktree(base)
+        };
+        holder.after_prune(base, &step)
+    });
     Some(after(aside, &step))
 }
 

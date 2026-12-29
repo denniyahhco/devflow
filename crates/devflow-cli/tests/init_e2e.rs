@@ -638,6 +638,69 @@ fn a_develop_without_planning_files_is_named() {
     init_ok(&home, &[], root);
 }
 
+/// Finding 9 of #659: git does not check `develop` out twice, so the merge that brings the
+/// planning files from `main` is named where `develop` is checked out, and a switch only where
+/// it is checked out nowhere. Each text is followed to a set-up project, with an ignored
+/// `devflow.toml` in that checkout that `main` has one of too, which stays the operator's.
+#[test]
+fn the_merge_from_main_runs_where_develop_is_checked_out() {
+    const MINE: &str = "capture_retention = 7\n";
+    let home = HermeticHome::new();
+    for holder in HOLDERS {
+        for has_settings in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = &dir.path().join("project");
+            std::fs::create_dir(root).unwrap();
+            plain_repo(root, "main");
+            commit(root, ".gitignore", RULES);
+            git(root, &["branch", "develop"]);
+            git(root, &["branch", "topic"]);
+            commit_planning_files(root);
+            if has_settings {
+                commit(root, "devflow.toml", "base_branch = \"develop\"\n");
+            }
+            let mut there = root.clone();
+            if holder == "here" {
+                git(root, &["switch", "-q", "develop"]);
+            } else {
+                git(root, &["switch", "-q", "topic"]);
+            }
+            if ["below", "outside", "gone"].contains(&holder) {
+                let at = match holder {
+                    "outside" => dir.path().join("outside"),
+                    _ => root.join(".worktrees/the base"),
+                };
+                let to = at.to_str().unwrap();
+                git(root, &["worktree", "add", "-q", to, "develop"]);
+                if holder == "gone" {
+                    std::fs::remove_dir_all(&at).unwrap();
+                } else {
+                    there = at;
+                }
+            }
+            write(&there, "devflow.toml", MINE);
+
+            let text = refused(&home, &[], root);
+            let from = if holder == "outside" { &there } else { root };
+            assert!(
+                keeps_settings(from, &there, &text, true, MINE),
+                "{holder}: {text}"
+            );
+            let switches = ["nowhere", "gone"].contains(&holder);
+            assert_eq!(text.contains("git switch"), switches, "{holder}: {text}");
+            assert_eq!(says_to_move(&text), has_settings, "{holder}: {text}");
+            if has_settings {
+                // The base has `main`'s settings now, and here they are its own or the same.
+                write(root, "devflow.toml", "base_branch = \"develop\"\n");
+                assert_says(&init_ok(&home, &[], root), &["already set up"]);
+            } else {
+                init_ok(&home, &[], root);
+            }
+            assert_eq!(doctor_problems(&home, root), [""; 0], "{holder}: {text}");
+        }
+    }
+}
+
 /// T-az5-04 (#658): the commands `init` names on the way to its base, and its push line, work
 /// in a repository with tags `main`, `develop` and `origin/develop`, which git reads before
 /// the branches of those names.
