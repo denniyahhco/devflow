@@ -710,7 +710,8 @@ fn choose_base(root: &Path, flag: Option<&str>, set: Option<&str>) -> Result<Str
             format!("`{DEVELOP}` has no `{config}`, only `{MAIN}` has it"),
             format!(
                 "Bring the planning files to `{DEVELOP}`, for example with `git switch {DEVELOP}` \
-                 and `git merge {MAIN}`, then run `devflow init`."
+                 and `git merge {}`, then run `devflow init`.",
+                Revision::local_branch(MAIN)
             ),
         )
     } else {
@@ -721,7 +722,8 @@ fn choose_base(root: &Path, flag: Option<&str>, set: Option<&str>) -> Result<Str
             ),
             format!(
                 "Making one changes this repository's branching model. To do it, run \
-                 `git switch -c {DEVELOP} {MAIN}`, then `devflow init`."
+                 `git switch -c {DEVELOP} {}`, then `devflow init`.",
+                Revision::local_branch(MAIN)
             ),
         )
     };
@@ -1060,7 +1062,9 @@ fn push_notice(root: &Path, base: &str) -> Option<String> {
         return None;
     }
     let standing = setup::standing_to_origin(root, base).ok().flatten();
-    let push = format!("`git push -u origin {}`", shell_word(base));
+    // The full ref: git rejects the plain name beside a tag of that name (#658).
+    let branch = Revision::local_branch(base);
+    let push = format!("`git push -u origin {}`", shell_word(branch.as_str()));
     let by_request =
         format!("If `{base}` is protected, take the commit there with a pull request.");
     if let Some(standing) = standing
@@ -1251,7 +1255,11 @@ mod tests {
         assert_eq!(choose(None, None), chosen("topic"));
         git(root, &["update-ref", "refs/remotes/origin/develop", "main"]);
         let text = refusal(None, None);
-        for part in ["`topic`", "`git branch develop origin/develop`", "--base"] {
+        for part in [
+            "`topic`",
+            "`git branch develop refs/remotes/origin/develop`",
+            "--base",
+        ] {
             assert!(text.contains(part), "no {part}: {text}");
         }
         assert_eq!(choose(Some("topic"), None), chosen("topic"));
@@ -1284,7 +1292,10 @@ mod tests {
         }
         git(root, &["update-ref", "refs/remotes/origin/away", "main"]);
         let text = refusal(Some("away"), None);
-        assert!(text.contains("`git branch away origin/away`"), "{text}");
+        assert!(
+            text.contains("`git branch away refs/remotes/origin/away`"),
+            "{text}"
+        );
     }
 
     /// A project on `develop`, which has the planning files, with `settings` as its

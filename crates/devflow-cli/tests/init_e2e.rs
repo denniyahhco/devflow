@@ -237,7 +237,10 @@ fn a_main_only_project_is_refused_then_set_up() {
     gsd_repo(root, "main");
 
     let text = refused(&home, &[], root);
-    assert_says(&text, &["`git switch -c develop main`", "`devflow init`"]);
+    assert_says(
+        &text,
+        &["`git switch -c develop refs/heads/main`", "`devflow init`"],
+    );
 
     git(root, &["switch", "-q", "-c", "develop", "main"]);
     assert!(
@@ -553,7 +556,7 @@ fn start_refusal(home: &HermeticHome, root: &Path) -> String {
     text
 }
 
-const DEVELOP_FROM_ORIGIN: &str = "git branch develop origin/develop";
+const DEVELOP_FROM_ORIGIN: &str = "git branch develop refs/remotes/origin/develop";
 
 /// D-02: `init` does not guess between branches. It lists them and asks for `--base`, and
 /// where `develop` waits at origin it says how to get that, also when only one local branch
@@ -632,11 +635,47 @@ fn a_develop_without_planning_files_is_named() {
     assert_says(&text, &["`develop` has no `.planning/config.json`"]);
     assert_never_says(&text, &["git switch -c", "/gsd-new-project"]);
     follow(root, &text, "git switch develop");
-    follow(root, &text, "git merge main");
+    follow(root, &text, "git merge refs/heads/main");
     init_ok(&home, &[], root);
 }
 
-const PUSH: &str = "`git push -u origin develop`";
+/// T-az5-04 (#658): the commands `init` names on the way to its base, and its push line, work
+/// in a repository with tags `main`, `develop` and `origin/develop`, which git reads before
+/// the branches of those names.
+#[test]
+fn init_repairs_work_beside_tags_of_the_same_name() {
+    let home = HermeticHome::new();
+    for has_develop in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (origin, root) = (&dir.path().join("origin"), &dir.path().join("project"));
+        std::fs::create_dir(origin).unwrap();
+        std::fs::create_dir(root).unwrap();
+        git(origin, &["init", "-q", "--bare"]);
+        plain_repo(root, "main");
+        for tag in ["main", "develop", "origin/develop"] {
+            git(root, &["update-ref", &format!("refs/tags/{tag}"), "HEAD"]);
+        }
+        if has_develop {
+            git(root, &["branch", "develop", "refs/heads/main"]);
+        }
+        commit_planning_files(root);
+        git(root, &["remote", "add", "origin", origin.to_str().unwrap()]);
+
+        follow_all(root, &refused(&home, &[], root));
+        let tips = ["refs/heads/develop", "refs/heads/main"];
+        let tips = tips.map(|branch| git_answer(root, &["rev-parse", branch]));
+        assert_eq!(tips[0], tips[1], "develop is there already: {has_develop}");
+        let text = init_ok(&home, &[], root);
+        follow_all(root, &text);
+        assert_eq!(doctor_unpushed(&home, root)["severity"], "ok");
+        assert_eq!(
+            git_answer(origin, &["for-each-ref", "--format=%(refname)"]),
+            "refs/heads/develop\n"
+        );
+    }
+}
+
+const PUSH: &str = "`git push -u origin refs/heads/develop`";
 
 /// D-03: a commit that only this clone has is one that `start` will refuse over later, so
 /// `init` says to push it. It pushes nothing itself.
@@ -663,7 +702,7 @@ fn init_prints_the_push_line_when_the_base_is_ahead() {
         assert_says(&text, &["already set up", PUSH]);
         assert_eq!(git_answer(origin, &["for-each-ref"]), at_origin, "a push");
 
-        follow(root, &text, "git push -u origin develop");
+        follow(root, &text, "git push -u origin refs/heads/develop");
         let text = init_ok(&home, &[], root);
         assert_never_says(&text, &["git push"]);
     }
@@ -845,9 +884,9 @@ fn init_does_not_commit_on_a_base_that_is_behind_origin() {
 
         let text = refused(&home, &[], root);
         let merge = if ahead {
-            "merge origin/develop`"
+            "merge refs/remotes/origin/develop`"
         } else {
-            "merge --ff-only origin/develop`"
+            "merge --ff-only refs/remotes/origin/develop`"
         };
         assert!(text.contains(merge), "{case}: {text}");
         assert_says(&text, &["last fetched `origin/develop` has 1 commit"]);
@@ -916,7 +955,7 @@ fn a_repair_by_commit_waits_for_the_merge() {
         let repair: Vec<_> = found.map(|one| one["repair"].to_string()).collect();
         assert_says(&text, &[path]);
         for text in [&text, &repair[0]] {
-            assert_says(text, &["`git merge --ff-only origin/develop`"]);
+            assert_says(text, &["`git merge --ff-only refs/remotes/origin/develop`"]);
             assert_never_says(text, &["git rm", "and commit"]);
         }
         follow_all(root, &repair[0]);
@@ -961,13 +1000,19 @@ fn planning_files_that_wait_at_origin_are_merged_and_not_made_again() {
     let (root, _) = &old_clone(dir.path(), false, "here");
     git(root, &["branch", "main", "origin/develop"]);
     let text = refused(&home, &[], root);
-    assert_says(&text, &["`git merge --ff-only origin/develop`"]);
-    assert_never_says(&text, &["git merge main"]);
+    assert_says(
+        &text,
+        &["`git merge --ff-only refs/remotes/origin/develop`"],
+    );
+    assert_never_says(&text, &["git merge main", "git merge refs/heads/main"]);
 
     // With `develop` set by name.
     write(root, "devflow.toml", "base_branch = \"develop\"\n");
     for text in [refused(&home, &[], root), doctor_base_repair(&home, root)] {
-        assert_says(&text, &["`git merge --ff-only origin/develop`"]);
+        assert_says(
+            &text,
+            &["`git merge --ff-only refs/remotes/origin/develop`"],
+        );
     }
 
     // Control, D-02: the one local branch that has the files is still the base, and `doctor`
@@ -1053,7 +1098,7 @@ fn doctor_start_and_init_name_the_same_way_out() {
 
         // The same clone with a base that only origin has.
         write(root, "devflow.toml", "base_branch = \"trunk\"\n");
-        let command = "git branch trunk origin/trunk";
+        let command = "git branch trunk refs/remotes/origin/trunk";
         let named = format!("`{command}`");
         assert_says(&doctor_base_repair(&home, root), &[&named]);
         assert_says(&start_refusal(&home, root), &[&named]);
@@ -1101,7 +1146,7 @@ fn doctor_start_and_init_name_the_same_way_out() {
 
     // `devflow.toml` names a branch that only origin has. Making it is the way on.
     write(root, "devflow.toml", "base_branch = \"trunk\"\n");
-    let command = "git branch trunk origin/trunk";
+    let command = "git branch trunk refs/remotes/origin/trunk";
     let named = format!("`{command}`");
     assert_says(&doctor_base_repair(&home, root), &[&named]);
     assert_says(&start_refusal(&home, root), &[&named]);
@@ -1934,9 +1979,9 @@ fn printed_commands_quote_the_branch_name() {
     assert_says(&text, &["`devflow init --base 'a;b$(id)'`"]);
     follow_all(root, &text);
     let text = init_ok(&home, &args, root);
-    assert_says(&text, &["`git push -u origin 'a;b$(id)'`"]);
+    assert_says(&text, &["`git push -u origin 'refs/heads/a;b$(id)'`"]);
     let repair = doctor_unpushed(&home, root)["repair"].to_string();
-    assert_says(&repair, &["`git push origin 'a;b$(id)'`"]);
+    assert_says(&repair, &["`git push origin 'refs/heads/a;b$(id)'`"]);
     follow_all(root, &text);
     assert_eq!(doctor_unpushed(&home, root)["severity"], "ok");
 }
@@ -1982,7 +2027,7 @@ fn init_from_another_directory_says_where_its_commands_run() {
         text
     };
     let text = doctor(&elsewhere, &["../my project"]);
-    assert_says(&text, &["`git push origin develop`", there]);
+    assert_says(&text, &["`git push origin refs/heads/develop`", there]);
     assert_never_says(&doctor(root, &[]), &["`cd "]);
     let json = ["--json", "../my project"];
     assert_never_says(&doctor(&elsewhere, &json), &["`cd "]);

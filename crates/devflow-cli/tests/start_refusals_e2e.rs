@@ -1956,7 +1956,7 @@ fn start_names_the_remote_develop_when_it_exists() {
         .split('`')
         .find(|part| part.starts_with("git branch "))
         .unwrap_or_else(|| panic!("the refusal names no git branch command: {refusal}"));
-    assert_eq!(command, "git branch develop origin/develop");
+    assert_eq!(command, "git branch develop refs/remotes/origin/develop");
 
     git(root, &command.split(' ').skip(1).collect::<Vec<_>>());
     let (dry, _dry_reaper) = start_phase(&home, root, &["--dry-run"]);

@@ -409,7 +409,8 @@ pub(crate) fn standing_to_origin(root: &Path, base: &str) -> Result<Option<Stand
 
 /// The step that takes the commits only `origin/base` has into `base`, where `holder` has
 /// it checked out. `None` when there are none. With them missing git rejects a push, and one
-/// more commit on `base` makes the two diverge.
+/// more commit on `base` makes the two diverge. The merge names the full ref: beside a tag
+/// `origin/base` git would merge that and report success (#658).
 pub(crate) fn merge_step(base: &str, standing: Standing, holder: &BaseHolder) -> Option<String> {
     if standing.behind == 0 {
         return None;
@@ -419,10 +420,8 @@ pub(crate) fn merge_step(base: &str, standing: Standing, holder: &BaseHolder) ->
     } else {
         ""
     };
-    let args = format!(
-        "merge {only_forward}{}",
-        shell_word(&format!("origin/{base}"))
-    );
+    let origin = Revision::origin_branch(base);
+    let args = format!("merge {only_forward}{}", shell_word(origin.as_str()));
     if matches!(holder, BaseHolder::UnderRoot(path) if path == Path::new(".")) {
         return Some(format!("run `git {args}`"));
     }
@@ -645,7 +644,8 @@ pub(crate) fn change_settings_repair(init: &str) -> String {
 
 /// The command that makes the local branch `base` from the one at origin, when that is the
 /// way out (D-11): `base` can be a base, there is no such local branch and this clone has
-/// `origin/<base>`. `init` prints the same command.
+/// `origin/<base>`. `init` prints the same command. The start point is a full ref, because
+/// git refuses the short name beside a tag `origin/<base>` (#658).
 pub(crate) fn branch_from_origin(root: &Path, base: &str) -> Option<String> {
     // A clone has `origin/HEAD`, and git makes no branch of that name.
     let waiting = base != "HEAD"
@@ -653,8 +653,12 @@ pub(crate) fn branch_from_origin(root: &Path, base: &str) -> Option<String> {
         && !ref_exists(root, &Revision::local_branch(base))
         && ref_exists(root, &Revision::origin_branch(base));
     waiting.then(|| {
-        let origin = shell_word(&format!("origin/{base}"));
-        format!("git branch {} {origin}", shell_word(base))
+        let origin = Revision::origin_branch(base);
+        format!(
+            "git branch {} {}",
+            shell_word(base),
+            shell_word(origin.as_str())
+        )
     })
 }
 
@@ -726,7 +730,9 @@ fn check_unpushed(root: &Path, base: &str) -> SetupFinding {
         }
     };
     let ahead = standing.ahead;
-    let push = format!("`git push origin {}`", shell_word(base));
+    // The full ref: git rejects the plain name beside a tag of that name (#658).
+    let branch = Revision::local_branch(base);
+    let push = format!("`git push origin {}`", shell_word(branch.as_str()));
     let merge = merge_step(base, standing, &base_holder(root, base));
     let (detail, repair) = match merge {
         None if ahead == 0 => {
@@ -1450,7 +1456,7 @@ mod tests {
                 fails: &[BASE],
                 severity: problem,
                 read_from: DEVELOP,
-                repair: "run `git branch develop origin/develop`",
+                repair: "run `git branch develop refs/remotes/origin/develop`",
             },
             Broken {
                 name: "develop's config is not an object",
@@ -1537,7 +1543,7 @@ mod tests {
                 fails: &[AHEAD],
                 severity: warn,
                 read_from: DEVELOP,
-                repair: "run `git push origin develop`",
+                repair: "run `git push origin refs/heads/develop`",
             },
             Broken {
                 name: "the base is behind origin",
@@ -1549,7 +1555,7 @@ mod tests {
                 fails: &[AHEAD],
                 severity: warn,
                 read_from: DEVELOP,
-                repair: "run `git merge --ff-only origin/develop`",
+                repair: "run `git merge --ff-only refs/remotes/origin/develop`",
             },
             Broken {
                 name: "the base has diverged from origin",
@@ -1562,7 +1568,8 @@ mod tests {
                 fails: &[AHEAD],
                 severity: warn,
                 read_from: DEVELOP,
-                repair: "run `git merge origin/develop`, then run `git push origin develop`",
+                repair: "run `git merge refs/remotes/origin/develop`, then run `git push origin \
+                         refs/heads/develop`",
             },
             Broken {
                 name: "the checkout is dirty",
@@ -1666,7 +1673,10 @@ mod tests {
         );
         git(root, &["update-ref", "refs/remotes/origin/HEAD", "develop"]);
         write_settings(root, "base_branch = \"trunk\"\n");
-        assert_eq!(repair_of(BASE, root), "run `git branch trunk origin/trunk`");
+        assert_eq!(
+            repair_of(BASE, root),
+            "run `git branch trunk refs/remotes/origin/trunk`"
+        );
         write_settings(root, "base_branch = \"HEAD\"\n");
         assert!(
             repair_of(BASE, root).starts_with("set `base_branch` in devflow.toml"),
@@ -1744,6 +1754,81 @@ mod tests {
         assert_eq!(find(BASE).severity, Severity::Ok, "{:?}", find(BASE));
     }
 
+    /// T-az5-04 (#658): the git commands `init` and `doctor` name for the base do their job
+    /// beside tags `develop` and `origin/develop` on an old commit, one of them at origin
+    /// too. Git reads a short name as such a tag, and then it refuses, or merges nothing and
+    /// reports success.
+    #[test]
+    fn printed_setup_repairs_work_beside_tags_of_the_same_name() {
+        const TRACKING: &str = "refs/remotes/origin/develop";
+        const LOCAL: &str = "refs/heads/develop";
+        let origin = tempfile::tempdir().unwrap();
+        git(origin.path(), &["init", "-q", "--bare"]);
+        let repo = set_up_project();
+        let root = repo.path();
+        let url = origin.path().to_str().unwrap();
+        git(root, &["remote", "add", "origin", url]);
+        for tag in ["refs/tags/develop", "refs/tags/origin/develop"] {
+            git(root, &["update-ref", tag, LOCAL]);
+        }
+        git(root, &["push", "-q", "origin", LOCAL, "refs/tags/develop"]);
+        let commit = |message: &str| {
+            git(root, &["commit", "-q", "--allow-empty", "-m", message]);
+        };
+        let at = |dir: &Path, rev: &str| {
+            let id = git_read(dir, &["rev-parse", "--verify", rev]).unwrap();
+            String::from_utf8(id).unwrap()
+        };
+        let mut wrong = Vec::new();
+        // The commands in `text`, run by a shell as they are printed.
+        let mut follow = |text: &str| {
+            let named = text.split('`').skip(1).step_by(2);
+            for command in named.filter(|part| part.starts_with("git ")) {
+                let out = devflow_core::git::hermetic_command("sh", root)
+                    .args(["-c", command])
+                    .env("GIT_EDITOR", "true")
+                    .output()
+                    .unwrap();
+                if !out.status.success() {
+                    let said = String::from_utf8_lossy(&out.stderr);
+                    wrong.push(format!("`{command}` failed: {said}"));
+                }
+            }
+        };
+
+        // Ahead: the push.
+        commit("ours");
+        follow(&check_unpushed(root, "develop").repair.unwrap());
+        let pushed = at(origin.path(), LOCAL) == at(root, LOCAL);
+
+        // Behind, and then diverged: the merge, as `init` and `doctor` name it.
+        let mut merged = Vec::new();
+        for diverged in [false, true] {
+            commit("theirs");
+            level_with_origin(root);
+            git(root, &["reset", "-q", "--hard", "HEAD~1"]);
+            if diverged {
+                commit("ours too");
+            }
+            follow(&merge_from_origin(root, "develop", DOCTOR).unwrap().unwrap());
+            let standing = standing_to_origin(root, "develop").unwrap().unwrap();
+            merged.push(standing.behind == 0);
+        }
+
+        // Only at origin: the branch.
+        drop_develop(root);
+        follow(&format!(
+            "`{}`",
+            branch_from_origin(root, "develop").unwrap()
+        ));
+        let made = ref_exists(root, &Revision::local_branch("develop"))
+            && at(root, LOCAL) == at(root, TRACKING);
+
+        let done = (pushed, merged, made);
+        assert_eq!(done, (true, vec![true, true], true), "{}", wrong.join("\n"));
+        assert_eq!(wrong, [""; 0]);
+    }
+
     /// A project that was never pushed has nothing to compare with, and says so. A tag with
     /// the base's name changes no count.
     #[test]
@@ -1780,7 +1865,8 @@ mod tests {
 
     /// WR-51, for any counts, name and holder: a merge is named exactly when origin has
     /// commits the base lacks, it only goes forward exactly when the base has none of its
-    /// own, and the shell reads the names in it as one word each.
+    /// own, it names origin's branch by its full ref (#658), and the shell reads the names in
+    /// it as one word each.
     #[test]
     fn a_merge_is_named_exactly_when_the_base_is_behind() {
         let config = proptest::test_runner::Config {
@@ -1799,9 +1885,9 @@ mod tests {
             let step = merge_step(&base, Standing { ahead, behind }, &holder);
             prop_assert_eq!(step.is_some(), behind > 0);
             if let Some(step) = step {
-                let origin = shell_word(&format!("origin/{base}"));
+                let origin = shell_word(&format!("refs/remotes/origin/{base}"));
                 prop_assert_eq!(step.contains(" --ff-only "), ahead == 0, "{}", step);
-                prop_assert!(step.contains(&format!("{origin}`")), "{}", step);
+                prop_assert!(step.contains(&format!(" {origin}`")), "{}", step);
                 prop_assert!(!step.contains("push"), "{}", step);
                 let switch = format!("`git switch {}`", shell_word(&base));
                 let to_switch = [BaseHolder::Nowhere, BaseHolder::Gone].contains(&holder);

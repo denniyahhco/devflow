@@ -204,7 +204,11 @@ fn missing_default_base_message(base: &str, at_origin: bool) -> String {
     let (elsewhere, way_on) = if at_origin {
         (
             format!(", only `{ORIGIN}/{base}`"),
-            format!("Create it with `git branch {base} {ORIGIN}/{base}`"),
+            format!(
+                "Create it with `git branch {} {}`",
+                shell_word(base),
+                shell_word(Revision::origin_branch(base).as_str())
+            ),
         )
     } else {
         (
@@ -508,8 +512,9 @@ pub(crate) enum BaseRefCurrency {
 ///
 /// The fetch updates ONLY the remote-tracking ref, which it names itself ([`fetch_within`])
 /// — it never touches the local branch or the working tree, so it cannot fail with a
-/// "branch is checked out" error the way a refspec fetch into the local branch would. On spawn error or non-zero exit the fetch
-/// fails SOFT: a warning is printed and the comparison proceeds against
+/// "branch is checked out" error the way a refspec fetch into the local branch would. On
+/// spawn error or non-zero exit the fetch fails SOFT: a warning is printed and the
+/// comparison proceeds against
 /// whatever the remote-tracking ref currently holds (Phase 24's inherited
 /// D-06 precedent — a new code path must not introduce a false hard-block
 /// on correct work, and an offline machine is correct work).
@@ -721,24 +726,29 @@ pub(crate) fn shell_word(text: &str) -> String {
 /// base is checked out (`holder`), and containing **no absolute filesystem
 /// path** (WR-02 — on Linux a path embeds the operator's username, and this
 /// string reaches operator output). Names refs, commands and a path relative
-/// to the project root only.
+/// to the project root only. The commands name origin's branch by its full ref, and
+/// the fetch says where it goes, so a tag of the same name is not taken for it (#658).
 pub(crate) fn stale_base_message(
     base: &str,
     remote_ref: &str,
     count: u32,
     holder: &BaseHolder,
 ) -> String {
-    let (base_word, remote_word) = (shell_word(base), shell_word(remote_ref));
+    let (local, remote) = (Revision::local_branch(base), Revision::origin_branch(base));
+    let (base_word, remote_word) = (shell_word(base), shell_word(remote.as_str()));
     let (why, way_on) = match holder.run_there(base, &format!("merge --ff-only {remote_word}")) {
         Some(there) => ("it is checked out", format!("To update it, {there}")),
-        None => (
-            "it is currently checked out, or the fast-forward itself failed",
-            format!(
-                "Switch off `{base}` if it is currently checked out, then run `git fetch \
-                 {ORIGIN} {base_word} && git checkout {base_word} && git merge --ff-only \
-                 {remote_word}`"
-            ),
-        ),
+        None => {
+            let refspec = shell_word(&format!("+{local}:{remote}"));
+            (
+                "it is currently checked out, or the fast-forward itself failed",
+                format!(
+                    "Switch off `{base}` if it is currently checked out, then run `git fetch \
+                     {ORIGIN} {refspec} && git checkout {base_word} && git merge --ff-only \
+                     {remote_word}`"
+                ),
+            )
+        }
     };
     format!(
         "`{base}` is {count} commit(s) behind `{remote_ref}` and could not be safely \
@@ -753,20 +763,18 @@ pub(crate) fn stale_base_message(
 /// Where none does, no command may move another branch: `git branch -f` moves the
 /// base alone, and git refuses it once a worktree has the base (#658).
 pub(crate) fn diverged_base_message(base: &str, remote_ref: &str, holder: &BaseHolder) -> String {
-    let (base_word, remote_word) = (shell_word(base), shell_word(remote_ref));
+    let remote = Revision::origin_branch(base);
+    let (base_word, remote_word) = (shell_word(base), shell_word(remote.as_str()));
     let way_on = match holder.run_there(base, &format!("merge {remote_word}")) {
         Some(there) => format!(
             "It is checked out, so to join the two {there}, or, where `{base}` is protected, \
              push its local commits through a pull request instead"
         ),
-        None => {
-            let remote_word = shell_word(Revision::origin_branch(base).as_str());
-            format!(
-                "Resolve manually (e.g. `git checkout {base_word} && git rebase {remote_word}`, \
-                 or `git branch -f {base_word} {remote_word}` if `{base}`'s local commits are \
-                 disposable)"
-            )
-        }
+        None => format!(
+            "Resolve manually (e.g. `git checkout {base_word} && git rebase {remote_word}`, \
+             or `git branch -f {base_word} {remote_word}` if `{base}`'s local commits are \
+             disposable)"
+        ),
     };
     format!(
         "`{base}` and `{remote_ref}` have diverged — neither is an ancestor of the other, so \
@@ -1981,7 +1989,7 @@ mod tests {
     /// back into it.
     #[test]
     fn the_missing_develop_message_makes_no_merge_claim() {
-        const FROM_ORIGIN: &str = "`git branch develop origin/develop`";
+        const FROM_ORIGIN: &str = "`git branch develop refs/remotes/origin/develop`";
         const INIT: &str = "`devflow init`";
         for (at_origin, way_on, other) in [(true, FROM_ORIGIN, INIT), (false, INIT, FROM_ORIGIN)] {
             let text = missing_default_base_message("develop", at_origin);
@@ -4319,8 +4327,11 @@ mod tests {
     #[test]
     fn refusals_name_the_primary_checkout_when_it_holds_the_base() {
         for (diverged, command) in [
-            (false, "git -C . merge --ff-only origin/develop"),
-            (true, "git -C . merge origin/develop"),
+            (
+                false,
+                "git -C . merge --ff-only refs/remotes/origin/develop",
+            ),
+            (true, "git -C . merge refs/remotes/origin/develop"),
         ] {
             let (remote, local) = currency_fixture();
             advance_remote(remote.path(), "remote.txt");
@@ -4369,9 +4380,82 @@ mod tests {
         }
     }
 
+    /// T-az5-04 (#658): the commands `start` names for its base do their job in a repository
+    /// with tags `develop` and `origin/develop` on an old commit, and a tag `develop` at
+    /// origin. Git reads a short name as such a tag, and then it refuses, or merges nothing
+    /// and reports success.
+    #[test]
+    fn printed_start_repairs_work_beside_tags_of_the_same_name() {
+        let tagged = |root: &Path, commit: &str| {
+            for tag in ["refs/tags/develop", "refs/tags/origin/develop"] {
+                run_git(root, &["update-ref", tag, commit]);
+            }
+        };
+        // What is wrong once the commands in `message` have run in `root`: a command that
+        // failed, or a base that still lacks a commit of the remote's.
+        let follow = |root: &Path, remote: &Path, message: &str| {
+            let named = message.split('`').skip(1).step_by(2);
+            let mut wrong = Vec::new();
+            for command in named.filter(|quoted| quoted.starts_with("git ")) {
+                let out = run_copied(root, command);
+                if !out.status.success() {
+                    let said = String::from_utf8_lossy(&out.stderr);
+                    wrong.push(format!("`{command}` failed: {said}"));
+                }
+            }
+            let tip = commit_of(remote, "refs/heads/develop");
+            let has_tip = devflow_core::test_support::git_command(root)
+                .args(["merge-base", "--is-ancestor", &tip, "refs/heads/develop"])
+                .output();
+            if !has_tip.unwrap().status.success() {
+                wrong.push(format!(
+                    "`develop` lacks the remote's commit after: {message}"
+                ));
+            }
+            wrong
+        };
+        let mut wrong = Vec::new();
+
+        // The base is only at origin.
+        let (remote, local) = currency_fixture();
+        let root = local.path();
+        let old = commit_of(root, "HEAD");
+        advance_remote(remote.path(), "remote.txt");
+        run_git(root, &["fetch", "-q", "origin"]);
+        run_git(root, &["checkout", "-q", "-b", "other"]);
+        run_git(root, &["branch", "-q", "-D", "develop"]);
+        tagged(root, &old);
+        let message = missing_default_base_message("develop", true);
+        wrong.extend(follow(root, remote.path(), &message));
+
+        // It is behind, and a fast-forward of the ref failed. Origin moved again since, and
+        // has a tag `develop` too.
+        let (remote, local) = currency_fixture();
+        let root = local.path();
+        run_git(root, &["checkout", "-q", "-b", "other"]);
+        tagged(root, &commit_of(root, "HEAD"));
+        tagged(remote.path(), &commit_of(remote.path(), "HEAD"));
+        advance_remote(remote.path(), "remote.txt");
+        let message = stale_base_message("develop", "origin/develop", 1, &BaseHolder::Nowhere);
+        wrong.extend(follow(root, remote.path(), &message));
+
+        // It is behind or has diverged where a worktree holds it, also a deleted one.
+        for (diverged, gone) in [(false, false), (true, false), (false, true), (true, true)] {
+            let (remote, local, holder) =
+                held_base_fixture(|root| root.join(".worktrees/phase-07"), diverged);
+            let root = local.path();
+            tagged(root, &commit_of(root, "refs/remotes/origin/develop"));
+            if gone {
+                std::fs::remove_dir_all(holder).unwrap();
+            }
+            wrong.extend(follow(root, remote.path(), &refusal(root)));
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
     /// IN-02 (#655): the git commands the refusals and `cleanup` and `discard` print hold a
     /// base name git accepts and `sh` does not read as one word in quotes. Control: a plain
-    /// name is printed as it is.
+    /// name is printed as it is, but for the refspec, whose own characters need them.
     #[test]
     fn copied_git_commands_quote_the_base_name() {
         let dir = tempfile::tempdir().unwrap();
@@ -4398,13 +4482,15 @@ mod tests {
         };
         let (plain, special) = (commands("trunk"), commands("wip;$x"));
         assert_eq!(plain.len(), 7, "{plain:?}");
+        const REFSPEC: &str = "+refs/heads/trunk:refs/remotes/origin/trunk";
         for (plain, special) in plain.iter().zip(&special) {
+            let plain = plain.replace(&format!("'{REFSPEC}'"), "SPEC");
             assert!(!plain.contains('\''), "control: {plain}");
             let quoted = plain
                 .replace("refs/remotes/origin/trunk", "FULL")
-                .replace("origin/trunk", "'origin/wip;$x'")
                 .replace("trunk", "'wip;$x'")
-                .replace("FULL", "'refs/remotes/origin/wip;$x'");
+                .replace("FULL", "'refs/remotes/origin/wip;$x'")
+                .replace("SPEC", &format!("'{}'", REFSPEC.replace("trunk", "wip;$x")));
             assert_eq!(special, &quoted);
         }
     }
