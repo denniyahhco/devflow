@@ -18537,13 +18537,23 @@ mod tests {
     }
 
     /// The commit a run on the base `name` forks from, as `start` resolves it.
-    fn fork_point(_git: &GitFlow, name: &str, _bare: BareAt) -> Result<Revision, String> {
-        Ok(Revision::commit(name))
+    fn fork_point(git: &GitFlow, name: &str, bare: BareAt) -> Result<Revision, String> {
+        if bare == BareAt::Fork {
+            return Ok(Revision::commit(name));
+        }
+        git.resolve_local_branch(name)
+            .map_err(|err| err.to_string())
     }
 
     /// The revision a run on the base `name` is measured from.
-    fn measured_from(_root: &Path, name: &str, _bare: BareAt) -> Result<Revision, String> {
-        Ok(Revision::commit(name))
+    fn measured_from(root: &Path, name: &str, bare: BareAt) -> Result<Revision, String> {
+        if bare == BareAt::Range {
+            return Ok(Revision::commit(name));
+        }
+        match devflow_core::git::measure_start(root, name, None, Collisions::PHASE_BRANCH) {
+            devflow_core::git::MeasureStart::At { revision, .. } => Ok(revision),
+            other => Err(format!("not measured: {other:?}")),
+        }
     }
 
     /// Run the collision rule over 24 generated collisions, with persistence off so that a
