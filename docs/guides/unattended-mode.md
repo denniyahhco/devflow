@@ -167,8 +167,8 @@ Four things to know about the base:
 - **It must be an existing local branch.** A remote-tracking name
   (`origin/foo`), a `refs/heads/` path, `HEAD`, or a commit SHA is refused. This
   holds for the default `develop` too: without a local one, `start` names
-  `git branch develop origin/develop` when this clone has `origin/develop`, and
-  `devflow init` otherwise.
+  `git branch develop refs/remotes/origin/develop` when this clone has
+  `origin/develop`, and `devflow init` otherwise.
 - **A run can fork from another phase's unmerged branch**
   (`--base feature/phase-07`), and starting and measuring it work. The close-out
   is not covered: the pull request's base is yours to choose, "merged" means

@@ -181,7 +181,7 @@ pub(crate) fn ensure_base_is_a_local_branch(
              branch — not a remote-tracking name, a `refs/heads/` path, `HEAD`, or a \
              commit SHA. Create it locally (e.g. `git branch {} {}`) and re-run.",
             crate::preflight::shell_word(base),
-            crate::preflight::shell_word(&format!("origin/{base}"))
+            crate::preflight::shell_word(Revision::origin_branch(base).as_str())
         )));
     }
 
@@ -18319,7 +18319,7 @@ mod tests {
         );
         let missing_msg = missing_refusal.unwrap_err().to_string();
         assert!(
-            missing_msg.contains("git branch nonexistent-xyz origin/nonexistent-xyz"),
+            missing_msg.contains("git branch nonexistent-xyz refs/remotes/origin/nonexistent-xyz"),
             "a well-formed but missing branch must keep the create-a-branch \
              advice verbatim: {missing_msg}"
         );
