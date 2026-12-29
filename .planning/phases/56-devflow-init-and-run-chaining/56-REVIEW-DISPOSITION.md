@@ -3,6 +3,30 @@ phase: 56
 review: 56-REVIEW.md
 titles: json
 findings:
+  - id: WR-83
+    severity: warning
+    disposition: open
+    title: "the \"move `devflow.toml` out\" advice drops the configured base, and the next `devflow start` forks from `develop` in silence"
+  - id: WR-84
+    severity: warning
+    disposition: open
+    title: "`init` still names a merge from `main` that cannot bring the planning files, and following it loops"
+  - id: WR-85
+    severity: warning
+    disposition: open
+    title: "`devflow start` now creates tags in the operator's repository"
+  - id: WR-86
+    severity: warning
+    disposition: open
+    title: "only `start` knows that `origin/<base>` can be a symbolic ref; `init` and `doctor` name a merge of a local branch as origin's"
+  - id: WR-87
+    severity: warning
+    disposition: open
+    title: "\"fetch the branch first\" does not work in the single-branch clone it is meant for"
+  - id: IN-90
+    severity: info
+    disposition: open
+    title: "a new test took the doc comment of the test below it"
   - id: WR-01
     severity: warning
     disposition: fixed
@@ -107,41 +131,47 @@ findings:
     severity: info
     disposition: fixed
     title: "OPERATIONS.md still promises the re-verify pass in places the fix did not reach"
-open: 0
-total: 26
-recorded: 2026-12-29T04:36:27.891Z
+open: 6
+total: 32
+recorded: 2026-12-29T18:51:26.820Z
 ---
 
 # Phase 56: Code Review Disposition
 
 | Finding | Severity | Disposition | Source |
 |---------|----------|-------------|--------|
-| WR-01 | warning | fixed | c4c1b76 (#655) |
-| WR-02 | warning | fixed | de8d5e5 (#655) |
-| WR-03 | warning | fixed | aad2a58 (#655) |
-| WR-51 | warning | fixed | 4769020, 24b1959 (#655) |
-| WR-52 | warning | fixed | a785bea (#655) |
-| WR-53 | warning | fixed | 8a34417 (#655) |
-| WR-54 | warning | fixed | f89ea13 (#655) |
-| WR-81 | warning | deferred | [auto] #656: the first case is fixed in 24b1959; the topic-branch case follows the letter of D-02 and needs the operator |
-| WR-82 | warning | fixed | 24b1959 (#655) |
-| IN-01 | info | fixed | f8819d5 (#655) |
-| IN-02 | info | fixed | f8819d5 (#655) |
-| IN-03 | info | fixed | f8819d5 (#655) |
-| IN-51 | info | fixed | f62cf13 (#655) |
-| IN-52 | info | fixed | f62cf13, 1b856a8; the autocrlf with safecrlf case is documented, not fixed (#655) |
-| IN-53 | info | fixed | f62cf13 (#655) |
-| IN-54 | info | fixed | f62cf13, 1b856a8 (#655) |
-| IN-55 | info | fixed | 4769020 (#655) |
-| IN-81 | info | fixed | 1b856a8 (#655) |
-| IN-82 | info | deferred | [auto] #656: needs a locked worktree whose directory is gone |
-| IN-83 | info | fixed | 1b856a8 (#655) |
-| IN-84 | info | deferred | [auto] #656: needs a refused commit and then a change at origin |
-| IN-85 | info | fixed | 1b856a8 (#655) |
-| IN-86 | info | fixed | 1b856a8 (#655) |
-| IN-87 | info | fixed | 1b856a8 (#655) |
-| IN-88 | info | deferred | [auto] #656: scan forms; no production use found for the builder form, the others not searched |
-| IN-89 | info | fixed | 1b856a8 (#655) |
+| WR-83 | warning | open | - |
+| WR-84 | warning | open | - |
+| WR-85 | warning | open | - |
+| WR-86 | warning | open | - |
+| WR-87 | warning | open | - |
+| IN-90 | info | open | - |
+| WR-01 | warning | fixed | c4c1b76 (#655) (not in the current review) |
+| WR-02 | warning | fixed | de8d5e5 (#655) (not in the current review) |
+| WR-03 | warning | fixed | aad2a58 (#655) (not in the current review) |
+| WR-51 | warning | fixed | 4769020, 24b1959 (#655) (not in the current review) |
+| WR-52 | warning | fixed | a785bea (#655) (not in the current review) |
+| WR-53 | warning | fixed | 8a34417 (#655) (not in the current review) |
+| WR-54 | warning | fixed | f89ea13 (#655) (not in the current review) |
+| WR-81 | warning | deferred | [auto] #656: the first case is fixed in 24b1959; the topic-branch case follows the letter of D-02 and needs the operator (not in the current review) |
+| WR-82 | warning | fixed | 24b1959 (#655) (not in the current review) |
+| IN-01 | info | fixed | f8819d5 (#655) (not in the current review) |
+| IN-02 | info | fixed | f8819d5 (#655) (not in the current review) |
+| IN-03 | info | fixed | f8819d5 (#655) (not in the current review) |
+| IN-51 | info | fixed | f62cf13 (#655) (not in the current review) |
+| IN-52 | info | fixed | f62cf13, 1b856a8; the autocrlf with safecrlf case is documented, not fixed (#655) (not in the current review) |
+| IN-53 | info | fixed | f62cf13 (#655) (not in the current review) |
+| IN-54 | info | fixed | f62cf13, 1b856a8 (#655) (not in the current review) |
+| IN-55 | info | fixed | 4769020 (#655) (not in the current review) |
+| IN-81 | info | fixed | 1b856a8 (#655) (not in the current review) |
+| IN-82 | info | deferred | [auto] #656: needs a locked worktree whose directory is gone (not in the current review) |
+| IN-83 | info | fixed | 1b856a8 (#655) (not in the current review) |
+| IN-84 | info | deferred | [auto] #656: needs a refused commit and then a change at origin (not in the current review) |
+| IN-85 | info | fixed | 1b856a8 (#655) (not in the current review) |
+| IN-86 | info | fixed | 1b856a8 (#655) (not in the current review) |
+| IN-87 | info | fixed | 1b856a8 (#655) (not in the current review) |
+| IN-88 | info | deferred | [auto] #656: scan forms; no production use found for the builder form, the others not searched (not in the current review) |
+| IN-89 | info | fixed | 1b856a8 (#655) (not in the current review) |
 
 Dispositions: `open` (recorded, not yet triaged), `fixed`, `skipped`, `deferred`.
 Set `deferred` by hand and put the reason in the Source cell; both are preserved. A `|` in the reason is kept as prose and escaped on the next run.
