@@ -679,4 +679,85 @@ fn doctor_start_and_init_name_the_same_way_out() {
         "base_branch = \"trunk\"\n"
     );
     assert_eq!(doctor_base(&home, root)["severity"], "ok");
+
+    // The rest has a local `develop` that is checked out and has the files.
+    let dir = tempfile::tempdir().unwrap();
+    let (origin, root) = (&dir.path().join("origin"), &dir.path().join("project"));
+    std::fs::create_dir(origin).unwrap();
+    gsd_repo(origin, "develop");
+    git(origin, &["branch", "trunk"]);
+    git(origin, &["branch", "main"]);
+    clone(origin, root);
+
+    // `devflow.toml` names a branch that only origin has. Making it is the way on.
+    write(root, "devflow.toml", "base_branch = \"trunk\"\n");
+    let command = "git branch trunk origin/trunk";
+    let named = format!("`{command}`");
+    assert_says(&doctor_base_repair(&home, root), &[&named]);
+    assert_says(&start_refusal(&home, root), &[&named]);
+    let text = refused(&home, &[], root);
+    assert_says(&text, &["`develop`", "`trunk`"]);
+    follow(root, &text, command);
+    git(root, &["switch", "-q", "trunk"]);
+    init_ok(&home, &[], root);
+    assert_eq!(
+        std::fs::read_to_string(root.join("devflow.toml")).unwrap(),
+        "base_branch = \"trunk\"\n"
+    );
+    git(root, &["switch", "-q", "develop"]);
+
+    // It names `main`, which only origin has too. That one must not be made.
+    write(root, "devflow.toml", "base_branch = \"main\"\n");
+    let repair = doctor_base_repair(&home, root);
+    assert_says(
+        &repair,
+        &["set `base_branch` in devflow.toml", "remove that line"],
+    );
+    let start = start_refusal(&home, root);
+    assert_says(&start, &["`main` is the production branch"]);
+    let text = refused(&home, &[], root);
+    assert_says(&text, &["`main`", "`develop`", &repair]);
+    for text in [&repair, &start, &text] {
+        assert_never_says(text, &["git branch main"]);
+    }
+    std::fs::remove_file(root.join("devflow.toml")).unwrap();
+    init_ok(&home, &[], root);
+
+    // It names the right base beside a value of the wrong type.
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    gsd_repo(root, "develop");
+    let quoted = "base_branch = \"develop\"\ncapture_retention = \"5\"\n";
+    write(root, "devflow.toml", quoted);
+    let fix = "correct devflow.toml";
+    for finding in &doctor_setup(&home, root)[..2] {
+        assert_eq!(finding["repair"], fix, "{finding}");
+    }
+    assert_says(&start_refusal(&home, root), &["devflow.toml"]);
+    assert_says(&refused(&home, &[], root), &[fix]);
+    let mut with_env = devflow(&home, &["init"], root);
+    with_env.env("DEVFLOW_BASE_BRANCH", "develop");
+    let before = snapshot(root);
+    let (ok, text) = run(with_env);
+    assert!(!ok && text.contains(fix), "{text}");
+    assert_eq!(snapshot(root), before, "{text}");
+    write(root, "devflow.toml", &quoted.replace("\"5\"", "5"));
+    init_ok(&home, &[], root);
+    assert_eq!(doctor_problems(&home, root), Vec::<String>::new());
+}
+
+/// The file may be kept from other users, so the one that replaces it is too.
+#[test]
+fn an_edited_devflow_toml_keeps_its_mode() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = HermeticHome::new();
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    gsd_repo(root, "develop");
+    write(root, "devflow.toml", "# mine\n");
+    let path = root.join("devflow.toml");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    init_ok(&home, &[], root);
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
 }
