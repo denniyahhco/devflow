@@ -504,6 +504,7 @@ seven of the ten (#174, #204, #206, 999.115, 999.116, 999.118, #200), plus 999.1
 - [x] Decision triage with a calibrated model and a decision ledger (TRIAGE) — Phase 54, complete 2026-11-27 (verification passed 133/133; unreleased)
 - [x] Failover generalized to any stage with rotation and utilization-aware routing (FAIL) — Phase 55, complete 2026-12-16 (verification passed 15/15 after UAT; unreleased)
 - [x] Auto-answer reach and calibration on evidence (inserted, no REQ IDs; #601, #570, #437, #545) — Phase 55.2, complete 2026-12-23 (first sign-off 2026-12-22; verification passed after UAT 8/8, repeated on the final build; unreleased)
+- [x] Set a project up with one command, fork one run from a named base, typed `wait --json` stops, and a Validate gate that says what approve does (inserted, no REQ IDs; #261, #186, #207, #423 part 1, #541, #459, #478, #479, #556) — Phase 56, complete 2026-12-28 (verification passed 138/138; not merged, unreleased)
 
 v3.0.0's ten items were all delivered; #185 (SUPV-01) moved to Validated at its close.
 
@@ -708,6 +709,9 @@ milestone audit (operator). 48 historical audit items acknowledged as deferred. 
 as 3.0.0; Phase 51 merged to `develop` (PR #234), 3.1.0 skipped. Core Value restated; SUPV-01, SURV-03/04
 and SUPV-03/04/05 moved to Validated (their footers had claimed it without writing the rows). Next:
 `/gsd-new-milestone` v4.0.*
+
+---
+*Last updated: 2026-12-28 after Phase 56 (devflow init and run chaining) — 18/18 plans; verification passed 138/138. `devflow init` sets a GSD project up (base branch, ignore rules, `devflow.toml`) and never pushes or switches branches; `doctor` checks that setup and names a fix for each failed check; `start --base` forks one run from a named branch; every git range names a full ref or a commit; `wait --json` gives each stop a `kind`; a Validate gate says what approve does for the evidence it opened with. The code review's nine warnings are fixed (#655) except one case of D-02 that needs the operator (#656). Not merged, unreleased. Next: Phase 57 (Multi-phase chaining).*
 
 ---
 *Last updated: 2026-12-23 after Phase 55.2 (Auto-answer reach and calibration on evidence, inserted) — 12/12 plans; verification passed after UAT (operator sign-off, 8 of 8 with the real Jev; tests 5 to 8 repeat the live proof on the final build a347c71). Jev decides on the thresholds set by hand in `devflow.toml` (0.96 / 0.37), a question with material impact goes to the operator, a random share tests Jev with its pick hidden, and 2 misses in the last 5 results start a 20-answer recalibration run. No threshold proposals. Unreleased. Next: Phase 56 (devflow init and run chaining).*
