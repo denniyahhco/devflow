@@ -86,6 +86,7 @@ fn decide(root: &Path, flag: Option<&str>) -> Result<Plan, Refusal> {
         .as_ref()
         .and_then(|(_, parsed)| parsed.base_branch.as_deref());
     let base = choose_base(root, flag, set)?;
+    let _ = settings_with_base(b"", &base);
     ensure_planning_config(root, &base)?;
     let settings = match (&settings, set) {
         (None, _) => {
@@ -106,6 +107,11 @@ fn decide(root: &Path, flag: Option<&str>) -> Result<Plan, Refusal> {
         head: head_commit(root),
         base,
     })
+}
+
+/// `bytes`, a `devflow.toml`, with `base` as its `base_branch`.
+fn settings_with_base(bytes: &[u8], _base: &str) -> Result<Option<Vec<u8>>, String> {
+    Ok(Some(bytes.to_vec()))
 }
 
 /// The branch phases start from (D-02): `flag`, else `set`, which is what `devflow.toml`
@@ -517,6 +523,8 @@ fn replace_settings(root: &Path, run_files: &Path, bytes: &[u8]) -> std::io::Res
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
+    use proptest::test_runner::{Config, TestError, TestRunner};
 
     /// D-05, D-08: the new file is the committed bytes, a newline when they lack one, and
     /// one line for each missing rule. Nothing else goes in, so a second run over the same
@@ -642,5 +650,238 @@ mod tests {
         git(root, &["update-ref", "refs/remotes/origin/away", "main"]);
         let text = refusal(Some("away"), None);
         assert!(text.contains("`git branch away origin/away`"), "{text}");
+    }
+
+    /// A project on `develop`, which has the planning files, with `settings` as its
+    /// `devflow.toml`.
+    fn project_with(settings: &[u8]) -> tempfile::TempDir {
+        let repo = tempfile::tempdir().unwrap();
+        crate::test_support::init_repo(repo.path());
+        commit_config(repo.path());
+        std::fs::write(repo.path().join(DEVFLOW_TOML), settings).unwrap();
+        repo
+    }
+
+    /// D-04: a file with another base, one the resolver cannot read and one git tracks are
+    /// for the operator to change. Only a `base_branch` at the top level counts as set.
+    #[test]
+    fn a_devflow_toml_init_cannot_edit_is_refused() {
+        const BROKEN: &str = "correct devflow.toml";
+        let rows: [(&[u8], &[&str]); 8] = [
+            (b"base_branch = \"trunk\"\n", &["`trunk`", "`develop`"]),
+            (b"[base_branch]\nname = \"develop\"\n", &[BROKEN]),
+            (b"capture_retention = \n", &["does not parse", BROKEN]),
+            (b"# \xff\xfe\n", &["cannot be read as text", BROKEN]),
+            (b"capture_retention = \"5\"\n", &["does not parse", BROKEN]),
+            (
+                b"base_branch = \"develop\"\ncapture_retention = \"5\"\n",
+                &["does not parse", BROKEN],
+            ),
+            (
+                b"base_branch = \"develop\"\nbase_branch = \"develop\"\n",
+                &[BROKEN],
+            ),
+            (
+                b"base_branch = \"main\"\n",
+                &["`develop`", "production branch", "remove that line"],
+            ),
+        ];
+        for (settings, says) in rows {
+            let repo = project_with(settings);
+            for flag in [None, Some("develop")] {
+                let shown = String::from_utf8_lossy(settings);
+                let refusal = decide(repo.path(), flag);
+                let text = refusal.expect_err(&shown).to_string();
+                for part in says {
+                    assert!(text.contains(part), "{shown:?}: no {part:?} in: {text}");
+                }
+            }
+        }
+
+        // `--base` against a branch that would do.
+        let repo = project_with(b"base_branch = \"develop\"\n");
+        git(repo.path(), &["branch", "topic"]);
+        let text = decide(repo.path(), Some("topic"))
+            .expect_err("another value")
+            .to_string();
+        assert!(
+            text.contains("`develop`") && text.contains("`topic`"),
+            "{text}"
+        );
+
+        for tracked in ["", "capture_retention = 5\n"] {
+            let repo = project_with(tracked.as_bytes());
+            git(repo.path(), &["add", "-f", DEVFLOW_TOML]);
+            git(repo.path(), &["commit", "-q", "-m", "settings"]);
+            let text = decide(repo.path(), None).expect_err("tracked").to_string();
+            for part in [
+                "git tracks devflow.toml",
+                "`base_branch = \"develop\"`",
+                "commit",
+            ] {
+                assert!(text.contains(part), "no {part:?} in: {text}");
+            }
+        }
+
+        let elsewhere = b"[other]\nbase_branch = \"trunk\"\n";
+        let repo = project_with(elsewhere);
+        let plan = decide(repo.path(), None).expect("a key in another table");
+        let line = b"base_branch = \"develop\"\n";
+        assert_eq!(plan.settings, Some([&line[..], elsewhere].concat()));
+        let repo = project_with(line);
+        assert_eq!(decide(repo.path(), None).expect("set").settings, None);
+    }
+
+    /// T-56-34: a link is not replaced by a file, not even one that points nowhere.
+    #[test]
+    fn a_symlinked_devflow_toml_is_refused() {
+        for target in ["settings.toml", "nowhere.toml"] {
+            let repo = project_with(b"");
+            let root = repo.path();
+            std::fs::remove_file(root.join(DEVFLOW_TOML)).unwrap();
+            std::fs::write(root.join("settings.toml"), "capture_retention = 5\n").unwrap();
+            std::os::unix::fs::symlink(target, root.join(DEVFLOW_TOML)).unwrap();
+            let text = decide(root, None).expect_err(target).to_string();
+            assert!(text.contains("symbolic link"), "{text}");
+        }
+    }
+
+    const BOM: &str = "\u{feff}";
+
+    /// A `devflow.toml` without a top-level `base_branch`: keys and comments, then tables,
+    /// some of which hold that key or its text, with either line ending, with and without a
+    /// BOM and a last newline.
+    fn document() -> impl Strategy<Value = String> {
+        let top = prop::sample::select(vec![
+            "# a comment",
+            "",
+            "# base_branch = \"no\"",
+            "capture_retention = 7",
+            "external_verify_enabled = false",
+            "\"base branch\" = 'no'",
+            "note = \"\"\"\nbase_branch = \"no\"\n\"\"\"",
+            "list = [\n  1, # one\n  2,\n]",
+        ]);
+        let table = prop::sample::select(vec![
+            "[other]\nbase_branch = \"no\"",
+            "[a.b]",
+            "[[rule]]\nid = \"é\"\n[[rule]]\nbase_branch = 1",
+            "# base_branch",
+        ]);
+        let lines = prop::collection::btree_set(top, 0..6);
+        let tables = prop::collection::btree_set(table, 0..4);
+        (lines, tables, any::<(bool, bool, bool)>()).prop_map(
+            |(lines, tables, (bom, crlf, last_newline))| {
+                let parts: Vec<_> = lines.into_iter().chain(tables).collect();
+                let mut text = parts.join("\n");
+                if last_newline {
+                    text.push('\n');
+                }
+                if crlf {
+                    text = text.replace('\n', "\r\n");
+                }
+                format!("{}{text}", if bom { BOM } else { "" })
+            },
+        )
+    }
+
+    /// A branch name that git and DevFlow both accept.
+    fn branch_name() -> impl Strategy<Value = String> {
+        let part = prop::sample::select(vec![
+            "a", "trunk", "é", "日本", "\"", "'", "'''", "\"\"\"", "/", "-", ".", "{", "}", "$",
+            "#", "=", "@", "\u{a0}", "true",
+        ]);
+        prop::collection::vec(part, 1..7)
+            .prop_map(|parts| parts.concat())
+            .prop_filter("no legal base name", |name| is_legal(name))
+    }
+
+    fn is_legal(name: &str) -> bool {
+        // The temp directory is no repository, so git expands no `@{-1}` there.
+        let out = devflow_core::test_support::git_command(&std::env::temp_dir())
+            .args(["check-ref-format", "--branch", name])
+            .output()
+            .unwrap();
+        out.status.success() && devflow_core::config::validate_base_branch(name).is_ok()
+    }
+
+    /// Whether `edit` puts `name` where the production resolver finds it, and adds one line
+    /// and nothing else.
+    fn reads_back(
+        root: &Path,
+        edit: fn(&str, &str) -> String,
+        text: &str,
+        name: &str,
+    ) -> Result<(), TestCaseError> {
+        let edited = edit(text, name);
+        std::fs::write(root.join(DEVFLOW_TOML), &edited).unwrap();
+        let resolved = devflow_core::config::base_branch(root);
+        prop_assert_eq!(
+            resolved,
+            Ok(devflow_core::config::ResolvedBaseBranch {
+                value: name.to_string(),
+                source: devflow_core::config::BaseBranchSource::ConfigFile,
+            }),
+            "{:?}",
+            edited
+        );
+        let bom = if edited.starts_with(BOM) { BOM } else { "" };
+        let after = edited[bom.len()..].split_once('\n').map(|(_, rest)| rest);
+        let original = after.map(|rest| format!("{bom}{rest}"));
+        prop_assert_eq!(original.as_deref(), Some(text));
+        Ok(())
+    }
+
+    /// D-25, T-56-33: for any `devflow.toml` without a `base_branch` that the production
+    /// resolver accepts, and any legal branch name, the resolver gives that name after the
+    /// edit, and without the inserted line the file is what it was, byte for byte. Control:
+    /// the same property over an edit that does not quote the name finds a counterexample.
+    #[test]
+    fn an_inserted_base_branch_reads_back_and_comes_out_clean() {
+        const NAME: &str = "init::tests::an_inserted_base_branch_reads_back_and_comes_out_clean";
+        // The resolver reads `DEVFLOW_BASE_BRANCH` before the file; empty is unset.
+        if !devflow_core::test_support::in_child_test(NAME) {
+            let path_dir = crate::test_support::agent_free_git_only_path_dir();
+            let output = crate::test_support::run_hermetic_test_in_child(
+                NAME,
+                path_dir.path(),
+                &[("DEVFLOW_BASE_BRANCH", std::ffi::OsStr::new(""))],
+            );
+            devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let edit: fn(&str, &str) -> String = |text, name| {
+            let edited = settings_with_base(text.as_bytes(), name);
+            let edited = edited.expect("a file init edits").expect("an edit");
+            String::from_utf8(edited).unwrap()
+        };
+        let unquoted: fn(&str, &str) -> String =
+            |text, name| format!("base_branch = {name}\n{text}");
+        let check = |edit| {
+            let mut runner = TestRunner::new(Config {
+                cases: 64,
+                failure_persistence: None,
+                ..Config::default()
+            });
+            runner.run(&(document(), branch_name()), |(text, name)| {
+                reads_back(root, edit, &text, &name)
+            })
+        };
+
+        for name in ["a'b", "a\"b", "a'b\"c", "'''\"\"\"", "日本/é", "\u{a0}x"] {
+            assert!(is_legal(name), "{name}");
+            for text in ["", BOM, "[t]\r\n"] {
+                let result = reads_back(root, edit, text, name);
+                assert!(result.is_ok(), "{name:?} in {text:?}: {result:?}");
+            }
+        }
+        check(edit).unwrap();
+        let control = check(unquoted);
+        assert!(
+            matches!(control, Err(TestError::Fail(..))),
+            "the control found no counterexample: {control:?}"
+        );
     }
 }
