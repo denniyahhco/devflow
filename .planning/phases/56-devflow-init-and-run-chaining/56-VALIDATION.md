@@ -139,6 +139,24 @@ These fixes came after the plans, so the map above does not list them. All are a
 | 17 | `init::tests::a_branch_name_is_read_back_as_git_has_it` (property), `init_takes_a_base_whose_name_ends_in_a_no_break_space` |
 | D-02 (#656, WR-81) | `init::tests::the_base_choice_follows_the_order`, `planning_files_that_wait_at_origin_are_merged_and_not_made_again` |
 
+### By finding of the second external review (#659, quick task 261229-ea1)
+
+All automated and ✅ green. Decision A replaces the base choice that #656 and #658 had, and the D-02 tests above were
+changed to it.
+
+| Finding | Test |
+|---------|------|
+| A (D-02) | `init::tests::the_base_choice_follows_the_order`, `init_takes_no_branch_but_develop_on_its_own` |
+| B, 1 | `setup::tests::an_untracked_devflow_toml_is_named_exactly_when_git_would_replace_it`, `no_command_of_init_or_doctor_replaces_an_untracked_devflow_toml`, `preflight::tests::no_command_of_start_replaces_an_untracked_devflow_toml`, `discard_names_the_devflow_toml_its_switch_would_replace` |
+| 2 | `a_merge_that_would_not_bring_the_planning_files_is_not_named` |
+| 3 | `preflight::tests::a_symbolic_tracking_ref_is_not_fetched_into` |
+| 4 | `preflight::tests::the_currency_commands_for_a_base_named_at_move_only_that_base`, `setup::tests::a_merge_is_named_exactly_when_the_base_is_behind` (property), `no_command_switches_to_a_base_named_at`, `discard_names_no_switch_to_a_base_named_at` |
+| 5 | `setup::tests::a_rule_for_another_name_covers_no_run_directory`, `a_rule_named_x_hides_no_run_file` |
+| 6, 7 | `nested_and_unusual_names_are_judged_by_the_bases_rules`, `init::tests::a_path_is_covered_exactly_when_git_would_ignore_it` (property), `pipeline_outcomes::tests::the_exact_read_names_paths_as_git_has_them` |
+| 8 | `pipeline_gate::tests::a_finished_run_records_its_stage`, `pipeline_launch::tests::a_failed_resume_launch_records_its_stage` |
+| 9 | `the_merge_from_main_runs_where_develop_is_checked_out` |
+| 10 | `setup::tests::a_git_error_names_the_verb` |
+
 Failing controls: write each new case first and watch it fail on its message. For D-14 the control is the tag on a different commit: with a tag on the
 branch's own commit the test passes with the bug in place. For the nested ignore file the control is the same file without its `!` rule, and for the
 retry it is the count of each line, not the count of commits.
@@ -236,3 +254,23 @@ Checked at `eb234b9`, which has the 17 fixes of #658 and the new D-02 case:
 - **Known limits, not counted as gaps:** the fix summary lists what each fix leaves out. One can still give a wrong result:
   a rule that takes back a single file in a nested run directory (`.devflow/*` with `!.devflow/keep`) leaves that file
   counted as covered.
+
+## Validation Audit 2026-12-29 (Validate stage, after the second review's fixes)
+
+| Metric | Count |
+|--------|-------|
+| Gaps found | 0 |
+| Resolved | 0 |
+| Escalated | 0 |
+
+Checked at `5bf7fb7`, which has decisions A and B and the ten fixes of #659:
+
+- **Full suite (`scripts/check.sh all`): exit 0.** 3887 passed, 0 failed, 61 skipped; fmt, clippy and the doctests passed.
+- **Plan tests:** 193 of the 194 named tests passed in that run; the other is the replaced one named above.
+- **Fix tests:** all 21 tests in the table for the second review passed in that run.
+- **Manual check, repeated because `init` changed:** in a throwaway repository with only `main`, `init` refused and named
+  `git switch -c develop refs/heads/main`; after it, `init`, `doctor` (every setup check ok) and
+  `start --phase 1 --mode auto --dry-run` exited 0. This used the debug build of `5bf7fb7`, not an installed release binary.
+- **Not run in this stage:** the semver checks (the fix summary has 208 of 208 passed; `crates/devflow-core` has not
+  changed since `58eb1a1`) and `scripts/check-in-container.sh` (the push runs it).
+- **Known limits, not counted as gaps:** the fix summary lists what each fix leaves out.
