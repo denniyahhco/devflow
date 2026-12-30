@@ -174,11 +174,20 @@ fn check_script_pins_snapshots_against_env_override() {
         .copied()
         .filter(|l| l.contains("cargo nextest run --workspace"))
         .collect();
+    // The scans run first with the same pins and a filter (#667); the gate's run has none.
+    let (scans, nextest): (Vec<&str>, Vec<&str>) =
+        nextest.into_iter().partition(|l| l.contains(" -E "));
+    assert_eq!(scans.len(), 1, "expected one filtered run: {scans:?}");
+    assert_eq!(
+        scans[0].strip_suffix(" -E \"$SCANS\""),
+        nextest.first().copied(),
+        "the scans must run with the gate's own flags"
+    );
     assert_eq!(
         nextest.len(),
         1,
-        "{} must contain exactly ONE `cargo nextest run --workspace` invocation \
-         line, the gate's test run (54.5 D-07; comments, `echo` banners and the \
+        "{} must contain exactly ONE unfiltered `cargo nextest run --workspace` \
+         invocation line, the gate's test run (54.5 D-07; comments, `echo` banners and the \
          usage block excluded). Zero means the gate no longer runs nextest or the \
          first-word anchor no longer matches; two means a second, possibly \
          unpinned, run was added. Found: {nextest:?}",

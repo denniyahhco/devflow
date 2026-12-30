@@ -211,7 +211,8 @@ scores are at or above their thresholds, Jev would decide the question, and it
 goes through two more steps:
 
 1. **Material impact.** A second Jev call scores how much the answer affects the
-   project's architecture or primary functionality. At or above
+   project's architecture or primary functionality, or the safety of someone's
+   work or data. At or above
    `impact_threshold` the question goes to you as `material_impact`, however
    sure Jev is of the option. When the impact cannot be scored it goes to you as
    `impact_check_failed`.
