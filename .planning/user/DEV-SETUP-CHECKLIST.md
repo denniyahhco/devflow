@@ -481,6 +481,11 @@ Where the two diverge, `CONTRIBUTING.md` wins; update it first, then this file.
   exit 2 otherwise), every exported `FLAKE_*` forwarded, and an absolute `FLAKE_SCRATCH` mounted at
   its own path. It relies on rootless docker: files the container's root writes into that mount are
   owned by the host user, so the host can delete them. Every other target keeps the gate's run.
+- [ ] **[PATTERN]** `check-in-container.sh` takes a turn in the host's `buildq` first when that command is on
+  `PATH` (PR #663): the pre-push check then waits behind other repositories' builds instead of competing with
+  them. Not for `exec` rows, and not under `BUILDQ=off`, which the script checks itself. The test harness
+  (`Stub::command` in `flake_loop_harness.rs`) sets `BUILDQ=off`, so no test joins the real queue. Known limit:
+  the turn comes before the container lock (#671).
 
 ## 6. Claude Code / agent tooling — mostly [GLOBAL], currently unversioned
 
