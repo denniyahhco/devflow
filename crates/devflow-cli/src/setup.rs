@@ -373,40 +373,11 @@ pub(crate) fn settings_aside(
     }
     let has_one = |at: &&Revision| has_settings(checkout, at).unwrap_or(false);
     let theirs = incoming.iter().find(has_one)?;
-    let base = lost_base(checkout, incoming.iter().filter(has_one)).map(|base| {
-        format!(
-            "; yours names the base `{base}`, so give `devflow start` and `devflow init` \
-             `--base {}` until the `{DEVFLOW_TOML}` there names it",
-            shell_word(&base)
-        )
-    });
     Some(format!(
         "move `{DEVFLOW_TOML}` out of {place} (git does not track it there, `{theirs}` has its \
-         own, and git can replace yours without asking; what you still want of its settings you \
-         can take over afterwards{})",
-        base.unwrap_or_default()
+         own, and git can replace yours without asking; what you still want of its settings, a \
+         `base_branch` above all, you can take over afterwards)"
     ))
-}
-
-/// The base that the `devflow.toml` in `checkout` names, when the one of any of `incoming` in
-/// its place would make it another, or cannot be read. `start` then takes that other base, the
-/// default one without a word (#662).
-fn lost_base<'a>(
-    checkout: &Path,
-    mut incoming: impl Iterator<Item = &'a Revision>,
-) -> Option<String> {
-    let (_, mine) = read_settings(checkout).ok()??;
-    let mine = mine.base_branch?;
-    let keeps_it = |at: &Revision| {
-        let theirs = git_read(checkout, &["show", &format!("{at}:{DEVFLOW_TOML}")]);
-        let theirs = theirs.ok().and_then(|bytes| String::from_utf8(bytes).ok());
-        let theirs = theirs.and_then(|text| parse_settings(&text).ok());
-        theirs.is_some_and(|theirs| {
-            let base = theirs.base_branch.as_deref();
-            base.unwrap_or(devflow_core::config::DEVELOP) == mine
-        })
-    };
-    incoming.any(|at| !keeps_it(at)).then_some(mine)
 }
 
 /// Where a printed command that joins `joined` to `base` runs, and what [`settings_aside`] says
@@ -2174,54 +2145,6 @@ mod tests {
         let done = (pushed, merged, made);
         assert_eq!(done, (true, vec![true, true], true), "{}", wrong.join("\n"));
         assert_eq!(wrong, [""; 0]);
-    }
-
-    /// WR-83 of #662, over every pair of files that can come in: the words about the file say
-    /// which base it names exactly when it names one and what replaces it would make the base
-    /// another, or cannot be read. A file that names none changes no base.
-    #[test]
-    fn the_base_a_moved_devflow_toml_names_is_said_exactly_when_it_is_lost() {
-        const NOTE: &str = "yours names the base";
-        // What each file's text makes the base: `None` where it cannot be known.
-        let files = [
-            ("capture_retention = 7\n", Some("develop")),
-            ("base_branch = \"develop\"\n", Some("develop")),
-            ("base_branch = \"trunk\"\n", Some("trunk")),
-            ("base_branch = \"wip;$x\"\n", Some("wip;$x")),
-            ("base_branch = [\n", None),
-        ];
-        let project = set_up_project();
-        let root = project.path();
-        std::fs::write(root.join(".git/info/exclude"), "devflow.toml\n").unwrap();
-        let branch = |number: usize| format!("theirs-{number}");
-        for (number, (theirs, _)) in files.iter().enumerate() {
-            git(root, &["switch", "-q", "-c", &branch(number), "develop"]);
-            write_settings(root, theirs);
-            git(root, &["add", "-f", "devflow.toml"]);
-            git(root, &["commit", "-q", "-m", "theirs"]);
-        }
-        git(root, &["switch", "-q", "develop"]);
-        let revisions: Vec<_> = (0..files.len())
-            .map(|number| Revision::local_branch(&branch(number)))
-            .collect();
-
-        for (mine, my_base) in files {
-            write_settings(root, mine);
-            let names_one = my_base.filter(|_| mine.contains("base_branch"));
-            for (first, (_, one)) in files.iter().enumerate() {
-                for (second, (_, other)) in files.iter().enumerate() {
-                    let incoming = [revisions[first].clone(), revisions[second].clone()];
-                    let text = settings_aside(root, "here", &incoming).unwrap();
-                    let lost = names_one.filter(|_| *one != my_base || *other != my_base);
-                    let case = format!("{mine:?} for {one:?} and {other:?}: {text}");
-                    assert_eq!(text.contains(NOTE), lost.is_some(), "{case}");
-                    if let Some(base) = lost {
-                        let flag = format!("`--base {}`", shell_word(base));
-                        assert!(text.contains(&flag), "{case}");
-                    }
-                }
-            }
-        }
     }
 
     /// The invariant of #659 B, over every state: a text that names a merge says to move

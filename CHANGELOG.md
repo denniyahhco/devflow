@@ -53,8 +53,8 @@
   where git keeps no reflog (`core.logAllRefUpdates=false`), because `start` cannot tell there that they are its own
   (#655)
 - `devflow start` sees that origin's base branch moved also in a clone whose fetch refspec leaves that branch out, such as
-  a `--single-branch` one. Its fetch now updates `origin/<base>` there, and creates no tags, so `start` can refuse a
-  base as behind or diverged where it only warned (#658, #662)
+  a `--single-branch` one. Its fetch now updates `origin/<base>` there and no other ref, so `start` can refuse a base
+  as behind or diverged where it only warned (#658, #661, #662)
 - The refusal of a diverged base no longer names `git reset --hard`, which moved whatever branch was checked out. It
   names `git branch -f <base>`, which moves only the base (#658)
 - The git commands DevFlow prints to repair a base name branches by their full ref, so a tag of the same name does not
@@ -65,9 +65,8 @@
   refuses the switch and names the file (#658)
 - The refusals of a stale or diverged base, and of a `devflow discard` whose branch is checked out, no longer print a
   command that would replace your untracked `devflow.toml`. Git does that without a word where the file is ignored and
-  the base or `origin/<base>` has one. They now ask you to move yours aside first (#659). When yours names the base
-  and the other file does not, they say so, and `start` names `devflow start --base <base>` as the command to run again.
-  The plain command would fork from `develop` without a word (#662)
+  the base or `origin/<base>` has one. They now ask you to move yours aside first (#659). The refusals of `start` end on
+  running it again with `--base <base>`, because a plain `start` could then fork from `develop` without a word (#662)
 - For a base named `@`, which git reads as `HEAD`, the same refusals no longer name a `git checkout` or `git switch`. A
   merge or rebase after that checkout changed whatever branch was checked out (#659)
 
