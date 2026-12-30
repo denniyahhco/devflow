@@ -9,11 +9,15 @@ git clone https://github.com/denniyahh/devflow.git
 cd devflow
 cargo build
 scripts/install-nextest.sh   # the pinned, checksum-verified cargo-nextest the gate runs
-scripts/check.sh test        # the gate: cargo nextest run --workspace, then the doctests
+scripts/check.sh test        # the gate: the source scans, cargo nextest run --workspace, then the doctests
 ```
 
 The gate runs every test in its own process under cargo-nextest. Plain `cargo test` is still a
 valid local runner, but it is not the gate: it shares one process per test binary.
+
+`scripts/check.sh scans` runs the main tests that compare the source tree with hand-kept lists, and those tests' own
+tests. Run it before a commit: a change in one file can fail such a test in another. The gate runs them first and
+stops if one fails.
 
 Flaky tests are measured with `scripts/flake-loop.sh`, which repeats one named test a counted number of times under a
 pinned load and a wall-time cap and writes a one-line result, and `scripts/flake-campaign.sh`, which runs a queue of
@@ -160,7 +164,7 @@ environment without installing Rust locally.
 # Build
 cargo build
 
-# Run all tests the way the gate does (cargo nextest run --workspace + doctests)
+# Run all tests the way the gate does (source scans, cargo nextest run --workspace, doctests)
 scripts/check.sh test
 
 # Quick local run (needs scripts/install-nextest.sh once; plain `cargo test` also works)
@@ -304,7 +308,7 @@ crates/
 **Required checks** — a PR must pass all five CI jobs before it can merge
 (mirrors [`.github/workflows/ci.yml`](.github/workflows/ci.yml) and [`.github/workflows/devcontainer.yml`](.github/workflows/devcontainer.yml)):
 
-- `scripts/check.sh test` (`cargo nextest run --workspace` with `--retries 0`, then `cargo test --workspace --doc`)
+- `scripts/check.sh test` (the source scans, `cargo nextest run --workspace` with `--retries 0`, then `cargo test --workspace --doc`)
 - `cargo clippy --workspace --all-targets -- -D warnings`
 - `cargo fmt --check`
 - `Build + test in devcontainer`
