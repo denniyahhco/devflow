@@ -566,10 +566,11 @@ fn ask_tool_definition() -> Value {
                 "kind": {
                     "type": "string",
                     "enum": ["decision", "blocking-human", "discuss"],
-                    "description": "`blocking-human`: only the operator may answer, never \
-                        Jev or a standing answer. Use it when the choice is the operator's \
-                        alone, such as deleting or overwriting work. `discuss`: a question \
-                        raised while discussing a phase. `decision`: any other choice."
+                    "description": "`blocking-human`: waits for an answer at the gate; \
+                        Jev and standing answers never answer it. Use it when the choice is \
+                        the operator's alone, such as deleting or overwriting work. \
+                        `discuss`: a question raised while discussing a phase. \
+                        `decision`: any other choice."
                 },
                 "recommended": { "type": "string", "description": "An offered option's id." },
                 "question_id": {
@@ -2131,17 +2132,18 @@ mod tests {
     /// #652: an agent wrote "this is your call" into a `decision`, which Jev may
     /// answer. Nothing had told it which kind keeps a question with the operator.
     #[test]
-    fn the_tool_says_which_kind_only_the_operator_answers() {
+    fn the_tool_says_which_kind_is_never_auto_answered() {
         let kind = &ask_tool_definition()["inputSchema"]["properties"]["kind"];
         let description = kind["description"].as_str().expect("a description");
         for value in kind["enum"].as_array().expect("the kinds") {
             let named = format!("`{}`:", value.as_str().expect("a kind"));
             assert!(description.contains(&named), "{named} {description}");
         }
-        assert!(
-            description.contains("only the operator may answer"),
-            "{description}"
-        );
+        // The promise belongs to this kind: one sentence, from its name to its use.
+        let promise = "`blocking-human`: waits for an answer at the gate; Jev and standing \
+                       answers never answer it. Use it when the choice is the operator's alone, \
+                       such as deleting or overwriting work.";
+        assert!(description.contains(promise), "{description}");
     }
 
     #[test]

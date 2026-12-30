@@ -50,7 +50,7 @@ pub const DEFAULT_AUDIT_RATE: f64 = 0.1;
 
 /// The least impact score that sends a would-decide question to the operator
 /// as `material_impact`: the value the operator froze on 2026-12-21 against
-/// the labelled questions (Phase 55.2 D-14).
+/// the labelled questions (Phase 55.2 D-14), kept when the statement changed (#652).
 pub const DEFAULT_IMPACT_THRESHOLD: f64 = 0.5;
 
 /// 2^-53: scales the top 53 bits of a hash into [0, 1).

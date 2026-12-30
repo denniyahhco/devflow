@@ -41,9 +41,9 @@
   `devflow cleanup` and `devflow discard` keep the phase's branch and say that the merge cannot be checked, also with
   `--delete-unmerged-branch`, until the base is recreated (#186)
 - The refusals of a stale or diverged base name a command that works while another worktree has the base checked out
-- Jev no longer decides a question about deleting or overwriting work: the impact check now covers the safety of work and
-  data, so such a question goes to you. The `devflow_ask` tool tells agents that a `blocking-human` question is never
-  auto-answered (#652)
+- The impact check also covers the safety of work and data, so a question about deleting or overwriting work normally goes
+  to you instead of being decided by Jev. It is a score, not a guarantee. The `devflow_ask` tool tells agents that a
+  `blocking-human` question is never auto-answered (#652)
 
 ### Fixed
 
