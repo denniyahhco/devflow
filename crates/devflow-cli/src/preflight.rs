@@ -3516,6 +3516,8 @@ mod tests {
     /// clone's `remote.origin.fetch` leaves it out: in a clone of another branch only, with the
     /// refspec removed, and after the remote's branch was rewritten, which needs the `+`.
     /// Control: the fetch without a destination succeeds and moves no remote-tracking ref.
+    /// A tag at origin on the fetched commit stays there (#662). Control: the same fetch, but
+    /// free to follow tags, brings it.
     #[test]
     fn a_moved_base_is_seen_when_the_fetch_refspec_leaves_it_out() {
         const TRACKING: &str = "refs/remotes/origin/develop";
@@ -3544,6 +3546,7 @@ mod tests {
             } else {
                 advance_remote(remote.path(), "f2.txt");
             }
+            run_git(remote.path(), &["update-ref", "refs/tags/v9", "HEAD"]);
 
             let tracking = || {
                 let shown = devflow_core::test_support::git_command(root)
@@ -3561,6 +3564,18 @@ mod tests {
                 commit_of(remote.path(), "refs/heads/develop"),
                 "{case}"
             );
+
+            let tags = || {
+                let shown = devflow_core::test_support::git_command(root)
+                    .args(["tag", "--list"])
+                    .output();
+                String::from_utf8(shown.unwrap().stdout).unwrap()
+            };
+            assert_eq!(tags(), "", "{case}: the check created a tag");
+            run_git(root, &["update-ref", "-d", TRACKING]);
+            let follows = format!("+refs/heads/develop:{TRACKING}");
+            run_git(root, &["fetch", "-q", "origin", &follows]);
+            assert_eq!(tags(), "v9\n", "control, {case}");
         }
     }
 
@@ -4778,6 +4793,33 @@ mod tests {
                 let touches_no_file = number == 1;
                 assert_eq!(kept, heeds || touches_no_file, "{case}: {message}");
                 assert!(ensure_base_ref_current(root, "develop").is_ok(), "{case}");
+            }
+        }
+    }
+
+    /// WR-83 of #662: a refusal that has `devflow.toml` moved away, or that is about any base but
+    /// the default, names the base in the command to run again. The file or a `--base` may be all
+    /// that named it, and `start` then forks from `develop` without a word. Control: for
+    /// `develop` with no file to move, the plain command.
+    #[test]
+    fn the_command_to_run_again_keeps_the_base() {
+        let place = BaseHolder::UnderRoot(PathBuf::from("."));
+        for (base, aside, again) in [
+            ("develop", None, "`devflow start`"),
+            ("develop", Some("move it"), "`devflow start --base develop`"),
+            ("trunk", None, "`devflow start --base trunk`"),
+            ("trunk", Some("move it"), "`devflow start --base trunk`"),
+            ("wip;$x", None, "`devflow start --base 'wip;$x'`"),
+        ] {
+            let remote = format!("origin/{base}");
+            for holder in [&place, &BaseHolder::Nowhere, &BaseHolder::Gone] {
+                for message in [
+                    stale_base_message(base, &remote, 1, holder, aside),
+                    diverged_base_message(base, &remote, holder, aside),
+                ] {
+                    let end = format!(", then re-run {again}.");
+                    assert!(message.ends_with(&end), "{base}, {aside:?}: {message}");
+                }
             }
         }
     }
