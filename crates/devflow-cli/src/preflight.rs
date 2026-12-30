@@ -522,7 +522,27 @@ pub(crate) enum BaseRefCurrency {
 /// on correct work, and an offline machine is correct work).
 #[cfg(test)]
 pub(crate) fn base_ref_currency(project_root: &Path, base: &str) -> BaseRefCurrency {
-    base_ref_currency_to(&mut std::io::stdout(), project_root, base)
+    base_ref_currency_to(&mut std::io::stdout(), project_root, base).0
+}
+
+/// The commits that [`base_ref_currency_to`] compared. Its answer is about these, and either ref
+/// can be at another one by the time a caller acts on it (#653).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ComparedTips {
+    local: Revision,
+    remote: Revision,
+}
+
+/// The commit that the ref `at` is at, or `None` when git names none.
+fn tip_of(project_root: &Path, at: &Revision) -> Option<Revision> {
+    let out = git_command(project_root)
+        .args(["rev-parse", "--verify", "--quiet", at.as_str()])
+        .output()
+        .ok()
+        .filter(|out| out.status.success())?;
+    Some(Revision::commit(
+        String::from_utf8_lossy(&out.stdout).trim(),
+    ))
 }
 
 /// How long the base-ref `git fetch` may run before it is killed and treated as a
@@ -533,12 +553,13 @@ pub(crate) fn base_ref_currency(project_root: &Path, base: &str) -> BaseRefCurre
 /// comparison against whatever the remote-tracking ref holds).
 pub(crate) const BASE_REF_FETCH_BOUND: Duration = Duration::from_secs(10);
 
-/// [`base_ref_currency`] with its operator output sent to `out`.
+/// [`base_ref_currency`] with its operator output sent to `out`, and the commits it compared,
+/// `None` when there were not two.
 fn base_ref_currency_to(
     out: &mut dyn std::io::Write,
     project_root: &Path,
     base: &str,
-) -> BaseRefCurrency {
+) -> (BaseRefCurrency, Option<ComparedTips>) {
     base_ref_currency_within(out, project_root, base, BASE_REF_FETCH_BOUND)
 }
 
@@ -627,7 +648,7 @@ fn base_ref_currency_within(
     project_root: &Path,
     base: &str,
     bound: Duration,
-) -> BaseRefCurrency {
+) -> (BaseRefCurrency, Option<ComparedTips>) {
     // The name an operator reads, and the two refs git compares.
     let remote_name = format!("{ORIGIN}/{base}");
     let local = Revision::local_branch(base);
@@ -645,7 +666,7 @@ fn base_ref_currency_within(
                  `{ORIGIN}` again",
                 shell_word(remote.as_str())
             );
-            return BaseRefCurrency::Undeterminable;
+            return (BaseRefCurrency::Undeterminable, None);
         }
         TrackingRef::Unknown => false,
     };
@@ -657,14 +678,14 @@ fn base_ref_currency_within(
         );
     }
 
-    let ref_exists = git_command(project_root)
-        .args(["rev-parse", "--verify", "--quiet", remote.as_str()])
-        .output()
-        .map(|out| out.status.success())
-        .unwrap_or(false);
-    if !ref_exists {
-        return BaseRefCurrency::Undeterminable;
-    }
+    // Each ref is read once, before the first comparison. Every comparison is of these commits,
+    // and so is the write that follows a `Behind`: the answer then holds for what is written.
+    let Some(remote) = tip_of(project_root, &remote) else {
+        return (BaseRefCurrency::Undeterminable, None);
+    };
+    let Some(local) = tip_of(project_root, &local) else {
+        return (BaseRefCurrency::Diverged, None);
+    };
 
     let is_ancestor = |ancestor: &Revision, descendant: &Revision| {
         git_command(project_root)
@@ -677,7 +698,7 @@ fn base_ref_currency_within(
     let local_is_ancestor_of_remote = is_ancestor(&local, &remote);
     let remote_is_ancestor_of_local = is_ancestor(&remote, &local);
 
-    match (local_is_ancestor_of_remote, remote_is_ancestor_of_local) {
+    let currency = match (local_is_ancestor_of_remote, remote_is_ancestor_of_local) {
         (true, true) => BaseRefCurrency::Current,
         (false, true) => BaseRefCurrency::Ahead,
         (false, false) => BaseRefCurrency::Diverged,
@@ -696,7 +717,8 @@ fn base_ref_currency_within(
                 .unwrap_or(0);
             BaseRefCurrency::Behind { count }
         }
-    }
+    };
+    (currency, Some(ComparedTips { local, remote }))
 }
 
 /// Where a base branch is checked out, for the texts that tell an
@@ -879,6 +901,17 @@ fn start_again(base: &str) -> String {
     )
 }
 
+/// The refusal when `base` moved after it was compared with origin's. It names no repair: what
+/// was compared is not what `base` is now, and a command for a base that is only behind could
+/// drop the new commit (#653).
+fn moved_base_message(base: &str, remote_ref: &str) -> String {
+    format!(
+        "`{base}` changed while `devflow start` compared it with `{remote_ref}`, so `start` left \
+         it as it is and created nothing. Wait until nothing else changes `{base}`, {}.",
+        start_again(base)
+    )
+}
+
 /// How to join origin's commits to a `base` that git does not switch to and no worktree has: a
 /// worktree can have such a branch, and in words, because no one command does it.
 pub(crate) fn join_in_a_worktree(base: &str) -> String {
@@ -1048,14 +1081,15 @@ fn origin_is_configured(project_root: &Path) -> Option<bool> {
 ///
 /// The `Behind` arm implements the operator's 2026-07-27 adjudication
 /// (999.51/D-18a): fast-forward when it is safe to do so, else refuse
-/// loudly. `Behind` establishes losslessness at the instant it was read — it
-/// says nothing about the instant of the write, since another writer, a
-/// hook, or a concurrent `devflow` may move `base` in between. The
+/// loudly. `Behind` establishes losslessness for the two commits that were
+/// compared — it says nothing about the instant of the write, since another
+/// writer, a hook, or a concurrent `devflow` may move `base` in between. The
 /// fast-forward is therefore a compare-and-swap:
-/// [`fast_forward_base_ref`] is called with the local base SHA resolved
-/// immediately before the write as `expected_old`, so a base that moved in
-/// that window causes the write to refuse rather than silently discard the
-/// intervening commit(s).
+/// [`fast_forward_base_ref`] is called with the compared commits
+/// ([`ComparedTips`]) and not with a second read of the refs, so a base that
+/// moved after it was compared causes the write to refuse rather than silently
+/// discard the intervening commit(s) (#653). The refusal is then about the
+/// move, since `Behind` and its repair may not be true of the new commit.
 ///
 /// The checked-out precondition is evaluated across EVERY worktree of the
 /// repository via [`base_is_checked_out_anywhere`], not just
@@ -1068,10 +1102,10 @@ fn origin_is_configured(project_root: &Path) -> Option<bool> {
 /// prevents a lost update in that window, but it cannot prevent that
 /// worktree from observing a moved HEAD.
 ///
-/// On ANY failure (checked out anywhere, either endpoint unresolvable, the
-/// compare-and-swap refusing, spawn error, non-zero exit) this falls
-/// through to the same refusal — never proceed silently after a failed
-/// fast-forward.
+/// On ANY failure (checked out anywhere, the compare-and-swap refusing, spawn
+/// error, non-zero exit) this refuses — never proceed silently after a failed
+/// fast-forward. The refusal is the one for a stale base, or, when the base is
+/// not at the compared commit any more, the one that says it moved.
 ///
 /// `Diverged` always refuses — a divergent base is never silently forked
 /// from.
@@ -1090,7 +1124,19 @@ fn ensure_base_ref_current_to(
         let _ = writeln!(out, "{}", missing_remote_line(base));
         return Ok(());
     }
-    match base_ref_currency_to(out, project_root, base) {
+    let compared = base_ref_currency_to(out, project_root, base);
+    settle_base_ref(out, project_root, base, compared)
+}
+
+/// What [`ensure_base_ref_current_to`] does about the answer of [`base_ref_currency_to`]. On its
+/// own, so that a test can move the base between the two.
+fn settle_base_ref(
+    out: &mut dyn std::io::Write,
+    project_root: &Path,
+    base: &str,
+    (currency, tips): (BaseRefCurrency, Option<ComparedTips>),
+) -> Result<(), CliError> {
+    match currency {
         BaseRefCurrency::Current | BaseRefCurrency::Ahead => Ok(()),
         // FAIL DIRECTION: OPEN. This arm is what allows a local-only
         // planning branch — one with no `origin/<base>` tracking ref, the
@@ -1110,7 +1156,7 @@ fn ensure_base_ref_current_to(
         BaseRefCurrency::Diverged => {
             let remote_ref = format!("{ORIGIN}/{base}");
             let origin = Revision::origin_branch(base);
-            let (holder, aside) = crate::setup::place_to_join(project_root, base, &origin);
+            let (holder, aside) = crate::setup::place_to_rebase(project_root, base, &origin);
             Err(CliError::Message(diverged_base_message(
                 base,
                 &remote_ref,
@@ -1121,28 +1167,18 @@ fn ensure_base_ref_current_to(
         BaseRefCurrency::Behind { count } => {
             let remote_ref = format!("{ORIGIN}/{base}");
 
-            if !base_is_checked_out_anywhere(project_root, base) {
-                let resolve = |rref: &str| {
-                    git_command(project_root)
-                        .args(["rev-parse", "--verify", "--quiet", rref])
-                        .output()
-                        .ok()
-                        .filter(|out| out.status.success())
-                        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
-                };
-                let local_sha = resolve(&format!("refs/heads/{base}"));
-                let remote_sha = resolve(&format!("refs/remotes/{remote_ref}"));
-
-                if let (Some(local_sha), Some(remote_sha)) = (local_sha, remote_sha) {
-                    let fast_forwarded =
-                        fast_forward_base_ref(project_root, base, &local_sha, &remote_sha);
-                    if fast_forwarded {
-                        let _ = writeln!(
-                            out,
-                            "advanced `{base}` to `{remote_ref}` ({count} commit(s) fast-forwarded)"
-                        );
-                        return Ok(());
-                    }
+            if let Some(ComparedTips { local, remote }) = tips {
+                if !base_is_checked_out_anywhere(project_root, base)
+                    && fast_forward_base_ref(project_root, base, local.as_str(), remote.as_str())
+                {
+                    let _ = writeln!(
+                        out,
+                        "advanced `{base}` to `{remote_ref}` ({count} commit(s) fast-forwarded)"
+                    );
+                    return Ok(());
+                }
+                if tip_of(project_root, &Revision::local_branch(base)) != Some(local) {
+                    return Err(CliError::Message(moved_base_message(base, &remote_ref)));
                 }
             }
             let origin = Revision::origin_branch(base);
@@ -3908,9 +3944,8 @@ mod tests {
         // validates its target object against whatever repository `GIT_DIR`
         // resolves to, so `demo_foreign` — not `demo_real` — needs the two
         // commits the compare-and-swap actually references. This mirrors
-        // production: `ensure_base_ref_current`'s own `resolve` closure
-        // (migrated by this same task) would, under a real hostile
-        // `GIT_DIR`, resolve `local_sha`/`remote_sha` from that same
+        // production: `tip_of` without the scrub would, under a real hostile
+        // `GIT_DIR`, resolve both compared commits from that same
         // foreign repository too — the object always exists where the
         // write ultimately lands.
         let demo_real = tempfile::tempdir().unwrap();
@@ -4113,7 +4148,7 @@ mod tests {
         let mut out = Vec::new();
         let started = std::time::Instant::now();
         let currency =
-            base_ref_currency_within(&mut out, dir.path(), "develop", Duration::from_millis(500));
+            base_ref_currency_within(&mut out, dir.path(), "develop", Duration::from_millis(500)).0;
         let elapsed = started.elapsed();
         assert!(
             elapsed < Duration::from_secs(3),
@@ -4135,7 +4170,7 @@ mod tests {
         advance_remote(remote.path(), "f2.txt");
         let mut out = Vec::new();
         assert_eq!(
-            base_ref_currency_within(&mut out, local.path(), "develop", BASE_REF_FETCH_BOUND),
+            base_ref_currency_within(&mut out, local.path(), "develop", BASE_REF_FETCH_BOUND).0,
             BaseRefCurrency::Behind { count: 1 }
         );
     }
@@ -4340,7 +4375,7 @@ mod tests {
             assert_eq!(before.1, "", "premise: the worktree is clean");
 
             let mut out = Vec::new();
-            let currency = base_ref_currency_to(&mut out, root, "develop");
+            let (currency, _) = base_ref_currency_to(&mut out, root, "develop");
             let printed = String::from_utf8(out).unwrap();
             assert_eq!(others(), before, "{target:?}: {printed}");
             if let Some(target) = target {
@@ -4824,6 +4859,151 @@ mod tests {
                 assert_eq!(kept, heeds || touches_no_file, "{case}: {message}");
                 assert!(ensure_base_ref_current(root, "develop").is_ok(), "{case}");
             }
+        }
+    }
+
+    /// #661 item 1: the rebase that the refusal of a diverged base names replays each commit of the
+    /// base, so one that added a `devflow.toml` replaces an ignored one also when a later commit
+    /// removed it and neither tip has any. The added file can be on a merged side branch, which git
+    /// leaves out of a path's plain history. Control: with the words left out the same command
+    /// loses the bytes. Second control: commits that never had the file are not named, and neither
+    /// is a merge, which the refusal names where a worktree has the base, there or gone, and which
+    /// replays nothing.
+    #[test]
+    fn the_rebase_of_start_does_not_replace_a_devflow_toml_through_an_older_commit() {
+        const MINE: &str = "capture_retention = 7\n";
+        const ASIDE: &str = "move `devflow.toml` out of the project's directory";
+        for (history, held, heeds) in [
+            ("linear", "nowhere", true),
+            ("linear", "nowhere", false),
+            ("side branch", "nowhere", true),
+            ("side branch", "nowhere", false),
+            ("never", "nowhere", true),
+            ("linear", "root", true),
+            ("side branch", "root", true),
+            ("linear", "gone", true),
+            ("side branch", "gone", true),
+        ] {
+            let case = format!("{history}, develop checked out: {held}, moved: {heeds}");
+            let (remote, local) = currency_fixture();
+            let root = local.path();
+            advance_remote(remote.path(), "remote.txt");
+            if history == "side branch" {
+                run_git(root, &["checkout", "-q", "-b", "side"]);
+            }
+            if history != "never" {
+                std::fs::write(root.join("devflow.toml"), "capture_retention = 3\n").unwrap();
+                run_git(root, &["add", "devflow.toml"]);
+                run_git(root, &["commit", "-q", "-m", "settings"]);
+                run_git(root, &["rm", "-q", "devflow.toml"]);
+                run_git(root, &["commit", "-q", "-m", "no settings"]);
+            }
+            if history == "side branch" {
+                run_git(root, &["checkout", "-q", "develop"]);
+                advance_remote(root, "local.txt");
+                run_git(root, &["merge", "-q", "--no-edit", "side"]);
+            } else {
+                advance_remote(root, "local.txt");
+            }
+            if held != "root" {
+                run_git(root, &["checkout", "-q", "-b", "other"]);
+            }
+            if held == "gone" {
+                let at = root.join(".worktrees/phase-07");
+                let to = at.to_str().unwrap();
+                run_git(root, &["worktree", "add", "-q", to, "develop"]);
+                std::fs::remove_dir_all(&at).unwrap();
+            }
+            std::fs::write(root.join(".git/info/exclude"), "devflow.toml\n").unwrap();
+            let file = root.join("devflow.toml");
+            std::fs::write(&file, MINE).unwrap();
+
+            let message = refusal(root);
+            let replays_one = history != "never" && held == "nowhere";
+            assert_eq!(message.contains(ASIDE), replays_one, "{case}: {message}");
+            let elsewhere = tempfile::tempdir().unwrap();
+            let kept_at = elsewhere.path().join("kept.toml");
+            if replays_one && heeds {
+                std::fs::rename(&file, &kept_at).unwrap();
+            }
+            let named = message.split('`').skip(1).step_by(2);
+            let mut commands: Vec<_> = named.filter(|quoted| quoted.starts_with("git ")).collect();
+            if held == "nowhere" {
+                // The second one drops the base's commits instead.
+                commands.truncate(1);
+            }
+            let rebases = commands.iter().any(|command| command.contains("rebase"));
+            assert_eq!(rebases, held == "nowhere", "{case}: {message}");
+            for command in commands {
+                let out = run_copied(root, command);
+                assert!(out.status.success(), "{case}: {command}: {out:?}");
+            }
+            let kept = [&file, &kept_at]
+                .iter()
+                .any(|path| std::fs::read_to_string(path).is_ok_and(|text| text == MINE));
+            assert_eq!(kept, heeds, "{case}: {message}");
+            assert!(ensure_base_ref_current(root, "develop").is_ok(), "{case}");
+        }
+    }
+
+    /// #653: a base that another process moves after `start` compared it with origin's stays where
+    /// that process put it, and `start` refuses. The refusal names no git command, since the ones
+    /// for a base that is only behind could drop the new commit. Controls: a base that did not move
+    /// is fast-forwarded, and to the commit that was compared, also when `origin/develop` was
+    /// rewritten since: nothing has compared the base with the new one.
+    #[test]
+    fn a_base_that_moves_after_the_comparison_is_left_alone() {
+        const BASE: &str = "refs/heads/develop";
+        for moved_to in [
+            "nowhere",
+            "nowhere, origin's did",
+            "a commit of its own",
+            "an older commit",
+            "deleted",
+        ] {
+            let (remote, local) = currency_fixture();
+            let root = local.path();
+            advance_remote(root, "both.txt");
+            run_git(root, &["push", "-q", "origin", "develop:refs/heads/sent"]);
+            run_git(remote.path(), &["merge", "-q", "--ff-only", "sent"]);
+            advance_remote(remote.path(), "remote.txt");
+            run_git(root, &["checkout", "-q", "-b", "other"]);
+            let compared = base_ref_currency_to(&mut Vec::new(), root, "develop");
+            assert_eq!(compared.0, BaseRefCurrency::Behind { count: 1 });
+            let origin = tip_of(root, &Revision::origin_branch("develop"));
+
+            match moved_to {
+                "nowhere" => {}
+                "nowhere, origin's did" => {
+                    run_git(
+                        root,
+                        &["update-ref", "refs/remotes/origin/develop", "develop~1"],
+                    );
+                }
+                "a commit of its own" => {
+                    advance_remote(root, "late.txt");
+                    run_git(root, &["update-ref", BASE, "HEAD"]);
+                }
+                "an older commit" => run_git(root, &["update-ref", BASE, "develop~1"]),
+                _ => run_git(root, &["update-ref", "-d", BASE]),
+            }
+            let tip = || tip_of(root, &Revision::local_branch("develop"));
+            let before = tip();
+            let mut printed = Vec::new();
+            let settled = settle_base_ref(&mut printed, root, "develop", compared);
+            if moved_to.starts_with("nowhere") {
+                assert!(settled.is_ok(), "{moved_to}: {settled:?}");
+                assert_eq!(tip(), origin, "{moved_to}");
+                continue;
+            }
+            let refusal = settled.expect_err(moved_to).to_string();
+            assert_eq!(tip(), before, "{moved_to}: {refusal}");
+            assert!(printed.is_empty(), "{moved_to}");
+            assert!(
+                refusal.contains("changed while") && !refusal.contains("`git "),
+                "{moved_to}: {refusal}"
+            );
+            assert!(refusal.ends_with("with `--base develop`."), "{refusal}");
         }
     }
 

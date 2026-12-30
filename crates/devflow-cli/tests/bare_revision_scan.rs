@@ -1038,21 +1038,21 @@ const ALLOWED: &[(&str, &str, &str, &str)] = &[
     ),
     (
         "devflow-cli/src/preflight.rs",
-        "ensure_base_ref_current_to",
-        "rref",
-        "the parameter of the closure `resolve`; a sink, so its calls are scanned",
-    ),
-    (
-        "devflow-cli/src/preflight.rs",
-        "ensure_base_ref_current_to",
-        "&local_sha",
+        "tip_of",
+        "String::from_utf8_lossy(&out.stdout).trim()",
         "a commit id that `git rev-parse` printed for the full ref",
     ),
     (
         "devflow-cli/src/preflight.rs",
-        "ensure_base_ref_current_to",
-        "&remote_sha",
-        "a commit id that `git rev-parse` printed for the full ref",
+        "settle_base_ref",
+        "local.as_str()",
+        "a commit id: the `Revision` of `ComparedTips`",
+    ),
+    (
+        "devflow-cli/src/preflight.rs",
+        "settle_base_ref",
+        "remote.as_str()",
+        "a commit id: the `Revision` of `ComparedTips`",
     ),
     (
         "devflow-cli/src/review.rs",

@@ -1395,6 +1395,65 @@ fn keeps_settings(from: &Path, there: &Path, text: &str, heeds: bool, mine: &str
     is_mine(&file) || is_mine(&moved)
 }
 
+/// #661 item 3: on a detached `HEAD`, `init` names `git switch <branch>`, and git makes a local
+/// branch from one that only a remote has, whatever the remote and the branch are called and
+/// wherever the clone keeps its branches. So the move is named whenever the file is untracked.
+/// Control: without the move the same switch loses the operator's file. Second control: with no
+/// file there is nothing to move.
+#[test]
+fn a_switch_from_a_detached_head_keeps_an_untracked_devflow_toml() {
+    let home = HermeticHome::new();
+    const ELSEWHERE: &str = "+refs/heads/*:refs/kept/origin/*";
+    let cases = [
+        ("origin", "develop", None),
+        ("upstream", "develop", None),
+        ("origin", "topic/HEAD", None),
+        ("origin", "develop", Some(ELSEWHERE)),
+    ];
+    for ((remote, branch, refspec), heeds) in cases
+        .into_iter()
+        .flat_map(|case| [(case, true), (case, false)])
+    {
+        let case = format!("{branch} of {remote}, fetched by {refspec:?}, moved: {heeds}");
+        let dir = tempfile::tempdir().unwrap();
+        let (theirs, root) = (dir.path().join("theirs"), dir.path().join("project"));
+        std::fs::create_dir(&theirs).unwrap();
+        gsd_repo(&theirs, "main");
+        git(&theirs, &["switch", "-q", "-c", branch]);
+        commit(&theirs, "devflow.toml", THEIRS);
+        git(&theirs, &["switch", "-q", "main"]);
+        let (from, to) = (theirs.to_str().unwrap(), root.to_str().unwrap());
+        git(dir.path(), &["clone", "-q", "-o", remote, from, to]);
+        configure(&root);
+        git(&root, &["switch", "-q", "--detach"]);
+        if let Some(refspec) = refspec {
+            git(
+                &root,
+                &["config", &format!("remote.{remote}.fetch"), refspec],
+            );
+            git(&root, &["fetch", "-q", remote]);
+            git(
+                &root,
+                &[
+                    "update-ref",
+                    "-d",
+                    &format!("refs/remotes/{remote}/{branch}"),
+                ],
+            );
+        }
+        write(&root, ".git/info/exclude", "devflow.toml\n");
+        assert!(!says_to_move(&refused(&home, &[], &root)), "{case}");
+        write(&root, "devflow.toml", MINE);
+
+        let text = refused(&home, &[], &root);
+        assert_says(&text, &["HEAD is detached", "`git switch <branch>`"]);
+        assert!(says_to_move(&text), "{case}: {text}");
+        let text = text.replace("<branch>", branch);
+        let kept = keeps_settings(&root, &root, &text, heeds, MINE);
+        assert_eq!(kept, heeds, "{case}: {text}");
+    }
+}
+
 /// A place where `init` or `doctor` names a merge of origin's `develop`.
 #[derive(Debug, Clone, Copy)]
 enum MergeSite {
@@ -1586,12 +1645,6 @@ fn no_command_of_init_or_doctor_replaces_an_untracked_devflow_toml() {
             heeds,
             "{text}"
         );
-        // Control: no branch has the file.
-        git(root, &["switch", "-q", "--detach", "topic"]);
-        git(root, &["branch", "-q", "-D", "develop"]);
-        write(root, "devflow.toml", MINE);
-        let text = refused(&home, &[], root);
-        assert!(!says_to_move(&text), "{text}");
     }
 }
 
