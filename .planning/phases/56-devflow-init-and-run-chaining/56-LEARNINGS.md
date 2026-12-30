@@ -77,10 +77,10 @@ The operator turned Jev off for this phase's Code stage.
 **Source:** 56-RUN-NOTES.md (Before Code); #652
 
 ### The phase finished with the third external review's findings open
-The operator approved with about 12 findings unfixed and filed. Items 1 to 3 can lose work or settings, but each needs an unusual repository state. No fix round followed.
+The operator approved with about 12 findings unfixed and filed. Items 1 to 3 can lose work or settings, but each needs an unusual repository state. After the run, and before the merge, items 2, 13 and 14 (WR-83 and WR-85 of #662) were fixed in PR #665 and reviewed in a fourth round.
 
 **Rationale:** The review rates the cases as rare. The internal review's open findings are recorded as well, in #661 and #662.
-**Source:** 56-EXTERNAL-REVIEW-3.md (Decision); #661; #662; gates `18f7c990e8372a29` and `18f6cf6a6aa2bcde` in the main checkout's `.devflow/events.jsonl`
+**Source:** 56-EXTERNAL-REVIEW-3.md (Decision); 56-EXTERNAL-REVIEW-4.md; 0aeb53b; b4cc3a7; #661; #662; gates `18f7c990e8372a29` and `18f6cf6a6aa2bcde` in the main checkout's `.devflow/events.jsonl`
 
 ---
 
@@ -211,13 +211,13 @@ Three test files parked runs by leaving out the planning config, which D-10 now 
 ### Approving a stale gate started another pass, which found new defects
 The operator approved gate `18f7c990e8372a29` while GSD's status was `stale`. As designed, that relaunched Code for a re-verify pass. Its code review found five more warnings and one info after the approval, and a second approve finished the run.
 
-**Impact:** No code changed. The findings are in two issues: #662, filed during that pass as P2, and #661, filed after it as P3. Five of them are in both.
+**Impact:** No code changed in the run; three of the findings were fixed after it, in PR #665. The findings are in two issues: #662, filed during that pass as P2, and #661, filed after it as P3. Five of them are in both.
 **Source:** Main checkout `.devflow/events.jsonl` (gates `18f7c990e8372a29`, `18f6cf6a6aa2bcde`); 56-REVIEW.md; #661; #662
 
 ### Git fetches tags once a refspec has a destination
 `git fetch origin <branch>` in its old form made no tag. With `+refs/heads/<base>:refs/remotes/origin/<base>`, git also creates the tags that point into the fetched history.
 
-**Impact:** `devflow start` now creates origin's tags in the clone, also when it then refuses. `--no-tags` prevents it. Open in #661 (item 13) and #662.
+**Impact:** `devflow start` created origin's tags in the clone, also when it then refused. 0aeb53b fixed it with `--no-tags` before the merge (#661 item 13, #662 WR-85).
 **Source:** 56-REVIEW.md (WR-85); 56-VERIFICATION.md (Anti-Patterns)
 
 ### `--no-overwrite-ignore` does not protect a real merge
