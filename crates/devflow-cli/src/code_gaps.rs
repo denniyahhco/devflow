@@ -4,12 +4,14 @@
 //! gate kind, answer or route is added; the routing table is unchanged.
 
 use crate::CliError;
-use crate::pipeline_gate::transition;
+use crate::pipeline_gate::{GatePrompt, transition};
 use crate::pipeline_launch::{StageLaunch, close_gate, recorded_canary_refusal};
 use crate::pipeline_outcomes::{
-    Evidence, evidence_root, gsd_status_name, handle_stage_failure, lead_with_way_on,
-    open_verification_gate, read_verification_status, reopen_verification_gate, truncate_reason,
+    Evidence, approve_short_form, evidence_root, gsd_status_name, handle_stage_failure,
+    lead_with_way_on_over, open_verification_gate, read_verification_status,
+    reopen_verification_gate, truncate_reason,
 };
+use crate::review::ReviewFact;
 use devflow_core::gates::{GateKind, GateLabel};
 use devflow_core::gsd_reader::GsdStatus;
 use devflow_core::stage::Stage;
@@ -35,23 +37,37 @@ pub(crate) fn after_code_failure(
                 gsd_status_name(report.status),
                 truncate_reason(reason.as_deref().unwrap_or("no details available"))
             );
-            let canary_refusal = recorded_canary_refusal(state);
-            let context = lead_with_way_on(
-                GateKind::GapsFound,
-                (state.phase, Stage::Code),
-                canary_refusal.as_deref(),
-                &cause,
-            );
             let label = GateLabel {
                 kind: GateKind::GapsFound,
                 gsd_status: Some(report.status),
                 not_before: None,
             };
+            // #541: the approve row for `gaps_found` reads the status alone, so a
+            // failed Code, which has no PASS and no review round, states neither.
+            let evidence = Evidence {
+                read: Ok(report),
+                agent_pass_on_head: false,
+                no_pass_cause: None,
+                review: ReviewFact::NotConfigured,
+            };
+            let canary_refusal = recorded_canary_refusal(state);
+            let context = lead_with_way_on_over(
+                label.kind,
+                (state.phase, Stage::Code),
+                canary_refusal.as_deref(),
+                &evidence,
+                &cause,
+            );
             open_verification_gate(
                 project_root,
                 state,
                 (Stage::Code, label),
-                (context.as_str(), context.as_str()).into(),
+                GatePrompt {
+                    context: &context,
+                    event_context: &context,
+                    retry_review: false,
+                    approve_clause: Some(approve_short_form(label.kind, &evidence)),
+                },
                 false,
             )
         }

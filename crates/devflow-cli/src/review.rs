@@ -21,8 +21,10 @@
 use crate::CliError;
 use crate::pipeline_launch::commit;
 use crate::pipeline_outcomes::{evidence_root, truncate_reason};
+use crate::run_ownership::recorded_branch;
 use devflow_core::events;
 use devflow_core::gates::{GATE_CONTEXT_DISPLAY_CHARS, render_gate_context};
+use devflow_core::git::{MeasureStart, measure_start};
 use devflow_core::phase_id::PhaseId;
 use devflow_core::state::State;
 use serde_json::Value;
@@ -820,22 +822,49 @@ pub(crate) fn review_fact(
 }
 
 /// The base the review is measured from: [`State::review_base`] once round 1
-/// recorded it, else `git merge-base <base branch> HEAD` in `worktree`
-/// ([auto] research A6: the review covers the phase's own commits). The base
-/// branch is the run's, else the project's configured one.
+/// recorded it, else `git merge-base <start> HEAD` in `worktree` ([auto]
+/// research A6: the review covers the phase's own commits), where the start is
+/// what [`measure_start`] chooses for the run's base branch, else the project's
+/// configured one.
+///
+/// [`measure_start`] is asked first in every round. Its refusal, a deleted base
+/// and a rebased phase branch, is the error even over a recorded base, which the
+/// same rebase made stale (D-13.4). In every other case the recorded one is the
+/// answer. A fork commit used in the base's place is said on stderr, once per
+/// call.
 pub(crate) fn review_base_for(
     project_root: &Path,
     state: &State,
     worktree: &Path,
 ) -> Result<String, String> {
-    if let Some(base) = &state.review_base {
-        return Ok(base.clone());
-    }
     let branch = match &state.base_branch {
         Some(branch) => branch.clone(),
-        None => devflow_core::config::base_branch(project_root)?.value,
+        None => match devflow_core::config::base_branch(project_root) {
+            Ok(base) => base.value,
+            Err(error) => return state.review_base.clone().ok_or(error),
+        },
     };
-    git_line(worktree, &["merge-base", &branch, "HEAD"])
+    let start = measure_start(
+        worktree,
+        &branch,
+        state.base_fork_commit.as_deref(),
+        &recorded_branch(state.phase),
+    );
+    match (start, &state.review_base) {
+        (MeasureStart::Refused { message }, _) => Err(message),
+        (_, Some(recorded)) => Ok(recorded.clone()),
+        (MeasureStart::Unmeasured { reason }, None) => Err(reason),
+        (MeasureStart::At { revision, notice }, None) => {
+            if let Some(notice) = notice {
+                eprintln!("note: {notice}");
+            }
+            // The revision is a commit id, which does not tell the operator
+            // which branch the review was to be measured from.
+            git_line(worktree, &["merge-base", revision.as_str(), "HEAD"]).map_err(|error| {
+                format!("no merge base with the base branch `{branch}` was read: {error}")
+            })
+        }
+    }
 }
 
 /// The reviewer files the phase diff changed (D-25, review item 3): for every
@@ -2335,6 +2364,209 @@ mod tests {
         let mut state = state_at(root);
         state.review_base = Some(base.clone());
         (base, state)
+    }
+
+    /// The phase branch of [`state_at`]'s phase.
+    const PHASE_BRANCH: &str = "feature/phase-07";
+
+    /// A phase branch one commit ahead of the base `trunk`, checked out at
+    /// `root`, and the state of a run that recorded both `trunk` and the commit
+    /// it forked from. Returns that commit and the state.
+    fn forked_run(root: &Path) -> (String, State) {
+        crate::test_support::repo_with_head(root);
+        git(root, &["checkout", "-q", "-b", "trunk"]);
+        let fork = commit_all(root, "on trunk");
+        git(root, &["checkout", "-q", "-b", PHASE_BRANCH]);
+        commit_all(root, "the phase's own");
+        let mut state = state_at(root);
+        state.base_branch = Some("trunk".to_string());
+        state.base_fork_commit = Some(fork.clone());
+        (fork, state)
+    }
+
+    /// Point the checked-out phase branch at a commit with no parent, as a
+    /// rebase away from the base would: the fork commit is no ancestor of it.
+    fn rebuild_the_phase_branch(root: &Path) -> String {
+        let rebuilt = git(root, &["commit-tree", "HEAD^{tree}", "-m", "rebuilt"]);
+        git(root, &["reset", "-q", "--soft", &rebuilt]);
+        rebuilt
+    }
+
+    /// Run `name` in a hermetic child: in the parent, what the child printed to
+    /// stderr once it passed; in the child, `None`.
+    fn stderr_of_child(name: &str) -> Option<String> {
+        if devflow_core::test_support::in_child_test(name) {
+            return None;
+        }
+        let path_dir = crate::test_support::agent_free_git_only_path_dir();
+        let output = crate::test_support::run_hermetic_test_in_child(
+            name,
+            path_dir.path(),
+            &[("RUST_TEST_NOCAPTURE", OsStr::new("1"))],
+        );
+        devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, name);
+        Some(String::from_utf8_lossy(&output.stderr).into_owned())
+    }
+
+    /// D-13.4: with the base deleted, the review is measured from the commit the
+    /// run forked from, and stderr says once that the base is gone. Control: with
+    /// the base present the answer is the same commit and nothing is printed.
+    #[test]
+    fn review_base_survives_a_deleted_base() {
+        const NAME: &str = "review::tests::review_base_survives_a_deleted_base";
+        if let Some(stderr) = stderr_of_child(NAME) {
+            assert_eq!(
+                stderr
+                    .matches("note: the base branch `trunk` no longer exists")
+                    .count(),
+                1,
+                "{stderr}"
+            );
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (fork, state) = forked_run(root);
+        assert_eq!(
+            review_base_for(root, &state, root).as_ref(),
+            Ok(&fork),
+            "control: the base exists"
+        );
+
+        git(root, &["branch", "-D", "trunk"]);
+        assert_eq!(review_base_for(root, &state, root), Ok(fork));
+    }
+
+    /// D-13.4: with the base deleted and the phase branch rebuilt elsewhere, no
+    /// range holds the phase's own commits, so the review stops and says why.
+    #[test]
+    fn review_base_stops_after_a_rebase_with_a_deleted_base() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (fork, state) = forked_run(root);
+        git(root, &["branch", "-D", "trunk"]);
+        rebuild_the_phase_branch(root);
+
+        let error = review_base_for(root, &state, root).expect_err("a rebased phase stops");
+        assert!(
+            error.contains("`trunk`") && error.contains(&fork),
+            "the base and the fork commit are named: {error}"
+        );
+    }
+
+    /// D-13.4 (review R7, T-56-45): the commit round 1 recorded is as stale after
+    /// a rebase as the fork commit, so it does not skip the stop. Control: before
+    /// the rebuild the recorded commit is the answer.
+    #[test]
+    fn a_recorded_review_base_does_not_skip_the_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (fork, mut state) = forked_run(root);
+        let recorded = git(root, &["rev-parse", "HEAD"]);
+        state.review_base = Some(recorded.clone());
+        git(root, &["branch", "-D", "trunk"]);
+        assert_eq!(
+            review_base_for(root, &state, root),
+            Ok(recorded),
+            "control: the fork commit is still an ancestor"
+        );
+
+        rebuild_the_phase_branch(root);
+        let error =
+            review_base_for(root, &state, root).expect_err("a later round after a rebase stops");
+        assert!(
+            error.contains("`trunk`") && error.contains(&fork),
+            "the base and the fork commit are named: {error}"
+        );
+    }
+
+    /// D-13.4: only the stop outranks the commit round 1 recorded. The recorded
+    /// commit here is `HEAD`, which no `merge-base` would give, so an answer
+    /// measured again shows. Nothing stands in for the base, so nothing is said.
+    #[test]
+    fn a_recorded_review_base_is_returned_in_every_other_case() {
+        const NAME: &str = "review::tests::a_recorded_review_base_is_returned_in_every_other_case";
+        if let Some(stderr) = stderr_of_child(NAME) {
+            assert!(!stderr.contains("no longer exists"), "{stderr}");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (_, mut state) = forked_run(root);
+        let recorded = git(root, &["rev-parse", "HEAD"]);
+        state.review_base = Some(recorded.clone());
+        let recorded = Ok(recorded);
+        assert_eq!(
+            review_base_for(root, &state, root),
+            recorded,
+            "the base exists"
+        );
+
+        git(root, &["branch", "-D", "trunk"]);
+        assert_eq!(
+            review_base_for(root, &state, root),
+            recorded,
+            "the base is gone and the fork commit is an ancestor"
+        );
+
+        state.base_fork_commit = None;
+        assert_eq!(
+            review_base_for(root, &state, root),
+            recorded,
+            "the base is gone and no fork commit was recorded"
+        );
+
+        state.base_branch = None;
+        std::fs::write(root.join("devflow.toml"), "base_branch = \"unterminated\n").unwrap();
+        assert!(
+            devflow_core::config::base_branch(root).is_err(),
+            "control: the project's base does not resolve"
+        );
+        assert_eq!(
+            review_base_for(root, &state, root),
+            recorded,
+            "no base was recorded and the project's does not resolve"
+        );
+    }
+
+    /// Review R8: the range starts at a commit id, which tells the operator
+    /// nothing, so a `merge-base` that finds none names the base branch too.
+    #[test]
+    fn a_failed_merge_base_names_the_base_branch() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (_, mut state) = forked_run(root);
+        let unrelated = git(root, &["commit-tree", "HEAD^{tree}", "-m", "no history"]);
+        git(root, &["branch", "unrelated", &unrelated]);
+        state.base_branch = Some("unrelated".to_string());
+
+        let error = review_base_for(root, &state, root).expect_err("no common ancestor");
+        assert!(
+            error.contains(&unrelated),
+            "measured from the branch's commit: {error}"
+        );
+        assert!(
+            error.contains("the base branch `unrelated`"),
+            "the branch is named beside its commit: {error}"
+        );
+    }
+
+    /// D-14 (#207, T-56-20): a tag named like the base does not narrow the
+    /// review. Control: git itself answers the bare name with the tag.
+    #[test]
+    fn review_base_ignores_a_tag_named_like_the_base() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (fork, state) = forked_run(root);
+        let head = git(root, &["rev-parse", "HEAD"]);
+        git(root, &["update-ref", "refs/tags/trunk", &head]);
+        assert_eq!(
+            git(root, &["merge-base", "trunk", "HEAD"]),
+            head,
+            "control: the bare name is the tag"
+        );
+
+        assert_eq!(review_base_for(root, &state, root), Ok(fork));
     }
 
     #[test]

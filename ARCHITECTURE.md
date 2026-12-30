@@ -388,9 +388,11 @@ which then reports that the run had already finished.
 
 ## Configuration
 
-DevFlow has no initialization step. Workflow options remain CLI flags to
-`devflow start` (`crates/devflow-cli/src/main.rs`, `Command::Start`). An
-optional `devflow.toml` holds reliability settings and external review configuration.
+`devflow init` (`crates/devflow-cli/src/init.rs`) sets a project up: it commits the
+ignore rules a run needs on the base branch and names that branch in `devflow.toml`.
+Workflow options remain CLI flags to `devflow start` (`crates/devflow-cli/src/main.rs`,
+`Command::Start`). `devflow.toml` can also hold reliability settings and external review
+configuration.
 
 | Flag | Purpose |
 |---|---|
@@ -400,6 +402,7 @@ optional `devflow.toml` holds reliability settings and external review configura
 | `--reviewers <list>` | Override reviewer names for the run |
 | `--review-rounds <n>` | Override the review round cap for the run |
 | `--no-worktree` | Run in the primary checkout instead of an isolated worktree |
+| `--base <branch>` | Local branch this run forks from and is measured against, instead of the configured base |
 | `--dry-run` | Print the pipeline that would run without launching anything |
 
 `start` removes nothing: over a leftover phase worktree, branch or run state it

@@ -1298,7 +1298,7 @@ fn dry_run_without_reviews_shows_plain_plan_phase() {
 }
 
 /// The `.gitignore` lines GSD's derived files need, as the #285 warning names them.
-const GSD_IGNORE_LINES: &[&str] = &[".planning/state.json", ".planning/milestone.lock", ".gsd/"];
+const GSD_IGNORE_LINES: &[&str] = &[".planning/state.json", ".planning/milestone.lock"];
 
 /// `devflow start --dry-run --phase 1 --mode supervise` on `root`. Returns the child's
 /// stderr, after asserting the dry run exits 0.
@@ -3385,8 +3385,8 @@ fn discard_without_a_recorded_base_counts_merged_against_develop() {
     );
 }
 
-/// The merge state is never assumed: when it cannot be read (here the recorded base
-/// does not exist), discard refuses and removes nothing.
+/// The merge state is never assumed: here the recorded base no longer exists (D-13.5), so
+/// discard refuses and removes nothing.
 #[test]
 fn discard_refuses_when_the_merge_state_cannot_be_read() {
     let case = discard_case();
@@ -3404,7 +3404,7 @@ fn discard_refuses_when_the_merge_state_cannot_be_read() {
         phase,
         &before,
         &[
-            "could not be checked for commits not merged into `no/such-base`",
+            "cannot be checked for a merge, because the base branch `no/such-base` no longer exists",
             "nothing was removed",
         ],
     );

@@ -23,14 +23,14 @@ use crate::pipeline_outcomes::read_plan_progress;
 use crate::pipeline_outcomes::truncate_reason;
 use crate::pipeline_outcomes::{Answer, ApproveRoute, StatusLessStep};
 use devflow_core::gates::GateKind;
-use devflow_core::git::git_command;
+use devflow_core::git::{Revision, git_command};
 use devflow_core::gsd_config::{self, GsdConfigError};
 use devflow_core::mode::{self, Mode};
 use devflow_core::phase_id::PhaseId;
 use devflow_core::plan_snapshot::PhasePlans;
 use devflow_core::stage::Stage;
 use devflow_core::state::{AgentKind, State};
-use devflow_core::{agents, events};
+use devflow_core::{agents, events, worktree};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -105,21 +105,123 @@ pub(crate) fn ensure_ask_registration(agent: AgentKind) -> Result<(), CliError> 
         .map_err(|why| CliError::Message(format!("refusing to launch `{agent}`: {why}")))
 }
 
-/// The integration trunk `start` forks from (45-01 / D-01), resolved once: the resolver
-/// is fail-hard on an explicitly supplied value, and a configured base must also be a
-/// local branch ([`ensure_base_is_a_local_branch`]). The default path keeps its
-/// fall-open for a clone with no local `develop`. Shared by `start` and its dry run
-/// (52.1 D-27), so both refuse the same base the same way.
+/// Where the base of a `start` came from (D-12). Core's `BaseBranchSource` is public and
+/// exhaustive and knows no flag, so `--base` is a source here only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StartBaseSource {
+    /// `--base`, which applies to one run.
+    Flag,
+    /// `DEVFLOW_BASE_BRANCH`.
+    Environment,
+    /// `devflow.toml`'s `base_branch`.
+    File,
+    /// No source names a base: `develop`.
+    Default,
+}
+
+impl StartBaseSource {
+    /// The source as the operator knows it.
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            StartBaseSource::Flag => "--base",
+            StartBaseSource::Environment => "DEVFLOW_BASE_BRANCH",
+            StartBaseSource::File => "devflow.toml (base_branch)",
+            StartBaseSource::Default => "built-in default",
+        }
+    }
+}
+
+impl From<devflow_core::config::BaseBranchSource> for StartBaseSource {
+    fn from(source: devflow_core::config::BaseBranchSource) -> Self {
+        use devflow_core::config::BaseBranchSource;
+        match source {
+            BaseBranchSource::Env => StartBaseSource::Environment,
+            BaseBranchSource::ConfigFile => StartBaseSource::File,
+            BaseBranchSource::Default => StartBaseSource::Default,
+        }
+    }
+}
+
+/// The branch a `start` forks from and is measured against, and where its name came from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StartBase {
+    /// The branch name.
+    pub(crate) value: String,
+    /// Where the name came from.
+    pub(crate) source: StartBaseSource,
+}
+
+/// The base `start` forks from (45-01 / D-01), resolved once, in the order of D-12:
+/// `flag` (`--base`), `DEVFLOW_BASE_BRANCH`, `devflow.toml`, `develop`. An explicitly
+/// supplied value is refused rather than replaced, and the base must also be a local branch
+/// ([`ensure_base_is_a_local_branch`]), whatever named it: a clone with no local `develop`
+/// is refused here, before the currency check, with a text of its own that names the way on
+/// (56 D-11). Shared by `start` and its dry run (52.1 D-27), so both refuse a base the same
+/// way.
+///
+/// With `flag` the configured base is never read: the resolver returns an error for a bad
+/// value, which the flag outranks.
 ///
 /// [`ensure_base_is_a_local_branch`]: crate::commands::ensure_base_is_a_local_branch
 pub(crate) fn resolve_start_base(
     project_root: &Path,
-) -> Result<devflow_core::config::ResolvedBaseBranch, CliError> {
-    let resolved = devflow_core::config::base_branch(project_root).map_err(CliError::Message)?;
-    if resolved.source != devflow_core::config::BaseBranchSource::Default {
-        crate::commands::ensure_base_is_a_local_branch(project_root, &resolved.value)?;
-    }
-    Ok(resolved)
+    flag: Option<&str>,
+) -> Result<StartBase, CliError> {
+    use devflow_core::config;
+    let base = match flag {
+        Some(value) => {
+            config::validate_base_branch(value).map_err(|reason| {
+                CliError::Message(format!("{}: {reason}", StartBaseSource::Flag.label()))
+            })?;
+            StartBase {
+                value: value.to_string(),
+                source: StartBaseSource::Flag,
+            }
+        }
+        None => {
+            let resolved = config::base_branch(project_root).map_err(CliError::Message)?;
+            StartBase {
+                value: resolved.value,
+                source: resolved.source.into(),
+            }
+        }
+    };
+    crate::commands::ensure_base_is_a_local_branch(project_root, &base.value, base.source.label())
+        .map_err(|refusal| match base.source {
+            // Nobody named this base, so the advice for a wrong name does not fit it.
+            StartBaseSource::Default => CliError::Message(missing_default_base_message(
+                &base.value,
+                crate::setup::ref_exists(project_root, &Revision::origin_branch(&base.value)),
+            )),
+            _ => refusal,
+        })?;
+    Ok(base)
+}
+
+/// The refusal of a default base with no local branch (56 D-11): `at_origin` says whether
+/// this clone has `origin/<base>` to make it from.
+fn missing_default_base_message(base: &str, at_origin: bool) -> String {
+    let (elsewhere, way_on) = if at_origin {
+        (
+            format!(", only `{ORIGIN}/{base}`"),
+            format!(
+                "Create it with `git branch {} {}`",
+                shell_word(base),
+                shell_word(Revision::origin_branch(base).as_str())
+            ),
+        )
+    } else {
+        (
+            String::new(),
+            "Run `devflow init` to set up the branch this project's phases start from, or name \
+             it with `--base`"
+                .to_string(),
+        )
+    };
+    format!(
+        "this repository has no local branch `{base}`{elsewhere}, and no other base is \
+         configured. {way_on}, then run `devflow start` again."
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -159,27 +261,46 @@ pub(crate) enum PhaseReachability {
     },
 }
 
+/// The ROADMAP headings that name `phase` (D-28, #478, #556): `### Phase 7:`, and
+/// `### Phase 07:` where the padded id differs. The trailing colon is load-bearing: it
+/// stops a probe for phase 7 from matching `### Phase 70:` or `### Phase 07.1:`.
+fn phase_headings(phase: PhaseId) -> Vec<String> {
+    let mut headings = vec![
+        format!("### Phase {phase}:"),
+        format!("### Phase {}:", phase.padded()),
+    ];
+    headings.dedup();
+    headings
+}
+
+/// Whether a line of `roadmap` starts with one of `phase`'s [`phase_headings`].
+fn roadmap_names_phase(roadmap: &str, phase: PhaseId) -> bool {
+    let headings = phase_headings(phase);
+    roadmap.lines().any(|line| {
+        headings
+            .iter()
+            .any(|heading| line.trim_start().starts_with(heading))
+    })
+}
+
 /// Probe whether `phase` is reachable from `base` in the repository at
 /// `project_root`: four ordered git invocations, each a spawn error or
 /// non-success status short-circuiting to `Undeterminable` per the
 /// fail-open-where-blind contract this project's `phase_artifact_on_base`
 /// (`commands.rs`) already establishes.
 ///
-/// `base` is the project-resolved integration trunk from
-/// `devflow_core::config::base_branch` (45-01 / D-01), not a constant: a
-/// project whose planning artifacts live on a branch other than `develop`
-/// configures it via `base_branch` in `devflow.toml` or
-/// `DEVFLOW_BASE_BRANCH`. Callers must pass the same resolved value the run
-/// actually forks from. The REMOTE name remains non-configurable — see the
+/// `base` is the commit the run forks from, resolved once from the branch
+/// [`resolve_start_base`] names (45-01 / D-01, 56 D-13.1), so what is checked
+/// is what is forked. The REMOTE name remains non-configurable — see the
 /// [`ORIGIN`] constant's own note for why.
 pub(crate) fn phase_reachability_on_base(
     project_root: &Path,
     phase: PhaseId,
-    base: &str,
+    base: &Revision,
 ) -> PhaseReachability {
     // Step 1: does the base branch even exist here?
     let verify = git_command(project_root)
-        .args(["rev-parse", "--verify", "--quiet", base])
+        .args(["rev-parse", "--verify", "--quiet", base.as_str()])
         .output();
     match verify {
         Ok(out) if out.status.success() => {}
@@ -199,14 +320,8 @@ pub(crate) fn phase_reachability_on_base(
         _ => return PhaseReachability::Undeterminable,
     };
 
-    // Step 3: scan for the phase heading. The trailing colon is
-    // load-bearing — it stops a probe for phase 2 from matching
-    // `### Phase 24:`; every heading in this project's ROADMAP already uses
-    // this exact form.
-    let heading = format!("### Phase {phase}:");
-    let roadmap_entry_found = roadmap_text
-        .lines()
-        .any(|line| line.trim_start().starts_with(&heading));
+    // Step 3: scan for the phase heading, in either of its two forms.
+    let roadmap_entry_found = roadmap_names_phase(&roadmap_text, phase);
 
     // Step 4: does the phase directory exist on the base branch? Same
     // `strip_prefix` + `rest.contains('/')` idiom as
@@ -218,7 +333,7 @@ pub(crate) fn phase_reachability_on_base(
             "ls-tree",
             "-r",
             "--name-only",
-            base,
+            base.as_str(),
             "--",
             ".planning/phases/",
         ])
@@ -263,7 +378,8 @@ pub(crate) fn unreachable_message(
     );
     if !roadmap_entry_found {
         msg.push_str(&format!(
-            "  missing: the `### Phase {phase}:` heading in `ROADMAP.md` on `{base}`\n"
+            "  missing: the `{}` heading in `ROADMAP.md` on `{base}`\n",
+            phase_headings(phase).join("` or `")
         ));
     }
     if !phase_dir_found {
@@ -312,12 +428,15 @@ pub(crate) fn unreachable_message(
 /// `phase_reachability_on_base` is deliberately left alone: it stays a pure
 /// two-field probe, so 27-05's hostile-`GIT_DIR` test keeps discriminating on
 /// the directory half.
+///
+/// `tree` is the base as git reads it, `base` its name for the refusal.
 pub(crate) fn ensure_phase_reachable_on_base(
     project_root: &Path,
     phase: PhaseId,
     base: &str,
+    tree: &Revision,
 ) -> Result<(), CliError> {
-    match phase_reachability_on_base(project_root, phase, base) {
+    match phase_reachability_on_base(project_root, phase, tree) {
         PhaseReachability::Reachable | PhaseReachability::Undeterminable => Ok(()),
         // The directory half alone must never refuse — see the doc comment.
         PhaseReachability::Unreachable {
@@ -374,7 +493,9 @@ pub(crate) enum BaseRefCurrency {
     /// The remote-tracking ref could not be resolved at all (no remote
     /// configured, offline clone, or the fetch failed and the ref never
     /// existed locally either) — the guard fails open in this case, per the
-    /// module's existing fail-open-where-blind contract.
+    /// module's existing fail-open-where-blind contract. Also when the
+    /// remote-tracking ref is a symbolic ref: it then holds another ref's
+    /// commit and not origin's, so nothing is fetched or compared (#659).
     Undeterminable,
 }
 
@@ -386,11 +507,16 @@ pub(crate) enum BaseRefCurrency {
 /// `git fetch` so the comparison is made against a freshly-updated
 /// remote-tracking ref rather than merely "nobody has fetched recently."
 ///
-/// The fetch updates ONLY the remote-tracking ref (`git fetch <remote> <base>`)
-/// — it never touches the local branch or the working tree, so it
-/// cannot fail with a "branch is checked out" error the way a refspec fetch
-/// into the local branch would. On spawn error or non-zero exit the fetch
-/// fails SOFT: a warning is printed and the comparison proceeds against
+/// Both sides are named by their full refs, `refs/heads/<base>` and
+/// `refs/remotes/origin/<base>`, in the fetch and in every comparison: git reads
+/// a bare name as a tag first, so a tag with the base's name could hide a moved
+/// branch (D-14, #207).
+///
+/// The fetch updates ONLY the remote-tracking ref, which it names itself ([`fetch_within`])
+/// — it never touches the local branch or the working tree, so it cannot fail with a
+/// "branch is checked out" error the way a refspec fetch into the local branch would. On
+/// spawn error or non-zero exit the fetch fails SOFT: a warning is printed and the
+/// comparison proceeds against
 /// whatever the remote-tracking ref currently holds (Phase 24's inherited
 /// D-06 precedent — a new code path must not introduce a false hard-block
 /// on correct work, and an offline machine is correct work).
@@ -419,15 +545,27 @@ fn base_ref_currency_to(
 /// How often a bounded fetch is polled for its exit.
 const FETCH_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
-/// Run `git fetch --quiet origin <base>` and report whether it succeeded within
-/// `bound`. Only the exit status is read, so every stream is null and no pipe can
+/// Run `git fetch --quiet --no-tags --refmap= origin
+/// +refs/heads/<base>:refs/remotes/origin/<base>` and report whether it succeeded within
+/// `bound`. Without `--no-tags` git also creates the tags on what it fetched, because the
+/// refspec has a destination. Without the empty `--refmap` it also writes wherever the clone's
+/// `remote.origin.fetch` sends the base (#661, #662). The destination is named because a clone's
+/// `remote.origin.fetch` may leave the base out, and git then moves no remote-tracking ref;
+/// the `+` lets that ref follow a branch that was rewritten at origin (#658). Git writes
+/// through a symbolic ref, so with a destination that is one this would move the branch it
+/// points to. The caller asks [`tracking_ref_kind`] first (#659).
+///
+/// Only the exit status is read, so every stream is null and no pipe can
 /// hold the call. The fetch runs in its own process group, so on expiry the group
 /// (git and the ssh or helper it spawned) is killed and reaped, and the fetch counts
 /// as failed. A spawn error is a failed fetch.
 fn fetch_within(project_root: &Path, base: &str, bound: Duration) -> bool {
     use std::os::unix::process::CommandExt as _;
+    let at_origin = Revision::local_branch(base);
+    let tracking = Revision::origin_branch(base);
     let spawned = git_command(project_root)
-        .args(["fetch", "--quiet", ORIGIN, base])
+        .args(["fetch", "--quiet", "--no-tags", "--refmap=", ORIGIN])
+        .arg(format!("+{at_origin}:{tracking}"))
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -456,6 +594,33 @@ fn fetch_within(project_root: &Path, base: &str, bound: Duration) -> bool {
     false
 }
 
+/// What a remote-tracking ref is, for the fetch that writes it.
+#[derive(Debug, PartialEq, Eq)]
+enum TrackingRef {
+    /// A ref with a commit of its own, or none yet.
+    Plain,
+    /// A symbolic ref to this ref, which need not exist.
+    PointsTo(String),
+    /// Git gave no answer.
+    Unknown,
+}
+
+/// The kind of the ref `at`, by `git symbolic-ref`, which exits 1 for one that is not symbolic
+/// and for one that is not there.
+fn tracking_ref_kind(project_root: &Path, at: &Revision) -> TrackingRef {
+    let out = git_command(project_root)
+        .args(["symbolic-ref", "-q", at.as_str()])
+        .output();
+    match out {
+        Ok(out) if out.status.success() => {
+            let target = String::from_utf8_lossy(&out.stdout);
+            TrackingRef::PointsTo(target.trim_end_matches('\n').to_string())
+        }
+        Ok(out) if out.status.code() == Some(1) => TrackingRef::Plain,
+        _ => TrackingRef::Unknown,
+    }
+}
+
 /// [`base_ref_currency_to`] with the fetch bounded by `bound`.
 fn base_ref_currency_within(
     out: &mut dyn std::io::Write,
@@ -463,19 +628,37 @@ fn base_ref_currency_within(
     base: &str,
     bound: Duration,
 ) -> BaseRefCurrency {
-    let remote_ref = format!("{ORIGIN}/{base}");
+    // The name an operator reads, and the two refs git compares.
+    let remote_name = format!("{ORIGIN}/{base}");
+    let local = Revision::local_branch(base);
+    let remote = Revision::origin_branch(base);
 
-    let fetch_ok = fetch_within(project_root, base, bound);
+    let fetch_ok = match tracking_ref_kind(project_root, &remote) {
+        TrackingRef::Plain => fetch_within(project_root, base, bound),
+        TrackingRef::PointsTo(target) => {
+            let _ = writeln!(
+                out,
+                "warning: `{remote}` only points to `{target}`, so a fetch into it would change \
+                 `{target}`, and it does not say what `{ORIGIN}` has. Nothing was fetched or \
+                 compared. Run `git symbolic-ref -d {}`, which removes the pointer and not the \
+                 branch it points to; the next `devflow start` then compares `{base}` with \
+                 `{ORIGIN}` again",
+                shell_word(remote.as_str())
+            );
+            return BaseRefCurrency::Undeterminable;
+        }
+        TrackingRef::Unknown => false,
+    };
     if !fetch_ok {
         let _ = writeln!(
             out,
             "warning: could not fetch `{ORIGIN} {base}` — comparing `{base}` against \
-             whatever `{remote_ref}` currently resolves to locally, which may be stale"
+             whatever `{remote_name}` currently resolves to locally, which may be stale"
         );
     }
 
     let ref_exists = git_command(project_root)
-        .args(["rev-parse", "--verify", "--quiet", &remote_ref])
+        .args(["rev-parse", "--verify", "--quiet", remote.as_str()])
         .output()
         .map(|out| out.status.success())
         .unwrap_or(false);
@@ -483,15 +666,16 @@ fn base_ref_currency_within(
         return BaseRefCurrency::Undeterminable;
     }
 
-    let is_ancestor = |ancestor: &str, descendant: &str| {
+    let is_ancestor = |ancestor: &Revision, descendant: &Revision| {
         git_command(project_root)
-            .args(["merge-base", "--is-ancestor", ancestor, descendant])
+            .args(["merge-base", "--is-ancestor"])
+            .args([ancestor.as_str(), descendant.as_str()])
             .output()
             .map(|out| out.status.success())
             .unwrap_or(false)
     };
-    let local_is_ancestor_of_remote = is_ancestor(base, &remote_ref);
-    let remote_is_ancestor_of_local = is_ancestor(&remote_ref, base);
+    let local_is_ancestor_of_remote = is_ancestor(&local, &remote);
+    let remote_is_ancestor_of_local = is_ancestor(&remote, &local);
 
     match (local_is_ancestor_of_remote, remote_is_ancestor_of_local) {
         (true, true) => BaseRefCurrency::Current,
@@ -499,7 +683,7 @@ fn base_ref_currency_within(
         (false, false) => BaseRefCurrency::Diverged,
         (true, false) => {
             let count = git_command(project_root)
-                .args(["rev-list", "--count", &format!("{base}..{remote_ref}")])
+                .args(["rev-list", "--count", &local.range_to(&remote)])
                 .output()
                 .ok()
                 .filter(|out| out.status.success())
@@ -515,19 +699,236 @@ fn base_ref_currency_within(
     }
 }
 
+/// Where a base branch is checked out, for the texts that tell an
+/// operator how to move it (D-13.3): git does not check a branch out a second
+/// time, so the command has to run where the branch already is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum BaseHolder {
+    /// No worktree has it checked out, or git could not list the worktrees.
+    Nowhere,
+    /// The worktree at this path relative to the project root, `.` for the root.
+    UnderRoot(PathBuf),
+    /// A worktree outside the project root. A message only describes it, since
+    /// its path would be an absolute one (WR-02).
+    Elsewhere,
+    /// A worktree whose directory is not there any more. Git still keeps the branch
+    /// from being checked out until the worktree is pruned.
+    Gone,
+}
+
+impl BaseHolder {
+    /// What a text calls the checkout that a printed command for `base` changes, as
+    /// [`base_checkout`] picks it.
+    pub(crate) fn place(&self, base: &str) -> String {
+        match self {
+            Self::UnderRoot(path) if path != Path::new(".") => format!("`{}`", path.display()),
+            Self::Elsewhere => format!("the worktree that has `{base}` checked out"),
+            _ => "the project's directory".to_string(),
+        }
+    }
+
+    /// The instruction to run `git <args>` where `base` is checked out, after a prune and a
+    /// switch when that worktree is gone. `None` when no worktree has it, or when git does not
+    /// switch to it ([`switches_by_name`]).
+    pub(crate) fn run_there(&self, base: &str, args: &str) -> Option<String> {
+        match self {
+            Self::Nowhere => None,
+            Self::UnderRoot(path) => Some(format!(
+                "run `git -C {} {args}` from the project root",
+                shell_word(&path.to_string_lossy())
+            )),
+            Self::Elsewhere => Some(format!(
+                "run `git {args}` in the worktree that has `{base}` checked out"
+            )),
+            Self::Gone if !switches_by_name(base) => None,
+            Self::Gone => {
+                let step = format!("`git switch {}` and `git {args}`", shell_word(base));
+                Some(self.after_prune(base, &step))
+            }
+        }
+    }
+
+    /// `step`, an instruction that git refuses while a worktree that is gone still counts as
+    /// having `base`, after the prune that ends that.
+    pub(crate) fn after_prune(&self, base: &str, step: &str) -> String {
+        match self {
+            Self::Gone => format!(
+                "run `git worktree prune`, since the worktree that has `{base}` checked out is \
+                 gone, then {step}"
+            ),
+            _ => step.to_string(),
+        }
+    }
+}
+
+/// The worktree of the repository at `project_root` that has `base` checked out.
+/// Git lists real paths, so the root is resolved before the two are compared.
+pub(crate) fn base_holder(project_root: &Path, base: &str) -> BaseHolder {
+    base_checkout(project_root, base).0
+}
+
+/// [`base_holder`], and the directory whose files a printed command for `base` changes: the
+/// worktree that has it, else the project root, where the command switches to it. That
+/// directory is for a look into it and never for a text, since it can be an absolute path
+/// outside the project (WR-02).
+pub(crate) fn base_checkout(project_root: &Path, base: &str) -> (BaseHolder, PathBuf) {
+    let holder = worktree::list(project_root)
+        .unwrap_or_default()
+        .into_iter()
+        .find(|worktree| worktree.branch.as_deref() == Some(base));
+    let Some(holder) = holder else {
+        return (BaseHolder::Nowhere, project_root.to_path_buf());
+    };
+    if matches!(holder.path.try_exists(), Ok(false)) {
+        return (BaseHolder::Gone, project_root.to_path_buf());
+    }
+    let real = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let place = match real(&holder.path).strip_prefix(real(project_root)) {
+        Ok(path) if path.as_os_str().is_empty() => BaseHolder::UnderRoot(PathBuf::from(".")),
+        Ok(path) => BaseHolder::UnderRoot(path.to_path_buf()),
+        Err(_) => BaseHolder::Elsewhere,
+    };
+    (place, holder.path)
+}
+
+/// `text` as one word for `sh`: as it is when no character is special there,
+/// else in single quotes.
+pub(crate) fn shell_word(text: &str) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "._/-".contains(c);
+    if !text.is_empty() && text.chars().all(plain) {
+        return text.to_string();
+    }
+    format!("'{}'", text.replace('\'', r"'\''"))
+}
+
+/// Whether git switches to the branch `name` when it is given that name. It takes a branch named
+/// `@` and reads the name as `HEAD`: `git switch @` fails, and `git checkout @` exits 0 and
+/// switches nothing, so a merge or a rebase after it changes the branch that is checked out
+/// (#659). No other name that `validate_base_branch` accepts is read so.
+pub(crate) fn switches_by_name(name: &str) -> bool {
+    name != "@"
+}
+
+/// Why no command here switches to a branch that [`switches_by_name`] is not true for.
+pub(crate) fn no_switch_to(name: &str) -> String {
+    format!("git reads `{name}` as `HEAD` and switches to no branch of that name")
+}
+
 /// Builds the operator-facing refusal message for a `Behind` result that
 /// could not be safely fast-forwarded — modelled on `unreachable_message`:
-/// self-contained, actionable, naming the exact repair command, and
-/// containing **no absolute filesystem path** (WR-02 — on Linux a path
-/// embeds the operator's username, and this string reaches operator
-/// output). Names refs and commands only.
-pub(crate) fn stale_base_message(base: &str, remote_ref: &str, count: u32) -> String {
+/// self-contained, actionable, naming the exact repair command for where the
+/// base is checked out (`holder`), and containing **no absolute filesystem
+/// path** (WR-02 — on Linux a path embeds the operator's username, and this
+/// string reaches operator output). Names refs, commands and a path relative
+/// to the project root only. The commands name origin's branch by its full ref, and
+/// the fetch says where it goes, so a tag of the same name is not taken for it (#658), and
+/// writes nowhere else, like [`fetch_within`] (#661).
+/// `aside` goes before the command; [`crate::setup::place_to_join`] gives it and `holder`.
+pub(crate) fn stale_base_message(
+    base: &str,
+    remote_ref: &str,
+    count: u32,
+    holder: &BaseHolder,
+    aside: Option<&str>,
+) -> String {
+    use crate::setup::after;
+    let (local, remote) = (Revision::local_branch(base), Revision::origin_branch(base));
+    let (base_word, remote_word) = (shell_word(base), shell_word(remote.as_str()));
+    let (why, way_on) = match holder.run_there(base, &format!("merge --ff-only {remote_word}")) {
+        Some(there) => (
+            "it is checked out",
+            format!("To update it, {}", after(aside, &there)),
+        ),
+        None => {
+            let refspec = shell_word(&format!("+{local}:{remote}"));
+            let fetch = format!("git fetch --no-tags --refmap= {ORIGIN} {refspec}");
+            let way_on = if switches_by_name(base) {
+                let update = format!(
+                    "run `{fetch} && git checkout {base_word} && git merge --ff-only {remote_word}`"
+                );
+                format!(
+                    "Switch off `{base}` if it is currently checked out, then {}",
+                    after(aside, &update)
+                )
+            } else {
+                // It is only behind, so to move it loses nothing.
+                let update = format!("run `{fetch} && git branch -f {base_word} {remote_word}`");
+                format!("To update it, {}", holder.after_prune(base, &update))
+            };
+            (
+                "it is currently checked out, or the fast-forward itself failed",
+                way_on,
+            )
+        }
+    };
     format!(
         "`{base}` is {count} commit(s) behind `{remote_ref}` and could not be safely \
-         fast-forwarded (it is currently checked out, or the fast-forward itself failed) \
-         — `devflow start` refuses to fork a phase worktree from a stale base. Switch off \
-         `{base}` if it is currently checked out, then run `git fetch {ORIGIN} {base} && \
-         git checkout {base} && git merge --ff-only {remote_ref}`, then re-run `devflow start`."
+         fast-forwarded ({why}) — `devflow start` refuses to fork a phase worktree from a \
+         stale base. {way_on}, {}.",
+        start_again(base)
+    )
+}
+
+/// The end of a refusal about `base`: to run `start` again, always with the base. What named it
+/// may be a `--base`, or the `devflow.toml` that the steps before had moved away, and a plain
+/// `start` then forks from another base, from `develop` without a word (#662).
+fn start_again(base: &str) -> String {
+    format!(
+        "then re-run `devflow start` with `--base {}`",
+        shell_word(base)
+    )
+}
+
+/// How to join origin's commits to a `base` that git does not switch to and no worktree has: a
+/// worktree can have such a branch, and in words, because no one command does it.
+pub(crate) fn join_in_a_worktree(base: &str) -> String {
+    format!(
+        "check `{base}` out in a worktree of its own and merge `{ORIGIN}/{base}` there, because {}",
+        no_switch_to(base)
+    )
+}
+
+/// The refusal for a `Diverged` result, under the rules of
+/// [`stale_base_message`]. Where a worktree holds the base it names the merge
+/// that keeps both sides, and the pull request a protected base needs instead.
+/// Where none does, no command may move another branch: `git branch -f` moves the
+/// base alone, and git refuses it once a worktree has the base (#658). It touches no file, so
+/// `aside` goes before the other command only.
+pub(crate) fn diverged_base_message(
+    base: &str,
+    remote_ref: &str,
+    holder: &BaseHolder,
+    aside: Option<&str>,
+) -> String {
+    use crate::setup::after;
+    let remote = Revision::origin_branch(base);
+    let (base_word, remote_word) = (shell_word(base), shell_word(remote.as_str()));
+    let way_on = match holder.run_there(base, &format!("merge {remote_word}")) {
+        Some(there) => format!(
+            "It is checked out, so to join the two {}, or, where `{base}` is protected, push its \
+             local commits through a pull request instead",
+            after(aside, &there)
+        ),
+        None => {
+            let keep = if switches_by_name(base) {
+                after(
+                    aside,
+                    &format!("run `git checkout {base_word} && git rebase {remote_word}`"),
+                )
+            } else {
+                join_in_a_worktree(base)
+            };
+            let drop = format!("run `git branch -f {base_word} {remote_word}`");
+            format!(
+                "To keep `{base}`'s local commits, {keep}. If they are disposable, {} instead",
+                holder.after_prune(base, &drop)
+            )
+        }
+    };
+    format!(
+        "`{base}` and `{remote_ref}` have diverged — neither is an ancestor of the other, so \
+         `devflow start` refuses to fork a phase worktree from either. {way_on}, {}.",
+        start_again(base)
     )
 }
 
@@ -542,7 +943,8 @@ pub(crate) fn stale_base_message(base: &str, remote_ref: &str, count: u32) -> St
 /// Parses `git worktree list --porcelain`, whose output is one stanza per
 /// worktree; an attached worktree's stanza carries a line reading exactly
 /// `branch refs/heads/<name>` (a detached worktree emits `detached`, a bare
-/// main repository emits `bare`). A worktree that is registered but
+/// main repository emits `bare`). The line is compared as it is, since a name can
+/// end in white space beyond ASCII (#658). A worktree that is registered but
 /// `prunable` (its directory has been deleted but not yet pruned) still
 /// counts as checked out here, matching `git branch -f`'s own behaviour —
 /// deliberately conservative.
@@ -560,7 +962,7 @@ pub(crate) fn base_is_checked_out_anywhere(project_root: &Path, base: &str) -> b
             let needle = format!("branch refs/heads/{base}");
             String::from_utf8_lossy(&out.stdout)
                 .lines()
-                .any(|line| line.trim() == needle)
+                .any(|line| line == needle)
         }
         _ => true,
     }
@@ -707,12 +1109,13 @@ fn ensure_base_ref_current_to(
         }
         BaseRefCurrency::Diverged => {
             let remote_ref = format!("{ORIGIN}/{base}");
-            Err(CliError::Message(format!(
-                "`{base}` and `{remote_ref}` have diverged — neither is an ancestor of the \
-                 other, so `devflow start` refuses to fork a phase worktree from either. \
-                 Resolve manually (e.g. `git checkout {base} && git rebase {remote_ref}`, or \
-                 `git reset --hard {remote_ref}` if `{base}`'s local commits are disposable), \
-                 then re-run `devflow start`."
+            let origin = Revision::origin_branch(base);
+            let (holder, aside) = crate::setup::place_to_join(project_root, base, &origin);
+            Err(CliError::Message(diverged_base_message(
+                base,
+                &remote_ref,
+                &holder,
+                aside.as_deref(),
             )))
         }
         BaseRefCurrency::Behind { count } => {
@@ -742,10 +1145,14 @@ fn ensure_base_ref_current_to(
                     }
                 }
             }
+            let origin = Revision::origin_branch(base);
+            let (holder, aside) = crate::setup::place_to_join(project_root, base, &origin);
             Err(CliError::Message(stale_base_message(
                 base,
                 &remote_ref,
                 count,
+                &holder,
+                aside.as_deref(),
             )))
         }
     }
@@ -797,7 +1204,12 @@ pub(crate) fn preflight_interactivity_check_with(
             });
             if state.mode == Mode::Auto
                 && state.stage == Stage::Plan
-                && !phase_artifact_on_base(project_root, state.phase, "-CONTEXT.md", &base)
+                && !phase_artifact_on_base(
+                    project_root,
+                    state.phase,
+                    "-CONTEXT.md",
+                    &Revision::local_branch(&base),
+                )
             {
                 return Err(format!(
                     "phase {} has no -CONTEXT.md on `{base}` — {} cannot run the {} \
@@ -909,19 +1321,26 @@ fn unattended_launch_check_applies(stage: Stage) -> bool {
 /// so its `Display` is deliberately NOT used; the `Io` arm reports
 /// [`std::io::ErrorKind`] rather than the error's own message for the same
 /// reason.
-fn unattended_config_condition(launch_root: &Path) -> ConditionState {
+///
+/// `base` is the branch the run recorded at its start, named with `devflow init` in every
+/// reason so a `resume` says what to do (56 D-10). What is accepted is less strict than
+/// `start`'s own check, [`crate::setup::base_config`]: any JSON value passes here.
+fn unattended_config_condition(launch_root: &Path, base: Option<&str>) -> ConditionState {
+    let forked = base.map_or(String::new(), |base| {
+        format!("the run forked from `{base}`; ")
+    });
+    let way_on = format!(" ({forked}`devflow init` sets the project up)");
     match gsd_config::auto_chain_active(launch_root) {
         Ok(_) => ConditionState::Holds,
-        Err(GsdConfigError::Missing(_)) => ConditionState::DoesNotHold(
+        Err(GsdConfigError::Missing(_)) => ConditionState::DoesNotHold(format!(
             "no `.planning/config.json` under the launch root — nowhere for the chain flag \
-             to live"
-                .to_string(),
-        ),
+             to live{way_on}"
+        )),
         Err(GsdConfigError::Json(err)) => ConditionState::Undetermined(format!(
-            "`.planning/config.json` does not parse ({err}) — unreadable is not absent"
+            "`.planning/config.json` does not parse ({err}) — unreadable is not absent{way_on}"
         )),
         Err(GsdConfigError::Io(err)) => ConditionState::Undetermined(format!(
-            "`.planning/config.json` could not be read ({}) — unreadable is not absent",
+            "`.planning/config.json` could not be read ({}) — unreadable is not absent{way_on}",
             err.kind()
         )),
     }
@@ -1273,7 +1692,7 @@ fn unattended_launch_check_reporting_to(
     let conditions = [
         (
             "GSD config can hold the chain flag",
-            unattended_config_condition(launch_root),
+            unattended_config_condition(launch_root, state.base_branch.as_deref()),
         ),
         (
             "no plan declares a human-only checkpoint",
@@ -1647,6 +2066,129 @@ mod tests {
         };
     }
 
+    /// Local branches `named-by-flag`, `named-by-env` and `named-by-file` beside
+    /// `develop` and `main`.
+    fn init_repo_with_bases(root: &Path) {
+        init_repo(root);
+        for branch in ["named-by-flag", "named-by-env", "named-by-file"] {
+            let made = devflow_core::test_support::git_command(root)
+                .args(["branch", branch])
+                .output()
+                .unwrap();
+            assert!(made.status.success(), "git branch {branch} failed");
+        }
+    }
+
+    /// D-12: the order is `--base`, `DEVFLOW_BASE_BRANCH`, `devflow.toml`, `develop`; each
+    /// source wins over every lower one, set here to another existing branch. The variable
+    /// is set on a child process: one child has it, the other has it empty, which reads as
+    /// unset.
+    #[test]
+    fn start_base_outranks_the_environment_and_the_file() {
+        const NAME: &str = "preflight::tests::start_base_outranks_the_environment_and_the_file";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            for value in ["named-by-env", ""] {
+                let output = run_hermetic_test_in_child(
+                    NAME,
+                    agent_free_git_only_path_dir().path(),
+                    &[("DEVFLOW_BASE_BRANCH", std::ffi::OsStr::new(value))],
+                );
+                devflow_core::test_support::assert_child_ran_exactly_one_passing_test(
+                    &output, NAME,
+                );
+            }
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        init_repo_with_bases(root);
+        let toml = root.join("devflow.toml");
+        std::fs::write(&toml, "base_branch = \"named-by-file\"\n").unwrap();
+        let base = |flag: Option<&str>| {
+            let base = resolve_start_base(root, flag).expect("every named branch exists");
+            (base.value, base.source, base.source.label())
+        };
+        let expected = |value: &str, source, label| (value.to_string(), source, label);
+
+        let flag = expected("named-by-flag", StartBaseSource::Flag, "--base");
+        if std::env::var_os("DEVFLOW_BASE_BRANCH").is_some_and(|value| !value.is_empty()) {
+            assert_eq!(base(Some("named-by-flag")), flag);
+            assert_eq!(
+                base(None),
+                expected(
+                    "named-by-env",
+                    StartBaseSource::Environment,
+                    "DEVFLOW_BASE_BRANCH"
+                )
+            );
+            return;
+        }
+        assert_eq!(base(Some("named-by-flag")), flag);
+        assert_eq!(
+            base(None),
+            expected(
+                "named-by-file",
+                StartBaseSource::File,
+                "devflow.toml (base_branch)"
+            )
+        );
+        std::fs::remove_file(&toml).unwrap();
+        assert_eq!(
+            base(None),
+            expected("develop", StartBaseSource::Default, "built-in default")
+        );
+        assert_eq!(base(Some("named-by-flag")), flag);
+    }
+
+    /// 56 D-11: a missing local `develop` is refused with one way on, the remote branch when
+    /// it exists and `devflow init` otherwise, and with no claim that phase work is merged
+    /// back into it.
+    #[test]
+    fn the_missing_develop_message_makes_no_merge_claim() {
+        const FROM_ORIGIN: &str = "`git branch develop refs/remotes/origin/develop`";
+        const INIT: &str = "`devflow init`";
+        for (at_origin, way_on, other) in [(true, FROM_ORIGIN, INIT), (false, INIT, FROM_ORIGIN)] {
+            let text = missing_default_base_message("develop", at_origin);
+            assert!(
+                text.contains("`develop`") && text.contains(way_on) && !text.contains(other),
+                "at origin {at_origin}: {text}"
+            );
+            assert!(
+                !text.contains("merge"),
+                "the refusal claims a merge: {text}"
+            );
+        }
+    }
+
+    /// D-12, T-56-14, T-56-15: over any text, `--base` is accepted only when it is exactly
+    /// the name of a local branch other than `main`, and then it is the base as given,
+    /// whatever `devflow.toml` names.
+    #[test]
+    fn start_base_accepts_only_the_exact_name_of_a_local_branch() {
+        use proptest::prelude::*;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        init_repo_with_bases(root);
+        std::fs::write(root.join("devflow.toml"), "base_branch = \"main\"\n").unwrap();
+        let name = proptest::sample::select(vec!["develop", "named-by-flag", "main", "HEAD"]);
+        let before = proptest::sample::select(vec!["", "", "refs/heads/", "heads/", "-", " ", "^"]);
+        let after = proptest::sample::select(vec!["", "", "~0", "^{}", "@{0}", " ", "/", "\n"]);
+        let spelled = (before, name, after)
+            .prop_map(|(before, name, after)| format!("{before}{name}{after}"));
+        let config = proptest::test_runner::Config {
+            failure_persistence: None,
+            ..proptest::test_runner::Config::with_cases(128)
+        };
+        proptest!(config, |(flag in prop_oneof![3 => spelled, 1 => any::<String>()])| {
+            let accepted = resolve_start_base(root, Some(&flag)).ok();
+            let expected = ["develop", "named-by-flag"].contains(&flag.as_str()).then(|| StartBase {
+                value: flag.clone(),
+                source: StartBaseSource::Flag,
+            });
+            prop_assert_eq!(accepted, expected, "--base {:?}", flag);
+        });
+    }
+
     /// 14-CR-05: a missing agent binary must fail fast with the actionable
     /// "is it installed?" message, not a post-worktree exit-127 mystery.
     #[test]
@@ -1756,6 +2298,56 @@ mod tests {
 
         state.stage = Stage::Plan;
         assert!(preflight_interactivity_check_with(root, &state, &PlanNeedsContext).is_ok());
+    }
+
+    /// D-14 (#207): the runner's own CONTEXT.md check reads the recorded base branch, not a
+    /// tag that shares its name. The tag has the file and the branch does not: refused. The
+    /// two swapped: accepted. Control: git reads the bare name as the tag's commit.
+    #[test]
+    fn preflight_interactivity_check_reads_the_branch_and_not_the_tag() {
+        for on_the_branch in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            init_repo(root);
+            run_git(root, &["branch", "bare"]);
+            let context = root.join(".planning/phases/60-widget/60-CONTEXT.md");
+            std::fs::create_dir_all(context.parent().unwrap()).unwrap();
+            std::fs::write(&context, "ctx").unwrap();
+            run_git(root, &["add", "-A"]);
+            run_git(root, &["commit", "-q", "-m", "context"]);
+            run_git(root, &["branch", "carrier"]);
+            let (branch, tag) = if on_the_branch {
+                ("carrier", "bare")
+            } else {
+                ("bare", "carrier")
+            };
+            run_git(root, &["branch", "trunk", branch]);
+            run_git(root, &["tag", "trunk", tag]);
+            let id = |name: &str| {
+                let out = devflow_core::test_support::git_command(root)
+                    .args(["rev-parse", name])
+                    .output()
+                    .unwrap();
+                String::from_utf8_lossy(&out.stdout).trim().to_string()
+            };
+            assert_eq!(id("trunk"), id(tag), "control: the bare name is the tag");
+            assert_ne!(id(branch), id(tag), "premise: two commits");
+
+            let mut state = State::new(
+                PhaseId::new(60),
+                AgentKind::Codex,
+                Mode::Auto,
+                root.to_path_buf(),
+            );
+            state.stage = Stage::Plan;
+            state.base_branch = Some("trunk".into());
+            let checked = preflight_interactivity_check_with(root, &state, &PlanNeedsContext);
+            assert_eq!(
+                checked.is_ok(),
+                on_the_branch,
+                "CONTEXT.md on the branch: {on_the_branch}: {checked:?}"
+            );
+        }
     }
 
     /// codex (external review, 2026-09-02, CR-45-01): this check re-resolved
@@ -2313,6 +2905,11 @@ mod tests {
         dir
     }
 
+    /// The fixtures' base branch as `start` hands it to git.
+    fn develop() -> Revision {
+        Revision::local_branch("develop")
+    }
+
     #[test]
     fn reachability_is_reachable_when_roadmap_entry_and_phase_dir_are_both_on_base() {
         let dir = reachability_fixture(
@@ -2321,10 +2918,12 @@ mod tests {
         );
         let root = dir.path();
         assert_eq!(
-            phase_reachability_on_base(root, PhaseId::new(24), "develop"),
+            phase_reachability_on_base(root, PhaseId::new(24), &develop()),
             PhaseReachability::Reachable
         );
-        assert!(ensure_phase_reachable_on_base(root, PhaseId::new(24), "develop").is_ok());
+        assert!(
+            ensure_phase_reachable_on_base(root, PhaseId::new(24), "develop", &develop()).is_ok()
+        );
     }
 
     #[test]
@@ -2332,7 +2931,7 @@ mod tests {
         let dir = reachability_fixture("### Phase 24: Something\n", None);
         let root = dir.path();
         assert_eq!(
-            phase_reachability_on_base(root, PhaseId::new(24), "develop"),
+            phase_reachability_on_base(root, PhaseId::new(24), &develop()),
             PhaseReachability::Unreachable {
                 roadmap_entry_found: true,
                 phase_dir_found: false,
@@ -2357,7 +2956,7 @@ mod tests {
         // Precondition: this is genuinely the dir-only-missing shape, not a
         // fixture that accidentally satisfies the guard some other way.
         assert_eq!(
-            phase_reachability_on_base(root, PhaseId::new(24), "develop"),
+            phase_reachability_on_base(root, PhaseId::new(24), &develop()),
             PhaseReachability::Unreachable {
                 roadmap_entry_found: true,
                 phase_dir_found: false,
@@ -2365,7 +2964,7 @@ mod tests {
         );
 
         assert!(
-            ensure_phase_reachable_on_base(root, PhaseId::new(24), "develop").is_ok(),
+            ensure_phase_reachable_on_base(root, PhaseId::new(24), "develop", &develop()).is_ok(),
             "a present ROADMAP heading with no phase directory is the legitimate \
              bootstrap state — `/gsd-discuss-phase` has not run yet, and running it \
              is what creates that directory. The guard must not refuse it (999.63)."
@@ -2382,7 +2981,7 @@ mod tests {
             Some((PhaseId::new(24), "something")),
         );
         let root = dir.path();
-        let err = ensure_phase_reachable_on_base(root, PhaseId::new(24), "develop")
+        let err = ensure_phase_reachable_on_base(root, PhaseId::new(24), "develop", &develop())
             .expect_err("a missing ROADMAP heading must still refuse (23-12's failure class)");
         assert!(
             err.to_string().contains("### Phase 24:"),
@@ -2398,7 +2997,7 @@ mod tests {
         );
         let root = dir.path();
         assert_eq!(
-            phase_reachability_on_base(root, PhaseId::new(24), "develop"),
+            phase_reachability_on_base(root, PhaseId::new(24), &develop()),
             PhaseReachability::Unreachable {
                 roadmap_entry_found: false,
                 phase_dir_found: true,
@@ -2412,11 +3011,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         assert_eq!(
-            phase_reachability_on_base(root, PhaseId::new(24), "develop"),
+            phase_reachability_on_base(root, PhaseId::new(24), &develop()),
             PhaseReachability::Undeterminable
         );
         assert!(
-            ensure_phase_reachable_on_base(root, PhaseId::new(24), "develop").is_ok(),
+            ensure_phase_reachable_on_base(root, PhaseId::new(24), "develop", &develop()).is_ok(),
             "a probe that cannot see must never refuse (fail-open contract)"
         );
     }
@@ -2450,10 +3049,12 @@ mod tests {
         run(&["commit", "-q", "-m", "no roadmap"]);
 
         assert_eq!(
-            phase_reachability_on_base(root, PhaseId::new(24), "develop"),
+            phase_reachability_on_base(root, PhaseId::new(24), &develop()),
             PhaseReachability::Undeterminable
         );
-        assert!(ensure_phase_reachable_on_base(root, PhaseId::new(24), "develop").is_ok());
+        assert!(
+            ensure_phase_reachable_on_base(root, PhaseId::new(24), "develop", &develop()).is_ok()
+        );
     }
 
     /// Pins the trailing colon's job: it stops a probe for phase 24 from
@@ -2467,12 +3068,119 @@ mod tests {
         );
         let root = dir.path();
         assert_eq!(
-            phase_reachability_on_base(root, PhaseId::new(24), "develop"),
+            phase_reachability_on_base(root, PhaseId::new(24), &develop()),
             PhaseReachability::Unreachable {
                 roadmap_entry_found: false,
                 phase_dir_found: true,
             }
         );
+    }
+
+    /// D-28 (#478, #556): GSD pads the phase number in some roadmaps and not in others, so
+    /// a phase is found under either form. The phase directory is committed in every
+    /// fixture, so only the heading decides.
+    #[test]
+    fn reachability_finds_both_heading_forms() {
+        for (phase, heading) in [
+            (PhaseId::new(7), "### Phase 7:"),
+            (PhaseId::new(7), "### Phase 07:"),
+            (PhaseId::with_minor(7, 1), "### Phase 7.1:"),
+            (PhaseId::with_minor(7, 1), "### Phase 07.1:"),
+        ] {
+            let dir = reachability_fixture(
+                &format!("# Roadmap\n\n{heading} Something\n"),
+                Some((phase, "something")),
+            );
+            assert_eq!(
+                phase_reachability_on_base(dir.path(), phase, &develop()),
+                PhaseReachability::Reachable,
+                "phase {phase} was not found under `{heading}`"
+            );
+        }
+    }
+
+    /// D-28 (T-56-07): the padded form is matched up to its colon too, so a neighbouring
+    /// phase's heading never stands in for the phase asked for.
+    #[test]
+    fn reachability_rejects_near_miss_headings() {
+        for (phase, heading) in [
+            (PhaseId::new(7), "### Phase 07.1:"),
+            (PhaseId::new(7), "### Phase 70:"),
+            (PhaseId::with_minor(7, 1), "### Phase 07.10:"),
+        ] {
+            let dir = reachability_fixture(
+                &format!("# Roadmap\n\n{heading} Something\n"),
+                Some((phase, "something")),
+            );
+            assert_eq!(
+                phase_reachability_on_base(dir.path(), phase, &develop()),
+                PhaseReachability::Unreachable {
+                    roadmap_entry_found: false,
+                    phase_dir_found: true,
+                },
+                "phase {phase} against `{heading}`"
+            );
+        }
+    }
+
+    /// D-28 as a rule: a heading in either form names exactly the phase it was written for.
+    #[test]
+    fn a_heading_in_either_form_names_only_its_own_phase() {
+        use proptest::prelude::*;
+        // Small numbers, so the two phases are often equal or share leading digits.
+        let id = || (0u32..=120, proptest::option::of(0u32..=12));
+        let phase_id = |(major, minor): (u32, Option<u32>)| match minor {
+            Some(minor) => PhaseId::with_minor(major, minor),
+            None => PhaseId::new(major),
+        };
+        let config = proptest::test_runner::Config {
+            failure_persistence: None,
+            ..proptest::test_runner::Config::default()
+        };
+        proptest!(config, |(
+            written in id(),
+            other in id(),
+            padded in any::<bool>(),
+            title in "[ -~]{0,20}",
+        )| {
+            let (major, minor) = written;
+            let major = if padded { format!("{major:02}") } else { major.to_string() };
+            let minor = minor.map(|minor| format!(".{minor}")).unwrap_or_default();
+            let roadmap = format!("# Roadmap\n\n### Phase {major}{minor}:{title}\n");
+            prop_assert!(
+                roadmap_names_phase(&roadmap, phase_id(written)),
+                "{written:?} was not found in {roadmap:?}"
+            );
+            prop_assert_eq!(
+                roadmap_names_phase(&roadmap, phase_id(other)),
+                other == written,
+                "{:?} against {:?}", other, roadmap
+            );
+        });
+    }
+
+    /// D-28: the refusal names both forms start looks for, and one when they are equal.
+    #[test]
+    fn unreachable_message_names_both_heading_forms() {
+        for (phase, line) in [
+            (
+                PhaseId::new(7),
+                "  missing: the `### Phase 7:` or `### Phase 07:` heading in `ROADMAP.md` on \
+                 `develop`\n",
+            ),
+            (
+                PhaseId::with_minor(7, 1),
+                "  missing: the `### Phase 7.1:` or `### Phase 07.1:` heading in `ROADMAP.md` \
+                 on `develop`\n",
+            ),
+            (
+                PhaseId::new(12),
+                "  missing: the `### Phase 12:` heading in `ROADMAP.md` on `develop`\n",
+            ),
+        ] {
+            let message = unreachable_message(phase, "develop", false, true);
+            assert!(message.contains(line), "phase {phase}: {message}");
+        }
     }
 
     #[test]
@@ -2612,7 +3320,7 @@ mod tests {
         // doc comment above for how this becomes RED-before/GREEN-after when
         // run under this plan's hostile-GIT_DIR-wrapped `<verify>` command.
         assert_eq!(
-            phase_reachability_on_base(real_root, PhaseId::new(500), "develop"),
+            phase_reachability_on_base(real_root, PhaseId::new(500), &develop()),
             PhaseReachability::Unreachable {
                 roadmap_entry_found: true,
                 phase_dir_found: false,
@@ -2685,6 +3393,243 @@ mod tests {
         let root = local.path();
         assert_eq!(base_ref_currency(root, "develop"), BaseRefCurrency::Current);
         assert!(ensure_base_ref_current(root, "develop").is_ok());
+    }
+
+    /// The commit `rev` names in the repository at `root`.
+    fn commit_of(root: &Path, rev: &str) -> String {
+        let out = devflow_core::test_support::git_command(root)
+            .args(["rev-parse", "--verify", rev])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "rev-parse {rev} failed");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    /// D-14, T-56-22: the remote has a tag with the base's name, and its branch moved. The
+    /// check fetches the branch, so the base reads as behind. Control: in a second clone,
+    /// `git fetch origin develop` succeeds and leaves the remote-tracking ref where it was.
+    #[test]
+    fn currency_sees_a_moved_remote_branch_behind_a_remote_tag() {
+        let (remote, local) = currency_fixture();
+        let second = tempfile::tempdir().unwrap();
+        run_git(
+            second.path(),
+            &["clone", "-q", remote.path().to_str().unwrap(), "."],
+        );
+        run_git(
+            remote.path(),
+            &["update-ref", "refs/tags/develop", "refs/heads/develop"],
+        );
+        advance_remote(remote.path(), "f2.txt");
+        advance_remote(remote.path(), "f3.txt");
+
+        const TRACKING: &str = "refs/remotes/origin/develop";
+        let before = commit_of(second.path(), TRACKING);
+        run_git(second.path(), &["fetch", "-q", "origin", "develop"]);
+        assert_eq!(
+            commit_of(second.path(), TRACKING),
+            before,
+            "control: fetching the bare name moved the remote-tracking ref"
+        );
+        assert_ne!(
+            commit_of(remote.path(), "refs/heads/develop"),
+            before,
+            "premise: the remote branch moved"
+        );
+
+        assert_eq!(
+            base_ref_currency(local.path(), "develop"),
+            BaseRefCurrency::Behind { count: 2 }
+        );
+    }
+
+    /// D-14: a local tag with the base's name on an old commit does not make a current base
+    /// read as behind. Control: git reads the bare name as the tag's commit.
+    #[test]
+    fn currency_ignores_a_local_tag_named_like_the_base() {
+        let (remote, local) = currency_fixture();
+        let root = local.path();
+        let old = commit_of(root, "refs/heads/develop");
+        advance_remote(remote.path(), "f2.txt");
+        run_git(root, &["pull", "-q", "--ff-only"]);
+        run_git(root, &["update-ref", "refs/tags/develop", &old]);
+        assert_eq!(
+            commit_of(root, "develop"),
+            old,
+            "control: git reads the bare name as the tag"
+        );
+        assert_ne!(
+            commit_of(root, "refs/heads/develop"),
+            old,
+            "premise: the branch is ahead of the tag"
+        );
+
+        assert_eq!(base_ref_currency(root, "develop"), BaseRefCurrency::Current);
+    }
+
+    /// The rule behind the two tests above, over its whole domain: for each of the four
+    /// answers, a colliding ref on any of the commits involved leaves the answer as it is
+    /// without one. The collisions are a tag at the remote, and in the clone a tag or a ref
+    /// directly under `refs/`, named like the base or like `origin/<base>`.
+    #[test]
+    fn no_colliding_ref_changes_the_currency_answer() {
+        const TRACKING: &str = "refs/remotes/origin/develop";
+        let mut wrong = Vec::new();
+        for (remote_moves, local_moves, expected) in [
+            (false, false, BaseRefCurrency::Current),
+            (false, true, BaseRefCurrency::Ahead),
+            (true, false, BaseRefCurrency::Behind { count: 1 }),
+            (true, true, BaseRefCurrency::Diverged),
+        ] {
+            let (remote, local) = currency_fixture();
+            let (remote, local) = (remote.path(), local.path());
+            let old = commit_of(local, "refs/heads/develop");
+            advance_remote(remote, "shared.txt");
+            run_git(local, &["pull", "-q", "--ff-only"]);
+            let fetched = commit_of(local, TRACKING);
+            if remote_moves {
+                advance_remote(remote, "remote.txt");
+            }
+            if local_moves {
+                advance_remote(local, "local.txt");
+            }
+            let local_tip = commit_of(local, "refs/heads/develop");
+            let remote_tip = commit_of(remote, "refs/heads/develop");
+            assert_eq!(base_ref_currency(local, "develop"), expected, "no tag");
+
+            for (repo, name, commits) in [
+                (remote, "refs/tags/develop", vec![&old, &remote_tip]),
+                (
+                    local,
+                    "refs/tags/develop",
+                    vec![&old, &local_tip, &remote_tip],
+                ),
+                (local, "refs/develop", vec![&old, &local_tip, &remote_tip]),
+                (local, "refs/tags/origin/develop", vec![&old, &local_tip]),
+            ] {
+                for commit in commits {
+                    // As before the remote moved, so the fetch has something to do.
+                    run_git(local, &["update-ref", TRACKING, &fetched]);
+                    run_git(repo, &["update-ref", name, commit]);
+                    let got = base_ref_currency(local, "develop");
+                    if got != expected {
+                        wrong.push(format!(
+                            "{name} in the {}: {got:?}, not {expected:?}",
+                            if repo == remote { "remote" } else { "clone" }
+                        ));
+                    }
+                    for repo in [remote, local] {
+                        run_git(repo, &["update-ref", "-d", name]);
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// #658: the check moves `origin/<base>` itself, so the base reads as what it is while the
+    /// clone's `remote.origin.fetch` leaves it out: in a clone of another branch only, with the
+    /// refspec removed, and after the remote's branch was rewritten, which needs the `+`.
+    /// Control: the fetch without a destination succeeds and moves no remote-tracking ref.
+    /// No other ref is created or moved, with a tag at origin on the fetched commit and, but for
+    /// "no refspec", a second fetch rule for the base (#661, #662). Control: the same fetch
+    /// without `--no-tags` and `--refmap=` writes them.
+    #[test]
+    fn a_moved_base_is_seen_when_the_fetch_refspec_leaves_it_out() {
+        const TRACKING: &str = "refs/remotes/origin/develop";
+        for (case, expected) in [
+            ("one branch", BaseRefCurrency::Behind { count: 1 }),
+            ("no refspec", BaseRefCurrency::Behind { count: 1 }),
+            ("rewritten", BaseRefCurrency::Diverged),
+        ] {
+            let (remote, local) = currency_fixture();
+            let single = tempfile::tempdir().unwrap();
+            let root = if case == "one branch" {
+                run_git(remote.path(), &["branch", "other"]);
+                let url = format!("file://{}", remote.path().display());
+                let clone = ["clone", "-q", "--single-branch", "-b", "other", &url, "."];
+                run_git(single.path(), &clone);
+                run_git(single.path(), &["branch", "develop"]);
+                single.path()
+            } else {
+                let refspecs = ["config", "--unset-all", "remote.origin.fetch"];
+                run_git(local.path(), &refspecs);
+                local.path()
+            };
+            if case == "rewritten" {
+                let amend = ["commit", "-q", "--amend", "--allow-empty", "-m", "again"];
+                run_git(remote.path(), &amend);
+            } else {
+                advance_remote(remote.path(), "f2.txt");
+            }
+            run_git(remote.path(), &["update-ref", "refs/tags/v9", "HEAD"]);
+
+            let tracking = || {
+                let shown = devflow_core::test_support::git_command(root)
+                    .args(["for-each-ref", "--format=%(objectname)", TRACKING])
+                    .output();
+                String::from_utf8(shown.unwrap().stdout).unwrap()
+            };
+            let before = tracking();
+            run_git(root, &["fetch", "-q", "origin", "refs/heads/develop"]);
+            assert_eq!(tracking(), before, "control, {case}");
+            let second = "+refs/heads/develop:refs/remotes/mirror/develop";
+            let mut written_by_control = vec!["refs/tags/v9"];
+            if case != "no refspec" {
+                run_git(root, &["config", "--add", "remote.origin.fetch", second]);
+                written_by_control.push("refs/remotes/mirror/develop");
+            }
+            let others = || {
+                // By its target, because `origin/HEAD` is a symbolic ref to the base's.
+                let target = "%(if)%(symref)%(then)%(symref)%(else)%(objectname)%(end)";
+                let shown = devflow_core::test_support::git_command(root)
+                    .args(["for-each-ref", &format!("--format=%(refname) {target}")])
+                    .output();
+                let shown = String::from_utf8(shown.unwrap().stdout).unwrap();
+                let other = |line: &&str| !line.starts_with(TRACKING);
+                shown.lines().filter(other).map(str::to_string).collect()
+            };
+            let others_before: Vec<String> = others();
+
+            assert_eq!(base_ref_currency(root, "develop"), expected, "{case}");
+            assert_eq!(
+                commit_of(root, TRACKING),
+                commit_of(remote.path(), "refs/heads/develop"),
+                "{case}"
+            );
+
+            assert_eq!(others(), others_before, "{case}");
+            run_git(root, &["update-ref", "-d", TRACKING]);
+            let follows = format!("+refs/heads/develop:{TRACKING}");
+            run_git(root, &["fetch", "-q", "origin", &follows]);
+            let written = others().join("\n");
+            for name in written_by_control {
+                assert!(written.contains(name), "control, {case}: {written}");
+            }
+        }
+    }
+
+    /// The base is gone at origin and this clone never had it from there: the answer stays
+    /// "cannot be determined", also beside a local tag named `origin/develop`, which is not
+    /// the remote's branch.
+    #[test]
+    fn currency_is_undeterminable_when_origin_does_not_have_the_base() {
+        let (remote, _local) = currency_fixture();
+        run_git(remote.path(), &["checkout", "-q", "-b", "other"]);
+        run_git(remote.path(), &["branch", "-q", "-D", "develop"]);
+        let clone = tempfile::tempdir().unwrap();
+        let root = clone.path();
+        run_git(root, &["clone", "-q", remote.path().to_str().unwrap(), "."]);
+        run_git(root, &["branch", "develop"]);
+        assert_eq!(
+            base_ref_currency(root, "develop"),
+            BaseRefCurrency::Undeterminable
+        );
+        run_git(root, &["update-ref", "refs/tags/origin/develop", "HEAD"]);
+        assert_eq!(
+            base_ref_currency(root, "develop"),
+            BaseRefCurrency::Undeterminable
+        );
     }
 
     #[test]
@@ -3326,14 +4271,107 @@ mod tests {
             .expect_err("a checked-out base behind its remote must refuse");
         assert_eq!(
             err.to_string(),
-            stale_base_message("develop", "origin/develop", 1),
-            "the behind-remote currency message must be unchanged"
+            stale_base_message(
+                "develop",
+                "origin/develop",
+                1,
+                &BaseHolder::UnderRoot(PathBuf::from(".")),
+                None
+            ),
+            "a base behind its remote must get the stale-base refusal"
         );
         let printed = String::from_utf8(out).unwrap();
         assert!(
             !printed.contains("no `origin` remote"),
             "a configured remote must not be reported missing: {printed:?}"
         );
+    }
+
+    /// Finding 3 of #659: git fetches through a symbolic ref, so with `origin/develop` one the
+    /// fetch would move the branch it points to and drop what only that branch has. The check
+    /// then fetches and compares nothing and names the command that removes the pointer. No ref
+    /// but the tracking one moves, a worktree stays clean, and after that command the base reads
+    /// as behind. Controls: a plain tracking ref and a missing one are fetched into.
+    #[test]
+    fn a_symbolic_tracking_ref_is_not_fetched_into() {
+        const TRACKING: &str = "refs/remotes/origin/develop";
+        for target in [
+            Some("refs/heads/work"),
+            Some("refs/remotes/origin/other"),
+            Some("refs/heads/not-there"),
+            None,
+        ] {
+            let (remote, local) = currency_fixture();
+            let root = local.path();
+            // It points to the tracking ref, so it would show that one's commit.
+            run_git(root, &["symbolic-ref", "-d", "refs/remotes/origin/HEAD"]);
+            let worktrees = tempfile::tempdir().unwrap();
+            let work = worktrees.path().join("work");
+            let to = work.to_str().unwrap();
+            run_git(root, &["worktree", "add", "-q", "-b", "work", to]);
+            advance_remote(&work, "unpushed.txt");
+            run_git(
+                root,
+                &["update-ref", "refs/remotes/origin/other", "develop"],
+            );
+            advance_remote(remote.path(), "remote.txt");
+            match target {
+                Some(target) => run_git(root, &["symbolic-ref", TRACKING, target]),
+                None => run_git(root, &["update-ref", "-d", TRACKING]),
+            }
+            // Every ref but the tracking one, and what the worktree's files are to its commit.
+            let others = || {
+                let read = |dir: &Path, args: &[&str]| {
+                    let out = devflow_core::test_support::git_command(dir)
+                        .args(args)
+                        .output()
+                        .unwrap();
+                    String::from_utf8(out.stdout).unwrap()
+                };
+                let refs = read(root, &["for-each-ref", "--format=%(refname) %(objectname)"]);
+                let refs: Vec<_> = refs
+                    .lines()
+                    .filter(|line| !line.starts_with(TRACKING))
+                    .map(str::to_string)
+                    .collect();
+                (refs, read(&work, &["status", "--porcelain"]))
+            };
+            let before = others();
+            assert_eq!(before.1, "", "premise: the worktree is clean");
+
+            let mut out = Vec::new();
+            let currency = base_ref_currency_to(&mut out, root, "develop");
+            let printed = String::from_utf8(out).unwrap();
+            assert_eq!(others(), before, "{target:?}: {printed}");
+            if let Some(target) = target {
+                assert_eq!(
+                    currency,
+                    BaseRefCurrency::Undeterminable,
+                    "{target}: {printed}"
+                );
+                assert_eq!(printed.matches("warning").count(), 1, "{printed}");
+                for part in [TRACKING, target, "not the branch"] {
+                    assert!(printed.contains(part), "no {part}: {printed}");
+                }
+                assert!(ensure_base_ref_current(root, "develop").is_ok(), "{target}");
+                let command = named_command(&printed);
+                let out = run_copied(root, command);
+                assert!(out.status.success(), "{command}: {out:?}");
+                assert_eq!(others(), before, "{target}: {command}");
+                assert_eq!(
+                    base_ref_currency(root, "develop"),
+                    BaseRefCurrency::Behind { count: 1 },
+                    "{target}"
+                );
+            } else {
+                assert_eq!(currency, BaseRefCurrency::Behind { count: 1 }, "{printed}");
+            }
+            // The base is checked out, so `start` refuses it.
+            assert!(refusal(root).contains("1 commit(s) behind"), "{target:?}");
+            assert_eq!(others(), before, "{target:?}");
+            let (tracked, tip) = (commit_of(root, TRACKING), "refs/heads/develop");
+            assert_eq!(tracked, commit_of(remote.path(), tip), "{target:?}");
+        }
     }
 
     /// The fetch subprocess failing must not itself fail the check — the
@@ -3356,17 +4394,638 @@ mod tests {
         );
     }
 
+    /// [`currency_fixture`] with `develop` checked out in a worktree at `holder` and the
+    /// clone's own checkout on another branch. The remote's `develop` moved by one commit;
+    /// with `diverged` the holder's did too.
+    fn held_base_fixture(
+        holder: impl FnOnce(&Path) -> PathBuf,
+        diverged: bool,
+    ) -> (tempfile::TempDir, tempfile::TempDir, PathBuf) {
+        let (remote, local) = currency_fixture();
+        advance_remote(remote.path(), "remote.txt");
+        run_git(local.path(), &["checkout", "-q", "-b", "other"]);
+        let holder = holder(local.path());
+        let holder_arg = holder.to_str().unwrap();
+        run_git(
+            local.path(),
+            &["worktree", "add", "-q", holder_arg, "develop"],
+        );
+        if diverged {
+            advance_remote(&holder, "local.txt");
+        }
+        (remote, local, holder)
+    }
+
+    /// The refusal for `develop` in the repository at `root`.
+    fn refusal(root: &Path) -> String {
+        ensure_base_ref_current(root, "develop")
+            .expect_err("a stale or diverged base that is checked out must refuse")
+            .to_string()
+    }
+
+    /// The first command `message` names between backticks.
+    fn named_command(message: &str) -> &str {
+        message
+            .split('`')
+            .skip(1)
+            .step_by(2)
+            .find(|quoted| quoted.starts_with("git "))
+            .unwrap_or_else(|| panic!("no git command in the message: {message}"))
+    }
+
+    /// Run `command` in `dir` through a shell, as an operator who copied it does.
+    fn run_copied(dir: &Path, command: &str) -> std::process::Output {
+        devflow_core::git::hermetic_command("sh", dir)
+            .args(["-c", command])
+            .output()
+            .unwrap()
+    }
+
+    /// Control for the refusals: git does not check `develop` out in the clone's own
+    /// checkout while a worktree holds it.
+    fn assert_checkout_is_refused(root: &Path) {
+        let out = run_copied(root, "git checkout develop");
+        assert!(
+            !out.status.success()
+                && String::from_utf8_lossy(&out.stderr).contains("already used by worktree"),
+            "control: `git checkout develop` was not refused for the worktree: {out:?}"
+        );
+    }
+
+    /// D-13.3: the command in the stale-base refusal, run from the project root, moves the
+    /// base to the remote's tip while a worktree holds it, and the check then passes. The
+    /// second path needs quoting. For a holder outside the project the command runs in the
+    /// holder. Control: `git checkout develop` fails there.
     #[test]
-    fn currency_message_contains_no_absolute_path() {
+    fn the_stale_refusal_command_works_while_a_worktree_holds_the_base() {
+        let outside = tempfile::tempdir().unwrap();
+        for inside in [Some(".worktrees/phase-07"), Some("it's $HOME"), None] {
+            let (remote, local, holder) = held_base_fixture(
+                |root| match inside {
+                    Some(path) => root.join(path),
+                    None => outside.path().join("elsewhere"),
+                },
+                false,
+            );
+            let root = local.path();
+            assert_checkout_is_refused(root);
+
+            let message = refusal(root);
+            let command = named_command(&message);
+            let out = run_copied(if inside.is_some() { root } else { &holder }, command);
+            assert!(out.status.success(), "{command}: {out:?}");
+            assert_eq!(
+                commit_of(root, "refs/heads/develop"),
+                commit_of(remote.path(), "refs/heads/develop"),
+                "the base is not at the remote's tip after: {command}"
+            );
+            assert!(
+                ensure_base_ref_current(root, "develop").is_ok(),
+                "{command}"
+            );
+        }
+    }
+
+    /// D-13.3: the same for the diverged refusal. Its command merges the remote's commits
+    /// into the base where it is checked out, and the check then passes.
+    #[test]
+    fn the_diverged_refusal_command_works_while_a_worktree_holds_the_base() {
+        let outside = tempfile::tempdir().unwrap();
+        for inside in [Some(".worktrees/phase-07"), Some("it's $HOME"), None] {
+            let (_remote, local, holder) = held_base_fixture(
+                |root| match inside {
+                    Some(path) => root.join(path),
+                    None => outside.path().join("elsewhere"),
+                },
+                true,
+            );
+            let root = local.path();
+            assert_checkout_is_refused(root);
+            let before = commit_of(root, "refs/heads/develop");
+
+            let message = refusal(root);
+            assert!(message.contains("have diverged"), "{message}");
+            let command = named_command(&message);
+            let out = run_copied(if inside.is_some() { root } else { &holder }, command);
+            assert!(out.status.success(), "{command}: {out:?}");
+            assert_eq!(
+                commit_of(root, "refs/heads/develop^1"),
+                before,
+                "the base's own commits are not kept by: {command}"
+            );
+            assert!(
+                ensure_base_ref_current(root, "develop").is_ok(),
+                "{command}"
+            );
+            assert!(message.contains("through a pull request"), "{message}");
+        }
+    }
+
+    /// T-az5-03 (#658): while no worktree has the diverged base, each command the refusal
+    /// prints moves the base and nothing else. The checkout is on `topic`, with a commit of
+    /// its own, or detached at it, there with tags that have the names of the base and of its
+    /// remote branch. The first command keeps the base's commit and the second drops it;
+    /// `topic` stays where it was after both.
+    #[test]
+    fn the_diverged_refusal_moves_only_the_base_while_nothing_holds_it() {
+        for detached in [false, true] {
+            for number in 0..2 {
+                let (remote, local) = currency_fixture();
+                let root = local.path();
+                advance_remote(remote.path(), "remote.txt");
+                advance_remote(root, "local.txt");
+                run_git(root, &["checkout", "-q", "-b", "topic"]);
+                advance_remote(root, "topic.txt");
+                if detached {
+                    run_git(root, &["checkout", "-q", "--detach"]);
+                    for tag in ["refs/tags/develop", "refs/tags/origin/develop"] {
+                        run_git(root, &["update-ref", tag, "refs/heads/topic"]);
+                    }
+                }
+                let topic = commit_of(root, "refs/heads/topic");
+
+                let message = refusal(root);
+                assert!(message.contains("have diverged"), "{message}");
+                let named = message.split('`').skip(1).step_by(2);
+                let commands: Vec<_> = named.filter(|quoted| quoted.starts_with("git ")).collect();
+                assert_eq!(commands.len(), 2, "{message}");
+                let command = commands[number];
+                let out = run_copied(root, command);
+                assert!(out.status.success(), "{command}: {out:?}");
+
+                assert_eq!(
+                    commit_of(root, "refs/heads/topic"),
+                    topic,
+                    "detached: {detached}; `topic` was moved by: {command}"
+                );
+                let at_origin = commit_of(remote.path(), "refs/heads/develop");
+                // The base is origin's commit, with its own on top for the first command.
+                let expected = ["refs/heads/develop^", "refs/heads/develop"][number];
+                assert_eq!(commit_of(root, expected), at_origin, "{command}");
+                if number == 1 {
+                    assert_eq!(commit_of(root, "HEAD"), topic, "{command}");
+                }
+                assert!(
+                    ensure_base_ref_current(root, "develop").is_ok(),
+                    "{command}"
+                );
+            }
+        }
+    }
+
+    /// WR-52: a worktree whose directory was deleted still holds the base, and no command can
+    /// run there. The refusals name the prune first, and all their commands work in turn.
+    #[test]
+    fn the_refusal_commands_work_when_the_worktree_is_gone() {
+        for diverged in [false, true] {
+            let (_remote, local, holder) =
+                held_base_fixture(|root| root.join(".worktrees/phase-07"), diverged);
+            let root = local.path();
+            std::fs::remove_dir_all(holder).unwrap();
+            assert_checkout_is_refused(root);
+
+            let message = refusal(root);
+            let named = message.split('`').skip(1).step_by(2);
+            let commands: Vec<_> = named.filter(|quoted| quoted.starts_with("git ")).collect();
+            assert_eq!(commands[0], "git worktree prune", "{message}");
+            for command in commands {
+                let out = run_copied(root, command);
+                assert!(out.status.success(), "{command}: {out:?}");
+            }
+            assert!(ensure_base_ref_current(root, "develop").is_ok());
+        }
+    }
+
+    /// D-13.3: the primary checkout is named as `.`, also when the project root is given
+    /// through a symlink, since git lists real paths.
+    #[test]
+    fn refusals_name_the_primary_checkout_when_it_holds_the_base() {
+        for (diverged, command) in [
+            (
+                false,
+                "git -C . merge --ff-only refs/remotes/origin/develop",
+            ),
+            (true, "git -C . merge refs/remotes/origin/develop"),
+        ] {
+            let (remote, local) = currency_fixture();
+            advance_remote(remote.path(), "remote.txt");
+            if diverged {
+                advance_remote(local.path(), "local.txt");
+            }
+            let links = tempfile::tempdir().unwrap();
+            let link = links.path().join("project");
+            std::os::unix::fs::symlink(local.path(), &link).unwrap();
+            for root in [local.path(), &link] {
+                assert_eq!(named_command(&refusal(root)), command);
+            }
+            let out = run_copied(local.path(), command);
+            assert!(out.status.success(), "{command}: {out:?}");
+        }
+    }
+
+    /// WR-02, T-56-23: neither refusal holds an absolute path, with the holder under the
+    /// project root and outside it. The outside one is described instead of named.
+    #[test]
+    fn currency_messages_contain_no_absolute_path() {
+        let outside = tempfile::tempdir().unwrap();
+        for diverged in [false, true] {
+            for (inside, names_the_holder) in [
+                (true, "git -C .worktrees/phase-07 merge "),
+                (false, "in the worktree that has `develop` checked out"),
+            ] {
+                let (_remote, local, holder) = held_base_fixture(
+                    |root| match inside {
+                        true => root.join(".worktrees/phase-07"),
+                        false => outside.path().join(format!("diverged-{diverged}")),
+                    },
+                    diverged,
+                );
+                let message = refusal(local.path());
+                assert!(message.contains(names_the_holder), "{message}");
+                for path in [local.path(), &holder, outside.path()] {
+                    for path in [path.to_path_buf(), path.canonicalize().unwrap()] {
+                        assert!(!message.contains(path.to_str().unwrap()), "{message}");
+                    }
+                }
+                let words = message.split([' ', '`', '\'', '(']);
+                let absolute: Vec<&str> = words.filter(|word| word.starts_with('/')).collect();
+                assert!(absolute.is_empty(), "{absolute:?} in: {message}");
+            }
+        }
+    }
+
+    /// T-az5-04 (#658): the commands `start` names for its base do their job in a repository
+    /// with tags `develop` and `origin/develop` on an old commit, and a tag `develop` at
+    /// origin. Git reads a short name as such a tag, and then it refuses, or merges nothing
+    /// and reports success.
+    #[test]
+    fn printed_start_repairs_work_beside_tags_of_the_same_name() {
+        let tagged = |root: &Path, commit: &str| {
+            for tag in ["refs/tags/develop", "refs/tags/origin/develop"] {
+                run_git(root, &["update-ref", tag, commit]);
+            }
+        };
+        // What is wrong once the commands in `message` have run in `root`: a command that
+        // failed, or a base that still lacks a commit of the remote's.
+        let follow = |root: &Path, remote: &Path, message: &str| {
+            let named = message.split('`').skip(1).step_by(2);
+            let mut wrong = Vec::new();
+            for command in named.filter(|quoted| quoted.starts_with("git ")) {
+                let out = run_copied(root, command);
+                if !out.status.success() {
+                    let said = String::from_utf8_lossy(&out.stderr);
+                    wrong.push(format!("`{command}` failed: {said}"));
+                }
+            }
+            let tip = commit_of(remote, "refs/heads/develop");
+            let has_tip = devflow_core::test_support::git_command(root)
+                .args(["merge-base", "--is-ancestor", &tip, "refs/heads/develop"])
+                .output();
+            if !has_tip.unwrap().status.success() {
+                wrong.push(format!(
+                    "`develop` lacks the remote's commit after: {message}"
+                ));
+            }
+            wrong
+        };
+        let mut wrong = Vec::new();
+
+        // The base is only at origin.
+        let (remote, local) = currency_fixture();
+        let root = local.path();
+        let old = commit_of(root, "HEAD");
+        advance_remote(remote.path(), "remote.txt");
+        run_git(root, &["fetch", "-q", "origin"]);
+        run_git(root, &["checkout", "-q", "-b", "other"]);
+        run_git(root, &["branch", "-q", "-D", "develop"]);
+        tagged(root, &old);
+        let message = missing_default_base_message("develop", true);
+        wrong.extend(follow(root, remote.path(), &message));
+
+        // It is behind, and a fast-forward of the ref failed. Origin moved again since, and
+        // has a tag `develop` too.
+        let (remote, local) = currency_fixture();
+        let root = local.path();
+        run_git(root, &["checkout", "-q", "-b", "other"]);
+        tagged(root, &commit_of(root, "HEAD"));
+        tagged(remote.path(), &commit_of(remote.path(), "HEAD"));
+        advance_remote(remote.path(), "remote.txt");
+        let message =
+            stale_base_message("develop", "origin/develop", 1, &BaseHolder::Nowhere, None);
+        wrong.extend(follow(root, remote.path(), &message));
+
+        // It is behind or has diverged where a worktree holds it, also a deleted one.
+        for (diverged, gone) in [(false, false), (true, false), (false, true), (true, true)] {
+            let (remote, local, holder) =
+                held_base_fixture(|root| root.join(".worktrees/phase-07"), diverged);
+            let root = local.path();
+            tagged(root, &commit_of(root, "refs/remotes/origin/develop"));
+            if gone {
+                std::fs::remove_dir_all(holder).unwrap();
+            }
+            wrong.extend(follow(root, remote.path(), &refusal(root)));
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// #659 B: whoever follows a refusal of `start` keeps an untracked `devflow.toml` that git
+    /// ignores, wherever the base is checked out: at the root, below it, outside it, in a
+    /// worktree that is gone, or nowhere. Each command is followed in a fixture of its own.
+    /// Control: with the words about the file left out, the same command loses the bytes, all but
+    /// `git branch -f`, which touches no file. Second control: a file only in the project's
+    /// directory is not named for a merge in another worktree.
+    #[test]
+    fn no_command_of_start_replaces_an_untracked_devflow_toml() {
+        const MINE: &str = "capture_retention = 7\n";
+        const ASIDE: &str = "move `devflow.toml` out of ";
+        for (diverged, holder, number) in [
+            (false, "root", 0),
+            (true, "root", 0),
+            (false, "below", 0),
+            (true, "below", 0),
+            (false, "outside", 0),
+            (true, "outside", 0),
+            (false, "gone", 0),
+            (true, "gone", 0),
+            (false, "nowhere", 0),
+            (true, "nowhere", 0),
+            (true, "nowhere", 1),
+        ] {
+            let case = format!("diverged: {diverged}, held at: {holder}, command {number}");
+            for heeds in [true, false] {
+                let outside = tempfile::tempdir().unwrap();
+                let (remote, local) = currency_fixture();
+                let root = local.path();
+                std::fs::write(
+                    remote.path().join("devflow.toml"),
+                    "capture_retention = 3\n",
+                )
+                .unwrap();
+                advance_remote(remote.path(), "remote.txt");
+                if diverged {
+                    advance_remote(root, "local.txt");
+                }
+                let mut there = root.to_path_buf();
+                if holder != "root" {
+                    run_git(root, &["checkout", "-q", "-b", "other"]);
+                    let at = match holder {
+                        "outside" => outside.path().join("elsewhere"),
+                        _ => root.join(".worktrees/phase-07"),
+                    };
+                    if holder != "nowhere" {
+                        run_git(
+                            root,
+                            &["worktree", "add", "-q", at.to_str().unwrap(), "develop"],
+                        );
+                    }
+                    if holder == "gone" {
+                        std::fs::remove_dir_all(&at).unwrap();
+                    } else if holder != "nowhere" {
+                        there = at;
+                    }
+                }
+                std::fs::write(root.join(".git/info/exclude"), "devflow.toml\n").unwrap();
+                let refuse = || {
+                    if diverged || holder != "nowhere" {
+                        return refusal(root);
+                    }
+                    run_git(root, &["fetch", "-q", "origin"]);
+                    stale_message_for(root)
+                };
+                if there != root {
+                    std::fs::write(root.join("devflow.toml"), MINE).unwrap();
+                    let message = refuse();
+                    assert!(!message.contains(ASIDE), "{case}: {message}");
+                }
+                let file = there.join("devflow.toml");
+                std::fs::write(&file, MINE).unwrap();
+
+                let message = refuse();
+                let kept_at = outside.path().join("kept.toml");
+                let says_so = message.contains(ASIDE);
+                if says_so && heeds {
+                    std::fs::rename(&file, &kept_at).unwrap();
+                }
+                let named = message.split('`').skip(1).step_by(2);
+                let mut commands: Vec<_> =
+                    named.filter(|quoted| quoted.starts_with("git ")).collect();
+                if holder == "nowhere" {
+                    commands = vec![commands[number]];
+                }
+                for command in commands {
+                    let at = if holder == "outside" { &there } else { root };
+                    let out = run_copied(at, command);
+                    assert!(out.status.success(), "{case}: {command}: {out:?}");
+                }
+                let kept = [&file, &kept_at]
+                    .iter()
+                    .any(|path| std::fs::read_to_string(path).is_ok_and(|text| text == MINE));
+                let touches_no_file = number == 1;
+                assert_eq!(kept, heeds || touches_no_file, "{case}: {message}");
+                assert!(ensure_base_ref_current(root, "develop").is_ok(), "{case}");
+            }
+        }
+    }
+
+    /// WR-83 of #662: every refusal of a stale or diverged base ends on the command with that
+    /// base, whatever goes before. A `--base`, or a `devflow.toml` that had to go, may be all that
+    /// named it, for `develop` too, and a plain `start` then takes another one.
+    #[test]
+    fn the_command_to_run_again_keeps_the_base() {
+        let place = BaseHolder::UnderRoot(PathBuf::from("."));
+        for (base, word) in [
+            ("develop", "develop"),
+            ("trunk", "trunk"),
+            ("wip;$x", "'wip;$x'"),
+        ] {
+            let remote = format!("origin/{base}");
+            let end = format!(", then re-run `devflow start` with `--base {word}`.");
+            for holder in [&place, &BaseHolder::Nowhere, &BaseHolder::Gone] {
+                for aside in [None, Some("move it")] {
+                    let stale = stale_base_message(base, &remote, 1, holder, aside);
+                    assert!(stale.ends_with(&end), "{stale}");
+                    let own_fetch = stale.contains("git fetch --no-tags --refmap= origin ");
+                    assert_eq!(own_fetch, stale.contains("git fetch"), "{stale}");
+                    let diverged = diverged_base_message(base, &remote, holder, aside);
+                    assert!(diverged.ends_with(&end), "{diverged}");
+                }
+            }
+        }
+    }
+
+    /// The refusal of a `develop` that is behind and that no worktree has, which `start` gives
+    /// when its fast-forward failed.
+    fn stale_message_for(root: &Path) -> String {
+        let origin = Revision::origin_branch("develop");
+        let (holder, aside) = crate::setup::place_to_join(root, "develop", &origin);
+        assert_eq!(holder, BaseHolder::Nowhere);
+        stale_base_message("develop", "origin/develop", 1, &holder, aside.as_deref())
+    }
+
+    /// Finding 4 of #659: git takes a branch named `@`, and reads that name as `HEAD` where it
+    /// would switch to it. So for such a base each command of the stale and the diverged refusal
+    /// is run while `topic`, which has a commit of its own, is checked out: `topic` and `HEAD`
+    /// stay where they are, and where a command was named for it the base gets origin's commit.
+    /// Control: the commands for any other base, with `@` in them, move `topic` or fail.
+    #[test]
+    fn the_currency_commands_for_a_base_named_at_move_only_that_base() {
+        const AT: &str = "refs/heads/@";
+        for (diverged, holder) in [
+            (false, "nowhere"),
+            (true, "nowhere"),
+            (false, "below"),
+            (true, "below"),
+            (false, "gone"),
+            (true, "gone"),
+        ] {
+            let case = format!("diverged: {diverged}, held {holder}");
+            let fixture = || {
+                let (remote, local) = currency_fixture();
+                let root = local.path();
+                run_git(root, &["update-ref", AT, "develop"]);
+                advance_remote(remote.path(), "remote.txt");
+                run_git(remote.path(), &["update-ref", AT, "develop"]);
+                if diverged {
+                    advance_remote(root, "local.txt");
+                    run_git(root, &["update-ref", AT, "develop"]);
+                }
+                run_git(root, &["checkout", "-q", "-b", "topic"]);
+                advance_remote(root, "topic.txt");
+                if holder != "nowhere" {
+                    let at = root.join(".worktrees/at");
+                    run_git(root, &["worktree", "add", "-q", at.to_str().unwrap(), "@"]);
+                    if holder == "gone" {
+                        std::fs::remove_dir_all(at).unwrap();
+                    }
+                }
+                run_git(root, &["fetch", "-q", "origin"]);
+                (remote, local)
+            };
+            let (remote, local) = fixture();
+            let root = local.path();
+            let stands = |root: &Path| {
+                let head = named_ref(root, "HEAD");
+                (
+                    commit_of(root, "refs/heads/topic"),
+                    commit_of(root, "HEAD"),
+                    head,
+                )
+            };
+            let before = stands(root);
+
+            let origin = Revision::origin_branch("@");
+            let (held, aside) = crate::setup::place_to_join(root, "@", &origin);
+            let message = if diverged {
+                diverged_base_message("@", "origin/@", &held, aside.as_deref())
+            } else {
+                stale_base_message("@", "origin/@", 1, &held, aside.as_deref())
+            };
+            let named = message.split('`').skip(1).step_by(2);
+            let commands: Vec<_> = named.filter(|quoted| quoted.starts_with("git ")).collect();
+            for command in &commands {
+                let out = run_copied(root, command);
+                assert!(out.status.success(), "{case}: {command}: {out:?}");
+                assert_eq!(stands(root), before, "{case}: `topic` moved by: {command}");
+            }
+            let tip = commit_of(remote.path(), AT);
+            let has_tip = devflow_core::test_support::git_command(root)
+                .args(["merge-base", "--is-ancestor", &tip, AT])
+                .status();
+            assert!(has_tip.unwrap().success(), "{case}: {message}");
+            if diverged && holder != "below" {
+                assert!(message.contains("disposable"), "{case}: {message}");
+                assert!(message.contains("as `HEAD`"), "{case}: {message}");
+            }
+
+            // Control: what a base with any other name gets.
+            if holder == "below" {
+                continue;
+            }
+            let (_remote, local) = fixture();
+            let root = local.path();
+            let before = stands(root);
+            let then = if diverged {
+                "git rebase 'refs/remotes/origin/@'"
+            } else {
+                "git merge --ff-only 'refs/remotes/origin/@'"
+            };
+            run_git(root, &["worktree", "prune"]);
+            let out = run_copied(root, &format!("git checkout '@' && {then}"));
+            assert!(
+                !out.status.success() || stands(root) != before,
+                "{case}: control: {out:?}"
+            );
+        }
+    }
+
+    /// The full name of the ref that `HEAD` or another symbolic ref is.
+    fn named_ref(root: &Path, name: &str) -> String {
+        let out = devflow_core::test_support::git_command(root)
+            .args(["symbolic-ref", name])
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    /// IN-02 (#655): the git commands the refusals and `cleanup` and `discard` print hold a
+    /// base name git accepts and `sh` does not read as one word in quotes. Control: a plain
+    /// name is printed as it is, but for the refspec, whose own characters need them.
+    #[test]
+    fn copied_git_commands_quote_the_base_name() {
         let dir = tempfile::tempdir().unwrap();
-        let fixture_root = dir.path().to_string_lossy().into_owned();
-        let msg = stale_base_message("develop", "origin/develop", 3);
-        assert!(!msg.contains(&fixture_root));
-        assert!(!msg.contains("/home/"));
-        assert!(!msg.contains("/Users/"));
-        assert!(msg.contains("develop"));
-        assert!(msg.contains("origin/develop"));
-        assert!(msg.contains('3'));
+        crate::test_support::init_repo(dir.path());
+        let commands = |base: &str| {
+            let remote = format!("origin/{base}");
+            // The first refusal names a command only for a branch this clone has from origin.
+            let tracking = Revision::origin_branch(base);
+            let tracked = ["update-ref", tracking.as_str(), "refs/heads/develop"];
+            run_git(dir.path(), &tracked);
+            [
+                crate::commands::ensure_base_is_a_local_branch(dir.path(), base, "a test")
+                    .unwrap_err()
+                    .to_string(),
+                stale_base_message(base, &remote, 2, &BaseHolder::Nowhere, None),
+                stale_base_message(base, &remote, 2, &BaseHolder::Elsewhere, None),
+                diverged_base_message(base, &remote, &BaseHolder::Nowhere, None),
+                diverged_base_message(base, &remote, &BaseHolder::Elsewhere, None),
+                crate::commands::recreate_base(base),
+            ]
+            .join("\n")
+            .split('`')
+            .skip(1)
+            .step_by(2)
+            .filter(|quoted| quoted.starts_with("git "))
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+        };
+        let (plain, special) = (commands("trunk"), commands("wip;$x"));
+        assert_eq!(plain.len(), 7, "{plain:?}");
+        const REFSPEC: &str = "+refs/heads/trunk:refs/remotes/origin/trunk";
+        for (plain, special) in plain.iter().zip(&special) {
+            let plain = plain.replace(&format!("'{REFSPEC}'"), "SPEC");
+            assert!(!plain.contains('\''), "control: {plain}");
+            let quoted = plain
+                .replace("refs/remotes/origin/trunk", "FULL")
+                .replace("trunk", "'wip;$x'")
+                .replace("FULL", "'refs/remotes/origin/wip;$x'")
+                .replace("SPEC", &format!("'{}'", REFSPEC.replace("trunk", "wip;$x")));
+            assert_eq!(special, &quoted);
+        }
+    }
+
+    /// Every word [`shell_word`] writes is read back by `sh` as the one word it was given.
+    #[test]
+    fn shell_word_reads_back_as_the_same_word() {
+        use proptest::prelude::*;
+        let dir = tempfile::tempdir().unwrap();
+        let config = proptest::test_runner::Config {
+            failure_persistence: None,
+            ..proptest::test_runner::Config::with_cases(128)
+        };
+        proptest!(config, |(word in prop_oneof!["[ -~]{0,12}", "[^\0]{0,12}"])| {
+            let out = run_copied(dir.path(), &format!("printf '<%s>' {}", shell_word(&word)));
+            prop_assert_eq!(String::from_utf8_lossy(&out.stdout), format!("<{word}>"));
+        });
     }
 
     // -----------------------------------------------------------------
@@ -3516,6 +5175,55 @@ mod tests {
             preflight_unattended_launch_check(dir.path(), &state).is_ok(),
             "restoring the config — the ONLY change — must make the same fixture pass"
         );
+    }
+
+    /// 56 D-10: the runner reads its worktree, so a config that only the primary checkout
+    /// has does not pass, and neither does one that does not parse. Both refusals name the
+    /// recorded base and `devflow init`, for a `resume`. A state with no recorded base names
+    /// none.
+    #[test]
+    fn the_runner_check_reads_the_worktree_and_not_the_primary_checkout() {
+        let phase = PhaseId::new(5610);
+        let (primary, _) = viable_unattended_fixture(phase);
+        let (worktree, mut state) = viable_unattended_fixture(phase);
+        state.project_root = primary.path().to_path_buf();
+        state.worktree_path = Some(worktree.path().to_path_buf());
+        state.base_branch = Some("trunk".to_string());
+        let check = |state: &State| preflight_unattended_launch_check(primary.path(), state);
+        assert!(check(&state).is_ok(), "control: {:?}", check(&state));
+
+        let config = worktree.path().join(".planning/config.json");
+        std::fs::remove_file(&config).unwrap();
+        let missing = check(&state).expect_err("the primary checkout's config was read");
+        std::fs::write(&config, "{ this is not json").unwrap();
+        let malformed = check(&state).expect_err("a malformed config passed");
+        for refusal in [&missing, &malformed] {
+            assert!(
+                refusal.contains("`trunk`") && refusal.contains("`devflow init`"),
+                "the refusal does not name the recorded base and the fix: {refusal}"
+            );
+        }
+        state.base_branch = None;
+        let unrecorded = check(&state).unwrap_err();
+        assert!(
+            unrecorded.contains("`devflow init`") && !unrecorded.contains("forked from"),
+            "the refusal names a base the state does not record: {unrecorded}"
+        );
+
+        std::fs::write(&config, VIABLE_GSD_CONFIG).unwrap();
+        assert!(check(&state).is_ok(), "restored: {:?}", check(&state));
+    }
+
+    /// 56 Open Question 2: only `start` asks for a JSON object. The runner's check accepts
+    /// any JSON value, as before.
+    #[test]
+    fn the_runner_check_still_accepts_any_json_value() {
+        let (dir, state) = viable_unattended_fixture(PhaseId::new(5611));
+        for text in ["[]", "1", "null", "\"x\"", "{}"] {
+            write_gsd_config(dir.path(), text);
+            let checked = preflight_unattended_launch_check(dir.path(), &state);
+            assert!(checked.is_ok(), "{text}: {checked:?}");
+        }
     }
 
     /// C1, and the observability of the three-state design. A malformed config

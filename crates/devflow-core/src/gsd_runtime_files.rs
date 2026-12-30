@@ -18,8 +18,9 @@
 //! deleted or renamed runtime file is a state someone must resolve, so it still
 //! dirties the tree.
 //!
-//! `GSD_DERIVED_PATHS` in the CLI's `commands.rs` (#285) names the same three
-//! files for the start warning.
+//! The start warning in the CLI's `commands.rs` (#285) has its own two lists:
+//! `GSD_IGNORE_LINES`, the `.planning/` files a project must ignore itself, and
+//! `GSD_TRACKED_PATHS`, those files and `.gsd/`, where a tracked file is named.
 
 /// GSD's runtime files, as exact paths relative to the repository root.
 pub const GSD_RUNTIME_FILES: &[&str] = &[

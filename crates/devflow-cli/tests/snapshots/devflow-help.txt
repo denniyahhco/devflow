@@ -3,6 +3,7 @@ An opinionated, GSD-native take on AI-driven development automation
 Usage: devflow <COMMAND>
 
 Commands:
+  init     Set a GSD project up for DevFlow: name its base branch in `devflow.toml` and commit the ignore rules its runs need
   start    Begin a phase's run (Plan → Code → Validate) and report its next stop point, exiting like `devflow wait`
   resume   Relaunch a phase's run from its saved stage (after a rate limit, an infrastructure failure, an `--until` halt, `devflow pause` or `devflow stop`) and report its next stop point, exiting like `devflow wait`
   gate     Inspect and answer gates: the points where a run stops for your answer

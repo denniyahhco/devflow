@@ -418,7 +418,7 @@ pub(crate) const FINISHED_STOP_REASON: &str =
 /// [`crate::pipeline_outcomes::can_finish`] makes (D-45 rule 1), so no run is
 /// recorded finished without a fresh `passed` and a Validate pass on HEAD.
 ///
-/// It emits `workflow_finished` with `{"reason":"finished","shipped":false}`,
+/// It emits `workflow_finished` with `{"reason":"finished","stage":"validate","shipped":false}`,
 /// then runs GSD's completion, then fires the notify command once and records
 /// `notify_fired`. It does not
 /// read `stop_until`: with `--until validate` a passing Validate is a finish,
@@ -489,6 +489,8 @@ pub(crate) fn finish_run(
         "workflow_finished",
         serde_json::json!({
             "reason": "finished",
+            // For `wait` once the state is gone (#659).
+            "stage": Stage::Validate.to_string(),
             "shipped": false,
             "launch_id": state.launch_id,
         }),
@@ -1159,6 +1161,9 @@ pub(crate) struct GatePrompt<'a> {
     pub(crate) context: &'a str,
     pub(crate) event_context: &'a str,
     pub(crate) retry_review: bool,
+    /// What an approve does, in a few words, for the gate file's own key (Phase
+    /// 56 D-22). `None` for a gate whose site states none.
+    pub(crate) approve_clause: Option<String>,
 }
 
 impl<'a> From<(&'a str, &'a str)> for GatePrompt<'a> {
@@ -1167,6 +1172,7 @@ impl<'a> From<(&'a str, &'a str)> for GatePrompt<'a> {
             context,
             event_context,
             retry_review: false,
+            approve_clause: None,
         }
     }
 }
@@ -1455,8 +1461,15 @@ fn open_and_await(
     loop {
         // A crash inside this call before the publish leaves `gate_pending` with no
         // gate file, which `doctor`'s `check_gate_pending_without_gate` reports.
-        let (opened, registration) =
-            Gates::open_registered(project_root, state.phase, stage, label, &context)?;
+        // D-22: the short approve clause goes with every reopen, unchanged.
+        let (opened, registration) = Gates::open_registered_with_approve_clause(
+            project_root,
+            state.phase,
+            stage,
+            label,
+            &context,
+            prompt.approve_clause.as_deref(),
+        )?;
         if announce_cleared_pause {
             // Only once the gate is published, so a gate that never opened is never
             // announced.
@@ -1785,6 +1798,7 @@ pub(crate) fn abort_recorded(
         "workflow_aborted",
         serde_json::json!({
             "reason": truncate_reason(reason),
+            "stage": state.stage.to_string(),
             "launch_id": state.launch_id,
         }),
     );
@@ -3053,6 +3067,55 @@ mod tests {
         assert!(notified > aborted, "notified after workflow_aborted");
     }
 
+    /// 56 D-17 (#658): the state is gone after an abort, so its event is the only place
+    /// `wait` can read the stage from.
+    #[test]
+    fn an_aborted_run_records_its_stage() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for (number, stage) in [(5565, Stage::Plan), (5566, Stage::Validate)] {
+            let phase = PhaseId::new(number);
+            let mut state = State::new(phase, AgentKind::Claude, Mode::Auto, root.to_path_buf());
+            state.stage = stage;
+            workflow::save_state(&state).unwrap();
+
+            abort(root, &state, "the ceiling was reached").unwrap();
+
+            let aborted =
+                devflow_core::events::last_event_of_kind_for_phase(root, phase, "workflow_aborted")
+                    .expect("the abort is recorded");
+            assert_eq!(aborted["stage"], stage.to_string(), "{aborted}");
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let outcome = crate::wait::wait(root, phase, &crate::wait::WaitFrom::Now, deadline);
+            assert_eq!(outcome.stage, Some(stage), "{outcome:?}");
+            assert_eq!(outcome.kind.name(), "aborted", "{outcome:?}");
+        }
+    }
+
+    /// Finding 8 of #659: once the state of a finished run is gone, `wait` has the stage from
+    /// its event alone. A finish is at Validate, the last stage.
+    #[test]
+    fn a_finished_run_records_its_stage() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5567);
+        let mut state = State::new(phase, AgentKind::Claude, Mode::Auto, root.to_path_buf());
+        state.stage = Stage::Validate;
+        workflow::save_state(&state).unwrap();
+
+        finish_run(root, &mut state, test_permit()).unwrap();
+        std::fs::remove_file(workflow::state_path(root, phase)).unwrap();
+
+        let finished =
+            devflow_core::events::last_event_of_kind_for_phase(root, phase, "workflow_finished")
+                .expect("the finish is recorded");
+        assert_eq!(finished["stage"], "validate", "{finished}");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let outcome = crate::wait::wait(root, phase, &crate::wait::WaitFrom::Now, deadline);
+        assert_eq!(outcome.stage, Some(Stage::Validate), "{outcome:?}");
+        assert_eq!(outcome.kind.name(), "finished", "{outcome:?}");
+    }
+
     /// R2-M4 follow-through: an abort answered at a gate, which reaches the variant that
     /// skips the `abort_started` record through `dispatch_answer`, fires the hook once,
     /// as a direct abort does.
@@ -3144,6 +3207,71 @@ mod tests {
         let fired = events_named(root, "notify_fired");
         assert_eq!(fired.len(), 1, "{fired:?}");
         fired[0].clone()
+    }
+
+    /// Phase 56 D-22: a refused answer reopens the gate under a new id, and the
+    /// reopened gate's file holds the same short approve clause as the first one's.
+    #[test]
+    fn the_short_form_survives_a_refused_answer() {
+        const SHORT: &str = "approve does the planted thing";
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        init_repo(root);
+        let (phase, stage) = (PhaseId::new(5605), Stage::Validate);
+        let mut state = State::new(phase, AgentKind::Claude, Mode::Auto, root.to_path_buf());
+        state.stage = stage;
+        workflow::save_state(&state).unwrap();
+        let root_owned = root.to_path_buf();
+        let handle = std::thread::spawn(move || {
+            let prompt = GatePrompt {
+                context: "the question",
+                event_context: "the question",
+                retry_review: false,
+                approve_clause: Some(SHORT.to_string()),
+            };
+            open_and_await(
+                &root_owned,
+                &mut state,
+                stage,
+                GateKind::GapsFound.into(),
+                prompt,
+                30,
+            )
+        });
+        let gate_path = Gates::gate_path(root, phase, stage);
+        let gate_other_than = |seen: Option<&str>| {
+            let read = || std::fs::read_to_string(&gate_path).unwrap_or_default();
+            wait_until("the gate was never written", || {
+                serde_json::from_str::<GateFile>(&read())
+                    .is_ok_and(|gate| Some(gate.gate_id.as_str()) != seen)
+            });
+            let text = read();
+            let gate: GateFile = serde_json::from_str(&text).unwrap();
+            (gate, gates::approve_clause_from_gate_text(&text))
+        };
+        let answer = |abort: bool| GateResponse {
+            approved: false,
+            abort,
+            note: None,
+            responded_by: Some("test".into()),
+        };
+
+        let (first, first_short) = gate_other_than(None);
+        // A reject without a note is refused at a verification gate.
+        answer_open_gate(root, phase, stage, &answer(false)).unwrap();
+        let (reopened, reopened_short) = gate_other_than(Some(&first.gate_id));
+        answer_open_gate(root, phase, stage, &answer(true)).unwrap();
+        handle.join().unwrap().expect("the abort resolves the gate");
+
+        assert_eq!(events_named(root, "gate_answer_refused").len(), 1);
+        assert_ne!(first.gate_id, reopened.gate_id, "control: a new gate");
+        assert!(
+            reopened.context.contains("was refused"),
+            "control: the context was rebuilt: {}",
+            reopened.context
+        );
+        assert_eq!(first_short.as_deref(), Some(SHORT));
+        assert_eq!(reopened_short.as_deref(), Some(SHORT));
     }
 
     /// D-10: a stage-failure gate notifies as `stage_failure_gate`; control: a

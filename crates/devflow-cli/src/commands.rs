@@ -19,12 +19,13 @@ use crate::log_collapse::{Collapsing, HeartbeatCollapse, WaitEnd};
 use crate::phase_worktree::{ensure_phase_worktree, leftover_refusal, unmerged_commits};
 use crate::pipeline_gate::print_dry_run;
 use crate::pipeline_launch::single_active_phase;
-use crate::pipeline_outcomes::render_gate_context;
+use crate::pipeline_outcomes::{AnswerFamily, answer_family, render_gate_context};
 use crate::preflight::{
     RotationSource, agent_program, ensure_agent_binary, ensure_base_ref_current,
     ensure_phase_reachable_on_base, print_rotation_notice_to, validate_fallback_rotation,
 };
 use crate::run_ownership::{LivenessKeep, same_path};
+use crate::setup::SetupFinding;
 use crate::staleness::{enforce_this_build_staleness, run_git_stdout};
 use crate::verb_line::{Confirmation, Pickup, RecalibratingQuestion, ScoredAnswer, answer_taken};
 use devflow_core::agent;
@@ -35,9 +36,9 @@ use devflow_core::config::{self, DEVELOP, FEATURE_PREFIX, MAIN};
 use devflow_core::events;
 use devflow_core::gates::{
     AnswerRead, GateError, GateFile, GateId, GateKind, GateResponse, Gates, OpenGate,
-    QuarantinedAnswer, WaiterStatus, is_gate_id,
+    QuarantinedAnswer, WaiterStatus, approve_clause_from_gate_text, is_gate_id,
 };
-use devflow_core::git::{GitFlow, git_command};
+use devflow_core::git::{GitFlow, Revision, git_command};
 use devflow_core::history;
 use devflow_core::liveness;
 use devflow_core::mode::Mode;
@@ -76,7 +77,7 @@ pub(crate) fn phase_artifact_on_base(
     project_root: &Path,
     phase: PhaseId,
     suffix: &str,
-    base: &str,
+    base: &Revision,
 ) -> bool {
     let prefix = format!(".planning/phases/{padded}-", padded = phase.padded());
     let output = git_command(project_root)
@@ -84,7 +85,7 @@ pub(crate) fn phase_artifact_on_base(
             "ls-tree",
             "-r",
             "--name-only",
-            base,
+            base.as_str(),
             "--",
             ".planning/phases/",
         ])
@@ -99,29 +100,25 @@ pub(crate) fn phase_artifact_on_base(
     })
 }
 
-/// Verify that `base` names an existing LOCAL BRANCH in `project_root`.
+/// Verify that `base` names an existing LOCAL BRANCH in `project_root`. `source` says
+/// where the name came from, for the refusal (56 D-12).
 ///
 /// Closes a bypass the pure string check in `config::validate_base_branch`
-/// cannot: `preflight::phase_reachability_on_base` probes the base with
-/// `git rev-parse --verify <base>`, which accepts ANY commit-ish, and
-/// `worktree::add` forwards the value untouched to `git worktree add` as a
-/// raw `<start_point>`. A value naming the production branch indirectly —
-/// through a remote-tracking name (`origin/main`), a fully-qualified ref path
-/// (`refs/heads/main`), an alias (`HEAD`), or a bare SHA — therefore
-/// satisfies every other check and the "never fork from production" guard is
-/// bypassable by spelling. Anchoring on `refs/heads/{base}` rejects all four
-/// at once: none exists as a local branch under that spelling.
+/// cannot: a value may name the production branch indirectly, through a
+/// remote-tracking name (`origin/main`), a fully-qualified ref path
+/// (`refs/heads/main`), an alias (`HEAD`), or a bare SHA, and the "never fork
+/// from production" guard would be bypassable by spelling. Anchoring on
+/// `refs/heads/{base}` rejects all four at once: none exists as a local branch
+/// under that spelling.
 ///
-/// It is also the correct requirement independently of the bypass: D-01 makes
-/// the base a MERGE TARGET as well as a fork point, and a merge target must
-/// be a branch.
+/// It is also the correct requirement independently of the bypass: a run is
+/// measured against its base as well as forked from it, and what it is measured
+/// against must be a branch.
 ///
-/// **Scoped by the caller to a non-`Default` base**, deliberately: a fresh
-/// clone can legitimately have `develop` only as `origin/develop` with no
-/// local branch, a case that falls open today through
-/// `phase_reachability_on_base`'s `Undeterminable` arm. Applying this check
-/// unconditionally would convert that fall-open into a hard refusal and
-/// regress every existing project.
+/// **It judges the built-in `develop` too** (56 D-11). A fresh clone can have
+/// `develop` only as `origin/develop`, and there is nothing to fork from until
+/// the local branch exists; the caller replaces this refusal with one that
+/// names the command for that.
 ///
 /// **Two ORDERED calls (46-02, D-07/D-08).** `rev-parse --verify` is a
 /// revision PARSER, and using one as a ref existence check is the root of
@@ -136,16 +133,15 @@ pub(crate) fn phase_artifact_on_base(
 /// from git's own rules (`..`, trailing `.lock`, a bare `@`, control
 /// characters) while the plumbing cannot.
 ///
-/// **What this does NOT close (R-01, `46-REVIEWS.md`).** This function
-/// qualifies `refs/heads/{base}`, but `crates/devflow-core/src/worktree.rs:64-83`
-/// forwards the RAW `{base}` to `git worktree add`. A value that is both a
-/// legal literal ref name and a revision expression (`@` is the demonstrated
-/// case) passes here and then forks from something else. That asymmetry is
-/// pre-existing, is not narrowed by the switch to `show-ref`, and is tracked
-/// as R-01 — closing it needs validator and consumer to agree on one spelling.
+/// **The branch checked is the branch used (R-01, `46-REVIEWS.md`; closed by
+/// #207).** A legal branch name can also be a revision expression (`@`) or the
+/// name of a tag. It passes here, and `start` then resolves the same
+/// `refs/heads/{base}` to one commit, which it checks, forks from and records
+/// (56 D-13.1); from there on the bare name is no revision to git.
 pub(crate) fn ensure_base_is_a_local_branch(
     project_root: &Path,
     base: &str,
+    source: &str,
 ) -> Result<(), CliError> {
     // Bound ONCE and shared by both calls, so the two can never diverge. The
     // raw `base` is passed to neither: it is option-shaped for a value
@@ -179,18 +175,26 @@ pub(crate) fn ensure_base_is_a_local_branch(
         .unwrap_or(true);
 
     if well_formed {
+        // A command only where git accepts it: this clone has the branch from origin (#658).
+        let way_on = match crate::setup::branch_from_origin(project_root, base) {
+            Some(command) => format!("Create it locally with `{command}` and re-run."),
+            None => format!(
+                "This clone has no branch `origin/{base}` to make it from either. Name a local \
+                 branch, or fetch the branch first when origin has it, and re-run."
+            ),
+        };
         return Err(CliError::Message(format!(
-            "configured base branch `{base}` is not a local branch in this repository. \
-             DevFlow forks phase worktrees from it and merges phase work back into it, so it \
-             must be a branch — not a remote-tracking name, a `refs/heads/` path, `HEAD`, or a \
-             commit SHA. Create it locally (e.g. `git branch {base} origin/{base}`) and re-run."
+            "base branch `{base}` (from {source}) is not a local branch in this repository. \
+             DevFlow forks the run from it and measures the run against it, so it must be a \
+             branch — not a remote-tracking name, a `refs/heads/` path, `HEAD`, or a \
+             commit SHA. {way_on}"
         )));
     }
 
     Err(CliError::Message(format!(
-        "configured base branch `{base}` is not a well-formed branch name — git rejects \
-         `{qualified}` as a ref. DevFlow forks phase worktrees from the base and merges phase \
-         work back into it, so it must name a branch, not a revision expression such as \
+        "base branch `{base}` (from {source}) is not a well-formed branch name — git rejects \
+         `{qualified}` as a ref. DevFlow forks the run from the base and measures the run \
+         against it, so it must name a branch, not a revision expression such as \
          `~1`, `@{{0}}` or `^{{}}`. Set the base to the branch itself and re-run."
     )))
 }
@@ -420,7 +424,8 @@ fn review_start_note(config: &crate::review::ReviewConfig, state: &State) -> Str
     )
 }
 
-/// [`start_with_review`] with no `--reviewers` or `--review-rounds`: the entry the tests use.
+/// [`start_with_review`] with no `--base`, `--reviewers` or `--review-rounds`: the entry
+/// the tests use.
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn start(
@@ -441,6 +446,7 @@ pub(crate) fn start(
         agent,
         mode,
         worktree,
+        None,
         dry_run,
         until,
         reviews,
@@ -450,11 +456,11 @@ pub(crate) fn start(
     )
 }
 
-/// `devflow start`. D-03, D-14, D-20: `review`, the `--reviewers` and
-/// `--review-rounds` flags, and the `[review]` table are judged with the other
-/// refusals, before the dry-run return and any write. D-29: the fresh state records
-/// the required review before it is first written. D-31: a configured review is named
-/// through the pre-follow stream after every start refusal.
+/// `devflow start`. D-12: `base_flag` is `--base`, for this run only. D-03, D-14,
+/// D-20: `review`, the `--reviewers` and `--review-rounds` flags, and the `[review]`
+/// table are judged with the other refusals, before the dry-run return and any write.
+/// D-29: the fresh state records the required review before it is first written. D-31:
+/// a configured review is named through the pre-follow stream after every start refusal.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn start_with_review(
     project_root: &Path,
@@ -462,6 +468,7 @@ pub(crate) fn start_with_review(
     agent: AgentKind,
     mode: Mode,
     worktree: bool,
+    base_flag: Option<&str>,
     dry_run: bool,
     until: Option<Stage>,
     reviews: bool,
@@ -577,8 +584,12 @@ pub(crate) fn start_with_review(
         .as_ref()
         .map(|config| review_start_note(config, &state));
 
+    // 56 D-11: once for the real start and the dry run, and before the holder, whose file
+    // would leave a `.devflow/` in a directory that is no repository.
+    refuse_outside_a_work_tree(project_root)?;
+
     if dry_run {
-        start_dry_run(project_root, &state)?;
+        start_dry_run(project_root, &state, base_flag)?;
         if let Some(note) = &review_note {
             let _ = writeln!(out, "{note}");
         }
@@ -593,7 +604,7 @@ pub(crate) fn start_with_review(
     let phase_holder = claim_foreground_holder(project_root, phase)?;
     // D-07a, D-12: the guards' facts are read under the holder, before the write lock; a
     // unit still stopping is waited out there before liveness is read.
-    let facts = gather_guard_facts(project_root, phase, LaunchVerb::Start)?;
+    let facts = gather_guard_facts(project_root, phase, LaunchVerb::Start, base_flag)?;
 
     // D-01, D-08: the guards run before any gate cleanup, git mutation or run state,
     // so a refusal changes nothing.
@@ -606,7 +617,14 @@ pub(crate) fn start_with_review(
     // #370, #349 (D-09, D-33): what this call created before it failed is undone from
     // its own record, so the next start is not refused as a leftover.
     let mut fork = crate::run_ownership::StartCreated::default();
-    let result = start_reserved(project_root, state, worktree, &mut created, &mut fork);
+    let result = start_reserved(
+        project_root,
+        state,
+        worktree,
+        base_flag,
+        &mut created,
+        &mut fork,
+    );
     if result.is_err() {
         for line in crate::run_ownership::undo_refused_start(project_root, phase, &fork) {
             eprintln!("{line}");
@@ -675,35 +693,35 @@ pub(crate) fn start_with_review(
     }
 }
 
-/// #285: files GSD writes on every step, as (a path `git check-ignore --no-index`
-/// probes, the `.gitignore` line that ignores it, which `git ls-files` lists tracked
-/// files under). `.gsd/` is probed through a file GSD writes there.
-const GSD_DERIVED_PATHS: &[(&str, &str)] = &[
+/// #285: files GSD writes on every step and leaves the project to ignore, as (a path
+/// `git check-ignore --no-index` probes, the `.gitignore` line that ignores it). `.gsd/`
+/// is not here: GSD writes its own `.gsd/.gitignore` (56 D-27, #479).
+pub(crate) const GSD_IGNORE_LINES: &[(&str, &str)] = &[
     (".planning/state.json", ".planning/state.json"),
     (".planning/milestone.lock", ".planning/milestone.lock"),
-    (".gsd/dispatch-isolation-sentinel.json", ".gsd/"),
 ];
 
+/// The paths GSD writes to, which `git ls-files` lists tracked files under. `.gsd/` is
+/// here because no ignore rule, GSD's own included, untracks a committed file (56 D-27).
+pub(crate) const GSD_TRACKED_PATHS: &[&str] =
+    &[".planning/state.json", ".planning/milestone.lock", ".gsd/"];
+
 /// #285 (D-13): the warning naming the `.gitignore` lines to add for each of
-/// [`GSD_DERIVED_PATHS`] no ignore rule covers at `project_root` (`check-ignore
+/// [`GSD_IGNORE_LINES`] no ignore rule covers at `project_root` (`check-ignore
 /// --no-index`, so a tracked file is judged by the rules alone), and, under its own
-/// header, `git rm --cached` for each file git tracks under the line (#338 WR-02, F04: every
-/// file under `.gsd/`, not only the probe), since an ignore rule does not apply to a
+/// header, `git rm --cached` for each file git tracks under [`GSD_TRACKED_PATHS`] (#338
+/// WR-02, F04: every file under `.gsd/`), since an ignore rule does not apply to a
 /// tracked file. `None` when all are ignored and untracked or `project_root` is not a git
 /// work tree (start refuses such a root itself). A check git could not answer is named with
 /// its error, never read as a no.
 fn gsd_derived_paths_warning(project_root: &Path) -> Option<String> {
-    let inside = git_command(project_root)
-        .args(["rev-parse", "--is-inside-work-tree"])
-        .output()
-        .is_ok_and(|out| out.status.success() && out.stdout.trim_ascii() == b"true");
-    if !inside {
+    if !crate::setup::is_work_tree(project_root).unwrap_or(false) {
         return None;
     }
     let mut to_add = Vec::new();
     let mut unchecked = Vec::new();
     let mut untrack = Vec::new();
-    for (probe, line) in GSD_DERIVED_PATHS {
+    for (probe, line) in GSD_IGNORE_LINES {
         match git_command(project_root)
             .args(["check-ignore", "-q", "--no-index", probe])
             .output()
@@ -717,8 +735,10 @@ fn gsd_derived_paths_warning(project_root: &Path) -> Option<String> {
             )),
             Err(err) => unchecked.push(format!("could not check {probe}: {err}")),
         }
+    }
+    for tracked in GSD_TRACKED_PATHS {
         match git_command(project_root)
-            .args(["ls-files", "-z", "--", line])
+            .args(["ls-files", "-z", "--", tracked])
             .output()
         {
             Ok(out) if out.status.success() => {
@@ -734,12 +754,14 @@ fn gsd_derived_paths_warning(project_root: &Path) -> Option<String> {
                 }
             }
             Ok(out) => unchecked.push(format!(
-                "could not check whether git tracks {line}: {} ({})",
+                "could not check whether git tracks {tracked}: {} ({})",
                 String::from_utf8_lossy(&out.stderr).trim(),
                 out.status
             )),
             Err(err) => {
-                unchecked.push(format!("could not check whether git tracks {line}: {err}"));
+                unchecked.push(format!(
+                    "could not check whether git tracks {tracked}: {err}"
+                ));
             }
         }
     }
@@ -924,16 +946,36 @@ fn failed_launch_message(phase: PhaseId, worktree: bool, why: &str) -> String {
     )
 }
 
+/// 56 D-11: refuse a `start` whose project root is not in a git work tree, and one where
+/// git cannot say.
+fn refuse_outside_a_work_tree(project_root: &Path) -> Result<(), CliError> {
+    match crate::setup::is_work_tree(project_root) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(CliError::Message(
+            "start: the project directory is not a git work tree, and a run needs a branch to \
+             fork from. Run `devflow start` in the project's repository, or give it that path."
+                .to_string(),
+        )),
+        Err(why) => Err(CliError::Message(format!(
+            "start: could not tell whether the project directory is a git work tree: {why}"
+        ))),
+    }
+}
+
 /// `start --dry-run` (52.1 D-26, D-27): the real start's guard sequence, read-only and
-/// in its order, then the agent-binary check and the base's resolution, then the line
-/// naming what it skipped and the pipeline preview. The manager probe comes first, as
-/// in [`start`] (D-03); the facts are read without the phase holder, the write lock or
-/// a reservation, and the state is read without the lock, so nothing is written. Never
-/// [`crate::preflight::ensure_base_ref_current`], which fetches and may fast-forward.
-fn start_dry_run(project_root: &Path, state: &State) -> Result<(), CliError> {
+/// in its order, then the agent-binary check, the base's resolution and its planning
+/// config, then the line naming what it skipped and the pipeline preview. The manager
+/// probe comes first, as in [`start`] (D-03); the facts are read without the phase holder,
+/// the write lock or a reservation, and the state is read without the lock, so nothing is
+/// written. Never [`crate::preflight::ensure_base_ref_current`], which fetches and may fast-forward.
+fn start_dry_run(
+    project_root: &Path,
+    state: &State,
+    base_flag: Option<&str>,
+) -> Result<(), CliError> {
     let phase = state.phase;
     refuse_without_a_user_manager(phase, LaunchVerb::Start)?;
-    let facts = gather_guard_facts(project_root, phase, LaunchVerb::Start)?;
+    let facts = gather_guard_facts(project_root, phase, LaunchVerb::Start, base_flag)?;
     let state_file = workflow::state_path(project_root, phase);
     let existing = match workflow::load_state(project_root, phase) {
         Ok(loaded) => workflow::Existing::Loaded(loaded),
@@ -948,22 +990,58 @@ fn start_dry_run(project_root: &Path, state: &State) -> Result<(), CliError> {
     // 52.1 D-27: the two local checks, at the real start's position after its guards.
     ensure_agent_binary(agent_program(state.agent))?;
     crate::preflight::ensure_ask_registration(state.agent)?;
-    let base = crate::preflight::resolve_start_base(project_root)?.value;
-    // #285 (D-13): after the dry run's last refusal. It reads no base tree (52.1 D-27), so
-    // it reads the primary checkout's ignore rules.
+    let base = crate::preflight::resolve_start_base(project_root, base_flag)?;
+    // 56 D-10, which amends 52.1 D-27 for this one read of the base's tree: the local tip
+    // as it is, since a dry run fetches nothing; the line below says so.
+    let tip = Revision::local_branch(&base.value);
+    judge_base_config(project_root, &base, &tip, state.mode)?;
+    // #285 (D-13): after the dry run's last refusal. It reads the primary checkout's
+    // ignore rules, not the base's.
     if let Some(warning) = gsd_derived_paths_warning(project_root) {
         eprintln!("{warning}");
     }
     println!(
         "{}",
-        dry_run_not_checked_line(phase, &base, state.reviews_pass)
+        dry_run_not_checked_line(phase, &base.value, state.reviews_pass)
     );
     print_dry_run(state);
     Ok(())
 }
 
+/// D-10: refuse an auto start whose base has no usable `.planning/config.json` at `at`,
+/// or whose config git could not read; a supervised start is told and goes on. `at` is
+/// what the run forks from: the resolved commit for a real start, the local tip for a dry
+/// run.
+fn judge_base_config(
+    project_root: &Path,
+    base: &crate::preflight::StartBase,
+    at: &Revision,
+    mode: Mode,
+) -> Result<(), CliError> {
+    let source = base.source.label();
+    let problem = match crate::setup::base_config(project_root, at) {
+        Ok(config) => crate::setup::base_config_problem(&base.value, source, &config),
+        Err(why) => Some(format!(
+            "the `.planning/config.json` on base branch `{}` (from {source}) could not be \
+             read: {why}. An unattended run needs it; once git can read the branch, \
+             `devflow init` sets the project up.",
+            base.value
+        )),
+    };
+    match problem {
+        Some(problem) if mode == Mode::Auto => Err(CliError::Message(problem)),
+        Some(problem) => {
+            eprintln!("note: {problem}");
+            Ok(())
+        }
+        None => Ok(()),
+    }
+}
+
 /// The start checks a dry run skips (52.1 D-27): each reads the remote or the base's
-/// tree, and the first may fast-forward the base, so only a real start runs them. With
+/// tree, and the first may fast-forward the base, so only a real start runs them. The one
+/// read of the base's tree a dry run does make, its planning config (56 D-10), is named
+/// with the first, because it saw the base as it was before that fast-forward. With
 /// `reviews` (D-04) the list also names `start --reviews`'s REVIEWS.md check on the base.
 fn dry_run_not_checked_line(phase: PhaseId, base: &str, reviews: bool) -> String {
     let reviews_check = if reviews {
@@ -972,7 +1050,8 @@ fn dry_run_not_checked_line(phase: PhaseId, base: &str, reviews: bool) -> String
         String::new()
     };
     format!(
-        "not checked by the dry run: base currency (`{base}` against its remote), phase \
+        "not checked by the dry run: base currency (`{base}` against its remote; the planning \
+         config was read from the local `{base}`, which was not brought up to date first), phase \
          reachability (phase {phase} on `{base}`), and the CONTEXT.md/PLAN.md checks on \
          `{base}`{reviews_check}; a real start runs them after these checks"
     )
@@ -1013,13 +1092,15 @@ pub(crate) fn reviews_file_refusal(verb: LaunchVerb, phase: PhaseId, location: &
 
 /// D-04 (F02): refuse `start --reviews` unless the phase's review file is on `base`, the
 /// tree the run forks from: exactly one `.planning/phases/{NN}-*` directory there, holding
-/// `{NN}-REVIEWS.md` itself. Unlike [`phase_artifact_on_base`] this fails closed: a base
-/// git cannot list refuses with git's error, and two phase directories refuse naming both,
-/// as `resume --reviews` does in the run's checkout.
+/// `{NN}-REVIEWS.md` itself. `tree` is that base as git reads it, `base` its name for the
+/// messages. Unlike [`phase_artifact_on_base`] this fails closed: a base git cannot list
+/// refuses with git's error, and two phase directories refuse naming both, as
+/// `resume --reviews` does in the run's checkout.
 pub(crate) fn require_reviews_file_on_base(
     project_root: &Path,
     phase: PhaseId,
     base: &str,
+    tree: &Revision,
 ) -> Result<(), CliError> {
     let unreadable = |why: String| {
         CliError::Message(format!(
@@ -1032,7 +1113,7 @@ pub(crate) fn require_reviews_file_on_base(
             "ls-tree",
             "-r",
             "--name-only",
-            base,
+            tree.as_str(),
             "--",
             ".planning/phases/",
         ])
@@ -1176,6 +1257,20 @@ pub(crate) fn warn_if_lingering_is_off() {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static AFTER_BASE_RESOLVE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Run `effect` once, in the next [`start_reserved`] on this thread, right after it has
+/// resolved the base to a commit and before the checks and the fork: where a base that
+/// moves during a start would move (56 D-13.1).
+#[cfg(test)]
+fn set_after_base_resolve(effect: impl FnOnce() + 'static) {
+    AFTER_BASE_RESOLVE.with_borrow_mut(|slot| *slot = Some(Box::new(effect)));
+}
+
 /// [`start`] after its guards: everything that can fail or return without launching,
 /// so `start` gives the phase back whichever way this ends ([`abandon_reservation`]).
 /// `created` goes `false` once the state file holds this run, not only what the
@@ -1186,6 +1281,7 @@ fn start_reserved(
     project_root: &Path,
     mut state: State,
     worktree: bool,
+    base_flag: Option<&str>,
     created: &mut bool,
     fork: &mut crate::run_ownership::StartCreated,
 ) -> Result<(), CliError> {
@@ -1201,11 +1297,10 @@ fn start_reserved(
     // here, and use the SAME value for every guard and both fork paths below.
     // Resolved before anything is spawned or mutated. A `main`, blank or
     // flag-shaped base is refused rather than silently falling back to
-    // `develop`, and a configured base must be a local branch: a commit-ish
-    // that is not one would be forwarded raw to `git worktree add` (46-02, D-07).
-    let resolved_base = crate::preflight::resolve_start_base(project_root)?;
+    // `develop`, and a base any source names must be a local branch: a commit-ish
+    // that is not one is no base (46-02, D-07).
+    let resolved_base = crate::preflight::resolve_start_base(project_root, base_flag)?;
     let base = resolved_base.value.as_str();
-    fork.base = resolved_base.value.clone();
     // CR-02 (45-REVIEW.md): persist the resolved trunk before
     // `create_run_state`, because `advance`, `resume` and the checkout hooks
     // that merge this phase branch all run in SEPARATE processes whose
@@ -1214,16 +1309,12 @@ fn start_reserved(
     // silently re-resolves `develop`.
     state.base_branch = Some(resolved_base.value.clone());
     // T-45-02's compensating control, the same shape as D-12's above: a
-    // standing or ambient trunk redirect is never silent.
-    if base != DEVELOP {
-        let source = match resolved_base.source {
-            config::BaseBranchSource::Env => "DEVFLOW_BASE_BRANCH",
-            config::BaseBranchSource::ConfigFile => "devflow.toml (base_branch)",
-            config::BaseBranchSource::Default => "built-in default",
-        };
+    // standing or ambient trunk redirect is never silent. `--base develop` is named
+    // too, since it can outrank another configured base (56 D-13).
+    if base != DEVELOP || resolved_base.source == crate::preflight::StartBaseSource::Flag {
         eprintln!(
-            "note: base branch is `{base}` (from {source}) — phase worktrees fork from it \
-             and phase work merges back into it (D-01, 45-CONTEXT.md)"
+            "note: the run forks from `{base}` and is measured against it (source: `{}`)",
+            resolved_base.source.label()
         );
     }
 
@@ -1243,18 +1334,32 @@ fn start_reserved(
     // doc comment for the full decision).
     ensure_base_ref_current(project_root, base)?;
 
+    // 56 D-13.1, D-14 (#207): the base branch becomes one commit here, after the
+    // currency check may have moved it, and that commit is what every check below
+    // reads, what both fork paths fork from and what the state records. From here on
+    // `base` is only a name, for messages: reading it again could see a commit the
+    // checks did not, and git would take a tag of that name before the branch.
+    let git = GitFlow::new(project_root);
+    let fork_point = git.resolve_local_branch(base)?;
+    state.base_fork_commit = Some(fork_point.to_string());
+    fork.fork_point = Some(fork_point.clone());
+    #[cfg(test)]
+    if let Some(effect) = AFTER_BASE_RESOLVE.with_borrow_mut(Option::take) {
+        effect();
+    }
+
     // 23f (gap closure, 23-12): refuse before ANY git mutation when phase N
-    // is not reachable from the resolved base — the exact branch
-    // `ensure_phase_worktree` passes to `worktree::add` as `start_point`, so
-    // the branch this guard inspects and the branch the run forks can never
-    // disagree. That identity is now maintained by passing one resolved value
-    // (45-01/D-01) rather than by both sites naming the same constant.
-    // Precedes BOTH fork paths (`ensure_phase_worktree` below, and
-    // `GitFlow::feature_start` in the `else` branch), and precedes the Codex
-    // leg deliberately: if phase N is absent from the base entirely, "no
-    // CONTEXT.md on the base" is a narrower and misleading diagnosis of the
-    // same root fact.
-    ensure_phase_reachable_on_base(project_root, phase, base)?;
+    // is not reachable from the commit the run forks from. Precedes BOTH fork
+    // paths (`ensure_phase_worktree` below, and `GitFlow::feature_start_at` in
+    // the `else` branch), and precedes the Codex leg deliberately: if phase N
+    // is absent from the base entirely, "no CONTEXT.md on the base" is a
+    // narrower and misleading diagnosis of the same root fact.
+    ensure_phase_reachable_on_base(project_root, phase, base, &fork_point)?;
+
+    // 56 D-10 (#261): the planning config is on the commit the run forks from, or an auto
+    // run is refused here and not by its runner after the fork. After reachability, which
+    // is the wider diagnosis when the base does not hold the phase at all.
+    judge_base_config(project_root, &resolved_base, &fork_point, state.mode)?;
 
     // 999.106 driver-driven pre-flight: whether a fresh headless run can pass
     // a stage is declared by the driver's `interactivity_mode`, not a
@@ -1266,7 +1371,7 @@ fn start_reserved(
     // 45-01, does not silently probe a branch the run will not use.
     let driver = agents::driver_for(agent);
     if start_requires_phase_context(driver.as_ref())
-        && !phase_artifact_on_base(project_root, phase, "-CONTEXT.md", base)
+        && !phase_artifact_on_base(project_root, phase, "-CONTEXT.md", &fork_point)
     {
         return Err(CliError::Message(format!(
             "phase {phase} has no CONTEXT.md on `{base}`, and {} cannot run an \
@@ -1281,11 +1386,11 @@ fn start_reserved(
     // is: a worktree, and a `--no-worktree` feature branch, carry the base's tree, not the
     // primary checkout's.
     if state.reviews_pass {
-        require_reviews_file_on_base(project_root, phase, base)?;
+        require_reviews_file_on_base(project_root, phase, base, &fork_point)?;
     }
 
     if driver.interactivity_mode(Stage::Plan) == agents::InteractivityMode::RequiresExistingArtifact
-        && !phase_artifact_on_base(project_root, phase, "-PLAN.md", base)
+        && !phase_artifact_on_base(project_root, phase, "-PLAN.md", &fork_point)
     {
         eprintln!(
             "warning: phase {phase} has no PLAN.md on `{base}` — headless {} \
@@ -1294,18 +1399,21 @@ fn start_reserved(
         );
     }
 
-    // CR-45-03: the `--no-worktree` fork below uses the base resolved once at the top
-    // and persisted onto `State`, never a second read of `devflow.toml` / the
-    // environment, which falls soft to `develop` where `base_branch` fails hard.
-    // 52.1 D-24: no check of how far the primary checkout is behind the base runs
-    // here: `feature_start` cuts the phase branch from the base whatever is checked out.
-    let resolved_git_flow = devflow_core::config::GitFlowConfig {
-        develop: resolved_base.value.clone(),
-        ..devflow_core::config::GitFlowConfig::default()
+    // #655: git can create the branch and the worktree and still report a failure, so a
+    // failed fork is undone by what it left, when the branch is known to be new.
+    let new_branch = crate::run_ownership::phase_branch_is_absent(project_root, phase);
+    let fork_failed = |err: CliError, fork: &mut crate::run_ownership::StartCreated| {
+        if !new_branch {
+            return err;
+        }
+        crate::run_ownership::record_failed_fork(project_root, phase, &fork_point, fork, err)
     };
-
+    // 52.1 D-24: no check of how far the primary checkout is behind the base runs
+    // here: both forks start at `fork_point`, whatever is checked out.
     if worktree {
-        let wt = ensure_phase_worktree(project_root, phase, base)?;
+        let discard_base = discard_base_without_a_run(project_root);
+        let wt = ensure_phase_worktree(project_root, phase, &discard_base, &fork_point)
+            .map_err(|err| fork_failed(err, fork))?;
         fork.worktree = Some(wt.clone());
         fork.branch = Some(format!(
             "{FEATURE_PREFIX}phase-{padded}",
@@ -1318,23 +1426,24 @@ fn start_reserved(
         );
         state.worktree_path = Some(wt);
     } else {
-        // Review round 2 (F3): `GitFlow::new` hardcodes the default trunk,
-        // so this arm validated the configured base, checked its currency and
-        // reachability, printed a note naming it — and then forked from
-        // `develop` anyway. Both fork paths now agree, and (CR-45-03) they
-        // agree on the value resolved ONCE above and persisted onto `State`,
-        // not on a fresh read that can differ from it.
-        let git = GitFlow::with_config(project_root, resolved_git_flow);
-        // 52.1 D-09.1, D-10: a leftover branch is refused before `feature_start`, which
-        // would switch the primary checkout to the base before failing on it.
+        // 52.1 D-09.1, D-10: a leftover branch is refused here, naming `devflow discard`,
+        // rather than by `git checkout -b`'s own error.
         let branch = format!("{FEATURE_PREFIX}phase-{padded}", padded = phase.padded());
         if git.branch_exists(&branch) {
-            return Err(leftover_refusal(phase, &format!("branch `{branch}`"), base));
+            return Err(leftover_refusal(
+                phase,
+                &format!("branch `{branch}`"),
+                &discard_base_without_a_run(project_root),
+            ));
         }
-        // #370, #349 (D-09): `feature_start` switches the primary checkout; a refused
+        // #370, #349 (D-09): the fork switches the primary checkout; a refused
         // start puts it back where it found it (`run_ownership::undo_refused_start`).
         fork.prior_checkout = crate::run_ownership::current_checkout(project_root);
-        let branch = git.feature_start(phase)?;
+        // 56 D-13.2: never checks the base out, which git refuses while another
+        // worktree holds it.
+        let branch = git
+            .feature_start_at(phase, &fork_point)
+            .map_err(|err| fork_failed(err.into(), fork))?;
         fork.branch = Some(branch.clone());
         eprintln!("created feature branch: {branch}");
     }
@@ -1597,7 +1706,8 @@ pub(crate) struct GuardFacts {
     pub(crate) leftover_worktree: Option<PathBuf>,
     /// The phase branch, when it exists.
     pub(crate) leftover_branch: Option<String>,
-    /// The base the leftover refusal names; resolved only when a leftover was found.
+    /// The base the leftover refusal names, [`discard_base_without_a_run`]'s; resolved
+    /// only when a leftover was found.
     pub(crate) base: String,
 }
 
@@ -1622,6 +1732,9 @@ impl GuardFacts {
 /// [`wait_out_a_stopping_unit`], whose liveness read gives the live row, then the
 /// phase's gate files, then whether its worktree and branch exist (`git`).
 ///
+/// D-12: with `base_flag` (`--base`) the project's configured base is not read, so a bad
+/// value the flag outranks neither refuses nor warns here.
+///
 /// # Errors
 /// A liveness read that failed, a unit still not inactive after the bound, an
 /// unreadable gates directory, or, with a leftover found, a base that does not resolve.
@@ -1629,19 +1742,21 @@ pub(crate) fn gather_guard_facts(
     project_root: &Path,
     phase: PhaseId,
     verb: LaunchVerb,
+    base_flag: Option<&str>,
 ) -> Result<GuardFacts, CliError> {
     let liveness = wait_out_a_stopping_unit(project_root, phase, verb)?;
     let orphan_gate_files = phase_gate_files(project_root, phase)?;
     let worktree_path = worktree::phase_path(project_root, phase);
     let leftover_worktree = worktree_path.exists().then_some(worktree_path);
     let branch = format!("{FEATURE_PREFIX}phase-{}", phase.padded());
-    let leftover_branch = GitFlow::for_project(project_root)
+    let leftover_branch = GitFlow::new(project_root)
         .branch_exists(&branch)
         .then_some(branch);
     let base = if leftover_worktree.is_some() || leftover_branch.is_some() {
-        config::base_branch(project_root)
-            .map_err(CliError::Message)?
-            .value
+        if base_flag.is_none() {
+            config::base_branch(project_root).map_err(CliError::Message)?;
+        }
+        discard_base_without_a_run(project_root)
     } else {
         String::new()
     };
@@ -1904,10 +2019,11 @@ enum CleanupOutcome {
 /// file, or a registry entry for this project), never a ref chosen by its name prefix or
 /// its ancestry. The merged-branch sweep deletes only the merged derived
 /// `feature/phase-NN` of a recorded phase whose run state is gone after the per-phase
-/// pass ([`crate::run_ownership::sweep_recorded_merged_branches`]); a recovery ref or a
-/// hand-made branch survives whatever its merge state. A worktree is removed only at the
-/// exact path a loaded run state recorded ([`crate::run_ownership::recorded_worktree_phase`]),
-/// and takes only its phase's derived branch with it. Every other worktree is kept and
+/// pass ([`crate::run_ownership::sweep_recorded_merged_branches`]), merged into the
+/// project's base, which its line names; with that base gone it keeps the branch, says so
+/// on stderr and does not fail (D-13.5). A recovery ref or a hand-made branch survives
+/// whatever its merge state. A worktree is removed only at the exact path a loaded run
+/// state recorded ([`crate::run_ownership::recorded_worktree_phase`]), and takes only its phase's derived branch with it. Every other worktree is kept and
 /// named, with `devflow discard --phase N` when it is the phase's derived worktree on its
 /// derived branch, else `git worktree remove`: a worktree left after `gate abort`, one
 /// whose state does not load, and a phase worktree made outside DevFlow included.
@@ -1925,7 +2041,7 @@ pub(crate) fn cleanup(project_root: &Path) -> Result<(), CliError> {
     // Project-resolved (45-01): the merged-branch sweep counts "merged" relative to the
     // trunk and treats it as protected, so it must be the configured one.
     let flow = devflow_core::config::git_flow_for_project(project_root);
-    let git = GitFlow::with_config(project_root, flow);
+    let git = GitFlow::with_config(project_root, flow.clone());
     let worktrees_dir = worktree::worktrees_dir(project_root);
     let states = workflow::list_states(project_root);
     // #177, D-05: what the run records name, read before the per-phase pass removes any
@@ -2017,6 +2133,7 @@ pub(crate) fn cleanup(project_root: &Path) -> Result<(), CliError> {
     let sweep = crate::run_ownership::sweep_recorded_merged_branches(
         project_root,
         &git,
+        &flow.develop,
         &recorded,
         &kept_phases,
         |phase| {
@@ -2271,19 +2388,30 @@ fn cleanup_phase_worktree(
     if !held.is_empty() {
         // #643: a finished run is cleanup's to remove once that is safe. `discard` would
         // drop its results from the recalibration trigger, so its keep line never names it.
+        let (base, _) = discard_base(project_root, existing);
+        // D-13.5: while the base is gone nothing can be merged into it and discard refuses,
+        // so the way on starts with its recreation. A detached HEAD's reason names no base.
+        let recreate = match local_branch_exists(project_root, &base) {
+            Ok(false) if wt.branch.is_some() => format!("{}; ", recreate_base(&base)),
+            Ok(false) => format!(
+                "{} no longer exists: {}; ",
+                named_base(existing, &base),
+                recreate_base(&base)
+            ),
+            Ok(true) | Err(_) => String::new(),
+        };
         let way_on = if finished_run(existing) {
-            let (base, _) = discard_base(project_root, existing);
             match wt.branch {
                 // Nothing to check out in a directory that is gone.
                 None if matches!(wt.path.symlink_metadata(), Err(err) if err.kind() == std::io::ErrorKind::NotFound) => {
                     "run `devflow cleanup` again then".to_string()
                 }
                 Some(_) => format!(
-                    "cleanup removes it once its branch is merged into `{base}` and the \
+                    "{recreate}cleanup removes it once its branch is merged into `{base}` and the \
                      worktree is clean: run `devflow cleanup` again then"
                 ),
                 None => format!(
-                    "put any commit made on the detached HEAD on a branch of its own first, \
+                    "{recreate}put any commit made on the detached HEAD on a branch of its own first, \
                      since nothing else keeps it; cleanup removes the worktree once it has its \
                      branch {} checked out, that branch is merged into `{base}` and the \
                      worktree is clean: run `devflow cleanup` again then",
@@ -2291,10 +2419,16 @@ fn cleanup_phase_worktree(
                 ),
             }
         } else {
+            // Naming the branch does not get discard past a base that is gone.
+            let unless_named = if recreate.is_empty() {
+                " unless you name it"
+            } else {
+                ""
+            };
             format!(
-                "run `devflow discard --phase {phase}` to remove the worktree, the run's state \
-                 and the branch (discard refuses a branch with commits not merged into the base \
-                 unless you name it)"
+                "{recreate}run `devflow discard --phase {phase}` to remove the worktree, the \
+                 run's state and the branch (discard refuses a branch with commits not merged \
+                 into the base{unless_named})"
             )
         };
         println!(
@@ -2381,8 +2515,8 @@ fn cleanup_phase_worktree(
 }
 
 /// Why the worktree `wt` of a run that is not live is not yet safe to remove: its branch
-/// has commits outside the run's base (or its merge state, or its HEAD, does not read),
-/// or it holds uncommitted changes. Empty when it is safe.
+/// has commits outside the run's base (or that base is gone, D-13.5, or its merge state, or
+/// its HEAD, does not read), or it holds uncommitted changes. Empty when it is safe.
 fn cleanup_worktree_holds(
     project_root: &Path,
     wt: &worktree::WorktreeInfo,
@@ -2395,11 +2529,15 @@ fn cleanup_worktree_holds(
             "it has a detached HEAD, so cleanup cannot tell what removing it would lose"
                 .to_string(),
         ),
-        Some(branch) => match git.commits_not_in_develop(branch) {
-            Ok(0) => {}
-            Ok(count) => held.push(format!(
+        Some(branch) => match unmerged_count(project_root, &git, branch, &base) {
+            Ok(Some(0)) => {}
+            Ok(Some(count)) => held.push(format!(
                 "its branch {branch} has {}",
-                unmerged_commits(count, &base)
+                unmerged_commits_named(count, existing, &base)
+            )),
+            Ok(None) => held.push(format!(
+                "its branch {branch} {}",
+                merge_not_checked(existing, &base)
             )),
             Err(err) => held.push(format!(
                 "its branch {branch} could not be checked for commits not merged into `{base}` \
@@ -2503,8 +2641,10 @@ fn finished_run(existing: &workflow::Existing) -> bool {
 /// deleted and then the state is removed, so `cleanup` is enough to close out every
 /// finished, merged run. The branch goes first, counted against the base the state
 /// records (#552): a state removed ahead of it would lose that base. Otherwise the state
-/// is kept, naming what holds it and `devflow cleanup` again, never `discard`. A read
-/// that fails keeps everything and is unsettled.
+/// is kept, naming what holds it and `devflow cleanup` again, never `discard`. A recorded
+/// base that was deleted keeps it too (D-13.5): the line says that the merge cannot be
+/// checked and to recreate the base, and it is a keep, since asking again would not change
+/// the answer. A read that fails keeps everything and is unsettled.
 fn cleanup_finished_state(
     project_root: &Path,
     phase: PhaseId,
@@ -2628,12 +2768,19 @@ fn cleanup_finished_state(
         }
         Ok(false) => false,
         Ok(true) => {
-            match git.commits_not_in_develop(&branch) {
-                Ok(0) => {}
-                Ok(count) => {
+            match unmerged_count(project_root, &git, &branch, &base) {
+                Ok(Some(0)) => {}
+                Ok(Some(count)) => {
                     return keep(format!(
                         "its branch {branch} has {}; merge it into `{base}`",
-                        unmerged_commits(count, &base)
+                        unmerged_commits_named(count, existing, &base)
+                    ));
+                }
+                Ok(None) => {
+                    return keep(format!(
+                        "its branch {branch} {}; {}",
+                        merge_not_checked(existing, &base),
+                        recreate_base(&base)
                     ));
                 }
                 Err(err) => {
@@ -2720,7 +2867,7 @@ fn detached_commit_first(wt: &worktree::WorktreeInfo) -> String {
 /// Whether the local branch `branch` exists. A git that cannot run, or that answers
 /// anything but "yes" or "no", is an error: [`GitFlow::branch_exists`] reads both as
 /// "no", which would pass an unread branch off as absent.
-fn local_branch_exists(project_root: &Path, branch: &str) -> Result<bool, String> {
+pub(crate) fn local_branch_exists(project_root: &Path, branch: &str) -> Result<bool, String> {
     let output = devflow_core::git::git_command(project_root)
         .args(["show-ref", "--verify", "--quiet"])
         .arg(format!("refs/heads/{branch}"))
@@ -2833,8 +2980,8 @@ fn clear_run_state(project_root: &Path, phase: PhaseId) -> bool {
 /// Every refusal comes before the first removal: a run that is live or may be
 /// ([`phase_run_liveness`]), whatever [`discard_items`] cannot account for, a gate
 /// whose waiter is live ([`discard_debris`]), a phase with nothing to discard, a
-/// branch another checkout holds, and an unmerged branch that `delete_unmerged_branch`
-/// does not name.
+/// branch another checkout holds, an unmerged branch that `delete_unmerged_branch`
+/// does not name, and, whether it is named or not, a branch whose base is gone (D-13.5).
 pub(crate) fn discard(
     project_root: &Path,
     phase: PhaseId,
@@ -2855,7 +3002,7 @@ pub(crate) fn discard(
     let debris = discard_debris(project_root, phase)?;
     if items.worktree.is_none()
         && items.state.is_none()
-        && items.unmerged.is_none()
+        && items.merge == BranchMerge::NoBranch
         && items.registry.is_none()
         && debris.is_empty()
     {
@@ -2865,8 +3012,15 @@ pub(crate) fn discard(
         )));
     }
     print_discard_listing(phase, &items, &debris);
-    refuse_discard_of_a_checked_out_branch(phase, &items)?;
-    refuse_discard_of_branch(phase, &items, delete_unmerged_branch)?;
+    // D-13.5: a base no run state named is the operator's to know about.
+    if items.merge != BranchMerge::NoBranch && uses_the_project_base(&existing) {
+        println!(
+            "no run state of phase {phase} records a base, so discard uses {}",
+            named_base(&existing, &items.base)
+        );
+    }
+    refuse_discard_of_a_checked_out_branch(project_root, phase, &items)?;
+    refuse_discard_of_branch(phase, &items, &existing, delete_unmerged_branch)?;
     let recorded = record_run_discarded(project_root, phase, &existing)?;
     if let Some(warning) = finished_discard_warning(phase, &existing) {
         eprintln!("{warning}");
@@ -3259,24 +3413,94 @@ fn discard_waits_out_a_stopping_unit(
     }
 }
 
-/// The base discard counts "merged" against (D-10), and a [`GitFlow`] whose trunk is
+/// The base cleanup and discard count "merged" against (D-10), and a [`GitFlow`] whose trunk is
 /// that base: the base the run recorded when its state loads and records one, else
-/// the project's.
+/// the project's. The project's configuration is read only then, so a bad value in it is
+/// not warned about when the run's own base outranks it.
 fn discard_base(project_root: &Path, existing: &workflow::Existing) -> (String, GitFlow) {
-    let flow = config::git_flow_for_project(project_root);
     let recorded = match existing {
         workflow::Existing::Loaded(state) => state.base_branch.clone(),
         workflow::Existing::Missing | workflow::Existing::Unloadable(_) => None,
     };
-    let base = recorded.unwrap_or_else(|| flow.develop.clone());
-    let git = GitFlow::with_config(
-        project_root,
-        config::GitFlowConfig {
-            develop: base.clone(),
-            ..flow
+    let flow = match recorded {
+        Some(develop) => config::GitFlowConfig {
+            develop,
+            ..config::GitFlowConfig::default()
         },
-    );
-    (base, git)
+        None => config::git_flow_for_project(project_root),
+    };
+    (
+        flow.develop.clone(),
+        GitFlow::with_config(project_root, flow),
+    )
+}
+
+/// [`discard_base`]'s answer for a phase with no run state, for a refusal that sends the
+/// operator to `discard` (WR-03, #655): the project's base, or `develop` when its
+/// configuration is unusable, without the warning `discard` itself prints then. A base
+/// `start --base` named is recorded nowhere once that start is refused.
+fn discard_base_without_a_run(project_root: &Path) -> String {
+    config::base_branch(project_root).map_or_else(|_| DEVELOP.to_string(), |base| base.value)
+}
+
+/// How many commits of `branch` are not in `base`, `git`'s trunk; `None` when the local
+/// branch `base` no longer exists, so nothing says whether `branch` is merged (D-13.5). It
+/// is never counted from the run's fork commit: that never moves, so a branch merged since
+/// would not read as merged, and one with no commit of its own always would.
+fn unmerged_count(
+    project_root: &Path,
+    git: &GitFlow,
+    branch: &str,
+    base: &str,
+) -> Result<Option<usize>, String> {
+    if !local_branch_exists(project_root, base)? {
+        return Ok(None);
+    }
+    git.commits_not_in_develop(branch)
+        .map(Some)
+        .map_err(|err| err.to_string())
+}
+
+/// Whether [`discard_base`] answers the project's base for `existing`, which records none.
+fn uses_the_project_base(existing: &workflow::Existing) -> bool {
+    !matches!(existing, workflow::Existing::Loaded(state) if state.base_branch.is_some())
+}
+
+/// `base`, [`discard_base`]'s answer for `existing`, as its lines call it (D-13.5).
+fn named_base(existing: &workflow::Existing, base: &str) -> String {
+    let whose = if uses_the_project_base(existing) {
+        "the project's base"
+    } else {
+        "the base branch"
+    };
+    format!("{whose} `{base}`")
+}
+
+/// [`unmerged_commits`], saying so when `base` is the project's and not the run's own.
+fn unmerged_commits_named(count: usize, existing: &workflow::Existing, base: &str) -> String {
+    let unmerged = unmerged_commits(count, base);
+    if uses_the_project_base(existing) {
+        format!("{unmerged}, the project's base")
+    } else {
+        unmerged
+    }
+}
+
+/// D-13.5: why a branch is kept while `base` is gone, said of that branch.
+pub(crate) fn merge_not_checked(existing: &workflow::Existing, base: &str) -> String {
+    format!(
+        "cannot be checked for a merge, because {} no longer exists",
+        named_base(existing, base)
+    )
+}
+
+/// D-13.5: the way on while `base` is gone. Only the operator knows the commit: the run's
+/// fork commit is not where its work was merged, so it is not offered as one.
+pub(crate) fn recreate_base(base: &str) -> String {
+    format!(
+        "recreate `{base}` where this phase's work was merged, with `git branch {} <commit>`",
+        crate::preflight::shell_word(base)
+    )
 }
 
 /// Whether a phase's run is live, may be live, or is not, for `discard`, which removes
@@ -3490,6 +3714,9 @@ pub(crate) enum PendingGate {
         kind: Option<GateKind>,
         /// The gate's id as its file records it.
         gate_id: String,
+        /// What an approve does in a few words, from the same read as the id (56 D-22);
+        /// `None` for a gate that stores none. File text, so escape it to print it.
+        approve_clause: Option<String>,
     },
     /// The one read of the gate file found it and it does not parse, or the read
     /// failed other than as not found, so no answer can be written to it.
@@ -3533,6 +3760,7 @@ fn pending_gate_from_read(
                 stage,
                 kind: gate.gate_kind,
                 gate_id: gate.gate_id,
+                approve_clause: approve_clause_from_gate_text(&text),
             },
             None => PendingGate::Unreadable,
         },
@@ -3552,6 +3780,7 @@ pub(crate) fn gate_answer_clause(gate: &PendingGate, phase: PhaseId) -> String {
             stage,
             kind,
             gate_id,
+            ..
         } => (stage, *kind, gate_id),
         PendingGate::Unreadable => {
             return format!(
@@ -3887,6 +4116,18 @@ fn refuse_discard_of_a_live_run(
     Err(CliError::Message(text))
 }
 
+/// Whether the phase's branch is merged into the base, as `discard` read it. Only
+/// [`Self::Unmerged`] is an answer a branch may be deleted on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BranchMerge {
+    /// The branch does not exist.
+    NoBranch,
+    /// The branch's count of commits not merged into the base; 0 is merged.
+    Unmerged(usize),
+    /// The base no longer exists, so the merge cannot be checked (D-13.5).
+    BaseGone,
+}
+
 /// What `devflow discard` found for a phase: the three things it removes, each present
 /// only when it exists, so a partial phase is discarded item by item.
 struct DiscardItems {
@@ -3897,10 +4138,9 @@ struct DiscardItems {
     state: Option<PathBuf>,
     /// The derived `feature/phase-NN`.
     branch: String,
-    /// The branch's count of commits not merged into `base`. `None` when the branch
-    /// does not exist.
-    unmerged: Option<usize>,
-    /// The branch `unmerged` is counted against: the base the run recorded, else the
+    /// Whether `branch` exists and is merged into `base`.
+    merge: BranchMerge,
+    /// The branch `merge` is counted against: the base the run recorded, else the
     /// project's.
     base: String,
     /// A checkout other than the phase worktree that has `branch` checked out, and
@@ -3912,7 +4152,9 @@ struct DiscardItems {
 
 /// Read what discard would remove for `phase`, removing nothing. `git`'s trunk is
 /// `base`. Refuses whatever it cannot account for: see [`discard_worktree`], and a
-/// branch whose merge state does not read, which is never assumed merged.
+/// branch whose merge state does not read, which is never assumed merged. A base that is
+/// gone is an answer here ([`BranchMerge::BaseGone`]), which [`refuse_discard_of_branch`]
+/// refuses after the listing.
 fn discard_items(
     project_root: &Path,
     phase: PhaseId,
@@ -3939,16 +4181,20 @@ fn discard_items(
         .map(|(index, wt)| (wt.path.clone(), index == 0));
     let state = (!matches!(existing, workflow::Existing::Missing))
         .then(|| workflow::state_path(project_root, phase));
-    let unmerged = if git.branch_exists(&branch) {
-        Some(git.commits_not_in_develop(&branch).map_err(|err| {
-            CliError::Message(format!(
-                "discard refused: phase {phase}'s branch {branch} could not be checked for \
-                 commits not merged into `{base}` ({err}); nothing was removed. Make `{base}` \
-                 resolve, then run `devflow discard --phase {phase}` again"
-            ))
-        })?)
+    let merge = if git.branch_exists(&branch) {
+        match unmerged_count(project_root, git, &branch, &base) {
+            Ok(Some(count)) => BranchMerge::Unmerged(count),
+            Ok(None) => BranchMerge::BaseGone,
+            Err(err) => {
+                return Err(CliError::Message(format!(
+                    "discard refused: phase {phase}'s branch {branch} could not be checked for \
+                     commits not merged into `{base}` ({err}); nothing was removed. Make \
+                     `{base}` resolve, then run `devflow discard --phase {phase}` again"
+                )));
+            }
+        }
     } else {
-        None
+        BranchMerge::NoBranch
     };
     // #421, review finding 10: only a NotFound reads as no entry; anything else that
     // keeps the entry from being read is refused here, before any removal.
@@ -3967,7 +4213,7 @@ fn discard_items(
         worktree,
         state,
         branch,
-        unmerged,
+        merge,
         base,
         checked_out_elsewhere,
         registry,
@@ -4040,11 +4286,16 @@ fn print_discard_listing(phase: PhaseId, items: &DiscardItems, debris: &DiscardD
     if let Some(path) = &items.state {
         println!("  run state {}", path.display());
     }
-    if let Some(unmerged) = items.unmerged {
-        let merged = match unmerged {
-            0 => format!("merged into `{}`", items.base),
-            count => unmerged_commits(count, &items.base),
-        };
+    let merged = match items.merge {
+        BranchMerge::NoBranch => None,
+        BranchMerge::Unmerged(0) => Some(format!("merged into `{}`", items.base)),
+        BranchMerge::Unmerged(count) => Some(unmerged_commits(count, &items.base)),
+        BranchMerge::BaseGone => Some(format!(
+            "merge not checked, because `{}` no longer exists",
+            items.base
+        )),
+    };
+    if let Some(merged) = merged {
         println!("  branch {} ({merged})", items.branch);
     }
     for path in &debris.gate_files {
@@ -4069,9 +4320,14 @@ fn print_discard_listing(phase: PhaseId, items: &DiscardItems, debris: &DiscardD
 
 /// D-09.2: a phase branch that a checkout other than the phase worktree holds is not
 /// discard's to delete, and git would refuse it after the worktree and the state were
-/// gone. For the primary checkout (`start --no-worktree`) the refusal names the branch
-/// to switch to; discard never switches a branch itself.
+/// gone. For the primary checkout (`start --no-worktree`) the refusal names the base as the
+/// branch to switch to, unless that base is gone, is the phase's own branch, has a name git
+/// switches to no branch by (#659), or is checked out in another worktree, where git makes no
+/// such switch (#658). Where that switch could
+/// replace an untracked `devflow.toml`, the refusal says to move it out first (#659). discard
+/// never switches a branch itself.
 fn refuse_discard_of_a_checked_out_branch(
+    project_root: &Path,
     phase: PhaseId,
     items: &DiscardItems,
 ) -> Result<(), CliError> {
@@ -4081,9 +4337,33 @@ fn refuse_discard_of_a_checked_out_branch(
     let (branch, base, path) = (&items.branch, &items.base, path.display());
     let again = format!("then run `devflow discard --phase {phase}` again");
     Err(CliError::Message(if *primary {
+        use crate::preflight::{BaseHolder, base_holder, shell_word, switches_by_name};
+        use crate::setup::{after, sentence, settings_aside};
+        let to_another = "Switch that checkout to another branch";
+        let no_switch = items.merge == BranchMerge::BaseGone || base == branch;
+        let switch = if no_switch || !switches_by_name(base) {
+            to_another.to_string()
+        } else {
+            let to_base = format!("`git switch {}` there", shell_word(base));
+            let incoming = [Revision::local_branch(base)];
+            let first = |step: String| {
+                let aside = settings_aside(project_root, "that checkout", &incoming);
+                sentence(after(aside.as_deref(), &step))
+            };
+            match base_holder(project_root, base) {
+                BaseHolder::Nowhere => first(format!("run {to_base}")),
+                BaseHolder::Gone => first(format!(
+                    "run `git worktree prune`, since the worktree that has `{base}` checked out \
+                     is gone, then {to_base}"
+                )),
+                BaseHolder::UnderRoot(_) | BaseHolder::Elsewhere => {
+                    format!("{to_another}, because `{base}` is checked out in another worktree")
+                }
+            }
+        };
         format!(
             "discard refused: phase {phase}'s branch {branch} is checked out in the primary \
-             checkout {path}; nothing was removed. Run `git switch {base}` there, {again}"
+             checkout {path}; nothing was removed. {switch}, {again}"
         )
     } else {
         format!(
@@ -4095,10 +4375,13 @@ fn refuse_discard_of_a_checked_out_branch(
 }
 
 /// D-10 / D-23: no unmerged branch is deleted unless `--delete-unmerged-branch` names
-/// it, and the name must be the phase's own branch whatever its merge state.
+/// it, and the name must be the phase's own branch whatever its merge state. While the base
+/// is gone the branch is refused named or not (D-13.5): the name accepts a loss the listing
+/// counted, and here nothing was counted, so the way on is to recreate the base.
 fn refuse_discard_of_branch(
     phase: PhaseId,
     items: &DiscardItems,
+    existing: &workflow::Existing,
     named: Option<&str>,
 ) -> Result<(), CliError> {
     let branch = &items.branch;
@@ -4110,14 +4393,23 @@ fn refuse_discard_of_branch(
              is {branch}; nothing was removed. Name {branch}, or leave the flag out"
         )));
     }
-    match items.unmerged {
-        Some(count) if count > 0 && named.is_none() => Err(CliError::Message(format!(
-            "discard refused: phase {phase}'s branch {branch} has {}; nothing was removed. To \
-             delete it with the rest, run `devflow discard --phase {phase} \
-             --delete-unmerged-branch {branch}`",
-            unmerged_commits(count, &items.base)
+    match items.merge {
+        BranchMerge::BaseGone => Err(CliError::Message(format!(
+            "discard refused: phase {phase}'s branch {branch} {}; nothing was removed. Recreate \
+             `{base}` with `git branch {} <commit>`, then run the same command again",
+            merge_not_checked(existing, &items.base),
+            crate::preflight::shell_word(&items.base),
+            base = items.base
         ))),
-        _ => Ok(()),
+        BranchMerge::Unmerged(count) if count > 0 && named.is_none() => {
+            Err(CliError::Message(format!(
+                "discard refused: phase {phase}'s branch {branch} has {}; nothing was removed. \
+                 To delete it with the rest, run `devflow discard --phase {phase} \
+                 --delete-unmerged-branch {branch}`",
+                unmerged_commits(count, &items.base)
+            )))
+        }
+        BranchMerge::Unmerged(_) | BranchMerge::NoBranch => Ok(()),
     }
 }
 
@@ -4177,7 +4469,8 @@ fn remove_discarded(
             path.display()
         );
     }
-    if items.unmerged.is_some() {
+    // A branch whose base is gone was refused above, and is not deleted here either.
+    if matches!(items.merge, BranchMerge::Unmerged(_)) {
         match git.delete_branch(&items.branch, true) {
             Ok(()) => println!("removed branch {}", items.branch),
             Err(err) => {
@@ -4198,10 +4491,12 @@ fn remove_discarded(
 }
 
 /// How many uncommitted changes the worktree at `path` holds: the lines of
-/// `git status --porcelain --untracked-files=all`. Ignored files are not counted.
-fn uncommitted_changes(path: &Path) -> Result<usize, String> {
+/// `git status --porcelain --untracked-files=all`. Ignored files are not counted. Git may
+/// not refresh the index for it, because `doctor` reads only.
+pub(crate) fn uncommitted_changes(path: &Path) -> Result<usize, String> {
     let output = git_command(path)
-        .args(["status", "--porcelain", "--untracked-files=all"])
+        .args(["--no-optional-locks", "status", "--porcelain"])
+        .arg("--untracked-files=all")
         .output()
         .map_err(|err| err.to_string())?;
     if !output.status.success() {
@@ -4715,7 +5010,7 @@ fn threshold_text(value: Option<f64>, source: &ThresholdSource) -> String {
 /// `NN-{stage}.json` in [`Gates::dir`] and state files through
 /// [`workflow::state_file_phases`], whether or not they load. A missing directory is an
 /// empty set; any other read error is returned, never read as empty.
-fn status_phases(project_root: &Path) -> Result<BTreeSet<PhaseId>, CliError> {
+pub(crate) fn status_phases(project_root: &Path) -> Result<BTreeSet<PhaseId>, CliError> {
     let mut phases = BTreeSet::new();
     for name in file_names(&workflow::devflow_dir(project_root))? {
         if let Some(phase) = name
@@ -4808,24 +5103,36 @@ fn run_look(row: &RunStatus) -> crate::render::RunLook {
     }
 }
 
-/// What a pending approval gate is, as a headline names what the run waits on.
-fn pending_gate_word(gate: &PendingGate) -> &'static str {
+/// What a pending approval gate is, as a headline names what the run waits on. A
+/// verification gate reads as `gate: ` and its kind (#459).
+fn pending_gate_word(gate: &PendingGate) -> String {
     match gate {
-        PendingGate::Read {
-            kind: Some(GateKind::RateLimit),
-            ..
-        } => "usage limit",
-        PendingGate::Read {
-            kind: Some(GateKind::StageFailure),
-            ..
-        } => "stage failed",
-        PendingGate::Read {
-            kind: Some(GateKind::Question),
-            ..
-        } => "question",
-        PendingGate::Read { .. } | PendingGate::StageUnknown => "gate",
-        PendingGate::Unreadable => "unreadable gate",
-        PendingGate::NotWritten => "gate opening",
+        PendingGate::Read { kind, .. } => match kind.and_then(gate_kind_words) {
+            Some(words) if answer_family(*kind) == AnswerFamily::Verification => {
+                format!("gate: {words}")
+            }
+            Some(words) => words,
+            None => "gate".to_string(),
+        },
+        PendingGate::StageUnknown => "gate".to_string(),
+        PendingGate::Unreadable => "unreadable gate".to_string(),
+        PendingGate::NotWritten => "gate opening".to_string(),
+    }
+}
+
+/// `kind` in the plain words both forms of `status` print: a verification kind's
+/// recorded name without its underscores; `None` for a preflight gate, which `status`
+/// calls only a gate.
+fn gate_kind_words(kind: GateKind) -> Option<String> {
+    match answer_family(Some(kind)) {
+        AnswerFamily::Verification => {
+            let name = serde_json::to_value(kind).ok()?;
+            Some(name.as_str()?.replace('_', " "))
+        }
+        AnswerFamily::RateLimit => Some("usage limit".to_string()),
+        AnswerFamily::StageFailure => Some("stage failed".to_string()),
+        AnswerFamily::Question => Some("question".to_string()),
+        AnswerFamily::Preflight | AnswerFamily::Unclassified => None,
     }
 }
 
@@ -5427,7 +5734,16 @@ fn status_state_lines(
     summary: Option<events::PhaseEventSummary>,
 ) -> Vec<String> {
     let gate = match (state.gate_pending, &question) {
-        (true, _) => "pending".to_string(),
+        // `pending` stays the first word, so a match on `gate: pending` holds (#459).
+        (true, _) => match read_pending_gate(project_root, state.phase, Some(state.stage)) {
+            PendingGate::Read {
+                kind: Some(kind), ..
+            } => gate_kind_words(kind).map_or_else(
+                || "pending".to_string(),
+                |words| format!("pending ({words})"),
+            ),
+            _ => "pending".to_string(),
+        },
         (false, Some(gate_id)) => format!("question {gate_id}"),
         (false, None) => "none".to_string(),
     };
@@ -8805,8 +9121,9 @@ fn rust_log_line(c: &Check, colour: bool) -> String {
     mark_line(mark, &text, "", 0, colour)
 }
 
-/// Audit the environment and report what's installed, missing, or broken.
-pub(crate) fn doctor(project_root: &Path, json: bool) -> Result<(), CliError> {
+/// Audit the environment and report what's installed, missing, or broken. `given` is the
+/// project's path as the operator gave it.
+pub(crate) fn doctor(project_root: &Path, given: &Path, json: bool) -> Result<(), CliError> {
     let checks = doctor_checks();
 
     let facts = collect_phase_facts(project_root);
@@ -8817,6 +9134,12 @@ pub(crate) fn doctor(project_root: &Path, json: bool) -> Result<(), CliError> {
     // contract).
     let stray_findings = collect_stray_process_findings(project_root);
     let set_aside = set_aside_answer_findings(project_root, &Gates::quarantined(project_root));
+    // Without a `.devflow/` the root of a linked worktree is the worktree itself, and `init`
+    // sets up the main checkout (#658).
+    let main_checkout = crate::linked_worktree_main_root(project_root)
+        .filter(|root| crate::setup::is_work_tree(root).unwrap_or(false));
+    let setup_root = main_checkout.as_deref().unwrap_or(project_root);
+    let setup = crate::setup::setup_findings(setup_root);
 
     if json {
         // WR-01 (18-fix): a single top-level JSON document —
@@ -8830,12 +9153,21 @@ pub(crate) fn doctor(project_root: &Path, json: bool) -> Result<(), CliError> {
         // planning-doc check (D-05) and this plan's stray-process finding
         // (999.44) each extend this SAME object with one more key rather
         // than forking a second array.
-        let body = doctor_json_body(&checks, &facts, &doc_findings, &stray_findings, &set_aside);
+        let body = doctor_json_body(
+            &checks,
+            &facts,
+            &doc_findings,
+            &stray_findings,
+            &set_aside,
+            setup.as_deref(),
+        );
         println!(
             "{}",
             serde_json::to_string_pretty(&body).expect("doctor --json body must serialize")
         );
     } else {
+        let colour = crate::render::colour_for_stdout();
+        let note = crate::init::directory_note(given, setup_root);
         print!(
             "{}",
             doctor_text(
@@ -8844,7 +9176,8 @@ pub(crate) fn doctor(project_root: &Path, json: bool) -> Result<(), CliError> {
                 &set_aside,
                 &doc_findings,
                 &stray_findings,
-                crate::render::colour_for_stdout(),
+                &render_setup_text(setup.as_deref(), note.as_deref(), colour),
+                colour,
             )
         );
     }
@@ -8852,15 +9185,17 @@ pub(crate) fn doctor(project_root: &Path, json: bool) -> Result<(), CliError> {
     Ok(())
 }
 
-/// `doctor`'s text report: the environment checks, then the reconciliation,
-/// set-aside, planning-docs and stray-process sections. A pure string builder so a
-/// test can read the whole report without capturing stdout.
+/// `doctor`'s text report: the environment checks, then the setup, reconciliation,
+/// set-aside, planning-docs and stray-process sections. `setup` is
+/// [`render_setup_text`]'s. A pure string builder so a test can read the whole report
+/// without capturing stdout.
 fn doctor_text(
     checks: &[Check],
     facts: &[PhaseFacts],
     set_aside: &[PhaseFinding],
     doc_findings: &[PlanningDocFinding],
     stray_findings: &[StrayProcessFinding],
+    setup: &str,
     colour: bool,
 ) -> String {
     let mut out = String::new();
@@ -8868,6 +9203,7 @@ fn doctor_text(
         out.push_str(&check_line(c, colour));
         out.push('\n');
     }
+    out.push_str(setup);
     out.push_str(&render_reconciliation_text(facts, colour));
     out.push_str(&render_set_aside_findings_text(set_aside, colour));
     out.push_str(&render_planning_doc_text(doc_findings, colour));
@@ -9583,12 +9919,14 @@ fn checks_json_value(checks: &[Check]) -> serde_json::Value {
 /// this SAME object with a third key rather than forking a second reporter
 /// or printing a second top-level array.
 /// D-05 adds `"set_aside_gate_answers"`, an empty array when there are none.
+/// #261 adds `"setup"`, null outside a git project.
 fn doctor_json_body(
     checks: &[Check],
     facts: &[PhaseFacts],
     doc_findings: &[PlanningDocFinding],
     stray_findings: &[StrayProcessFinding],
     set_aside: &[PhaseFinding],
+    setup: Option<&[SetupFinding]>,
 ) -> serde_json::Value {
     serde_json::json!({
         "environment": checks_json_value(checks),
@@ -9596,6 +9934,59 @@ fn doctor_json_body(
         "planning_doc_staleness": render_planning_doc_findings_json(doc_findings),
         "stray_processes": render_stray_process_findings_json(stray_findings),
         "set_aside_gate_answers": render_set_aside_findings_json(set_aside),
+        "setup": render_setup_json(setup),
+    })
+}
+
+/// `doctor`'s setup section in text (#261, D-09), printed after the environment checks.
+/// Nothing outside a git project. `directory_note` says where the repairs are to be run, and is
+/// printed when there is one.
+fn render_setup_text(
+    findings: Option<&[SetupFinding]>,
+    directory_note: Option<&str>,
+    colour: bool,
+) -> String {
+    let Some(findings) = findings else {
+        return String::new();
+    };
+    let mut out = String::from("\nsetup:\n");
+    for finding in findings {
+        let line = format!(
+            "{} ({}): {}",
+            finding.check, finding.read_from, finding.detail
+        );
+        out.push_str(&format!(
+            "  {}\n",
+            crate::render::mark_line(severity_mark(finding.severity), &line, "", 0, colour)
+        ));
+        if let Some(repair) = &finding.repair {
+            out.push_str(&format!("    repair: {repair}\n"));
+        }
+    }
+    if let Some(note) = directory_note
+        && findings.iter().any(|finding| finding.repair.is_some())
+    {
+        out.push_str(&format!("  {note}\n"));
+    }
+    out
+}
+
+/// `doctor --json`'s `"setup"` value (#261, D-09): one object per check, or null outside a
+/// git project.
+fn render_setup_json(findings: Option<&[SetupFinding]>) -> serde_json::Value {
+    findings.map_or(serde_json::Value::Null, |findings| {
+        findings
+            .iter()
+            .map(|finding| {
+                serde_json::json!({
+                    "check": finding.check,
+                    "read_from": finding.read_from,
+                    "severity": finding.severity.label(),
+                    "detail": finding.detail,
+                    "repair": finding.repair,
+                })
+            })
+            .collect()
     })
 }
 
@@ -9714,7 +10105,8 @@ pub(crate) fn tag_exists_and_reachable(project_root: &Path, tag: &str, base_bran
         .is_ok_and(|o| o.status.success());
     exists
         && git_command(project_root)
-            .args(["merge-base", "--is-ancestor", tag, base_branch])
+            .args(["merge-base", "--is-ancestor", &format!("refs/tags/{tag}")])
+            .arg(Revision::local_branch(base_branch).as_str())
             .output()
             .is_ok_and(|o| o.status.success())
 }
@@ -10264,6 +10656,7 @@ mod tests {
                 stage,
                 kind: Some(GateKind::StageFailure),
                 gate_id: "g414".to_owned(),
+                approve_clause: None,
             }
         );
     }
@@ -10280,6 +10673,7 @@ mod tests {
                     stage: Stage::Validate,
                     kind: Some(kind),
                     gate_id: "g484".to_owned(),
+                    approve_clause: None,
                 },
                 phase,
             )
@@ -12886,6 +13280,7 @@ mod tests {
         use crate::service::{ManagerUnavailableKind, double};
         let repo = tempfile::tempdir().unwrap();
         let root = repo.path();
+        crate::test_support::init_repo(root);
         let phase = PhaseId::new(4406);
         let start_once = || {
             start(
@@ -12928,6 +13323,26 @@ mod tests {
             double::launched_units().is_empty(),
             "start launched a runner: {:?}",
             double::launched_units()
+        );
+    }
+
+    /// 56 D-11: outside a git work tree `start` says that before it asks for the user
+    /// manager, which is absent here, and writes nothing there.
+    #[test]
+    fn start_refuses_a_plain_directory_before_the_user_manager_probe() {
+        use crate::service::{ManagerUnavailableKind, double};
+        let plain = tempfile::tempdir().unwrap();
+        double::set_manager(Some(ManagerUnavailableKind::Absent));
+        let refusal = start_for_test(plain.path(), PhaseId::new(5611))
+            .expect_err("start launched outside a repository");
+        assert!(
+            refusal.contains("not a git work tree") && !refusal.contains("user manager"),
+            "another refusal came first: {refusal}"
+        );
+        assert_eq!(
+            std::fs::read_dir(plain.path()).unwrap().count(),
+            0,
+            "the refused start wrote in the directory"
         );
     }
 
@@ -15580,7 +15995,7 @@ mod tests {
         let root = dir.path();
         let phase = PhaseId::new(7);
         let doctor_json = |findings: &[PhaseFinding]| {
-            doctor_json_body(&[], &[], &[], &[], findings)["set_aside_gate_answers"]
+            doctor_json_body(&[], &[], &[], &[], findings, None)["set_aside_gate_answers"]
                 .as_array()
                 .unwrap()
                 .clone()
@@ -17720,19 +18135,19 @@ mod tests {
             root,
             PhaseId::new(3),
             "-CONTEXT.md",
-            "develop"
+            &Revision::local_branch("develop")
         ));
         assert!(!phase_artifact_on_base(
             root,
             PhaseId::new(3),
             "-PLAN.md",
-            "develop"
+            &Revision::local_branch("develop")
         ));
         assert!(!phase_artifact_on_base(
             root,
             PhaseId::new(4),
             "-CONTEXT.md",
-            "develop"
+            &Revision::local_branch("develop")
         ));
 
         // Fail-open: outside a repo (or with no develop branch) the
@@ -17742,7 +18157,7 @@ mod tests {
             empty.path(),
             PhaseId::new(3),
             "-CONTEXT.md",
-            "develop"
+            &Revision::local_branch("develop")
         ));
     }
 
@@ -17807,8 +18222,8 @@ mod tests {
     /// live bug (46-CONTEXT.md D-07).
     ///
     /// The remaining arms pin D-08's **two distinguishable messages**. A
-    /// well-formed but merely MISSING branch keeps today's message verbatim,
-    /// `git branch {base} origin/{base}` advice included; a MALFORMED value
+    /// well-formed but merely MISSING branch is told how to be made from
+    /// origin's when this clone has that one (#658); a MALFORMED value
     /// gets its own message and must NOT repeat that advice, which would
     /// instruct the operator to create a branch literally named `develop@{0}`.
     /// The `contains("git branch …")` and `!contains("git branch")` assertions
@@ -17830,13 +18245,26 @@ mod tests {
         let root = dir.path();
         base_branch_fixture(root);
 
+        // 56 D-12, D-13: a refusal says where the name came from and does not say that
+        // DevFlow merges the phase's work back.
+        let assert_source_and_no_merge = |msg: &str| {
+            assert!(
+                msg.contains("(from --base)") && !msg.contains("configured"),
+                "the refusal does not name the base's source: {msg}"
+            );
+            assert!(
+                !msg.contains("merge"),
+                "the refusal speaks of a merge: {msg}"
+            );
+        };
+
         // NEGATIVE CONTROL: without this, every `Err` assertion below would
         // pass against a helper that returned `Err` unconditionally.
         assert!(
-            ensure_base_is_a_local_branch(root, "workspace/example").is_ok(),
+            ensure_base_is_a_local_branch(root, "workspace/example", "--base").is_ok(),
             "a real local branch must be accepted"
         );
-        assert!(ensure_base_is_a_local_branch(root, "develop").is_ok());
+        assert!(ensure_base_is_a_local_branch(root, "develop", "--base").is_ok());
 
         let head_sha = devflow_core::test_support::git_command(root)
             .args(["rev-parse", "HEAD"])
@@ -17857,7 +18285,7 @@ mod tests {
                 "fixture is wrong: `{spelling}` must resolve as a commit-ish"
             );
             assert!(
-                ensure_base_is_a_local_branch(root, spelling).is_err(),
+                ensure_base_is_a_local_branch(root, spelling, "--base").is_err(),
                 "`{spelling}` is not a local branch and must be refused"
             );
         }
@@ -17877,7 +18305,7 @@ mod tests {
                 bare.status.success(),
                 "fixture is wrong: `{qualified}` must resolve as a commit-ish today"
             );
-            let refusal = ensure_base_is_a_local_branch(root, spelling);
+            let refusal = ensure_base_is_a_local_branch(root, spelling, "--base");
             assert!(
                 refusal.is_err(),
                 "`{spelling}` is revision syntax surviving the `refs/heads/` \
@@ -17888,6 +18316,7 @@ mod tests {
                 msg.contains(spelling),
                 "the refusal must name the offending value `{spelling}`: {msg}"
             );
+            assert_source_and_no_merge(&msg);
             // D-08, first half of the discriminator.
             assert!(
                 !msg.contains("git branch"),
@@ -17902,7 +18331,7 @@ mod tests {
         // AND `check-ref-format` also exits 1 (trailing slash). It therefore
         // lands in the MALFORMED arm. Asserting `contains("")` would be
         // trivially true and prove nothing, so the arm is asserted only.
-        let empty_refusal = ensure_base_is_a_local_branch(root, "");
+        let empty_refusal = ensure_base_is_a_local_branch(root, "", "--base");
         assert!(empty_refusal.is_err(), "an empty base must be refused");
         let empty_msg = empty_refusal.unwrap_err().to_string();
         assert!(
@@ -17912,20 +18341,29 @@ mod tests {
         );
 
         // D-08, second half of the discriminator, and its negative control: a
-        // well-formed but merely MISSING branch keeps today's message with its
-        // advice intact. Without this arm every `!contains` above would pass
+        // well-formed but merely MISSING branch that origin has gets the command
+        // that makes it. Without this arm every `!contains` above would pass
         // against an implementation that emitted ONE generic message.
-        let missing_refusal = ensure_base_is_a_local_branch(root, "nonexistent-xyz");
+        let made = devflow_core::test_support::git_command(root)
+            .args([
+                "update-ref",
+                "refs/remotes/origin/nonexistent-xyz",
+                "refs/heads/develop",
+            ])
+            .status();
+        assert!(made.expect("update-ref").success());
+        let missing_refusal = ensure_base_is_a_local_branch(root, "nonexistent-xyz", "--base");
         assert!(
             missing_refusal.is_err(),
             "`nonexistent-xyz` does not exist and must be refused"
         );
         let missing_msg = missing_refusal.unwrap_err().to_string();
         assert!(
-            missing_msg.contains("git branch nonexistent-xyz origin/nonexistent-xyz"),
-            "a well-formed but missing branch must keep the create-a-branch \
-             advice verbatim: {missing_msg}"
+            missing_msg.contains("git branch nonexistent-xyz refs/remotes/origin/nonexistent-xyz"),
+            "a well-formed but missing branch that origin has must get the \
+             create-a-branch command: {missing_msg}"
         );
+        assert_source_and_no_merge(&missing_msg);
     }
 
     /// Review round 2 (F4): the artifact-presence probe carried the trunk as
@@ -17973,14 +18411,24 @@ mod tests {
         run(&["checkout", "-q", "develop"]);
 
         assert!(
-            phase_artifact_on_base(root, PhaseId::new(45), "-CONTEXT.md", "workspace/example"),
+            phase_artifact_on_base(
+                root,
+                PhaseId::new(45),
+                "-CONTEXT.md",
+                &Revision::local_branch("workspace/example")
+            ),
             "the probe must see an artifact on the branch it was pointed at"
         );
 
         // NEGATIVE CONTROL: the identical repo and phase, probed against the
         // default trunk, must report absence.
         assert!(
-            !phase_artifact_on_base(root, PhaseId::new(45), "-CONTEXT.md", "develop"),
+            !phase_artifact_on_base(
+                root,
+                PhaseId::new(45),
+                "-CONTEXT.md",
+                &Revision::local_branch("develop")
+            ),
             "the probe must not report an artifact that is absent from the branch probed"
         );
     }
@@ -17990,11 +18438,9 @@ mod tests {
     /// validated the configured base — a silent failure of AUTO-01's core
     /// promise on a supported path.
     ///
-    /// Asserted one level BELOW the CLI entry point, on the
-    /// `GitFlow::for_project(..).feature_start(..)` call the `--no-worktree`
-    /// arm was converted to use. Driving `commands::start` itself would
-    /// require an agent binary, a network fetch and a monitor spawn, none of
-    /// which bear on the fork point.
+    /// Asserted one level BELOW the CLI entry point, on the calls the
+    /// `--no-worktree` arm makes: the resolved base, its commit, the fork.
+    /// `tests/base_revision_e2e.rs` drives the binary.
     #[test]
     fn no_worktree_start_forks_the_feature_branch_from_the_configured_base() {
         let dir = tempfile::tempdir().unwrap();
@@ -18017,9 +18463,12 @@ mod tests {
              devflow.toml, so this test cannot measure the file"
         );
 
-        let branch = GitFlow::for_project(root)
-            .feature_start(PhaseId::new(45))
-            .expect("feature_start off the configured base");
+        let base = crate::preflight::resolve_start_base(root, None).expect("the configured base");
+        let git = GitFlow::new(root);
+        let fork_point = git.resolve_local_branch(&base.value).expect("its commit");
+        let branch = git
+            .feature_start_at(PhaseId::new(45), &fork_point)
+            .expect("fork off the configured base");
 
         assert!(
             root.join(".planning/config.json").exists(),
@@ -18038,6 +18487,232 @@ mod tests {
             !is_ancestor.status.success(),
             "`{branch}` is ancestor-equal of develop — it forked from the default trunk"
         );
+    }
+
+    /// Where [`Collisions::check`] hands git the bare name instead of the branch.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum BareAt {
+        Nowhere,
+        Fork,
+        Range,
+    }
+
+    /// A branch name, and the order its refs are made in: 0 the branch, 1 the tag, 2 the
+    /// ref directly under `refs/`.
+    type Collision = (String, Vec<usize>);
+
+    /// One repository that every case of the collision property makes its refs in, with a
+    /// commit for each of the three, none an ancestor of another.
+    struct Collisions {
+        dir: tempfile::TempDir,
+        commits: [String; 3],
+    }
+
+    impl Collisions {
+        const PHASE: PhaseId = PhaseId::new(56);
+        const PHASE_BRANCH: &str = "feature/phase-56";
+
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            crate::test_support::init_repo(dir.path());
+            let commits = ["branch", "tag", "direct"].map(|text| {
+                let tree = ["commit-tree", "-p", "HEAD", "-m", text, "HEAD^{tree}"];
+                Self::git(dir.path(), &tree).unwrap()
+            });
+            Self { dir, commits }
+        }
+
+        fn git(root: &Path, args: &[&str]) -> Result<String, String> {
+            let output = devflow_core::test_support::git_command(root)
+                .args(args)
+                .output()
+                .unwrap();
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                return Err(format!("git {args:?}: {}", stderr.trim()));
+            }
+            Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+        }
+
+        /// The refs of `name`. `refs/<name>` is left out where `name` starts with a
+        /// directory git keeps under `refs/`: it would be another branch or tag, or lie on
+        /// the path to one.
+        fn refs(name: &str) -> Vec<String> {
+            let mut refs = vec![format!("refs/heads/{name}"), format!("refs/tags/{name}")];
+            let top = name.split('/').next().unwrap();
+            if !["heads", "tags", "remotes"].contains(&top) {
+                refs.push(format!("refs/{name}"));
+            }
+            refs
+        }
+
+        /// Whether git takes `name` as a branch name that does not meet a branch of the
+        /// fixture.
+        fn is_usable(name: &str) -> bool {
+            let args = ["check-ref-format", "--branch", name];
+            let top = name.split('/').next().unwrap();
+            !["main", "develop", "feature"].contains(&top)
+                && Self::git(&std::env::temp_dir(), &args).is_ok()
+        }
+
+        /// The rule for one collision, in a repository that holds no other: each fork is
+        /// on the branch's commit, and the count of a run's own commits is the one from
+        /// `refs/heads/<name>`. `bare` breaks one of the two. The refs are gone afterwards.
+        fn check(&self, (name, order): &Collision, bare: BareAt) -> Result<(), String> {
+            let root = self.dir.path();
+            let refs = Self::refs(name);
+            let checked = order
+                .iter()
+                .filter(|at| **at < refs.len())
+                .try_for_each(|at| {
+                    Self::git(root, &["update-ref", &refs[*at], &self.commits[*at]]).map(drop)
+                })
+                .and_then(|()| self.check_fork(name, true, bare))
+                .and_then(|()| self.check_fork(name, false, bare));
+            for made in refs {
+                let _ = Self::git(root, &["update-ref", "-d", &made]);
+            }
+            checked
+        }
+
+        fn check_fork(&self, name: &str, worktree: bool, bare: BareAt) -> Result<(), String> {
+            let root = self.dir.path();
+            let checked = self.fork_and_measure(name, worktree, bare);
+            if worktree {
+                let path = worktree::phase_path(root, Self::PHASE);
+                let _ = worktree::remove(root, &path, true);
+            } else {
+                Self::git(root, &["checkout", "-q", "develop"]).unwrap();
+            }
+            let _ = Self::git(root, &["branch", "-D", Self::PHASE_BRANCH]);
+            checked
+        }
+
+        fn fork_and_measure(&self, name: &str, worktree: bool, bare: BareAt) -> Result<(), String> {
+            let root = self.dir.path();
+            let mode = if worktree { "worktree" } else { "checkout" };
+            let start = fork_point(root, name, bare)?;
+            let tree = if worktree {
+                ensure_phase_worktree(root, Self::PHASE, name, &start)
+                    .map_err(|err| err.to_string())?
+            } else {
+                GitFlow::new(root)
+                    .feature_start_at(Self::PHASE, &start)
+                    .map_err(|err| err.to_string())?;
+                root.to_path_buf()
+            };
+            let head = Self::git(&tree, &["rev-parse", "HEAD"])?;
+            if head != self.commits[0] {
+                return Err(format!("the {mode} fork is not on the branch's commit"));
+            }
+            Self::git(&tree, &["commit", "-q", "--allow-empty", "-m", "work"])?;
+
+            let from = measured_from(root, name, bare)?;
+            let count = agent_result::phase_commit_count_from(root, &from, Self::PHASE_BRANCH);
+            let range = format!("refs/heads/{name}..refs/heads/{}", Self::PHASE_BRANCH);
+            let expected = Self::git(root, &["rev-list", "--count", &range])?;
+            if expected != "1" || count != Some(1) {
+                return Err(format!(
+                    "the {mode} fork counts {count:?} commits, {expected} from the branch"
+                ));
+            }
+            Ok(())
+        }
+    }
+
+    /// The commit a run on the base `name` forks from, as `start` resolves it.
+    fn fork_point(root: &Path, name: &str, bare: BareAt) -> Result<Revision, String> {
+        if bare == BareAt::Fork {
+            // Resolved first: given the bare name, `git worktree add -b` can also refuse it
+            // as ambiguous, and that is not the break this control is for.
+            let commit = ["rev-parse", "--verify", &format!("{name}^{{commit}}")];
+            return Collisions::git(root, &commit).map(|id| Revision::commit(&id));
+        }
+        GitFlow::new(root)
+            .resolve_local_branch(name)
+            .map_err(|err| err.to_string())
+    }
+
+    /// The revision a run on the base `name` is measured from.
+    fn measured_from(root: &Path, name: &str, bare: BareAt) -> Result<Revision, String> {
+        if bare == BareAt::Range {
+            return Ok(Revision::commit(name));
+        }
+        match devflow_core::git::measure_start(root, name, None, Collisions::PHASE_BRANCH) {
+            devflow_core::git::MeasureStart::At { revision, .. } => Ok(revision),
+            other => Err(format!("not measured: {other:?}")),
+        }
+    }
+
+    /// Run the collision rule over 24 generated collisions, with persistence off so that a
+    /// control's expected counterexample writes no file.
+    fn run_collisions(
+        repo: &Collisions,
+        bare: BareAt,
+    ) -> Result<(), proptest::test_runner::TestError<Collision>> {
+        use proptest::prelude::*;
+        let part = "[a-zA-Z0-9@._éßñ日本\u{301}-]{1,6}";
+        let names = prop_oneof![
+            1 => Just("@".to_string()),
+            1 => "heads/[a-zé]{1,4}",
+            4 => part,
+            2 => (part, part).prop_map(|(top, rest)| format!("{top}/{rest}")),
+        ]
+        .prop_filter("a branch name git takes", |name| {
+            Collisions::is_usable(name)
+        });
+        let order = Just(vec![0, 1, 2]).prop_shuffle();
+        let config = proptest::test_runner::Config {
+            cases: 24,
+            failure_persistence: None,
+            max_shrink_iters: 16,
+            ..proptest::test_runner::Config::default()
+        };
+        proptest::test_runner::TestRunner::new(config).run(&(names, order), |collision| {
+            repo.check(&collision, bare).map_err(TestCaseError::fail)
+        })
+    }
+
+    /// 56 D-25 (#207), T-56-38: for a branch, a tag and a ref directly under `refs/` of one
+    /// name, made in any order on three commits, both fork modes start on the branch's
+    /// commit and a run's own commits are counted from it. Names are compared byte for
+    /// byte, as git stores them: `é` as one character is another branch than `e` with a
+    /// combining accent. Controls: with the bare name at the fork, and at the count, the
+    /// same property finds a counterexample that breaks that half of the rule.
+    #[test]
+    fn a_colliding_name_always_means_the_branch() {
+        let repo = Collisions::new();
+        assert_eq!(run_collisions(&repo, BareAt::Nowhere), Ok(()));
+        // These are in every run, not only when they are generated.
+        for name in ["@", "日本/é", "e\u{301}@x", "heads/x"] {
+            for order in [vec![0, 1, 2], vec![2, 1, 0]] {
+                let collision = (name.to_string(), order);
+                assert_eq!(
+                    repo.check(&collision, BareAt::Nowhere),
+                    Ok(()),
+                    "{collision:?}"
+                );
+            }
+        }
+        let twin = ["update-ref", "refs/heads/\u{e9}", &repo.commits[1]];
+        Collisions::git(repo.dir.path(), &twin).unwrap();
+        let decomposed = ("e\u{301}".to_string(), vec![0, 1, 2]);
+        assert_eq!(repo.check(&decomposed, BareAt::Nowhere), Ok(()));
+        let twin = ["update-ref", "-d", "refs/heads/\u{e9}"];
+        Collisions::git(repo.dir.path(), &twin).unwrap();
+
+        for (bare, broken) in [
+            (BareAt::Fork, "fork is not on the branch's commit"),
+            (BareAt::Range, "commits, 1 from the branch"),
+        ] {
+            match run_collisions(&repo, bare) {
+                Err(proptest::test_runner::TestError::Fail(why, _)) => assert!(
+                    why.message().contains(broken),
+                    "control: the bare name at {bare:?} failed for another reason: {why}"
+                ),
+                other => panic!("control: the bare name at {bare:?} was not found: {other:?}"),
+            }
+        }
     }
 
     // -----------------------------------------------------------------
@@ -18846,7 +19521,7 @@ mod tests {
         }
 
         /// `doctor`'s idle-project path (Task 2, 18a): the exact code path
-        /// `doctor(root, false)` runs for its reconciliation section is
+        /// `doctor(root, root, false)` runs for its reconciliation section is
         /// `collect_phase_facts` + `render_reconciliation_text` — asserted
         /// directly here rather than capturing process stdout, since this
         /// codebase has no stdout-capture dependency and this phase adds no
@@ -18937,7 +19612,7 @@ mod tests {
             workflow::save_state(&state).unwrap();
             let facts = collect_phase_facts(root);
 
-            let body = doctor_json_body(&checks, &facts, &[], &[], &[]);
+            let body = doctor_json_body(&checks, &facts, &[], &[], &[], None);
             let serialized = serde_json::to_string(&body).unwrap();
             let reparsed: serde_json::Value = serde_json::from_str(&serialized)
                 .expect("doctor --json must be single-document JSON, not two concatenated arrays");
@@ -18962,8 +19637,12 @@ mod tests {
             );
             assert_eq!(
                 reparsed.as_object().unwrap().len(),
-                5,
-                "doctor --json must have exactly five top-level keys: {reparsed}"
+                6,
+                "doctor --json must have exactly six top-level keys: {reparsed}"
+            );
+            assert!(
+                reparsed["setup"].is_null(),
+                "#261: must carry the setup findings under a SIXTH key: {reparsed}"
             );
             assert!(reparsed["environment"].is_array());
             assert!(reparsed["reconciliation"].is_array());
@@ -19011,8 +19690,8 @@ mod tests {
                 .lines()
                 .count();
 
-            doctor(root, false).unwrap();
-            doctor(root, false).unwrap();
+            doctor(root, root, false).unwrap();
+            doctor(root, root, false).unwrap();
 
             let after_len = std::fs::metadata(&state_path).unwrap().len();
             let after_modified = std::fs::metadata(&state_path).unwrap().modified().unwrap();
@@ -19144,9 +19823,9 @@ mod tests {
                 detail: "detail".to_string(),
                 repair: None,
             }];
-            let body = doctor_json_body(&checks, &facts, &[], &stray_findings, &[]);
+            let body = doctor_json_body(&checks, &facts, &[], &stray_findings, &[], None);
             let obj = body.as_object().unwrap();
-            assert_eq!(obj.len(), 5, "must be exactly five top-level keys: {body}");
+            assert_eq!(obj.len(), 6, "must be exactly six top-level keys: {body}");
             assert!(obj.contains_key("stray_processes"));
             let strays = obj["stray_processes"].as_array().unwrap();
             assert_eq!(strays.len(), 1);
@@ -19220,9 +19899,9 @@ mod tests {
 
             // Also exercise doctor() itself, end to end, twice — not just
             // the pure finding collector — proving the full read-only path.
-            doctor(dir.path(), false).unwrap();
+            doctor(dir.path(), dir.path(), false).unwrap();
             assert!(agent::agent_running(pid), "doctor() itself must not signal");
-            doctor(dir.path(), false).unwrap();
+            doctor(dir.path(), dir.path(), false).unwrap();
             assert!(
                 agent::agent_running(pid),
                 "doctor() must remain read-only across repeated runs"
@@ -19718,6 +20397,17 @@ mod tests {
             assert!(tag_exists_and_reachable(dir.path(), "v1.7.0", "main"));
         }
 
+        /// IN-03 (#655): the base is the local branch, also when a tag of its name sits on
+        /// a commit that does reach the release tag.
+        #[test]
+        fn tag_exists_and_reachable_reads_the_base_as_a_branch() {
+            let dir = tempfile::tempdir().unwrap();
+            init_tagged_repo(dir.path());
+            git_out(dir.path(), &["tag", "main", "side"]);
+            assert!(!tag_exists_and_reachable(dir.path(), "v9.9.9", "main"));
+            assert!(tag_exists_and_reachable(dir.path(), "v9.9.9", "side"));
+        }
+
         #[test]
         fn tag_exists_and_reachable_false_for_a_missing_tag() {
             let dir = tempfile::tempdir().unwrap();
@@ -19925,13 +20615,13 @@ mod tests {
                 detail: "detail".to_string(),
                 repair: None,
             }];
-            let body = doctor_json_body(&checks, &facts, &doc_findings, &[], &[]);
+            let body = doctor_json_body(&checks, &facts, &doc_findings, &[], &[], None);
             let obj = body.as_object().unwrap();
             assert_eq!(
                 obj.len(),
-                5,
+                6,
                 "must be exactly {{environment, reconciliation, planning_doc_staleness, \
-                 stray_processes, set_aside_gate_answers}}: {body}"
+                 stray_processes, set_aside_gate_answers, setup}}: {body}"
             );
             assert!(obj.contains_key("environment"));
             assert!(obj.contains_key("reconciliation"));
@@ -20031,7 +20721,7 @@ mod tests {
             .collect();
         checks.push(pi_subagent_dispatch_check_for(true));
         let facts = vec![doctor_reconciliation::agreeing_facts(PhaseId::new(7))];
-        let text = doctor_text(&checks, &facts, &[], &[], &[], false);
+        let text = doctor_text(&checks, &facts, &[], &[], &[], "", false);
 
         let environment: Vec<&str> = text.lines().take_while(|l| !l.is_empty()).collect();
         assert_eq!(environment.len(), checks.len(), "{text}");
@@ -20101,7 +20791,21 @@ mod tests {
                 .into(),
             repair: Some("inspect it".into()),
         }];
-        let body = doctor_json_body(&checks, &facts, &doc_findings, &[], &set_aside);
+        let setup = vec![SetupFinding {
+            check: "ignore rules",
+            read_from: "branch `develop`".into(),
+            severity: Severity::Problem,
+            detail: "its committed `.gitignore` files do not ignore `.worktrees/`".into(),
+            repair: Some("run `devflow init`".into()),
+        }];
+        let body = doctor_json_body(
+            &checks,
+            &facts,
+            &doc_findings,
+            &[],
+            &set_aside,
+            Some(&setup),
+        );
         let pinned = serde_json::json!({
             "environment": [
                 {"name": "git", "status": "ok", "version": "git version 2.56.1",
@@ -20134,6 +20838,12 @@ mod tests {
                  "detail": "phase 7: an unused answer for the plan gate (gate g1) was set aside: x.json",
                  "repair": "inspect it"},
             ],
+            "setup": [
+                {"check": "ignore rules", "read_from": "branch `develop`",
+                 "severity": "problem",
+                 "detail": "its committed `.gitignore` files do not ignore `.worktrees/`",
+                 "repair": "run `devflow init`"},
+            ],
         });
         assert_eq!(body, pinned);
     }
@@ -20156,7 +20866,7 @@ mod tests {
             check_row("git", "ok", Some("git version 2.56.1"), None),
             rust_log_check(None),
         ];
-        let text = doctor_text(&checks, &[], &[], &[], &[], false);
+        let text = doctor_text(&checks, &[], &[], &[], &[], "", false);
         let line = text
             .lines()
             .find(|l| l.contains("debug tracing:"))
@@ -20175,7 +20885,7 @@ mod tests {
     fn doctor_labels_explain_themselves() {
         let checks = vec![pi_subagent_dispatch_check_for(true)];
         let facts = vec![doctor_reconciliation::agreeing_facts(PhaseId::new(7))];
-        let text = doctor_text(&checks, &facts, &[], &[], &[], false);
+        let text = doctor_text(&checks, &facts, &[], &[], &[], "", false);
         for wanted in [
             "  ✓ pi: typed subagents (optional, for GSD stages that dispatch subagents)\n",
             "  ✓ run records agree (state, gates, runner) — phase 7\n",
@@ -20318,7 +21028,8 @@ mod tests {
         true
     }
 
-    /// A repo `start` can launch from: `develop` carries a ROADMAP naming `phase`.
+    /// A repo `start` can launch from: `develop` carries a ROADMAP naming `phase` and a
+    /// planning config, as a real project's does.
     fn init_start_repo(root: &Path, phase: PhaseId) {
         crate::test_support::init_repo(root);
         std::fs::create_dir_all(root.join(".planning")).unwrap();
@@ -20327,13 +21038,14 @@ mod tests {
             format!("# Roadmap\n\n### Phase {phase}: reservation fixture\n"),
         )
         .unwrap();
+        std::fs::write(root.join(".planning/config.json"), "{}\n").unwrap();
         // `start` refuses a Codex run without the phase's CONTEXT.md on the base.
         let padded = phase.padded();
         let context = format!(".planning/phases/{padded}-fixture/{padded}-CONTEXT.md");
         std::fs::create_dir_all(root.join(&context).parent().unwrap()).unwrap();
         std::fs::write(root.join(&context), "# Context\n").unwrap();
         for args in [
-            &["add", ".planning/ROADMAP.md", context.as_str()][..],
+            &["add", ".planning"][..],
             &["commit", "-q", "-m", "roadmap"][..],
         ] {
             let status = devflow_core::test_support::git_command(root)
@@ -20341,6 +21053,70 @@ mod tests {
                 .status()
                 .unwrap();
             assert!(status.success(), "git {args:?} failed");
+        }
+    }
+
+    /// WR-01 (#655): a phase branch another process makes after the guards ran, at the very
+    /// commit this start forks from and named by its id, is not taken for this start's own:
+    /// both fork modes refuse over it, and it and its worktree stay. The refusal names the
+    /// base `discard` will compare with, not the flag's (WR-03).
+    #[test]
+    fn a_branch_that_appears_after_the_guards_is_refused_and_kept() {
+        const NAME: &str =
+            "commands::tests::a_branch_that_appears_after_the_guards_is_refused_and_kept";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            let path_dir = crate::test_support::go_waiting_agent_dir("codex");
+            let output =
+                crate::test_support::run_hermetic_test_in_child(NAME, path_dir.path(), &[]);
+            devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
+            return;
+        }
+        for (phase, worktree, with_its_worktree) in [
+            (PhaseId::new(5603), false, false),
+            (PhaseId::new(5604), true, false),
+            (PhaseId::new(5605), true, true),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            init_start_repo(root, phase);
+            let git = GitFlow::new(root);
+            git_out(root, &["branch", "other", DEVELOP]);
+            let commit = git.resolve_local_branch("other").unwrap();
+            let branch = format!("{FEATURE_PREFIX}phase-{}", phase.padded());
+            let wt = worktree::phase_path(root, phase);
+            let (other, name, path) = (root.to_path_buf(), branch.clone(), wt.clone());
+            set_after_base_resolve(move || {
+                if with_its_worktree {
+                    worktree::add(&other, &path, &name, commit.as_str(), true).unwrap();
+                } else {
+                    git_out(&other, &["branch", &name, commit.as_str()]);
+                }
+            });
+
+            let err = start_with_review(
+                root,
+                phase,
+                AgentKind::Codex,
+                Mode::Supervise,
+                worktree,
+                Some("other"),
+                false,
+                None,
+                false,
+                FallbackSource::FlagOrConfig(vec![]),
+                false,
+                crate::review::ReviewFlags::default(),
+            )
+            .map(|_| ())
+            .expect_err("a leftover is refused")
+            .to_string();
+            assert!(err.contains("left from an earlier run"), "{phase}: {err}");
+            assert!(
+                err.contains("not merged into the project's base `develop`"),
+                "{phase}: {err}"
+            );
+            assert!(git.branch_exists(&branch), "{phase}: the branch is gone");
+            assert_eq!(wt.exists(), with_its_worktree, "{phase}: {err}");
         }
     }
 
@@ -20360,6 +21136,87 @@ mod tests {
         )
         .map(|_| ())
         .map_err(|err| err.to_string())
+    }
+
+    /// 56 D-13.1, D-10 (T-56-18, T-56-26): the base gets a commit between the resolve and
+    /// the fork, one whose ROADMAP no longer names the phase and which drops the planning
+    /// config. In both fork modes an auto start checks, forks from and records the earlier
+    /// commit. Controls: the base's tip is another commit at the end, and both checks refuse
+    /// that one.
+    #[test]
+    fn a_base_that_moves_after_the_resolve_changes_nothing() {
+        const NAME: &str = "commands::tests::a_base_that_moves_after_the_resolve_changes_nothing";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            let path_dir = crate::test_support::go_waiting_agent_dir("codex");
+            let output =
+                crate::test_support::run_hermetic_test_in_child(NAME, path_dir.path(), &[]);
+            devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
+            return;
+        }
+        for (phase, worktree) in [(PhaseId::new(5601), true), (PhaseId::new(5602), false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            init_start_repo(root, phase);
+            let base = Revision::local_branch(DEVELOP);
+            let resolved = GitFlow::new(root).resolve_local_branch(DEVELOP).unwrap();
+            let moved_root = root.to_path_buf();
+            set_after_base_resolve(move || {
+                std::fs::write(moved_root.join(".planning/ROADMAP.md"), "# Roadmap\n").unwrap();
+                std::fs::remove_file(moved_root.join(".planning/config.json")).unwrap();
+                for args in [
+                    &["add", "-A", ".planning"][..],
+                    &["commit", "-q", "-m", "the base moves"][..],
+                ] {
+                    let status = devflow_core::test_support::git_command(&moved_root)
+                        .args(args)
+                        .status()
+                        .unwrap();
+                    assert!(status.success(), "git {args:?} failed");
+                }
+            });
+
+            let result = start(
+                root,
+                phase,
+                AgentKind::Codex,
+                Mode::Auto,
+                worktree,
+                false,
+                None,
+                false,
+                FallbackSource::FlagOrConfig(vec![]),
+                false,
+            );
+            let _runners = crate::service::double::LaunchedRunners;
+            let case = format!("worktree: {worktree}");
+            if let Err(error) = result {
+                panic!("{case}: start read the base again: {error}");
+            }
+
+            let git = GitFlow::new(root);
+            let tip = git.resolve_local_branch(DEVELOP).unwrap();
+            assert_ne!(tip, resolved, "{case}: control: the base did not move");
+            assert!(
+                ensure_phase_reachable_on_base(root, phase, DEVELOP, &base).is_err(),
+                "{case}: control: the moved base still has the phase"
+            );
+            assert_eq!(
+                crate::setup::base_config(root, &base),
+                Ok(crate::setup::BaseConfig::Missing),
+                "{case}: control: the moved base still has a planning config"
+            );
+            let branch = format!("{FEATURE_PREFIX}phase-{}", phase.padded());
+            assert_eq!(
+                git.resolve_local_branch(&branch).unwrap(),
+                resolved,
+                "{case}: forked at another commit than the one checked"
+            );
+            assert_eq!(
+                workflow::load_state(root, phase).unwrap().base_fork_commit,
+                Some(resolved.to_string()),
+                "{case}: recorded another commit than the one checked"
+            );
+        }
     }
 
     /// The names of `root`'s liveness files.
@@ -22855,6 +23712,7 @@ mod tests {
             AgentKind::Codex,
             Mode::Supervise,
             false,
+            None,
             dry_run,
             None,
             false,
@@ -23254,6 +24112,7 @@ mod tests {
         }
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
+        crate::test_support::init_repo(root);
         let phase = PhaseId::new(5017);
         let dead_run = std::env::var(RESERVE_CASE_ENV).unwrap() == "dead_run";
         let state_file = workflow::state_path(root, phase);
@@ -23657,6 +24516,59 @@ mod tests {
         );
     }
 
+    /// D-10, D-23, D-13.5: whatever is named, discard passes a branch only on a merge it
+    /// could read: merged, or unmerged and named exactly. A base that is gone passes
+    /// nothing, and its refusal does not name the flag.
+    #[test]
+    fn discard_passes_a_branch_only_on_a_merge_it_could_read() {
+        use proptest::prelude::*;
+        let phase = PhaseId::new(5610);
+        let own = crate::run_ownership::recorded_branch(phase);
+        let merge = prop_oneof![
+            Just(BranchMerge::NoBranch),
+            Just(BranchMerge::BaseGone),
+            Just(BranchMerge::Unmerged(0)),
+            any::<usize>().prop_map(BranchMerge::Unmerged),
+        ];
+        let named = prop_oneof![
+            Just(None),
+            Just(Some(own.clone())),
+            Just(Some("feature/phase-99".to_string())),
+            any::<String>().prop_map(Some),
+        ];
+        let config = proptest::test_runner::Config {
+            failure_persistence: None,
+            ..proptest::test_runner::Config::default()
+        };
+        proptest!(config, |(merge in merge, named in named)| {
+            let items = DiscardItems {
+                worktree: None,
+                state: None,
+                branch: own.clone(),
+                merge,
+                base: "trunk".to_string(),
+                checked_out_elsewhere: None,
+                registry: None,
+            };
+            let answer =
+                refuse_discard_of_branch(phase, &items, &workflow::Existing::Missing, named.as_deref());
+            let is_own = named.as_ref() == Some(&own);
+            let passes = (named.is_none() || is_own)
+                && match merge {
+                    BranchMerge::BaseGone => false,
+                    BranchMerge::NoBranch | BranchMerge::Unmerged(0) => true,
+                    BranchMerge::Unmerged(_) => is_own,
+                };
+            prop_assert_eq!(answer.is_ok(), passes, "{:?} named {:?}", merge, named);
+            if let Err(error) = answer
+                && merge == BranchMerge::BaseGone
+                && (named.is_none() || is_own)
+            {
+                prop_assert!(!error.to_string().contains("--delete-unmerged-branch"), "{}", error);
+            }
+        });
+    }
+
     /// Review concern 9 and OD-2: `discard` removes the phase's `devflow_ask`
     /// registration files, the `--mcp-config` file and pi's `-e` extension, with its
     /// other debris. Control: another phase's registrations stay.
@@ -23774,7 +24686,8 @@ mod tests {
         let (root, phase) = (dir.path(), PhaseId::new(5305));
         init_start_repo(root, phase);
         let killed = state_of_a_start_killed_in_mode(root, phase, Mode::Supervise);
-        let worktree_path = ensure_phase_worktree(root, phase, DEVELOP).unwrap();
+        let worktree_path =
+            ensure_phase_worktree(root, phase, DEVELOP, &Revision::local_branch(DEVELOP)).unwrap();
 
         let err = refuse_unprepared_run(&killed).unwrap_err().to_string();
         let verb = format!(
@@ -25337,9 +26250,14 @@ mod tests {
         let repo = tempfile::tempdir().unwrap();
         let root = repo.path();
         crate::test_support::init_repo(root);
-        let err = require_reviews_file_on_base(root, PhaseId::new(12), "no-such-branch")
-            .expect_err("a base git cannot list is refused")
-            .to_string();
+        let err = require_reviews_file_on_base(
+            root,
+            PhaseId::new(12),
+            "no-such-branch",
+            &Revision::local_branch("no-such-branch"),
+        )
+        .expect_err("a base git cannot list is refused")
+        .to_string();
         assert!(
             err.contains("could not read .planning/phases/ on no-such-branch"),
             "the refusal does not say the base's listing could not be read: {err}"
@@ -25369,19 +26287,113 @@ mod tests {
                 ".planning/phases/14-y/archive/old-REVIEWS.md",
             ],
         );
-        let err = require_reviews_file_on_base(root, PhaseId::new(12), "develop")
-            .expect_err("two phase directories are refused")
-            .to_string();
+        let err = require_reviews_file_on_base(
+            root,
+            PhaseId::new(12),
+            "develop",
+            &Revision::local_branch("develop"),
+        )
+        .expect_err("two phase directories are refused")
+        .to_string();
         assert!(
             err.contains(".planning/phases/12-a") && err.contains(".planning/phases/12-b"),
             "the refusal does not name both phase directories: {err}"
         );
-        require_reviews_file_on_base(root, PhaseId::new(13), "develop")
-            .expect("the exact REVIEWS.md in one phase directory is accepted");
-        let nested = require_reviews_file_on_base(root, PhaseId::new(14), "develop")
-            .expect_err("a nested REVIEWS.md is refused")
-            .to_string();
+        require_reviews_file_on_base(
+            root,
+            PhaseId::new(13),
+            "develop",
+            &Revision::local_branch("develop"),
+        )
+        .expect("the exact REVIEWS.md in one phase directory is accepted");
+        let nested = require_reviews_file_on_base(
+            root,
+            PhaseId::new(14),
+            "develop",
+            &Revision::local_branch("develop"),
+        )
+        .expect_err("a nested REVIEWS.md is refused")
+        .to_string();
         assert!(nested.contains("it is not there"), "{nested}");
+    }
+
+    /// D-27 (#479): GSD writes its own `.gsd/.gitignore`, so a checkout with no rules is
+    /// asked for the two `.planning/` lines only. The whole text is compared, so a path
+    /// added to either list fails this.
+    #[test]
+    fn a_checkout_without_rules_is_asked_for_two_lines_and_not_gsd() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        crate::test_support::init_repo(root);
+        git_out(root, &["config", "core.excludesFile", "/dev/null"]);
+        assert_eq!(
+            gsd_derived_paths_warning(root).as_deref(),
+            Some(
+                "warning: GSD writes derived files that git does not ignore here; add these \
+                 lines to .gitignore:\n  .planning/state.json\n  .planning/milestone.lock"
+            )
+        );
+    }
+
+    /// D-27 (T-56-08): an ignore rule does not untrack a committed file, so one under
+    /// `.gsd/` is still named, with no request to ignore `.gsd/`.
+    #[test]
+    fn a_tracked_gsd_file_is_named_without_an_ignore_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        crate::test_support::init_repo(root);
+        git_out(root, &["config", "core.excludesFile", "/dev/null"]);
+        std::fs::write(
+            root.join(".gitignore"),
+            ".planning/state.json\n.planning/milestone.lock\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join(".gsd")).unwrap();
+        std::fs::write(root.join(".gsd/other.json"), "{}").unwrap();
+        git_out(root, &["add", ".gitignore", ".gsd/other.json"]);
+        git_out(root, &["commit", "-q", "-m", "commit a file under .gsd"]);
+        assert_eq!(
+            gsd_derived_paths_warning(root).as_deref(),
+            Some(
+                "warning: git tracks GSD derived files here, and an ignore rule does not apply \
+                 to a tracked file:\n  untrack it: git rm --cached .gsd/other.json"
+            )
+        );
+    }
+
+    /// D-27: the tracked-file list is separate from the ignore list, so each of its paths
+    /// is held here. A name git would quote is printed as `git ls-files -z` gives it.
+    #[test]
+    fn a_tracked_file_under_each_gsd_path_is_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        crate::test_support::init_repo(root);
+        git_out(root, &["config", "core.excludesFile", "/dev/null"]);
+        for path in [
+            ".planning/state.json",
+            ".planning/milestone.lock",
+            ".gsd/caf\u{e9}.json",
+        ] {
+            let file = root.join(path);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, "{}").unwrap();
+            git_out(root, &["add", "-f", path]);
+        }
+        git_out(root, &["commit", "-q", "-m", "commit GSD's files"]);
+        let text = gsd_derived_paths_warning(root).expect("a warning");
+        let named: Vec<&str> = text
+            .lines()
+            .filter_map(|line| line.strip_prefix("  untrack it: git rm --cached "))
+            .collect();
+        assert_eq!(
+            named,
+            [
+                ".planning/state.json",
+                ".planning/milestone.lock",
+                ".gsd/caf\u{e9}.json",
+            ],
+            "{text}"
+        );
     }
 
     /// F04: a check git could not answer is listed under its own header, never under
@@ -25399,9 +26411,10 @@ mod tests {
             !text.contains("add these lines to .gitignore"),
             "an unchecked probe was listed as a line to add: {text}"
         );
-        let with_line = derived_paths_warning_text(&[".gsd/"], &[], &[]).expect("a warning");
+        let with_line =
+            derived_paths_warning_text(&[".planning/state.json"], &[], &[]).expect("a warning");
         assert!(
-            with_line.contains("add these lines to .gitignore:\n  .gsd/"),
+            with_line.contains("add these lines to .gitignore:\n  .planning/state.json"),
             "{with_line}"
         );
     }
@@ -27645,7 +28658,180 @@ recalibration: the run ended after 20 answers and Jev resumed on the thresholds 
             stage: Stage::Code,
             kind: Some(GateKind::RateLimit),
             gate_id: "g1".to_string(),
+            approve_clause: None,
         };
         assert_eq!(pending_gate_word(&gate), "usage limit");
+    }
+
+    /// #459 (56 D-22): the default headline and `--verbose` both name the kind of a
+    /// verification gate, in words written here by hand; `--verbose` keeps
+    /// `gate: pending` before it. Controls: every other kind, and a file without one,
+    /// keeps the word it had.
+    #[test]
+    fn status_names_the_kind_of_every_verification_gate() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (phase, stage) = (PhaseId::new(459), Stage::Validate);
+        let mut state = State::new(phase, AgentKind::Claude, Mode::Supervise, root.into());
+        state.stage = stage;
+        state.gate_pending = true;
+        let verification = [
+            (GateKind::CleanPass, "clean pass"),
+            (GateKind::GapsFound, "gaps found"),
+            (GateKind::ReverifyNeeded, "reverify needed"),
+            (GateKind::HumanNeeded, "human needed"),
+            (GateKind::DisagreementOverPassed, "disagreement over passed"),
+            (
+                GateKind::DisagreementOverHumanNeeded,
+                "disagreement over human needed",
+            ),
+            (GateKind::ReaderFailure, "reader failure"),
+            (GateKind::AmbiguousVerdict, "ambiguous verdict"),
+            (GateKind::FailureCap, "failure cap"),
+            (GateKind::NoGapClosurePlan, "no gap closure plan"),
+        ]
+        .map(|(kind, words)| {
+            (
+                Some(kind),
+                format!("gate: {words}"),
+                format!("gate: pending ({words})"),
+            )
+        });
+        let others = [
+            (Some(GateKind::StageFailure), "stage failed", true),
+            (Some(GateKind::RateLimit), "usage limit", true),
+            (Some(GateKind::Question), "question", true),
+            (Some(GateKind::Preflight), "gate", false),
+            (None, "gate", false),
+        ]
+        .map(|(kind, word, named)| {
+            let pending = if named {
+                format!("gate: pending ({word})")
+            } else {
+                "gate: pending".to_string()
+            };
+            (kind, word.to_string(), pending)
+        });
+        let rows: Vec<_> = verification.into_iter().chain(others).collect();
+        assert_eq!(
+            rows.len(),
+            crate::test_support::every_gate_kind().len(),
+            "a row for every kind"
+        );
+        for (kind, headline_words, verbose_words) in rows {
+            let registration = registered_gate_of(root, phase, stage, kind, "a gate");
+            let gate = read_pending_gate(root, phase, Some(stage));
+            assert!(
+                matches!(gate, PendingGate::Read { .. }),
+                "premise: {gate:?}"
+            );
+            let row = RunStatus::Live {
+                pid: Some(42),
+                stage: Some(stage),
+                gate_pending: true,
+                gate: Some(gate),
+                question: None,
+            };
+            let (headline, _) = status_headline(phase, &row, Some(&state), &[], None, None, 0);
+            assert!(
+                headline.contains(&format!(" · waiting for you: {headline_words} · ")),
+                "{kind:?}: {headline}"
+            );
+            let verbose = status_state_lines(root, &state, None, None);
+            assert_eq!(
+                verbose[0],
+                format!("  stage: validate | mode: supervise | {verbose_words}"),
+                "{kind:?}"
+            );
+            registration.finish();
+        }
+    }
+
+    /// 56 D-22: the short form is for the `wait` line alone. `status` in both forms, the
+    /// row line the refusals print and the `pause` refusal keep the text they had.
+    /// Control: `wait` prints it for the same gate.
+    #[test]
+    fn the_status_and_refusal_lines_do_not_carry_the_short_form() {
+        const NAME: &str =
+            "commands::tests::the_status_and_refusal_lines_do_not_carry_the_short_form";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            run_runner_liveness_child(NAME, &[]);
+            return;
+        }
+        const SHORT: &str = "approve runs a gap-closure pass; it does not finish the run";
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (phase, stage) = (PhaseId::new(5413), Stage::Validate);
+        let _hold = live_run(root, phase, stage, |state| state.gate_pending = true);
+        let (opened, registration) = Gates::open_registered_with_approve_clause(
+            root,
+            phase,
+            stage,
+            GateKind::GapsFound,
+            "a gate",
+            Some(SHORT),
+        )
+        .unwrap();
+        let id = &opened.gate_id;
+        let answers = format!(
+            "answer it with `devflow gate approve {phase} --stage validate --gate-id {id}` or \
+             `devflow gate reject {phase} --stage validate --gate-id {id} --note <reason>`; end \
+             it with `devflow gate abort {phase} --stage validate --gate-id {id}` or `devflow \
+             stop --phase {phase}`"
+        );
+
+        let waited = crate::wait::wait(
+            root,
+            phase,
+            &crate::wait::WaitFrom::Now,
+            std::time::Instant::now() + std::time::Duration::from_secs(2),
+        );
+        assert!(waited.line.contains(SHORT), "control: {}", waited.line);
+
+        let row = run_status(root, phase, &existing_state(root, phase)).expect("a live row");
+        for line in [row.line(phase), row.line_reviewing(phase, None)] {
+            assert!(
+                line.ends_with(&format!(
+                    ", waiting at its validate gate \u{2014} {answers}"
+                )),
+                "{line}"
+            );
+        }
+        let pause = pause_report(root, phase)
+            .expect_err("a pause at a gate is refused")
+            .to_string();
+        assert!(pause.contains(&answers), "{pause}");
+        for text in [
+            pause,
+            status_report(root, false, false).unwrap(),
+            status_report(root, true, false).unwrap(),
+        ] {
+            assert!(!text.contains(SHORT), "{text}");
+        }
+        registration.finish();
+    }
+
+    /// 56 D-22: the short form comes from the text that gave the gate's id. The path
+    /// holds no file, so a second read could not find it.
+    #[test]
+    fn the_short_form_comes_from_the_read_that_gave_the_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut file: serde_json::Value =
+            serde_json::from_str(&gate_file_text(Stage::Validate, "g541")).unwrap();
+        file["approve_clause"] = "approve finishes the run".into();
+        let pending = pending_gate_from_read(
+            &dir.path().join("gate.json"),
+            Stage::Validate,
+            |_: &Path| Ok(file.to_string()),
+        );
+        assert_eq!(
+            pending,
+            PendingGate::Read {
+                stage: Stage::Validate,
+                kind: Some(GateKind::StageFailure),
+                gate_id: "g541".to_owned(),
+                approve_clause: Some("approve finishes the run".to_owned()),
+            }
+        );
     }
 }

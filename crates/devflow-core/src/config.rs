@@ -92,14 +92,10 @@ pub struct DevflowConfig {
     /// constant, which is what every project resolved before this key
     /// existed.
     ///
-    /// **This is the project's whole integration trunk, not merely a
-    /// worktree start point.** A phase worktree forks FROM this branch and
-    /// the git-flow lifecycle merges back INTO it; both resolve from this
-    /// one value via [`git_flow_for_project`], so they can never disagree.
-    /// The rejected alternative — a separate start-point key with `develop`
-    /// still the merge target — produces a feature branch forked from a
-    /// personal branch and merged into `develop`, dragging unrelated history
-    /// into the integration branch.
+    /// A phase worktree forks from this branch, and the phase's own work is
+    /// measured against it: its commits, its review, and whether `cleanup` may
+    /// remove its branch as merged. All of them resolve from this one value, so
+    /// they cannot disagree. DevFlow does not merge the phase into it.
     ///
     /// Its reason for existing: `preflight_unattended_launch_check` reads
     /// `.planning/config.json` from the WORKTREE, and a worktree forked from
@@ -110,9 +106,10 @@ pub struct DevflowConfig {
 
 /// Where a resolved base branch value came from.
 ///
-/// Not decoration: `commands::start` names the source in its operator note,
-/// and the local-branch existence check is scoped to the two non-`Default`
-/// arms so the default path's existing fall-open behaviour is untouched.
+/// Not decoration: `commands::start` names the source in its operator note and
+/// its refusals. Every source's branch must exist locally, `Default` included
+/// (56 D-11); a missing default gets a refusal of its own, since no one named
+/// it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BaseBranchSource {
     /// Supplied by the `DEVFLOW_BASE_BRANCH` environment variable.

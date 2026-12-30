@@ -228,3 +228,73 @@ fn start_refuses_before_creating_the_feature_branch_in_no_worktree_mode() {
         "a refused --no-worktree start must not create feature/phase-24 either"
     );
 }
+
+/// D-28 (#478, #556): a roadmap that pads the phase number gets past the reachability
+/// check. The start then stops at the next refusal that launches nothing, `--reviews` with
+/// no REVIEWS.md on the base, so an earlier, unrelated refusal cannot pass this test. The
+/// control is
+/// `start_refuses_a_phase_promoted_only_on_the_working_branch_and_scaffolds_nothing`.
+#[test]
+fn start_accepts_a_zero_padded_heading() {
+    let home = common::HermeticHome::new();
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    git(root, &["init", "-q"]);
+    git(root, &["config", "user.email", "devflow@example.com"]);
+    git(root, &["config", "user.name", "DevFlow Tests"]);
+    git(root, &["config", "commit.gpgsign", "false"]);
+    git(root, &["config", "core.hooksPath", "/dev/null"]);
+    git(root, &["checkout", "-q", "-b", "develop"]);
+    fs::create_dir_all(root.join(".planning/phases/07-padded")).unwrap();
+    fs::write(
+        root.join(".planning/ROADMAP.md"),
+        "# Roadmap\n\n### Phase 07: Padded\n",
+    )
+    .unwrap();
+    fs::write(root.join(".planning/phases/07-padded/.gitkeep"), "").unwrap();
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-q", "-m", "phase 07 on develop"]);
+    let fake_bin = fake_bin_dir();
+
+    let output = common::hermetic_devflow(&home)
+        .args([
+            "start",
+            "--phase",
+            "7",
+            "--agent",
+            "claude",
+            "--mode",
+            "supervise",
+            "--reviews",
+        ])
+        .arg(root)
+        .hermetic_path(path_with_fake_bin(&fake_bin.path))
+        .current_dir(root)
+        .output()
+        .expect("run devflow");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    assert!(
+        !stderr.contains("is not reachable from"),
+        "start did not find phase 7 under `### Phase 07:`\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        !output.status.success() && stderr.contains("--reviews needs the phase's review file"),
+        "start did not stop at the --reviews refusal\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        !root.join(".worktrees").exists(),
+        "a refused start must not create .worktrees"
+    );
+    assert!(
+        !root.join(".devflow/state-07.json").exists(),
+        "a refused start must not persist phase-7 state"
+    );
+    let branches = git(root, &["branch", "--list", "feature/*"]);
+    assert!(
+        branches.stdout.is_empty(),
+        "a refused start must not create a feature branch: {}",
+        String::from_utf8_lossy(&branches.stdout)
+    );
+}

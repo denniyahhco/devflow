@@ -233,20 +233,32 @@ pub struct State {
     /// this field" — both behave identically.
     #[serde(default)]
     pub finished: bool,
-    /// The integration trunk this run resolved at `start` (45-01/D-01),
-    /// persisted rather than re-resolved: the value comes
-    /// from `DEVFLOW_BASE_BRANCH` or `devflow.toml`, but every later entry
-    /// point (`advance`, `resume`, and the checkout hooks that merge the
-    /// phase branch) runs in a SEPARATE process whose environment need not
-    /// carry the export. Re-resolving from ambient configuration there let a
-    /// `devflow resume` from a fresh shell merge phase work into `develop`
-    /// while reporting success (CR-02, 45-REVIEW.md).
+    /// The branch this run forks from and is measured against, by its plain
+    /// name, resolved at `start` (45-01/D-01, D-13) and persisted rather than
+    /// re-resolved: the value comes from `DEVFLOW_BASE_BRANCH` or
+    /// `devflow.toml`, but every later entry point (`advance`, `resume`) runs
+    /// in a SEPARATE process whose environment need not carry the export.
+    /// Re-resolving from ambient configuration there let a `devflow resume`
+    /// from a fresh shell use `develop` instead while reporting success
+    /// (CR-02, 45-REVIEW.md).
     ///
     /// `None` means EITHER "written by a binary predating this field" OR
     /// "nothing was configured" — both fall back to the resolver, which is
     /// the pre-existing behaviour.
     #[serde(default)]
     pub base_branch: Option<String>,
+    /// The commit this run's phase branch was forked from: what
+    /// [`Self::base_branch`] pointed to when `start` resolved it (D-13.1).
+    /// The commits the phase made are measured from it once the base branch
+    /// is gone (D-13.4). It never answers whether a branch is merged (D-13.5).
+    ///
+    /// Lifecycle: set once by `start`, before the fork; fixed for the rest of
+    /// the run.
+    ///
+    /// `None` means the state was written by a binary predating this field.
+    /// Such a run has nothing to fall back to once its base branch is deleted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_fork_commit: Option<String>,
     /// What this run's delivery canary established (D-13/D-15, 31-03),
     /// recorded by the first stage launch that routes through the Claude
     /// `stream-json` transport. `None` means EITHER "no canary has run for
@@ -705,6 +717,7 @@ impl State {
             stop_reason: None,
             finished: false,
             base_branch: None,
+            base_fork_commit: None,
             canary: None,
             gate_notify_cmd: None,
             fallback_agent: None,
@@ -1535,6 +1548,30 @@ mod tests {
         }"#;
         let loaded: State = serde_json::from_str(json).unwrap();
         assert_eq!(loaded.session_id, None);
+    }
+
+    /// D-13.1: the fork commit stays out of the JSON while unset, so a state
+    /// written before the field existed and one without a fork commit read the
+    /// same. Control: once set, the key is written and survives a round trip.
+    #[test]
+    fn base_fork_commit_is_skipped_when_unset_and_round_trips() {
+        let mut state = State::new(
+            PhaseId::new(7),
+            AgentKind::Claude,
+            Mode::Auto,
+            PathBuf::from("/repo"),
+        );
+        let unset = serde_json::to_value(&state).unwrap();
+        assert!(unset.get("base_fork_commit").is_none(), "{unset}");
+        let loaded: State = serde_json::from_value(unset).unwrap();
+        assert_eq!(loaded.base_fork_commit, None);
+
+        let id = "0123456789abcdef0123456789abcdef01234567";
+        state.base_fork_commit = Some(id.into());
+        let set = serde_json::to_value(&state).unwrap();
+        assert_eq!(set["base_fork_commit"], id);
+        let loaded: State = serde_json::from_value(set).unwrap();
+        assert_eq!(loaded.base_fork_commit.as_deref(), Some(id));
     }
 
     /// 55.1 (D-19): the review fields round-trip, a state written before they

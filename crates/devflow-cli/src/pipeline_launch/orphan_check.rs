@@ -10,6 +10,8 @@ use crate::pipeline_gate::transition;
 use crate::pipeline_outcomes::{
     evidence_root, handle_stage_failure, read_plan_progress, truncate_reason,
 };
+use crate::run_ownership::recorded_branch;
+use devflow_core::git::{MeasureStart, measure_start};
 use devflow_core::plan_snapshot::{self, PhasePlans};
 use devflow_core::stage::Stage;
 use devflow_core::state::State;
@@ -18,8 +20,10 @@ use std::path::Path;
 /// Move a successful Code stage to Validate unless a plan is orphaned; an
 /// orphaned plan opens the stage-failure gate at Code naming it and the refs
 /// carrying its commits. Commits are read against the run's persisted base
-/// (CR-02), and GSD is asked only when a plan has commits. A failed read
-/// opens the same gate naming the read, never "nothing orphaned".
+/// (CR-02), or its fork commit once that branch is deleted (D-13.4), and GSD is
+/// asked only when a plan has commits. A failed read, or a run whose commits
+/// cannot be told apart, opens the same gate naming the read, never "nothing
+/// orphaned".
 pub(super) fn after_code_success(
     project_root: &Path,
     state: &mut State,
@@ -34,7 +38,22 @@ pub(super) fn after_code_success(
         .iter()
         .map(|plan| plan.plan_file.clone())
         .collect();
-    let refs = match plan_snapshot::read_commit_refs(&root, &base, &plan_files) {
+    let read = match measure_start(
+        &root,
+        &base,
+        state.base_fork_commit.as_deref(),
+        &recorded_branch(phase),
+    ) {
+        MeasureStart::At { revision, notice } => {
+            if let Some(notice) = notice {
+                eprintln!("note: {notice}");
+            }
+            plan_snapshot::read_commit_refs(&root, revision.as_str(), &plan_files)
+        }
+        MeasureStart::Unmeasured { reason } => Err(reason),
+        MeasureStart::Refused { message } => Err(message),
+    };
+    let refs = match read {
         Ok(refs) => refs,
         Err(error) => {
             let first_line = error.lines().next().unwrap_or_default();

@@ -2,20 +2,20 @@
 gsd_state_version: "1.0"
 milestone: v4.0
 milestone_name: milestone (ACTIVE — Session Continuity)
-current_phase: 56
-current_phase_name: devflow init and run chaining
+current_phase: 57
+current_phase_name: Multi-phase chaining
 status: planning
-stopped_at: Phase 56 run finished and gate approved; close-out waits for the operator (push, PR, merge)
-last_updated: "2026-12-29T21:53:36.300Z"
-last_activity: 2026-12-23
-last_activity_desc: Phase 55.2 complete, transitioned to Phase 56
-state_head: 6fe3b988504537d09c814c1b150f47e1e7d6c3a5
+stopped_at: Phase 56 complete, ready to plan Phase 57
+last_updated: "2026-12-29T20:29:17.018Z"
+last_activity: 2026-12-29
+last_activity_desc: Phase 56 complete, transitioned to Phase 57
+state_head: 36670deb688e16f120db5d9f5fdd1c76e47c2b19
 progress:
   total_phases: 20
   completed_phases: 1
-  total_plans: 310
-  completed_plans: 310
-  percent: 90
+  total_plans: 328
+  completed_plans: 328
+  percent: 95
 last_gate_trip: 54.8-43/1
 ---
 
@@ -78,12 +78,12 @@ Phase 51 (Rate-Limit Agent Failover) closed v3.0.0 on 2026-11-08: see `.planning
 
 ## Project Reference
 
-See: `.planning/PROJECT.md` (updated 2026-12-22)
+See: `.planning/PROJECT.md` (updated 2026-12-28)
 
 **Core value:** a coding session that outlives any one agent — the session is the repository, so another agent
 continues the same work when one runs out of quota or budget, and the run asks a human only for the decisions nothing
 else can make (restated by the operator 2026-11-08).
-**Current focus:** Phase 56 — devflow init and run chaining
+**Current focus:** Phase 57 — Multi-phase chaining
 
 ## Operator Next Steps
 
@@ -179,10 +179,10 @@ change earns 2.0.
 
 ## Current Position
 
-Phase: 56 — devflow init and run chaining
+Phase: 57 — Multi-phase chaining
 Plan: Not started
 Status: Ready to plan
-Last activity: 2026-12-23 - Completed quick task 261223-iog: Fix WR-03 (#630), a devflow.toml error no longer drops a due recalibration run; IN-06 and IN-07 text corrected
+Last activity: 2026-12-29 — Phase 56 complete, transitioned to Phase 57
 ## Recently Shipped
 
 - **Phase 21 — Operator Legibility & Observability (Complete + Verified +
@@ -712,6 +712,8 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | 261220-c1a | Fix five D-26 review defects | 2026-12-20 | e8b969d | [261220-c1a-fix-five-d-26-review-defects](./quick/261220-c1a-fix-five-d-26-review-defects/) |
 | 261223-dk6 | Fix seven Phase 55.2 external-review findings (1, 2, 3, 6, 9, 11, 12), each with a failing-first regression test (#627) | 2026-12-23 | 2c8e71e | [261223-dk6-fix-seven-external-review-findings-each-](./quick/261223-dk6-fix-seven-external-review-findings-each-/) |
 | 261223-iog | Fix WR-03 (#630): a devflow.toml error no longer drops a due recalibration run; correct OPERATIONS.md (IN-06) and the corpus.rs comment (IN-07) | 2026-12-23 | afe69d2 | [261223-iog-fix-wr-03-630-a-devflow-toml-error-no-lo](./quick/261223-iog-fix-wr-03-630-a-devflow-toml-error-no-lo/) |
+| 261229-az5 | Fix the 17 external code review findings of Phase 56 (#658) and D-02's origin merge case (#656 WR-81) | 2026-12-29 | 58eb1a1 | [261229-az5-fix-phase-56-external-code-review-findin](./quick/261229-az5-fix-phase-56-external-code-review-findin/) |
+| 261229-ea1 | Phase 56 external review round 2 (#659): operator decisions A and B and findings 1 to 10 | 2026-12-29 | 7df23a8 | [261229-ea1-phase-56-external-review-round-2-659-ope](./quick/261229-ea1-phase-56-external-review-round-2-659-ope/) |
 
 ## Decisions
 
@@ -1445,6 +1447,48 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 55.2]: [auto] 55.2-09: a never-reached reason is written on the gate only, never in question_asked, so nothing that counts events can count it
 - [Phase 55.2]: [auto] 55.2-10: devflow.toml sets option 0.96, pre-check 0.37 and audit_rate 0.25; impact_threshold is left at the measured default 0.5, since the plan names three keys only
 - [Phase 55.2]: [auto] quick 261223-dk6: filed #627 as the tracking issue for the seven external-review findings; the commit guard refuses a fix commit that names no issue and the global rule requires issue plus attribution before a fix
+- [Phase 56]: [auto] merge_feature_into_develop passes its own merge subject, because git would write the full ref into the history (56-01)
+- [Phase 56]: [auto] No property test in 56-01: devflow-core has no proptest dependency and the phase keeps Cargo.toml unchanged; the name-collision property is in 56-16
+- [Phase 56]: [auto] In wait --json, stage at a pause is the stage the pause completed, as the line and its event name it, not the state's stage, which a loop-back to Code has already moved (56-02)
+- [Phase 56]: [auto] In wait --json, a run whose state is gone has the stage its last terminal event records; workflow_aborted records none, so a completed abort has null (56-02)
+- [Phase 56]: [auto] The ROADMAP heading property test sits in preflight.rs's test module, as wait.rs's does: the devflow package is binary-only, so a tests/*_properties.rs file cannot call the private match (56-03)
+- [Phase 56]: [auto] At a failure_cap gate over a changed reviewer the approve clause says approve opens a new gate that lists the files, because that gate lists none and approve_route reopens it; the planned words would have been false there (56-04)
+- [Phase 56]: [auto] The short approve clause says 'does not finish the run' only for the gap-closure pass; a review round or a new Validate can end in a finish in auto mode (56-04)
+- [Phase 56]: [auto] Resumes that park again at Plan are checked for their reason too, not only starts: each opens a new gate, which could name another cause (56-18)
+- [Phase 56]: [auto] 56-05: measure_start runs in the idle timeout's workdir, where the git log already ran, so both answers come from one place
+- [Phase 56]: [auto] 56-05: no property test in devflow-core (no proptest dependency, Cargo.toml unchanged in this phase); plan 56-16 holds the name-collision property
+- [Phase 56]: [auto] 56-06: a --base value that fails validation is refused with the prefix --base: , as core prefixes DEVFLOW_BASE_BRANCH and devflow.toml
+- [Phase 56]: [auto] 56-06: with a leftover worktree or branch, start names the --base value in the leftover refusal without checking it first, because the run guards answer before the base checks (D-12)
+- [Phase 56]: [auto] 56-07: the moving-base test uses a test-only hook called right after the resolve, not a split of start_reserved, so production code gets no new function or option
+- [Phase 56]: [auto] 56-07: the CONTEXT.md check is tested at the runner's own call, because no shipped driver needs an existing CONTEXT.md and a start therefore never reads it
+- [Phase 56]: [auto] 56-08: advance prints D-13.4's stop without ResultError::Io's own text, which would blame a read of the agent's output; the public variant stays
+- [Phase 56]: [auto] 56-08: the CLI's measuring sites take the phase branch from run_ownership::recorded_branch, so core's private phase_branch_name stays private
+- [Phase 56]: [auto] 56-09: a holder's path that is special to the shell is printed in single quotes, so the copied command runs as printed
+- [Phase 56]: [auto] 56-09: with no holder, or when git cannot list the worktrees, the stale and diverged refusals keep their old text
+- [Phase 56]: [auto] 56-10: the way on from a deleted base names the base again instead of 'it', since the line can name an uncommitted change in between
+- [Phase 56]: [auto] 56-10: discard's line about the project's base claims no comparison, so it is also true when that base is gone, and it is left out when there is no branch
+- [Phase 56]: [auto] 56-11: the planning config is read from the repository's root, also when the project root is below it, because a phase worktree has it there
+- [Phase 56]: [auto] 56-11: the runner's config refusal names no base when the state records none
+- [Phase 56]: [auto] 56-12: a setup check that cannot run for want of a base branch is info and starts with 'not checked'; one git could not answer has no repair
+- [Phase 56]: [auto] 56-12: a base with no origin branch in this clone counts as not ahead, and doctor says there is nothing to compare with
+- [Phase 56]: [auto] 56-12: doctor's git rm --cached line names the directory and not each file, so no file name needs quoting
+- [Phase 56]: [auto] 56-12: no 'git branch HEAD origin/HEAD' repair, because git makes no branch of that name
+- [Phase 56]: [auto] 56-13: the wait line has the short form after its dash and before the answer commands, cut at 300 characters; a blank one counts as none
+- [Phase 56]: [auto] 56-13: status prints a verification kind as its recorded name with spaces, so it matches gate_kind in the JSON
+- [Phase 56]: [auto] 56-13: status --verbose also names a usage limit, a failed stage and a question after gate: pending; a preflight gate stays plain
+- [Phase 56]: [auto] init prints the push line only when the repository has a remote named origin; without one there is nothing to push to and nothing to diverge from
+- [Phase 56]: [auto] init refuses a devflow.toml that is a symbolic link, because its rename would put a file in the link's place
+- [Phase 56]: [auto] init keeps the file mode of the devflow.toml it replaces, since the file may be private
+- [Phase 56]: [auto] For init, devflow.toml counts as tracked when it is in the index or on the base branch
+- [Phase 56]: [auto] init --base naming a branch that is only at origin gets the same git branch line that doctor and start give
+- [Phase 56]: [auto] 56-15: init also refuses while a runner that let go of its lock is still exiting, because it may still use the checkout
+- [Phase 56]: [auto] 56-15: a set-up project still gets init's push line when origin lacks a commit of the base (D-03)
+- [Phase 56]: [auto] 56-15: a dirty-tree refusal names the first five files and counts the rest, as doctor does
+- [Phase 56]: [auto] 56-16: the revision scan reports every git revision argument it cannot trace to a Revision, not only the three base names, because a parameter called base hides where it came from
+- [Phase 56]: [auto] 56-16: the scan's allowlist names file, function and argument with a reason, not the function alone, so another bare name in an allowed function is still reported
+- [Phase 56]: [auto] 56-16: the collision property's fork control resolves the bare name first, because git worktree add refuses some ambiguous names instead of forking from the wrong commit
+- [Phase 56]: [auto] 56-17: the base branch has its own section in OPERATIONS.md, because start, cleanup, discard and the environment table need the same rules
+- [Phase 56]: [auto] 56-17: the changelog lists start's new refusals under Breaking, since a start that passed before can now be refused
 
 ## Roadmap Evolution
 
@@ -1859,12 +1903,30 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 55.2 P11 | 27min | 2 tasks | 2 files |
 | Phase 55.2 P10 | 18min | 2 tasks | 4 files |
 | Phase 55.2 P12 | 11 min | 2 tasks | 1 files |
+| Phase 56 P01 | 26min | 3 tasks | 2 files |
+| Phase 56 P02 | 39 min | 3 tasks | 4 files |
+| Phase 56 P03 | 28 min | 2 tasks | 6 files |
+| Phase 56 P04 | 40min | 3 tasks | 5 files |
+| Phase 56 P18 | 31 min | 2 tasks | 4 files |
+| Phase 56 P05 | 20 min | 2 tasks | 2 files |
+| Phase 56 P06 | 17 min | 2 tasks | 5 files |
+| Phase 56 P07 | 23 min | 3 tasks | 5 files |
+| Phase 56 P08 | 26 min | 2 tasks | 4 files |
+| Phase 56 P09 | 12min | 2 tasks | 2 files |
+| Phase 56 P10 | 25min | 3 tasks | 5 files |
+| Phase 56 P11 | 40min | 3 tasks | 6 files |
+| Phase 56 P12 | 40min | 2 tasks | 5 files |
+| Phase 56 P13 | 30min | 2 tasks | 3 files |
+| Phase 56 P14 | 40min | 3 tasks | 8 files |
+| Phase 56 P15 | 45min | 2 tasks | 6 files |
+| Phase 56 P16 | 35min | 2 tasks | 2 files |
+| Phase 56 P17 | 35min | 2 tasks | 8 files |
 
 ## Session
 
-**Last session:** 2026-12-29T21:53:29.028Z
-**Stopped at:** Phase 56 run finished and gate approved; close-out waits for the operator (push, PR, merge)
-**Resume file:** .planning/phases/56-devflow-init-and-run-chaining/56-CONTEXT.md
+**Last session:** 2026-12-29T02:57:58.997Z
+**Stopped at:** Phase 56 complete, ready to plan Phase 57
+**Resume file:** None
 
 ## Operator Next Steps
 

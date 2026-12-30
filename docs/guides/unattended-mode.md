@@ -74,9 +74,13 @@ Unreadable is not the same as absent, and neither is treated as fine.
 
 ### 1. The GSD config can hold the chain flag
 
-`.planning/config.json` must exist under the launch root, parse, and be a JSON
-object. If it is missing there is nowhere for the flag to live; if it does not
-parse, DevFlow cannot tell whether writing to it would destroy something.
+`.planning/config.json` must exist under the launch root and parse. If it is
+missing there is nowhere for the flag to live; if it does not parse, DevFlow
+cannot tell whether writing to it would destroy something.
+
+`devflow start --mode auto` looks for the file earlier, on the base branch and
+before it creates a worktree, and refuses unless it is there and holds a JSON
+object. In supervise mode it prints a `note:` line instead and goes on.
 
 A refusal here means your project is not GSD-configured, or its config file is
 malformed. Fix the file, or run in supervise mode.
@@ -132,37 +136,49 @@ approval, and its cost, visible.
 
 ### If your planning artifacts do not live on `develop`
 
-The first preflight condition reads `.planning/config.json` **from the phase
-worktree**, and that worktree is forked from your project's base branch. If
-your `.planning/` lives on a branch other than `develop` — a personal tracking
-branch, say — a worktree forked from `develop` does not carry it, the condition
-cannot hold, and every `--mode auto` launch is refused with nothing you can fix
-inside the run.
+A phase worktree is forked from your project's base branch, so it only has the
+`.planning/` files that branch holds. If your `.planning/` lives on another branch
+than `develop` (a personal tracking branch, say), `devflow start --mode auto`
+refuses before it creates anything: the base has no `.planning/config.json`.
 
-Set the base branch and the problem goes away:
+Name the branch that has the files, and the problem goes away.
+`devflow init --base <branch>` writes it to `devflow.toml`. Without `--base`,
+`devflow init` takes no branch but `develop`; when `develop` lacks the files it
+lists the local branches that have them:
 
 ```toml
 # devflow.toml
 base_branch = "workspace/yourname"
 ```
 
-or export `DEVFLOW_BASE_BRANCH`, which outranks the file.
+`DEVFLOW_BASE_BRANCH` outranks the file, and `devflow start --base <branch>`
+outranks both for one run.
 
-Three things to know before you set it:
+Four things to know about the base:
 
-- **It is the whole trunk, not just a start point.** Phase worktrees fork
-  *from* this branch and the git-flow lifecycle merges phase work back *into*
-  it. Both resolve from the one value, so they cannot drift apart. The
-  alternative — forking from your planning branch and merging into `develop` —
-  would drag unrelated history into the integration branch.
+- **A run forks from it, and its own work is measured against it.** The commit
+  counts, the external review and the question whether a branch may be cleaned up
+  all use this one branch. DevFlow does not merge the phase back into it: a run
+  ends with its branch kept for you, and you merge it. If you fork from a planning
+  branch and merge into `develop`, the pull request also carries what the planning
+  branch has and `develop` does not.
 - **`main` is refused.** So is a blank value and anything beginning with `-`.
   An explicitly configured bad value is a hard error naming the value and where
   it came from, never a quiet fallback to `develop`.
 - **It must be an existing local branch.** A remote-tracking name
-  (`origin/foo`), a `refs/heads/` path, `HEAD`, or a commit SHA is refused,
-  because a merge target has to be a branch.
+  (`origin/foo`), a `refs/heads/` path, `HEAD`, or a commit SHA is refused. This
+  holds for the default `develop` too: without a local one, `start` names
+  `git branch develop refs/remotes/origin/develop` when this clone has
+  `origin/develop`, and `devflow init` otherwise.
+- **A run can fork from another phase's unmerged branch**
+  (`--base feature/phase-07`), and starting and measuring it work. The close-out
+  is not covered: the pull request's base is yours to choose, "merged" means
+  merged into that phase's branch, and `devflow cleanup` does not keep that branch
+  because a run is based on it. If the base branch is gone when you clean up,
+  `cleanup` and `discard` keep the run's branch until you recreate it; see
+  [The run's base branch](../../OPERATIONS.md#the-runs-base-branch).
 
-Leave it unset and nothing changes: the base is `develop`, exactly as before.
+Leave it unset and the base is `develop`.
 
 ## What you will see in your git history
 
