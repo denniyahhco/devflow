@@ -50,7 +50,7 @@ pub const DEFAULT_AUDIT_RATE: f64 = 0.1;
 
 /// The least impact score that sends a would-decide question to the operator
 /// as `material_impact`: the value the operator froze on 2026-12-21 against
-/// the labelled questions (Phase 55.2 D-14).
+/// the labelled questions (Phase 55.2 D-14), kept when the statement changed (#652).
 pub const DEFAULT_IMPACT_THRESHOLD: f64 = 0.5;
 
 /// 2^-53: scales the top 53 bits of a hash into [0, 1).
@@ -70,18 +70,22 @@ const PICK_INSTRUCTIONS: &str = "Which offered option would this operator choose
 
 /// The instructions of the `impact` question. With [`IMPACT_ROUTINE`] and
 /// [`IMPACT_MATERIAL`] it is the statement [`DEFAULT_IMPACT_THRESHOLD`] was
-/// measured on; another wording needs its own measurement.
+/// measured on; another wording needs its own measurement. The safety of work
+/// and data was added for #652: without it, a question about deleting an
+/// unmerged branch scored 0.40.
 const IMPACT_INSTRUCTIONS: &str = "How much does the operator's answer to `question` affect \
-     the project's architecture or primary functionality?";
+     the project's architecture or primary functionality, or the safety of someone's work or \
+     data?";
 
 /// The `impact` question's level 0.
 const IMPACT_ROUTINE: &str = "Not at all: a local detail or a routine step, such as \
-     proceeding, retrying, waiting, wording or bookkeeping.";
+     proceeding, retrying, waiting, wording, bookkeeping, or adding to or redoing plans.";
 
 /// The `impact` question's level 1.
 const IMPACT_MATERIAL: &str = "Materially: it shapes the project's architecture (how its \
      parts, or the plans that build them, are structured) or its primary functionality (what \
-     the product does in its main use).";
+     the product does in its main use), or it settles when the product deletes or overwrites \
+     someone's work or data.";
 
 /// How far the offered options' probabilities may sum from 1 and still be a
 /// complete distribution: per-value rounding over up to
@@ -1365,16 +1369,17 @@ mod tests {
         assert_eq!(
             questions["impact"]["instructions"],
             "How much does the operator's answer to `question` affect the project's \
-             architecture or primary functionality?"
+             architecture or primary functionality, or the safety of someone's work or data?"
         );
         assert_eq!(
             questions["impact"]["criteria"],
             json!([
                 "Not at all: a local detail or a routine step, such as proceeding, retrying, \
-                 waiting, wording or bookkeeping.",
+                 waiting, wording, bookkeeping, or adding to or redoing plans.",
                 "Materially: it shapes the project's architecture (how its parts, or the plans \
                  that build them, are structured) or its primary functionality (what the \
-                 product does in its main use).",
+                 product does in its main use), or it settles when the product deletes or \
+                 overwrites someone's work or data.",
             ])
         );
     }

@@ -56,7 +56,7 @@ threshold do.
 Auto-answer (Jev) asks TypeSafe's Jev model whether a question an agent asks
 can be answered the way you answered earlier ones, and answers it when both
 scores reach their thresholds and the question has no material impact on the
-architecture or primary functionality; every other question waits for you as
+architecture, the primary functionality or the safety of work and data; every other question waits for you as
 before.
 It is off unless `devflow.toml` turns it on:
 
@@ -77,7 +77,7 @@ exclude_label_phases = [51, "52.1"]
 | `enabled` | `false` | Whether auto-answer runs. No `[auto_answer]` table, or no `enabled` key, means off |
 | `threshold` | 0.92 | A question is decided only when the chosen option's probability is at least this value |
 | `pre_check_threshold` | 0.37 | ...and the probability that you would accept an offered option as offered is at least this value |
-| `impact_threshold` | 0.5 | A question Jev would decide goes to you when its impact score is at least this value: Jev is asked how much the answer affects the project's architecture or primary functionality |
+| `impact_threshold` | 0.5 | A question Jev would decide goes to you when its impact score is at least this value: Jev is asked how much the answer affects the project's architecture or primary functionality, or the safety of someone's work or data |
 | `model` | `jev-1.14.0` | The versioned model id sent; a response from any other model is not used |
 | `timeout_secs` | 10 | How long Jev may take for one question, both of its calls together. The impact call is made only with at least 1 s of it left, so with `timeout_secs = 1` Jev never decides |
 | `exclude_label_phases` | empty | Phases whose recorded answers are not used as examples of how you answer, nor counted as results when Jev is tested |
@@ -88,7 +88,8 @@ threshold decides, and an impact score equal to its threshold sends the
 question to you. The option and pre-check defaults are the values the Phase 54
 measurement on the operator's own answers chose
 (`.planning/phases/54-decision-triage/54-BAKEOFF.md`); the impact default was
-set against questions labelled in Phase 55.2.
+set against questions labelled in Phase 55.2, and measured again when the
+safety of work and data was added (#652).
 A `blocking-human` question always goes to you, whatever the thresholds.
 `devflow start --no-auto-answer` (or `devflow resume --no-auto-answer`) turns
 it off for one run.
