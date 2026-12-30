@@ -24,8 +24,10 @@
 set -euo pipefail
 
 # `buildq run` becomes this script again once it is its turn. Not for `exec`: a
-# flake campaign runs for hours and would keep every other build waiting.
-if [ "${1:-}" != exec ] && [ -z "${DEVFLOW_CI_QUEUED:-}" ] \
+# flake campaign runs for hours and would keep every other build waiting. The
+# turn comes before the container lock below, so a check that then has to wait
+# for that lock, as during a flake campaign, keeps its turn while it waits.
+if [ "${1:-}" != exec ] && [ "${BUILDQ:-}" != off ] && [ -z "${DEVFLOW_CI_QUEUED:-}" ] \
     && command -v buildq >/dev/null 2>&1; then
     export DEVFLOW_CI_QUEUED=1
     exec buildq run -- bash "$0" "$@"
