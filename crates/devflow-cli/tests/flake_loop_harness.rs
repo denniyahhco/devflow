@@ -97,7 +97,8 @@ impl Stub {
     }
 
     /// A `Command` for `script` with the stub first on `PATH` and every home
-    /// and temp variable pointed into the temp dir.
+    /// and temp variable pointed into the temp dir. `BUILDQ=off` keeps a script
+    /// out of the host's build queue, which the inherited `PATH` can reach.
     fn command(&self, script: &str) -> Command {
         let root = self.path();
         let inherited = std::env::var_os("PATH").unwrap_or_default();
@@ -115,6 +116,7 @@ impl Stub {
             .env("XDG_STATE_HOME", root.join("xdg-state"))
             .env("TMPDIR", root.join("tmp"))
             .env("LC_ALL", "C")
+            .env("BUILDQ", "off")
             .current_dir(root);
         command
     }
@@ -1296,6 +1298,85 @@ fn container_gate_memory_cap_can_be_raised_or_turned_off() {
     );
     let off = container_run_line(&["fmt"], Some("none"));
     assert!(!off.contains("--memory"), "{off}");
+}
+
+/// The gate waits for its turn in a `buildq` on PATH: once, before its one
+/// `docker run`, with its arguments and its exit status intact. A flake row
+/// (`exec`) does not wait there, since each row's long loop would keep the
+/// machine's other builds waiting, and neither does a run under `BUILDQ=off`.
+#[test]
+fn container_gate_takes_a_turn_in_the_build_queue() {
+    let cases: [(&[&str], bool, bool); 5] = [
+        (&["all"], false, true),
+        (&[], false, true),
+        (&["test"], false, true),
+        (&["exec", "true"], false, false),
+        (&["all"], true, false),
+    ];
+    // A passing `docker run` shows a second one made after the turn; a failing
+    // one shows that its status comes back.
+    let statuses = [0, 7];
+    for ((args, off, queued), status) in cases
+        .into_iter()
+        .flat_map(|case| statuses.map(|s| (case, s)))
+    {
+        let stub = Stub::new("exit 0");
+        // Only `docker run` ends with `status`; every other docker call passes.
+        let docker = format!("[ \"$1\" = run ] || exit 0\nexit {status}");
+        stub.write_binary("docker", &docker);
+        // Runs what follows `run --`, as buildq does, and refuses a second turn.
+        let entered = stub.path().join("entered");
+        let buildq = format!(
+            "[ ! -e '{0}' ] || exit 99\n: > '{0}'\nshift 2\nexec \"$@\"",
+            entered.display()
+        );
+        stub.write_binary("buildq", &buildq);
+        fs::write(
+            stub.path().join("home/.gitconfig"),
+            format!("[safe]\n\tdirectory = {}\n", repo_root().display()),
+        )
+        .expect("write stub gitconfig");
+        let mut command = stub.command("scripts/check-in-container.sh");
+        command
+            .args(args)
+            .current_dir(repo_root())
+            .env("XDG_RUNTIME_DIR", stub.path().join("tmp"))
+            .env("FLAKE_CONTAINER_NAME", "devflow-flake-test");
+        if !off {
+            command.env_remove("BUILDQ");
+        }
+        let out = command.output().expect("spawn check-in-container.sh");
+        let case = format!("{args:?} off={off} status={status}");
+        assert_eq!(
+            out.status.code(),
+            Some(status),
+            "{case}: {}",
+            describe(&out)
+        );
+        let log = stub.argv_log();
+        // The stub buildq logs `run -- <command>`; any other `run` is docker's.
+        let at = |turn: bool| -> Vec<usize> {
+            let lines = log.lines().enumerate();
+            lines
+                .filter(|(_, line)| line.starts_with("run "))
+                .filter(|(_, line)| line.starts_with("run -- ") == turn)
+                .map(|(index, _)| index)
+                .collect()
+        };
+        let (runs, turns) = (at(false), at(true));
+        assert_eq!(runs.len(), 1, "{case}: {log}");
+        assert_eq!(turns.len(), usize::from(queued), "{case}: {log}");
+        if let [turn] = turns[..] {
+            assert!(turn < runs[0], "{case}: {log}");
+            let mut expected = String::from("check-in-container.sh");
+            for arg in args {
+                expected.push(' ');
+                expected.push_str(arg);
+            }
+            let line = log.lines().nth(turn).expect("the turn's line");
+            assert!(line.ends_with(&expected), "{case}: {line}");
+        }
+    }
 }
 
 /// Runs `scripts/run-noting-oom.sh` on a shell `body`, with `files` planted as
