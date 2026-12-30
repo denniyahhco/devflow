@@ -9,11 +9,14 @@ git clone https://github.com/denniyahh/devflow.git
 cd devflow
 cargo build
 scripts/install-nextest.sh   # the pinned, checksum-verified cargo-nextest the gate runs
-scripts/check.sh test        # the gate: cargo nextest run --workspace, then the doctests
+scripts/check.sh test        # the gate: the source scans, cargo nextest run --workspace, then the doctests
 ```
 
 The gate runs every test in its own process under cargo-nextest. Plain `cargo test` is still a
 valid local runner, but it is not the gate: it shares one process per test binary.
+
+`scripts/check.sh scans` runs only the tests that compare the source tree with hand-kept lists. Run it before a commit:
+a change in one file can fail such a test in another. The gate runs them first and stops if one fails.
 
 Flaky tests are measured with `scripts/flake-loop.sh`, which repeats one named test a counted number of times under a
 pinned load and a wall-time cap and writes a one-line result, and `scripts/flake-campaign.sh`, which runs a queue of

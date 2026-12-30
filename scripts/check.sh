@@ -10,13 +10,14 @@ set -euo pipefail
 
 usage() {
     cat >&2 <<'EOF'
-usage: scripts/check.sh [all|fmt|clippy|test|build|deps|service]
+usage: scripts/check.sh [all|fmt|clippy|scans|test|build|deps|service]
 
   all     fmt + clippy + test   (default)
   build   compile workspace and tests only
   fmt     cargo fmt --check
   clippy  cargo clippy --workspace --all-targets -- -D warnings
-  test    cargo nextest run --workspace + cargo test --doc
+  scans   the source-scan tests only, for a quick run before a commit
+  test    scans, then cargo nextest run --workspace + cargo test --doc
   deps    cargo deny check + cargo machete (not in `all`; install the tools
           with scripts/install-dep-tools.sh)
   service the host-only systemd user-unit tests (service_e2e, --run-ignored
@@ -43,16 +44,35 @@ run_clippy() {
     cargo clippy --workspace --all-targets -- -D warnings
 }
 
+# The tests that read the source tree and compare it with hand-kept lists. A change in one
+# file fails such a test in another, so a targeted run misses it (#667).
+# check_scans_target.rs checks that every name here still exists.
+SCANS='binary(auto_answer_surface_scan) + binary(bare_revision_scan) + binary(removed_surface_scan) + test(/^doc_check::/) + test(/^fixture_scan::/) + test(no_test_writes_an_executable_stub_outside_write_executable)'
+
+require_nextest() {
+    if ! command -v cargo-nextest >/dev/null 2>&1; then
+        echo "error: cargo-nextest is not installed; scripts/check.sh $TARGET needs it (run scripts/install-nextest.sh)" >&2
+        exit 1
+    fi
+}
+
+run_scans() {
+    # Before the full suite, which runs them again: a scan fails within seconds, and the
+    # suite takes many minutes to end after it. A failure here hides the suite's other
+    # failures until it is fixed; accepted in #667. The flags are run_test's, for its reasons.
+    require_nextest
+    echo "==> cargo nextest run --workspace, source scans only"
+    env -u INSTA_FORCE_UPDATE INSTA_UPDATE=no cargo nextest run --workspace --no-fail-fast --no-tests=fail --retries 0 -E "$SCANS"
+}
+
 run_test() {
     # The gate runner is cargo-nextest (54.5 D-07): every test runs in its own
     # process, so no test can see another test's process state (env, cwd,
     # globals). `cargo test` stays only for what nextest cannot run: the
     # doctests of the published crate. A missing nextest is a hard error, never
     # a fallback to `cargo test`, which would quietly re-share processes.
-    if ! command -v cargo-nextest >/dev/null 2>&1; then
-        echo "error: cargo-nextest is not installed; scripts/check.sh test needs it (run scripts/install-nextest.sh)" >&2
-        exit 1
-    fi
+    require_nextest
+    run_scans
     # --no-fail-fast deliberately: without it the run stops at the first
     # failure, so a failure in devflow-core hides every failure in
     # devflow-cli. Chasing CI one masked failure at a time cost several
@@ -146,6 +166,7 @@ case "$TARGET" in
         ;;
     fmt) run_fmt ;;
     clippy) run_clippy ;;
+    scans) run_scans ;;
     test) run_test ;;
     build) run_build ;;
     deps) run_deps ;;
