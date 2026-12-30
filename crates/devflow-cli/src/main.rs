@@ -74,6 +74,10 @@ mod stop_record;
 
 mod discard_registry;
 
+mod setup;
+
+mod init;
+
 mod review;
 
 mod review_cover;
@@ -91,6 +95,20 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Set a GSD project up for DevFlow: name its base branch in `devflow.toml` and commit the ignore rules its runs need.
+    ///
+    /// It makes at most one local commit, of `.gitignore` alone, on the base branch. It
+    /// never pushes and never creates or switches a branch. When it refuses, it has
+    /// changed nothing and says what to do.
+    Init {
+        /// The branch phases start from. Without it: the `base_branch` already in
+        /// `devflow.toml`, else `develop`, else the only branch with the planning files.
+        #[arg(long, value_name = "BRANCH")]
+        base: Option<String>,
+        /// Project root: the top directory of the repository.
+        #[arg(default_value = ".")]
+        project: PathBuf,
+    },
     /// Begin a phase's run (Plan → Code → Validate) and report its next stop point,
     /// exiting like `devflow wait`.
     ///
@@ -112,6 +130,11 @@ enum Command {
         /// isolated worktree (not recommended for unattended runs).
         #[arg(long)]
         no_worktree: bool,
+        /// Local branch this run forks from and is measured against. Applies to
+        /// this run only: it outranks DEVFLOW_BASE_BRANCH and devflow.toml's
+        /// base_branch, and is not written to devflow.toml.
+        #[arg(long, value_name = "BRANCH")]
+        base: Option<String>,
         /// Check, read-only, what a real start would refuse, then print the
         /// pipeline that would run; launches and writes nothing and names the
         /// start checks it skips.
@@ -323,6 +346,22 @@ enum Command {
         /// Seconds to wait, 1-600 (default 8).
         #[arg(long = "for", value_name = "SECONDS", value_parser = wait_for::parse_wait_for)]
         for_: Option<std::time::Duration>,
+        /// Print one JSON object that names the kind of stop, instead of the line.
+        ///
+        /// Its keys are always `kind`, `phase`, `stage`, `exit_code`, `message` (the line),
+        /// `gate_id`, `gate_kind` and `runner_exiting`; a value that is not known is null.
+        ///
+        /// Kinds with exit code 0: `gate_open`, `question_open`, `finished`, `until_cap`,
+        /// `paused`, `stopped`. Exit code 0 alone does not tell these stops apart: read `kind`.
+        ///
+        /// Kinds with exit code 1: `stage_failure_gate`, `rate_limit_gate`, `unknown_gate`,
+        /// `failed`, `aborted`, `runner_dead`, `no_run`, `state_unreadable`,
+        /// `liveness_unreadable`. With exit code 75: `running`.
+        ///
+        /// `finished` means the run ended after a passing Validate; it does not mean the phase
+        /// is merged.
+        #[arg(long)]
+        json: bool,
         /// Project root.
         #[arg(default_value = ".")]
         project: PathBuf,
@@ -742,8 +781,8 @@ fn main() {
 /// Follow `phase` from `from` with one `wait` and exit with its code, its line the last
 /// one on stdout (#376, D-09, D-03, D-04); `None` (a dry run, an abort) returns at once.
 /// The deadline is taken here, when the follow starts: `bound` covers the follow, not the
-/// launch or answer before it (CONTEXT D-09 as amended). Only `wait` passes its `--for`;
-/// start, resume and the gate verbs pass [`wait::WAIT_BOUND`] (D-00b).
+/// launch or answer before it (CONTEXT D-09 as amended). Start, resume and the gate verbs
+/// pass [`wait::WAIT_BOUND`] (D-00b).
 fn follow_and_exit(
     root: &std::path::Path,
     phase: PhaseId,
@@ -754,10 +793,33 @@ fn follow_and_exit(
         return Ok(());
     };
     let outcome = wait::wait(root, phase, &from, std::time::Instant::now() + bound);
-    println!("{}", outcome.line);
+    print_and_exit(&outcome.line, outcome.code)
+}
+
+/// `devflow wait`: wait up to `bound` for `phase`'s next stop from now, print it and exit
+/// with its code. With `json`, stdout is the one object of [`wait::WaitOutcome::json`]
+/// instead of the line; only `wait` has it (56 D-15, D-19).
+fn wait_and_exit(
+    root: &std::path::Path,
+    phase: PhaseId,
+    bound: std::time::Duration,
+    json: bool,
+) -> Result<(), CliError> {
+    let deadline = std::time::Instant::now() + bound;
+    let outcome = wait::wait(root, phase, &wait::WaitFrom::Now, deadline);
+    if json {
+        print_and_exit(&outcome.json(phase).to_string(), outcome.code)
+    } else {
+        print_and_exit(&outcome.line, outcome.code)
+    }
+}
+
+/// Print `text` as the last line of stdout, then exit with `code`; 0 returns.
+fn print_and_exit(text: &str, code: i32) -> Result<(), CliError> {
+    println!("{text}");
     use std::io::Write as _;
     let _ = std::io::stdout().flush();
-    match outcome.code {
+    match code {
         0 => Ok(()),
         code => std::process::exit(code),
     }
@@ -782,6 +844,7 @@ fn run() -> Result<(), CliError> {
             agent,
             mode,
             no_worktree,
+            base,
             dry_run,
             until,
             reviews,
@@ -800,6 +863,7 @@ fn run() -> Result<(), CliError> {
                 agent,
                 mode,
                 worktree,
+                base.as_deref(),
                 dry_run,
                 until,
                 reviews,
@@ -974,12 +1038,13 @@ fn run() -> Result<(), CliError> {
         Command::Wait {
             phase,
             for_,
+            json,
             project,
-        } => follow_and_exit(
+        } => wait_and_exit(
             &project_root(project)?,
             phase,
-            Some(wait::WaitFrom::Now),
             for_.unwrap_or(wait::WAIT_BOUND),
+            json,
         ),
         Command::History {
             phase,
@@ -1025,8 +1090,13 @@ fn run() -> Result<(), CliError> {
             phase,
             delete_unmerged_branch.as_deref(),
         ),
+        // The path as given: `project_root` would turn a directory below the project, or a
+        // linked worktree, into the main checkout, and `init` commits where it runs.
+        Command::Init { base, project } => init::init(&project, base.as_deref()),
         Command::Status { verbose, project } => status(&project_root(project)?, verbose),
-        Command::Doctor { json, project } => doctor(&project_root(project)?, json),
+        Command::Doctor { json, project } => {
+            doctor(&project_root(project.clone())?, &project, json)
+        }
         Command::Pause {
             phase,
             root,

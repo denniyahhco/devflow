@@ -114,6 +114,53 @@ pub(crate) fn scrub_git_redirects(cmd: &mut Command) -> &mut Command {
     cmd
 }
 
+/// A git revision that names one thing, whatever tag or other ref shares a
+/// branch's short name (D-14, #207).
+///
+/// Git reads a bare name as a tag, or as a ref directly under `refs/`, before
+/// it reads it as a branch, and `@` as `HEAD`. So a branch name goes to git as
+/// a revision only through this type, on both sides of a range. A plain name
+/// stays right where git wants a branch name: checkout, branch creation and
+/// deletion.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Revision(String);
+
+impl Revision {
+    /// The local branch `name`: `refs/heads/<name>`.
+    pub fn local_branch(name: &str) -> Self {
+        Self(format!("refs/heads/{name}"))
+    }
+
+    /// The last fetched state of the branch `name` at `origin`:
+    /// `refs/remotes/origin/<name>`.
+    pub fn origin_branch(name: &str) -> Self {
+        Self(format!("refs/remotes/origin/{name}"))
+    }
+
+    /// A commit, by the full object id git printed. Operator text never goes
+    /// here: a branch name passed as a commit is the bare name this type
+    /// exists to rule out (#207).
+    pub fn commit(id: &str) -> Self {
+        Self(id.to_string())
+    }
+
+    /// The text to pass to git.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// The range `<self>..<tip>`: the commits `tip` has and `self` does not.
+    pub fn range_to(&self, tip: &Revision) -> String {
+        format!("{self}..{tip}")
+    }
+}
+
+impl std::fmt::Display for Revision {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
 /// Repository helper bound to a project root.
 #[derive(Debug, Clone)]
 pub struct GitFlow {
@@ -179,8 +226,51 @@ impl GitFlow {
         let branch = format!("{}phase-{}", self.config.feature_prefix, phase.padded());
         info!("creating feature branch: {branch}");
         self.git(["checkout", &self.config.develop])?;
-        self.git(["checkout", "-b", &branch])?;
+        let base = Revision::local_branch(&self.config.develop);
+        self.git(["checkout", "-b", &branch, base.as_str()])?;
         Ok(branch)
+    }
+
+    /// Create a feature branch at `start` and check it out, in one step.
+    ///
+    /// Unlike [`Self::feature_start`] this never checks the base out, so it
+    /// works while a linked worktree holds the base (D-13.2). Returns an error
+    /// if the branch already exists.
+    ///
+    /// Also an error, and nothing changes, when `start` tracks a file that is
+    /// here but ignored: `--no-overwrite-ignore` keeps the operator's file,
+    /// which git replaces without a word by default (#658).
+    pub fn feature_start_at(&self, phase: PhaseId, start: &Revision) -> Result<String, GitError> {
+        let branch = format!("{}phase-{}", self.config.feature_prefix, phase.padded());
+        info!("creating feature branch: {branch} at {start}");
+        self.git([
+            "checkout",
+            "--no-overwrite-ignore",
+            "-b",
+            &branch,
+            start.as_str(),
+        ])?;
+        Ok(branch)
+    }
+
+    /// The commit the local branch `name` points to now (D-13.1).
+    ///
+    /// A run resolves its base once and uses this one commit from then on, so a
+    /// base that moves meanwhile changes nothing. A name that is no local branch
+    /// is an error naming it, also when a tag has that name.
+    pub fn resolve_local_branch(&self, name: &str) -> Result<Revision, GitError> {
+        let commit = format!("{}^{{commit}}", Revision::local_branch(name));
+        let output = git_command(&self.root)
+            .args(["rev-parse", "--verify", "--quiet", &commit])
+            .output()?;
+        let id = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if !output.status.success() || id.is_empty() {
+            return Err(GitError::Command(format!(
+                "cannot resolve the local branch `{name}` to a commit: {}",
+                stderr_or_status(&output)
+            )));
+        }
+        Ok(Revision::commit(&id))
     }
 
     /// Create or reset a feature branch, overwriting it if it already exists.
@@ -188,7 +278,8 @@ impl GitFlow {
         let branch = format!("{}phase-{}", self.config.feature_prefix, phase.padded());
         warn!("force-creating feature branch: {branch}");
         self.git(["checkout", &self.config.develop])?;
-        self.git(["checkout", "-B", &branch])?;
+        let base = Revision::local_branch(&self.config.develop);
+        self.git(["checkout", "-B", &branch, base.as_str()])?;
         Ok(branch)
     }
 
@@ -200,7 +291,10 @@ impl GitFlow {
         let branch = format!("{}phase-{}", self.config.feature_prefix, phase.padded());
         info!("merging feature branch: {branch}");
         self.git(["checkout", &self.config.develop])?;
-        self.git(["merge", "--no-ff", &branch])?;
+        let tip = Revision::local_branch(&branch);
+        // Git's own subject would quote the full ref.
+        let subject = format!("Merge branch '{branch}' into {}", self.config.develop);
+        self.git(["merge", "--no-ff", "-m", &subject, tip.as_str()])?;
         Ok(branch)
     }
 
@@ -208,6 +302,10 @@ impl GitFlow {
     ///
     /// An absent branch is not proof of a merge. Callers must fail closed
     /// rather than treating a deleted or never-created branch as shipped.
+    ///
+    /// Compares the two branches and never a run's recorded fork commit
+    /// (D-13.5): a fork commit is an ancestor of the branch whatever was
+    /// merged.
     pub fn is_merged_into_develop(&self, phase: PhaseId) -> bool {
         let branch = format!("{}phase-{}", self.config.feature_prefix, phase.padded());
         if !self.branch_exists(&branch) {
@@ -215,7 +313,12 @@ impl GitFlow {
         }
 
         git_command(&self.root)
-            .args(["merge-base", "--is-ancestor", &branch, &self.config.develop])
+            .args([
+                "merge-base",
+                "--is-ancestor",
+                Revision::local_branch(&branch).as_str(),
+                Revision::local_branch(&self.config.develop).as_str(),
+            ])
             .output()
             .map(|output| output.status.success())
             .unwrap_or(false)
@@ -229,8 +332,13 @@ impl GitFlow {
     /// [`Self::is_merged_into_develop`], so a caller can ask about the branch a
     /// worktree actually has checked out. An absent branch or trunk is an
     /// error, never `0`: callers deciding whether to delete must fail closed.
+    ///
+    /// Counts from the trunk and never from a run's recorded fork commit
+    /// (D-13.5): a fork commit does not move, so a merge could never bring that
+    /// count to `0`.
     pub fn commits_not_in_develop(&self, branch: &str) -> Result<usize, GitError> {
-        let range = format!("{}..{branch}", self.config.develop);
+        let range =
+            Revision::local_branch(&self.config.develop).range_to(&Revision::local_branch(branch));
         let count = self.git_output(["rev-list", "--count", &range, "--"])?;
         count.trim().parse().map_err(|err| {
             GitError::Command(format!(
@@ -287,9 +395,13 @@ impl GitFlow {
     }
 
     /// Check out an existing branch in the main worktree.
+    ///
+    /// An error, and nothing changes, when the branch tracks a file that is
+    /// here but ignored: `--no-overwrite-ignore` keeps that file, which git
+    /// replaces without a word by default (#658).
     pub fn checkout(&self, branch: &str) -> Result<(), GitError> {
         debug!("checking out branch: {branch}");
-        self.git(["checkout", branch])
+        self.git(["checkout", "--no-overwrite-ignore", branch])
     }
 
     /// Whether the repository has at least one configured remote.
@@ -338,7 +450,8 @@ impl GitFlow {
         keep: &[String],
         err: &mut dyn std::io::Write,
     ) -> Result<Vec<String>, GitError> {
-        let output = self.git_output(["branch", "--merged", &self.config.develop])?;
+        let trunk = Revision::local_branch(&self.config.develop);
+        let output = self.git_output(["branch", "--merged", trunk.as_str()])?;
         // CR-01 (45-REVIEW.md): the configured trunk cannot be the SOLE
         // source of the protected set. Once `config.develop` became the
         // project's configured base (45-01), a base such as
@@ -423,7 +536,10 @@ impl GitFlow {
     /// and last commit dates. Protected branches (main, develop) are excluded.
     pub fn list_feature_branches(&self) -> Result<Vec<BranchInfo>, GitError> {
         let prefix = &self.config.feature_prefix;
-        let branches = self.git_output(["branch", "--format=%(refname:short)"])?;
+        let trunk = Revision::local_branch(&self.config.develop);
+        // Not `:short`: git prints a branch that shares its name with a tag as
+        // `heads/<name>`, which fails the prefix test below.
+        let branches = self.git_output(["branch", "--format=%(refname:lstrip=2)"])?;
         let mut result = Vec::new();
         for name in branches.lines().map(|l| l.trim()) {
             if name.is_empty()
@@ -433,14 +549,11 @@ impl GitFlow {
             {
                 continue;
             }
-            let ahead = self
-                .rev_count(&format!("{dev}..{name}", dev = self.config.develop))
-                .unwrap_or(0);
-            let behind = self
-                .rev_count(&format!("{name}..{dev}", dev = self.config.develop))
-                .unwrap_or(0);
+            let tip = Revision::local_branch(name);
+            let ahead = self.rev_count(&trunk.range_to(&tip)).unwrap_or(0);
+            let behind = self.rev_count(&tip.range_to(&trunk)).unwrap_or(0);
             let last_commit = self
-                .git_output(["log", "-1", "--format=%aI", name])
+                .git_output(["log", "-1", "--format=%aI", tip.as_str()])
                 .map(|s| s.trim().to_string())
                 .unwrap_or_default();
             result.push(BranchInfo {
@@ -538,14 +651,20 @@ pub enum AncestorStatus {
 }
 
 /// Check whether `origin/main` is an ancestor of `HEAD`, against
-/// ALREADY-FETCHED local refs — issues NO `git fetch`. Mirrors
+/// ALREADY-FETCHED local refs — issues NO `git fetch`. The ref is spelled in full, so a
+/// tag or a local branch named `origin/main` is not read for it. Otherwise it mirrors
 /// `scripts/sync-main-to-develop.sh`'s own `git merge-base --is-ancestor
 /// origin/main HEAD` invocation (`:41`), minus the preceding `git fetch`
 /// (`:38`), which mutates `.git/FETCH_HEAD`/tracking refs and would make a
 /// "read-only" preflight false (20d, review: Codex HIGH).
 pub fn origin_main_ancestor_status(project_root: &Path) -> AncestorStatus {
     let ref_exists = git_command(project_root)
-        .args(["rev-parse", "--verify", "--quiet", "origin/main"])
+        .args([
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "refs/remotes/origin/main",
+        ])
         .output()
         .map(|out| out.status.success())
         .unwrap_or(false);
@@ -553,7 +672,12 @@ pub fn origin_main_ancestor_status(project_root: &Path) -> AncestorStatus {
         return AncestorStatus::RefAbsent;
     }
     let is_ancestor = git_command(project_root)
-        .args(["merge-base", "--is-ancestor", "origin/main", "HEAD"])
+        .args([
+            "merge-base",
+            "--is-ancestor",
+            "refs/remotes/origin/main",
+            "HEAD",
+        ])
         .output()
         .map(|out| out.status.success())
         .unwrap_or(false);
@@ -592,6 +716,137 @@ pub fn ref_is_ancestor(project_root: &Path, ancestor: &str, descendant: &str) ->
         AncestorStatus::Ancestor
     } else {
         AncestorStatus::Diverged
+    }
+}
+
+/// What a run's own commits are measured from, as [`measure_start`] found it
+/// (D-13.4). A consumer has to answer all three.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MeasureStart {
+    /// Measure from `revision`. Print `notice` when there is one: it says the
+    /// base branch is gone and the run's fork commit stands in for it.
+    At {
+        /// The commit the count starts from; the base's full ref only where
+        /// git could not say whether the branch exists.
+        revision: Revision,
+        /// What the operator should be told, if anything.
+        notice: Option<String>,
+    },
+    /// Git could not answer, or there is nothing to compare. Treat it as a
+    /// count that could not be taken (`None`), never as zero and never as the
+    /// stop.
+    Unmeasured {
+        /// Why, naming the base.
+        reason: String,
+    },
+    /// D-13.4's stop: the base is deleted, and git says the recorded fork
+    /// commit is no ancestor of the phase branch.
+    Refused {
+        /// What the operator should be told, naming the base and the commit.
+        message: String,
+    },
+}
+
+/// Choose the revision a run's own commits are measured from (D-13.4).
+///
+/// While the branch `base` exists, that is the commit it points to now. Once it
+/// is deleted, it is `fork_commit`, the value of
+/// [`State::base_fork_commit`](crate::state::State::base_fork_commit), as long
+/// as that commit is still an ancestor of `phase_branch`. Both names are plain
+/// branch names.
+///
+/// What a consumer does with the answer: [`MeasureStart::At`] is measured from,
+/// [`MeasureStart::Unmeasured`] is a count that could not be taken (`None`),
+/// and [`MeasureStart::Refused`] stops with its message. As in
+/// `phase_commit_count` (A-06), a git command that could not run answers
+/// nothing, and one that ran and said no does.
+///
+/// This answers only "which commits are the phase's own". It must not decide
+/// whether a branch is merged (D-13.5): a fork commit never moves, so a merge
+/// could not bring that count to zero.
+///
+/// Call it at the point where a count is needed, not earlier: a verdict that
+/// never reads the count must not be stopped by a deleted base.
+///
+/// The revision is a commit id, so a branch deleted after the choice cannot
+/// turn the run's commits into zero. A caller whose text should name the base
+/// names the branch itself.
+pub fn measure_start(
+    project_root: &Path,
+    base: &str,
+    fork_commit: Option<&str>,
+    phase_branch: &str,
+) -> MeasureStart {
+    let base_ref = Revision::local_branch(base);
+    let shown = git_command(project_root)
+        .args(["show-ref", "--verify", "--quiet", base_ref.as_str()])
+        .output();
+    match shown.map(|output| output.status.code()) {
+        Err(err) => {
+            return MeasureStart::Unmeasured {
+                reason: format!("git could not be run to look for the base branch `{base}`: {err}"),
+            };
+        }
+        Ok(Some(0)) => {
+            return match GitFlow::new(project_root).resolve_local_branch(base) {
+                Ok(revision) => MeasureStart::At {
+                    revision,
+                    notice: None,
+                },
+                Err(err) => MeasureStart::Unmeasured {
+                    reason: format!("the base branch `{base}` could not be read: {err}"),
+                },
+            };
+        }
+        Ok(Some(1)) => {}
+        // Git ran and did not say the branch is gone (128 outside a
+        // repository): the caller's own read reports what it finds.
+        Ok(_) => {
+            return MeasureStart::At {
+                revision: base_ref,
+                notice: None,
+            };
+        }
+    }
+
+    let Some(fork) = fork_commit else {
+        return MeasureStart::Unmeasured {
+            reason: format!(
+                "the base branch `{base}` no longer exists and no fork commit was recorded for \
+                 this run"
+            ),
+        };
+    };
+    let unread = |why: String| MeasureStart::Unmeasured {
+        reason: format!(
+            "the base branch `{base}` no longer exists, and whether the recorded fork commit \
+             {fork} is an ancestor of `{phase_branch}` could not be read: {why}"
+        ),
+    };
+    let tip = Revision::local_branch(phase_branch);
+    match git_command(project_root)
+        .args(["merge-base", "--is-ancestor", fork, tip.as_str()])
+        .output()
+    {
+        Err(err) => unread(err.to_string()),
+        Ok(output) => match output.status.code() {
+            Some(0) => MeasureStart::At {
+                revision: Revision::commit(fork),
+                notice: Some(format!(
+                    "the base branch `{base}` no longer exists; measuring this run's work from \
+                     the commit it forked from, {}",
+                    fork.get(..7).unwrap_or(fork)
+                )),
+            },
+            Some(1) => MeasureStart::Refused {
+                message: format!(
+                    "the base branch `{base}` no longer exists, and the commit this run forked \
+                     from, {fork}, is not an ancestor of `{phase_branch}`, so the phase's own \
+                     commits cannot be told apart; restore the branch `{base}` to go on"
+                ),
+            },
+            _ => unread(stderr_or_status(&output)),
+        },
     }
 }
 
@@ -945,6 +1200,155 @@ mod tests {
             .expect("feature_start");
         assert_eq!(branch, "feature/phase-03");
         assert_eq!(current_branch(root), "feature/phase-03");
+    }
+
+    /// The commit `rev` names in `root`, exactly as git reads it.
+    fn rev_parse(root: &Path, rev: &str) -> String {
+        let output = crate::test_support::git_command(root)
+            .args(["rev-parse", "--verify", rev])
+            .output()
+            .expect("rev-parse");
+        assert!(
+            output.status.success(),
+            "git rev-parse {rev} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    }
+
+    /// A helper whose trunk is `base`.
+    fn flow_on(root: &Path, base: &str) -> GitFlow {
+        GitFlow::with_config(
+            root,
+            GitFlowConfig {
+                develop: base.to_string(),
+                ..GitFlowConfig::default()
+            },
+        )
+    }
+
+    /// Put the branch `name`, the tag `name` and `HEAD` (on `develop`) on three
+    /// different commits. The branch is written as a ref, because `git branch`
+    /// refuses the name `@`.
+    fn split_branch_tag_and_head(root: &Path, name: &str) {
+        let branch = format!("refs/heads/{name}");
+        commit_file(root, "on-the-branch.txt");
+        git(root, &["update-ref", &branch, "HEAD"]);
+        commit_file(root, "on-the-tag.txt");
+        git(root, &["update-ref", &format!("refs/tags/{name}"), "HEAD"]);
+        commit_file(root, "on-head.txt");
+    }
+
+    /// D-14 / #207: the fork is cut from the branch the operator named, not from
+    /// a tag with its name, and a base named `@` is not `HEAD`. Control: git
+    /// itself reads the bare name as another commit in each fixture.
+    #[test]
+    fn feature_start_at_uses_the_branch_not_a_same_named_tag() {
+        for name in ["trunk", "@"] {
+            let repo = init_repo();
+            let root = repo.path();
+            split_branch_tag_and_head(root, name);
+            let on_branch = rev_parse(root, &format!("refs/heads/{name}"));
+            let on_tag = rev_parse(root, &format!("refs/tags/{name}"));
+            let on_head = rev_parse(root, "HEAD");
+            assert!(on_branch != on_tag && on_tag != on_head && on_branch != on_head);
+            let bare = rev_parse(root, name);
+            let expected_bare = if name == "@" { &on_head } else { &on_tag };
+            assert_eq!(&bare, expected_bare, "control: the bare name misses");
+
+            let gf = flow_on(root, name);
+            let start = gf.resolve_local_branch(name).expect("resolve the base");
+            assert_eq!(start.as_str(), on_branch, "resolved commit of `{name}`");
+            let branch = gf
+                .feature_start_at(PhaseId::new(7), &start)
+                .expect("feature_start_at");
+            assert_eq!(branch, "feature/phase-07");
+            assert_eq!(
+                rev_parse(root, "refs/heads/feature/phase-07"),
+                on_branch,
+                "`{name}`: the phase branch must fork from the branch's commit"
+            );
+            assert_eq!(current_branch(root), "feature/phase-07");
+        }
+    }
+
+    /// D-13.2: the fork does not check the base out, so a worktree that holds
+    /// the base does not stop it. Control: `feature_start` on the same fixture
+    /// is refused, and git's text names the worktree.
+    #[test]
+    fn feature_start_at_works_while_a_worktree_holds_the_base() {
+        let repo = init_repo();
+        let root = repo.path();
+        git(root, &["branch", "trunk"]);
+        let linked = tempfile::tempdir().unwrap();
+        let worktree = linked.path().join("holds-the-base");
+        git(
+            root,
+            &["worktree", "add", "-q", worktree.to_str().unwrap(), "trunk"],
+        );
+        let gf = flow_on(root, "trunk");
+
+        let refused = gf
+            .feature_start(PhaseId::new(7))
+            .expect_err("control: the base cannot be checked out twice")
+            .to_string();
+        assert!(
+            refused.contains("worktree") && refused.contains("holds-the-base"),
+            "control: {refused}"
+        );
+
+        let start = gf.resolve_local_branch("trunk").expect("resolve");
+        let forked = gf.feature_start_at(PhaseId::new(7), &start);
+        assert!(forked.is_ok(), "{forked:?}");
+        assert_eq!(
+            rev_parse(root, "refs/heads/feature/phase-07"),
+            start.as_str()
+        );
+    }
+
+    /// D-14: the checkout-then-create forms take the base's full ref as the
+    /// start point, so a base named `@` is not `HEAD`. Control: the fixture's
+    /// `HEAD` is another commit.
+    #[test]
+    fn feature_start_forks_from_a_base_named_like_head() {
+        for force in [false, true] {
+            let repo = init_repo();
+            let root = repo.path();
+            split_branch_tag_and_head(root, "@");
+            let on_branch = rev_parse(root, "refs/heads/@");
+            assert_ne!(on_branch, rev_parse(root, "HEAD"), "control");
+            let gf = flow_on(root, "@");
+            let branch = if force {
+                gf.feature_start_force(PhaseId::new(7))
+            } else {
+                gf.feature_start(PhaseId::new(7))
+            }
+            .expect("start");
+            assert_eq!(
+                rev_parse(root, &format!("refs/heads/{branch}")),
+                on_branch,
+                "force: {force}"
+            );
+        }
+    }
+
+    /// D-13.1: a base that is no local branch is an error naming it, also when a
+    /// tag has the name. Control: once the branch exists it resolves.
+    #[test]
+    fn resolve_local_branch_names_a_missing_branch() {
+        let repo = init_repo();
+        let root = repo.path();
+        git(root, &["tag", "trunk"]);
+        let gf = flow(root);
+        let resolved = gf.resolve_local_branch("trunk");
+        assert!(resolved.is_err(), "a tag is not a branch: {resolved:?}");
+        let text = resolved.unwrap_err().to_string();
+        assert!(text.contains("`trunk`"), "{text}");
+        git(root, &["branch", "trunk"]);
+        assert_eq!(
+            gf.resolve_local_branch("trunk").unwrap().as_str(),
+            rev_parse(root, "refs/heads/trunk")
+        );
     }
 
     #[test]
@@ -1377,6 +1781,462 @@ mod tests {
         assert!(gf.commits_not_in_develop("feature/phase-99").is_err());
     }
 
+    /// The refs git reads before `refs/heads/<name>` when it is given `name`:
+    /// a tag, and a ref directly under `refs/`.
+    fn shadowing_refs(name: &str) -> [String; 2] {
+        [format!("refs/tags/{name}"), format!("refs/{name}")]
+    }
+
+    /// The output of a git command that must succeed, trimmed.
+    fn git_text(root: &Path, args: &[&str]) -> String {
+        let output = crate::test_support::git_command(root)
+            .args(args)
+            .output()
+            .expect("spawn git");
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    }
+
+    /// D-14 / #207: a ref that shares the phase branch's name and sits on the
+    /// base's tip must not make unmerged work read as merged. Control: the bare
+    /// name in the same fixture does read as merged.
+    #[test]
+    fn a_tag_named_like_the_phase_branch_does_not_read_as_merged() {
+        let branch = "feature/phase-08";
+        for shadow in shadowing_refs(branch) {
+            let repo = init_repo();
+            let root = repo.path();
+            let gf = flow(root);
+            gf.feature_start(PhaseId::new(8)).expect("start");
+            commit_file(root, "one.txt");
+            commit_file(root, "two.txt");
+            git(root, &["checkout", "-q", "develop"]);
+            git(root, &["update-ref", &shadow, "refs/heads/develop"]);
+            // `git` asserts exit 0: the bare name is an ancestor of develop.
+            git(root, &["merge-base", "--is-ancestor", branch, "develop"]);
+
+            assert!(
+                !gf.is_merged_into_develop(PhaseId::new(8)),
+                "{shadow}: the branch has two unmerged commits"
+            );
+            assert_eq!(gf.commits_not_in_develop(branch).unwrap(), 2, "{shadow}");
+
+            git(
+                root,
+                &["merge", "-q", "--ff-only", "refs/heads/feature/phase-08"],
+            );
+            assert!(gf.is_merged_into_develop(PhaseId::new(8)), "{shadow}");
+            assert_eq!(gf.commits_not_in_develop(branch).unwrap(), 0, "{shadow}");
+        }
+    }
+
+    /// D-14 / #207: a ref that shares the base's name and sits on the phase
+    /// branch's tip must not hide the phase's commits. Control: the bare range
+    /// in the same fixture counts none.
+    #[test]
+    fn a_tag_named_like_the_base_does_not_change_the_count() {
+        for shadow in shadowing_refs("trunk") {
+            let repo = init_repo();
+            let root = repo.path();
+            git(root, &["branch", "trunk"]);
+            let gf = flow_on(root, "trunk");
+            gf.feature_start(PhaseId::new(8)).expect("start");
+            commit_file(root, "one.txt");
+            commit_file(root, "two.txt");
+            git(
+                root,
+                &["update-ref", &shadow, "refs/heads/feature/phase-08"],
+            );
+            assert_eq!(
+                git_text(root, &["rev-list", "--count", "trunk..feature/phase-08"]),
+                "0",
+                "control: {shadow}"
+            );
+
+            assert_eq!(
+                gf.commits_not_in_develop("feature/phase-08").unwrap(),
+                2,
+                "{shadow}"
+            );
+            assert!(!gf.is_merged_into_develop(PhaseId::new(8)), "{shadow}");
+        }
+    }
+
+    /// D-14 / Pitfall 6: git prints a branch that shares its name with a tag as
+    /// `heads/<name>`, which hid it from the list. The entry carries the plain
+    /// name and the branch's own counts and date. Control: the same listing
+    /// format prints the longer name, and the tag sits on the base's tip.
+    #[test]
+    fn feature_branches_are_listed_when_a_tag_shares_their_name() {
+        let repo = init_repo();
+        let root = repo.path();
+        let gf = flow(root);
+        gf.feature_start(PhaseId::new(12)).expect("start");
+        commit_file(root, "one.txt");
+        std::fs::write(root.join("two.txt"), "two").unwrap();
+        git(root, &["add", "two.txt"]);
+        git(
+            root,
+            &[
+                "commit",
+                "-q",
+                "-m",
+                "two",
+                "--date",
+                "2001-02-03T04:05:06Z",
+            ],
+        );
+        git(root, &["checkout", "-q", "develop"]);
+        commit_file(root, "develop-only.txt");
+        git(root, &["tag", "feature/phase-12", "develop"]);
+        git(root, &["tag", "develop", "refs/heads/feature/phase-12"]);
+        let short = git_text(root, &["branch", "--format=%(refname:short)"]);
+        assert!(
+            short.lines().any(|line| line == "heads/feature/phase-12"),
+            "control: {short}"
+        );
+
+        let branches = gf.list_feature_branches().unwrap();
+        let names: Vec<&str> = branches.iter().map(|b| b.name.as_str()).collect();
+        assert_eq!(names, ["feature/phase-12"]);
+        assert_eq!((branches[0].ahead, branches[0].behind), (2, 1));
+        assert!(
+            branches[0].last_commit.starts_with("2001-02-03T04:05:06"),
+            "{}",
+            branches[0].last_commit
+        );
+    }
+
+    /// D-14: a tag with the base's name on an unmerged branch's tip must not
+    /// make the sweep delete that branch. Controls: the bare name lists it as
+    /// merged, and a branch that is merged is still swept.
+    #[test]
+    fn cleanup_merged_keeps_an_unmerged_branch_when_a_tag_shares_the_base_name() {
+        let repo = init_repo();
+        let root = repo.path();
+        git(root, &["branch", "trunk"]);
+        git(root, &["branch", "swept-merged"]);
+        git(root, &["checkout", "-q", "-b", "unmerged", "trunk"]);
+        commit_file(root, "unmerged.txt");
+        git(root, &["checkout", "-q", "develop"]);
+        git(root, &["tag", "trunk", "unmerged"]);
+        let bare = git_text(root, &["branch", "--merged", "trunk"]);
+        assert!(bare.contains("unmerged"), "control: {bare}");
+
+        let gf = flow_on(root, "trunk");
+        let deleted = gf.cleanup_merged().expect("cleanup");
+        assert_eq!(deleted, vec!["swept-merged".to_string()]);
+        assert!(gf.branch_exists("unmerged") && gf.branch_exists("trunk"));
+    }
+
+    /// D-14: the merge takes the phase branch, not a tag with its name. Control:
+    /// the tag sits on another commit, whose file must not arrive.
+    #[test]
+    fn merge_takes_the_phase_branch_not_a_same_named_tag() {
+        let repo = init_repo();
+        let root = repo.path();
+        let gf = flow(root);
+        git(root, &["checkout", "-q", "-b", "elsewhere"]);
+        commit_file(root, "from-the-tag.txt");
+        git(root, &["tag", "feature/phase-08"]);
+        git(root, &["checkout", "-q", "develop"]);
+        gf.feature_start(PhaseId::new(8)).expect("start");
+        commit_file(root, "from-the-branch.txt");
+
+        gf.merge_feature_into_develop(PhaseId::new(8))
+            .expect("merge");
+        assert_eq!(current_branch(root), "develop");
+        assert!(root.join("from-the-branch.txt").exists());
+        assert_eq!(
+            git_text(root, &["log", "-1", "--format=%s"]),
+            "Merge branch 'feature/phase-08' into develop",
+            "the full ref must not leak into the merge subject"
+        );
+        assert!(!root.join("from-the-tag.txt").exists());
+    }
+
+    const PHASE_BRANCH: &str = "feature/phase-08";
+
+    /// A phase branch two commits ahead of the base `trunk`, with `HEAD` on
+    /// `develop`. Returns the repository and the commit the phase forked from.
+    fn forked_phase() -> (TempDir, String) {
+        let repo = init_repo();
+        let root = repo.path();
+        git(root, &["checkout", "-q", "-b", "trunk"]);
+        commit_file(root, "on-trunk.txt");
+        let fork = rev_parse(root, "refs/heads/trunk");
+        git(root, &["checkout", "-q", "-b", PHASE_BRANCH]);
+        commit_file(root, "one.txt");
+        commit_file(root, "two.txt");
+        git(root, &["checkout", "-q", "develop"]);
+        (repo, fork)
+    }
+
+    /// Rebuild the phase branch on `develop`, so `trunk`'s commit is no longer
+    /// an ancestor of it.
+    fn rebase_phase_off_trunk(root: &Path) {
+        git(
+            root,
+            &["rebase", "-q", "--onto", "develop", "trunk", PHASE_BRANCH],
+        );
+        git(root, &["checkout", "-q", "develop"]);
+    }
+
+    /// The revision and notice of an `At` answer.
+    fn measured_at(start: MeasureStart) -> (Revision, Option<String>) {
+        match start {
+            MeasureStart::At { revision, notice } => (revision, notice),
+            other => panic!("expected At, got {other:?}"),
+        }
+    }
+
+    /// The reason of an `Unmeasured` answer.
+    fn unmeasured(start: MeasureStart) -> String {
+        match start {
+            MeasureStart::Unmeasured { reason } => reason,
+            other => panic!("expected Unmeasured, got {other:?}"),
+        }
+    }
+
+    /// The message of a `Refused` answer.
+    fn refused(start: MeasureStart) -> String {
+        match start {
+            MeasureStart::Refused { message } => message,
+            other => panic!("expected Refused, got {other:?}"),
+        }
+    }
+
+    /// D-13.4: while the base branch exists it is the start, as the commit it
+    /// points to now, with no notice; the recorded fork commit and a tag with
+    /// the base's name do not matter. Control: the tag, the fork commit and the
+    /// base sit on three commits.
+    #[test]
+    fn measure_start_prefers_the_base_branch_while_it_exists() {
+        let (repo, fork) = forked_phase();
+        let root = repo.path();
+        git(root, &["checkout", "-q", "trunk"]);
+        commit_file(root, "trunk-moved.txt");
+        git(root, &["checkout", "-q", "develop"]);
+        git(root, &["tag", "trunk", PHASE_BRANCH]);
+        let base = rev_parse(root, "refs/heads/trunk");
+        let tag = rev_parse(root, "trunk");
+        assert!(base != fork && base != tag && tag != fork, "control");
+
+        for recorded in [None, Some(fork.as_str())] {
+            assert_eq!(
+                measure_start(root, "trunk", recorded, PHASE_BRANCH),
+                MeasureStart::At {
+                    revision: Revision::commit(&base),
+                    notice: None,
+                },
+                "recorded: {recorded:?}"
+            );
+        }
+    }
+
+    /// D-13.4 (review R8): the choice is a commit, so a base deleted after it
+    /// still gives the count it gave before. Control: the range that starts at
+    /// the base's ref fails once the branch is gone.
+    #[test]
+    fn measure_start_still_counts_after_the_base_is_deleted() {
+        let (repo, fork) = forked_phase();
+        let root = repo.path();
+        let tip = Revision::local_branch(PHASE_BRANCH);
+        let count = |start: &Revision| {
+            let output = crate::test_support::git_command(root)
+                .args(["rev-list", "--count", &start.range_to(&tip)])
+                .output()
+                .expect("rev-list");
+            output
+                .status
+                .success()
+                .then(|| String::from_utf8_lossy(&output.stdout).trim().to_string())
+        };
+        let (chosen, _) = measured_at(measure_start(root, "trunk", Some(&fork), PHASE_BRANCH));
+        assert_eq!(count(&chosen).as_deref(), Some("2"));
+
+        git(root, &["branch", "-D", "trunk"]);
+        assert_eq!(
+            count(&Revision::local_branch("trunk")),
+            None,
+            "control: the ref's name no longer starts a range"
+        );
+        assert_eq!(count(&chosen).as_deref(), Some("2"));
+    }
+
+    /// D-13.4: with the base gone, the recorded fork commit is the start and the
+    /// notice names the deleted base and the commit. A tag with the base's name
+    /// does not stand in for the branch.
+    #[test]
+    fn measure_start_falls_back_to_the_fork_commit_with_a_notice() {
+        let (repo, fork) = forked_phase();
+        let root = repo.path();
+        git(root, &["branch", "-D", "trunk"]);
+        git(root, &["tag", "trunk", PHASE_BRANCH]);
+
+        let (revision, notice) =
+            measured_at(measure_start(root, "trunk", Some(&fork), PHASE_BRANCH));
+        assert_eq!(revision, Revision::commit(&fork));
+        let notice = notice.expect("a notice");
+        assert!(
+            notice.contains("`trunk`") && notice.contains(&fork[..7]) && !notice.contains(&fork),
+            "{notice}"
+        );
+    }
+
+    /// D-13.4: with the base gone and the phase branch rebuilt elsewhere, the
+    /// fork commit says nothing about the phase's commits, so this stops.
+    /// Control: before the rebuild the same call measures.
+    #[test]
+    fn measure_start_refuses_after_a_rebase() {
+        let (repo, fork) = forked_phase();
+        let root = repo.path();
+        rebase_phase_off_trunk(root);
+        // The base still exists: no stop.
+        measured_at(measure_start(root, "trunk", Some(&fork), PHASE_BRANCH));
+
+        git(root, &["branch", "-D", "trunk"]);
+        let message = refused(measure_start(root, "trunk", Some(&fork), PHASE_BRANCH));
+        assert!(
+            message.contains("`trunk`") && message.contains(&fork),
+            "{message}"
+        );
+    }
+
+    /// D-13.4: a state an older binary wrote has no fork commit, so a deleted
+    /// base leaves nothing to compare: not measured, and not the stop.
+    #[test]
+    fn measure_start_is_unmeasured_without_a_fork_commit() {
+        let (repo, _) = forked_phase();
+        let root = repo.path();
+        git(root, &["branch", "-D", "trunk"]);
+        let reason = unmeasured(measure_start(root, "trunk", None, PHASE_BRANCH));
+        assert!(
+            reason.contains("`trunk`") && reason.contains("no fork commit was recorded"),
+            "{reason}"
+        );
+    }
+
+    /// A-06: a git child that could not start answers nothing. Same fixture as
+    /// `phase_commit_count_reports_none_when_git_cannot_run`.
+    #[test]
+    fn measure_start_is_unmeasured_when_git_cannot_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let unspawnable_root = dir.path().join("this-directory-does-not-exist");
+        assert!(!unspawnable_root.exists(), "the fixture depends on this");
+        let id = "0123456789abcdef0123456789abcdef01234567";
+        for recorded in [None, Some(id)] {
+            let reason = unmeasured(measure_start(
+                &unspawnable_root,
+                "trunk",
+                recorded,
+                PHASE_BRANCH,
+            ));
+            assert!(reason.contains("`trunk`"), "{reason}");
+        }
+    }
+
+    /// A-06: `merge-base` exits 128 for an id that names no object. Git did not
+    /// say "no ancestor", so this is not the stop. Control: the rebuilt branch,
+    /// where it exits 1, is Refused.
+    #[test]
+    fn measure_start_is_unmeasured_when_the_fork_commit_cannot_be_read() {
+        let (repo, fork) = forked_phase();
+        let root = repo.path();
+        rebase_phase_off_trunk(root);
+        git(root, &["branch", "-D", "trunk"]);
+        let absent = "0123456789abcdef0123456789abcdef01234567";
+        let reason = unmeasured(measure_start(root, "trunk", Some(absent), PHASE_BRANCH));
+        assert!(
+            reason.contains("`trunk`") && reason.contains(absent),
+            "{reason}"
+        );
+
+        refused(measure_start(root, "trunk", Some(&fork), PHASE_BRANCH));
+    }
+
+    /// Outside a repository `show-ref` runs and exits 128. That is no word that
+    /// the branch is gone, so the base's ref stays the start and the read that
+    /// follows reports what it finds. Control: inside a repository the same
+    /// call returns a commit id.
+    #[test]
+    fn measure_start_outside_a_repository_keeps_the_base_ref() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = "0123456789abcdef0123456789abcdef01234567";
+        for recorded in [None, Some(id)] {
+            assert_eq!(
+                measure_start(dir.path(), "trunk", recorded, PHASE_BRANCH),
+                MeasureStart::At {
+                    revision: Revision::local_branch("trunk"),
+                    notice: None,
+                },
+                "recorded: {recorded:?}"
+            );
+        }
+        let (repo, fork) = forked_phase();
+        let (inside, _) = measured_at(measure_start(repo.path(), "trunk", None, PHASE_BRANCH));
+        assert_eq!(inside, Revision::commit(&fork));
+    }
+
+    /// T-az5-01 (#658): the fork of a `--no-worktree` run and the checkout that undoes one are
+    /// refused when they would replace a file that is ignored here and tracked there. The file
+    /// keeps its bytes, HEAD stays and no branch is made. Control: without such a file both work.
+    #[test]
+    fn a_checkout_keeps_an_ignored_file_the_target_tracks() {
+        let phase = PhaseId::new(12);
+        let alternate = Revision::local_branch("alternate");
+        for (rules, kept) in [
+            (".gitignore", "settings"),
+            (".git/info/exclude", "settings"),
+            // A directory where the target has a file.
+            (".gitignore", "settings/notes"),
+        ] {
+            let repo = init_repo();
+            let root = repo.path();
+            git(root, &["checkout", "-q", "-b", "alternate"]);
+            commit_file(root, "settings");
+            git(root, &["checkout", "-q", "develop"]);
+            std::fs::write(root.join(rules), "settings\n").unwrap();
+            git(root, &["add", "."]);
+            git(root, &["commit", "-q", "--allow-empty", "-m", "rules"]);
+            let kept = root.join(kept);
+            std::fs::create_dir_all(kept.parent().unwrap()).unwrap();
+            std::fs::write(&kept, "mine\n").unwrap();
+
+            let fork = |flow: GitFlow| flow.feature_start_at(phase, &alternate).map(|_| ());
+            let restore = |flow: GitFlow| flow.checkout("alternate");
+            for name in ["fork", "restore"] {
+                let result = match name {
+                    "fork" => fork(flow(root)),
+                    _ => restore(flow(root)),
+                };
+                assert_eq!(
+                    std::fs::read_to_string(&kept).ok().as_deref(),
+                    Some("mine\n"),
+                    "the {name} replaced the ignored file, with the rule in {rules}"
+                );
+                let refusal = result.expect_err(name).to_string();
+                assert!(refusal.contains("settings"), "{name}: {refusal}");
+                assert_eq!(current_branch(root), "develop", "{name}");
+                assert!(!flow(root).branch_exists("feature/phase-12"), "{name}");
+            }
+
+            let in_the_way = root.join("settings");
+            if in_the_way.is_dir() {
+                std::fs::remove_dir_all(in_the_way).unwrap();
+            } else {
+                std::fs::remove_file(in_the_way).unwrap();
+            }
+            restore(flow(root)).unwrap();
+            fork(flow(root)).unwrap();
+            assert_eq!(current_branch(root), "feature/phase-12");
+        }
+    }
+
     #[test]
     fn merge_of_missing_branch_is_an_error() {
         let repo = init_repo();
@@ -1580,6 +2440,32 @@ mod tests {
         let head_sha = String::from_utf8_lossy(&head.stdout).trim().to_string();
         git(root, &["update-ref", "refs/remotes/origin/main", &head_sha]);
         assert_eq!(origin_main_ancestor_status(root), AncestorStatus::Ancestor);
+    }
+
+    /// IN-03 (#655): a tag or a local branch named `origin/main` is not the remote-tracking
+    /// branch, neither in place of a missing one nor before a diverged one.
+    #[test]
+    fn origin_main_ancestor_status_reads_only_the_remote_tracking_branch() {
+        for shadow in ["refs/tags/origin/main", "refs/heads/origin/main"] {
+            let repo = init_repo();
+            let root = repo.path();
+            git(root, &["update-ref", shadow, "HEAD"]);
+            assert_eq!(
+                origin_main_ancestor_status(root),
+                AncestorStatus::RefAbsent,
+                "{shadow}"
+            );
+
+            git(root, &["checkout", "-q", "-b", "aside"]);
+            commit_file(root, "aside.txt");
+            git(root, &["update-ref", "refs/remotes/origin/main", "aside"]);
+            git(root, &["checkout", "-q", "develop"]);
+            assert_eq!(
+                origin_main_ancestor_status(root),
+                AncestorStatus::Diverged,
+                "{shadow}"
+            );
+        }
     }
 
     // -----------------------------------------------------------------

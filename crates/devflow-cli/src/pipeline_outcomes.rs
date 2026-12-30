@@ -22,8 +22,10 @@ use crate::pipeline_launch::{
     recorded_canary_refusal, with_stop_token,
 };
 use crate::review::{ReviewFact, ReviewSummary, RoundEnd};
+use crate::run_ownership::recorded_branch;
 pub(crate) use devflow_core::gates::render_gate_context;
 use devflow_core::gates::{GateAction, GateDecision, GateFile, GateKind, GateLabel, GateResponse};
+use devflow_core::git::{MeasureStart, measure_start};
 use devflow_core::gsd_reader::{self, GsdStatus, ReaderFailure, StatusReport};
 use devflow_core::mode::{self, Mode};
 use devflow_core::phase_id::PhaseId;
@@ -346,6 +348,7 @@ fn rate_limit_gate_context_with(
         None,
         &stage_failure_context(phase, stage, &lead, reason),
         reset_at.is_some(),
+        None,
     )
 }
 
@@ -1381,7 +1384,12 @@ pub(crate) fn step_phrase(step: &Step) -> &'static str {
         Step::GapLoop => {
             "runs the gap loop (Plan `--gaps`, then Code's gaps-only pass, then Validate)"
         }
-        Step::Reverify => "relaunches Code for a re-verify pass, then Validate",
+        // #655: `reverify_route` reads the plans only once the step runs, so the words
+        // name each of its three ways.
+        Step::Reverify => {
+            "relaunches Code (plans not yet executed, else a re-verify pass), then Validate, or \
+             opens a gate if the plans cannot be read"
+        }
         Step::Reopen => "opens a new gate with the fresh evidence",
         Step::Quick(_) => "runs `/gsd-quick` with the note, then Validate",
         Step::VerifyWork(_) => {
@@ -1430,13 +1438,109 @@ pub(crate) fn relaunch_now_without_reset_phrase(stage: Stage) -> String {
     format!("relaunches the {stage} stage now on the same agent")
 }
 
-/// The approve clause of every verification gate (U10): the rule, not a row.
-/// An approve is routed on GSD's status read when the supervisor picks it up
-/// (D-45 rule 2), so a route chosen from the evidence the gate was opened over
-/// could name one the approve does not run.
-const VERIFICATION_APPROVE_RULE: &str = "reads GSD's verification status again and finishes \
-     the run only on `passed` with a Validate pass on this commit over a clean tree, otherwise \
-     taking the route the fresh read names";
+/// The approve clause of a verification gate no GSD status decides (U10, reworded
+/// by #541): a failed read, and the gaps Plan gate, whose site reads none. It is
+/// the rule, not a row, and does not read as accepting the result.
+const VERIFICATION_APPROVE_RULE: &str = "does not accept this result; it reads GSD's status \
+     again and continues from what it finds, and the run finishes only on `passed` with a \
+     Validate pass on this commit over a clean tree";
+
+/// [`VERIFICATION_APPROVE_RULE`] in a few words, for the gate file's own key.
+const VERIFICATION_APPROVE_RULE_SHORT: &str =
+    "approve reads GSD's status again; it does not accept this result";
+
+/// What an approve of a verification gate does, in the two lengths a gate file
+/// holds (Phase 56 D-22).
+struct ApproveText {
+    /// The approve clause of the way-on sentence.
+    clause: String,
+    /// The same in a few words, for the gate file's `approve_clause` key.
+    short: String,
+}
+
+/// The approve text of a verification gate of `kind` opened over `evidence`
+/// (#541, D-20): GSD's status in plain words, then what [`next_step`] runs for an
+/// approve over that evidence, in [`step_phrase`]'s words where they say all of
+/// it. The clause ends with D-21's note, because the approve is routed on a fresh
+/// read (D-45 rule 2).
+///
+/// `kind` decides one thing. A `failure_cap` gate keeps its own context over a
+/// reviewer change ([`validate_gate_opening`]), so it lists no changed file and
+/// [`approve_route`] reopens rather than acknowledge versions nobody was shown
+/// (D-25). Every other gate over that evidence is the review's own, which lists
+/// them.
+fn approve_text(kind: GateKind, evidence: &Evidence) -> ApproveText {
+    let Some(status) = evidence.status() else {
+        return ApproveText {
+            clause: VERIFICATION_APPROVE_RULE.to_string(),
+            short: VERIFICATION_APPROVE_RULE_SHORT.to_string(),
+        };
+    };
+    let step = next_step(Trigger::Approve(evidence));
+    let phrase = step_phrase(&step);
+    let (runs, short) = match &step {
+        Step::Finish(_) if matches!(evidence.review, ReviewFact::BlockingAtCap(_)) => (
+            format!("{phrase}, overriding the findings"),
+            "finishes the run, overriding the findings",
+        ),
+        Step::GapLoop => (
+            "runs a gap-closure pass (Plan `--gaps`, Code `--gaps-only`, then Validate) and \
+             does not finish the run"
+                .to_string(),
+            "runs a gap-closure pass; it does not finish the run",
+        ),
+        Step::Reverify => (
+            phrase.to_string(),
+            "relaunches Code (plans not yet executed, else a re-verify pass), or opens a gate if \
+             the plans cannot be read",
+        ),
+        Step::Reopen => (phrase.to_string(), "opens a new gate; it does not sign off"),
+        Step::Review { acknowledge } if acknowledge.is_empty() => {
+            (phrase.to_string(), "runs the external review round")
+        }
+        Step::Review { .. } if kind == GateKind::FailureCap => (
+            "opens a new gate that lists the changed reviewer files, whose approve runs the \
+             review round with the changed files acknowledged"
+                .to_string(),
+            "opens a new gate that lists the changed reviewer files",
+        ),
+        Step::Review { .. } => (
+            format!("{phrase}, with the changed files acknowledged"),
+            "runs the external review round with the changed files acknowledged",
+        ),
+        Step::ReviewFix(_) => (
+            phrase.to_string(),
+            "fixes the review's findings, then runs Validate",
+        ),
+        Step::Finish(_)
+        | Step::Gate
+        | Step::ValidateAgain
+        | Step::Quick(_)
+        | Step::VerifyWork(_)
+        | Step::End => (phrase.to_string(), phrase),
+    };
+    let reads = match status {
+        GsdStatus::Passed if evidence.agent_pass_on_head => "",
+        GsdStatus::Passed => ", but no Validate pass counts on this commit",
+        GsdStatus::GapsFound => " (gaps remain)",
+        GsdStatus::Stale => " (the report is out of date)",
+        GsdStatus::Missing => " (there is no report)",
+        GsdStatus::HumanNeeded => " (a person must sign off)",
+    };
+    ApproveText {
+        clause: format!(
+            "GSD's status is `{}`{reads}, so approve {runs} (approve reads GSD's status again; \
+             if it has changed, the new status decides)",
+            gsd_status_name(status)
+        ),
+        short: format!("approve {short}"),
+    }
+}
+
+/// [`approve_text`]'s short form, for a gate file's `approve_clause` key.
+pub(crate) fn approve_short_form(kind: GateKind, evidence: &Evidence) -> String {
+    approve_text(kind, evidence).short
+}
 
 /// The note a reject's route is rendered with: any non-empty note takes the
 /// route a reject with a note takes, and no route's description quotes it.
@@ -1447,7 +1551,8 @@ const RENDERED_NOTE: &str = "the operator's note";
 /// and that abort ends the run. Rendered from [`approve_route_by_kind`] and
 /// [`reject_route_by_kind`] over the kind and `canary_refusal`, the run's
 /// recorded delivery canary refusal, except that a verification gate's approve
-/// clause states the finish rule (U10). Approve and reject on a stage-failure
+/// clause comes from the evidence it opened over ([`approve_text`], #541), or
+/// states the general rule where its site read none (U10). Approve and reject on a stage-failure
 /// gate under a refusing canary are the same route, so they share one clause.
 /// The kinds [`crate::gate_signoff::signoff_listed_for`] names also carry the
 /// sign-off answer's verify-work route (#484).
@@ -1458,21 +1563,33 @@ pub(crate) fn way_on_sentence(
     stage: Stage,
     canary_refusal: Option<&str>,
 ) -> String {
-    way_on_sentence_for(kind, phase, stage, canary_refusal, true)
+    way_on_sentence_for(kind, (phase, stage), canary_refusal, true, None)
+}
+
+/// [`way_on_sentence`] for a verification gate at Validate opened over
+/// `evidence`.
+#[cfg(test)]
+fn way_on_sentence_over(kind: GateKind, phase: PhaseId, evidence: &Evidence) -> String {
+    way_on_sentence_for(kind, (phase, Stage::Validate), None, true, Some(evidence))
 }
 
 /// [`way_on_sentence`], told whether the limit's reset is known: a rate-limit gate
 /// whose denial named none relaunches with no claim about a limit (#584 item 2,
-/// re-review 3), as `devflow gate approve` prints it.
+/// re-review 3), as `devflow gate approve` prints it. `evidence` is what a
+/// verification gate opened over, `None` where its site read none: the approve
+/// clause then states the general rule. No other family reads it.
 fn way_on_sentence_for(
     kind: GateKind,
-    phase: PhaseId,
-    stage: Stage,
+    (phase, stage): (PhaseId, Stage),
     canary_refusal: Option<&str>,
     reset_known: bool,
+    evidence: Option<&Evidence>,
 ) -> String {
     let approve = match answer_family(Some(kind)) {
-        AnswerFamily::Verification => Some(VERIFICATION_APPROVE_RULE.to_string()),
+        AnswerFamily::Verification => Some(evidence.map_or_else(
+            || VERIFICATION_APPROVE_RULE.to_string(),
+            |evidence| approve_text(kind, evidence).clause,
+        )),
         AnswerFamily::StageFailure
         | AnswerFamily::RateLimit
         | AnswerFamily::Preflight
@@ -1545,19 +1662,33 @@ pub(crate) fn lead_with_way_on(
     canary_refusal: Option<&str>,
     cause: &str,
 ) -> String {
-    lead_with_way_on_for(kind, at, canary_refusal, cause, true)
+    lead_with_way_on_for(kind, at, canary_refusal, cause, true, None)
 }
 
-/// [`lead_with_way_on`] with [`way_on_sentence_for`]'s `reset_known`.
+/// [`lead_with_way_on`] for a verification gate opened over `evidence`, whose
+/// approve clause says what an approve over it runs ([`approve_text`], #541).
+pub(crate) fn lead_with_way_on_over(
+    kind: GateKind,
+    at: (PhaseId, Stage),
+    canary_refusal: Option<&str>,
+    evidence: &Evidence,
+    cause: &str,
+) -> String {
+    lead_with_way_on_for(kind, at, canary_refusal, cause, true, Some(evidence))
+}
+
+/// [`lead_with_way_on`] with [`way_on_sentence_for`]'s `reset_known` and
+/// `evidence`.
 fn lead_with_way_on_for(
     kind: GateKind,
     at: (PhaseId, Stage),
     canary_refusal: Option<&str>,
     cause: &str,
     reset_known: bool,
+    evidence: Option<&Evidence>,
 ) -> String {
     const MARKER: &str = "[never-silent] ";
-    let sentence = way_on_sentence_for(kind, at.0, at.1, canary_refusal, reset_known);
+    let sentence = way_on_sentence_for(kind, at, canary_refusal, reset_known, evidence);
     let (lead, rest) = match cause.strip_prefix(MARKER) {
         Some(rest) => (format!("{MARKER}{sentence}"), rest),
         None => (sentence, cause),
@@ -1787,16 +1918,63 @@ fn tree_entries(evidence_root: &Path) -> Result<Vec<(String, String)>, String> {
 /// pinned on (`core.quotePath=true`) whatever the user or the repository
 /// configures, so a path git quotes (a non-ASCII or non-UTF-8 name, a quote, a
 /// backslash, a control character) keeps its quotes and every unquoted path is
-/// plain ASCII.
-fn raw_tree_entries(evidence_root: &Path) -> Result<Vec<(String, String)>, String> {
-    let output = devflow_core::git::hermetic_command("git", evidence_root)
-        .args([
-            "-c",
-            "core.quotePath=true",
-            "status",
-            "--porcelain",
-            "--untracked-files=all",
-        ])
+/// plain ASCII, as [`validate_artifacts_to_commit`] and [`read_tree`] need it.
+/// To ask git about a path or to name a file, use [`exact_tree_entries`].
+pub(crate) fn raw_tree_entries(evidence_root: &Path) -> Result<Vec<(String, String)>, String> {
+    let status = porcelain_status(evidence_root, false)?;
+    Ok(String::from_utf8_lossy(&status)
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(status_entry)
+        .collect())
+}
+
+/// The entries of [`raw_tree_entries`] with each path as git has it, without quotes and
+/// escapes, and of a rename or a copy the new path alone (#659). A name that is not UTF-8 is
+/// read with replacement characters.
+pub(crate) fn exact_tree_entries(evidence_root: &Path) -> Result<Vec<(String, String)>, String> {
+    let status = porcelain_status(evidence_root, true)?;
+    let mut fields = status.split(|byte| *byte == 0);
+    let mut entries = Vec::new();
+    while let Some(field) = fields.next() {
+        if field.is_empty() {
+            continue;
+        }
+        let entry = status_entry(&String::from_utf8_lossy(field));
+        if entry.0.contains(['R', 'C']) {
+            // The next field is the path it was.
+            fields.next();
+        }
+        entries.push(entry);
+    }
+    Ok(entries)
+}
+
+/// `<columns> <path>`, one entry of `git status --porcelain`, as its two parts.
+fn status_entry(entry: &str) -> (String, String) {
+    let columns = entry.get(..2).unwrap_or("");
+    (
+        columns.to_string(),
+        entry.get(3..).unwrap_or(entry).to_string(),
+    )
+}
+
+/// The output of `git status --porcelain --untracked-files=all`, with `-z` where `exact`, or
+/// git's error. Git may not refresh the index for it, because `doctor` reads only.
+fn porcelain_status(evidence_root: &Path, exact: bool) -> Result<Vec<u8>, String> {
+    let mut command = devflow_core::git::hermetic_command("git", evidence_root);
+    command.args([
+        "--no-optional-locks",
+        "-c",
+        "core.quotePath=true",
+        "status",
+        "--porcelain",
+        "--untracked-files=all",
+    ]);
+    if exact {
+        command.arg("-z");
+    }
+    let output = command
         .output()
         .map_err(|error| format!("git status could not run: {error}"))?;
     if !output.status.success() {
@@ -1806,12 +1984,7 @@ fn raw_tree_entries(evidence_root: &Path) -> Result<Vec<(String, String)>, Strin
             String::from_utf8_lossy(&output.stderr).trim()
         ));
     }
-    Ok(String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .filter(|line| !line.trim().is_empty())
-        .map(|line| (line.get(..2).unwrap_or(""), line.get(3..).unwrap_or(line)))
-        .map(|(xy, path)| (xy.to_string(), path.to_string()))
-        .collect())
+    Ok(output.stdout)
 }
 
 /// The status columns of an entry DevFlow may commit for a passing Validate:
@@ -2209,8 +2382,8 @@ fn emit_verification_read(
 /// with a build installed to a separate root while the gate waits, then answer
 /// with `devflow gate signoff N --stage validate --gate-id <this gate's id> --note
 /// "<sign-offs done and results>"`, which runs `/gsd-verify-work` with the note
-/// and Validate again; if GSD then reads `stale`, the re-verify pass runs before
-/// the gate opens (#389). The context is written before the gate's id exists, so
+/// and Validate again; if GSD then reads `stale`, Code runs before the gate opens
+/// (#389, [`Step::Reverify`]). The context is written before the gate's id exists, so
 /// it holds a slot and names `devflow wait` and `devflow status`, which print the
 /// command with the id filled in (R2-M5). It names `gate signoff` (#484, D-15)
 /// because that is the one answer that records sign-offs: a reject runs the
@@ -2223,7 +2396,7 @@ fn post_run_sign_off_route(phase: PhaseId) -> String {
          answer with `devflow gate signoff {phase} --stage {stage} --gate-id <this gate's id> \
          --note \"<sign-offs done and results>\"`: `/gsd-verify-work` records them, a check that \
          can only run after this run ends as a skip whose reason starts `Deferred follow-up:`, GSD \
-         sets the report's status, and Validate runs again; if GSD then reads `stale`, the re-verify pass runs before the gate opens.{filled}",
+         sets the report's status, and Validate runs again; if GSD then reads `stale`, Code runs before the gate opens (plans not yet executed, else a re-verify pass).{filled}",
         stage = Stage::Validate,
         filled = filled_in_command_pointer(phase),
     )
@@ -2245,10 +2418,11 @@ fn validate_gate_context(
     let (verdict, evidence) = round;
     let canary_refusal = recorded_canary_refusal(state);
     let lead = |cause: &str| {
-        lead_with_way_on(
+        lead_with_way_on_over(
             kind,
             (state.phase, Stage::Validate),
             canary_refusal.as_deref(),
+            evidence,
             cause,
         )
     };
@@ -2450,6 +2624,8 @@ struct GateOpening {
     event_context: String,
     /// Whether the gate offered a review retry.
     retry_review: bool,
+    /// The short approve clause the gate file holds (Phase 56 D-22).
+    approve_clause: String,
     /// The caller's ceiling read, as the answer's reset takes it (F-6).
     ceiling_gate: bool,
 }
@@ -2485,6 +2661,7 @@ fn validate_gate_opening(
             context,
             event_context,
             retry_review: matches!(evidence.review, ReviewFact::Failed { .. }),
+            approve_clause: approve_short_form(kind, evidence),
             ceiling_gate: false,
         };
     }
@@ -2504,6 +2681,7 @@ fn validate_gate_opening(
         context,
         event_context,
         retry_review: false,
+        approve_clause: approve_short_form(kind, evidence),
         // An ambiguous verdict spends no budget, so answering its gate resets
         // none.
         ceiling_gate: ceiling_gate && verdict != AgentVerdict::Ambiguous,
@@ -2527,7 +2705,7 @@ fn validate_gate_opening(
 /// 999.66: on a recorded failure, the counter now decides between beginning a
 /// fresh streak and continuing the existing one, instead of always
 /// continuing. It asks [`mode::consecutive_failures_made_progress`], fed by
-/// [`agent_result::phase_source_commit_count`] read fresh against `project_root` and
+/// [`agent_result::phase_source_commit_count_from`] read fresh against `project_root` and
 /// the baseline persisted in `state.last_validate_failure_commit_count`. A
 /// `true` (progress) result means new commits that change a path outside
 /// `.planning/` exist on the feature branch since the last recorded failure
@@ -2546,7 +2724,7 @@ fn validate_gate_opening(
 /// free extension of the [`mode::MAX_CONSECUTIVE_FAILURES`] ceiling.
 ///
 /// The guarantee the code now delivers instead: a cycle whose count could not
-/// be measured — [`agent_result::phase_source_commit_count`] returning `None` — is
+/// be measured — [`agent_result::phase_source_commit_count_from`] returning `None` — is
 /// treated as not-progress AND leaves the recorded baseline untouched, so the
 /// next real measurement is compared against the last real observation. A
 /// single transient fault can no longer buy a reset. What is still NOT claimed
@@ -2560,7 +2738,7 @@ fn validate_gate_opening(
 /// the phase's worktree when one is configured — because that is where the
 /// Validate agent authors the artifact and `.planning/` is tracked, so it is
 /// invisible from the main checkout until merge. The
-/// [`agent_result::phase_source_commit_count`] read one branch below keeps reading
+/// [`agent_result::phase_source_commit_count_from`] read one branch below keeps reading
 /// `project_root`, the main checkout, because git refs and the object
 /// database are shared across a repository's worktrees, so a commit made in
 /// the worktree is already visible from there. Retargeting the commit count
@@ -2575,7 +2753,7 @@ pub(crate) fn handle_validate_outcome(
     // the report it authors lands on `feature/phase-{N}` inside the worktree
     // and is invisible from the main checkout; GSD's reader and the HEAD read
     // must therefore run there (D-24). This is NOT the root the
-    // `phase_source_commit_count` read below uses: see the CR-01 note above.
+    // `phase_source_commit_count_from` read below uses: see the CR-01 note above.
     let evidence_root: PathBuf = state
         .worktree_path
         .clone()
@@ -2762,6 +2940,7 @@ pub(crate) fn handle_validate_outcome(
                     context: &opening.context,
                     event_context: &opening.event_context,
                     retry_review: opening.retry_review,
+                    approve_clause: Some(opening.approve_clause),
                 },
                 opening.ceiling_gate,
             )
@@ -3122,6 +3301,7 @@ fn run_review_step(
                     context: &opening.context,
                     event_context: &opening.event_context,
                     retry_review: opening.retry_review,
+                    approve_clause: Some(opening.approve_clause),
                 },
                 opening.ceiling_gate,
             )
@@ -3162,7 +3342,12 @@ pub(crate) fn reopen_verification_gate(
                     not_before: None,
                 },
             ),
-            (context.as_str(), event_context.as_str()).into(),
+            GatePrompt {
+                context: &context,
+                event_context: &event_context,
+                retry_review: false,
+                approve_clause: Some(approve_short_form(GateKind::CleanPass, evidence)),
+            },
             false,
         );
     }
@@ -3191,7 +3376,13 @@ pub(crate) fn reopen_verification_gate(
     // GATE-04 (C2): the way on leads, rendered from the routers.
     let canary_refusal = recorded_canary_refusal(state);
     let lead = |cause: &str| {
-        lead_with_way_on(kind, (state.phase, stage), canary_refusal.as_deref(), cause)
+        lead_with_way_on_over(
+            kind,
+            (state.phase, stage),
+            canary_refusal.as_deref(),
+            evidence,
+            cause,
+        )
     };
     let (context, event_context) = (lead(&context), lead(&event_context));
     let label = GateLabel {
@@ -3203,7 +3394,12 @@ pub(crate) fn reopen_verification_gate(
         project_root,
         state,
         (stage, label),
-        (context.as_str(), event_context.as_str()).into(),
+        GatePrompt {
+            context: &context,
+            event_context: &event_context,
+            retry_review: false,
+            approve_clause: Some(approve_short_form(kind, evidence)),
+        },
         false,
     )
 }
@@ -3453,7 +3649,12 @@ pub(crate) fn handle_gaps_plan_outcome(
                         not_before: None,
                     },
                 ),
-                (context.as_str(), context.as_str()).into(),
+                GatePrompt {
+                    context: &context,
+                    event_context: &context,
+                    retry_review: false,
+                    approve_clause: Some(VERIFICATION_APPROVE_RULE_SHORT.to_string()),
+                },
                 ceiling_gate,
             )
         }
@@ -3485,7 +3686,12 @@ pub(crate) fn handle_gaps_plan_outcome(
                 project_root,
                 state,
                 (Stage::Plan, GateKind::ReaderFailure.into()),
-                (context.as_str(), event_context.as_str()).into(),
+                GatePrompt {
+                    context: &context,
+                    event_context: &event_context,
+                    retry_review: false,
+                    approve_clause: Some(VERIFICATION_APPROVE_RULE_SHORT.to_string()),
+                },
                 false,
             )
         }
@@ -3510,6 +3716,9 @@ fn phase_ceiling_clause(phase_validate_failures: u32) -> String {
 /// outcome) and a gaps Plan pass that wrote no gap-closure plan alike, so each
 /// reaches the per-phase ceiling the same way. Returns
 /// [`mode::phase_failure_ceiling_reached`] read after the update.
+///
+/// The one error besides a failed state write is D-13.4's stop: the base branch
+/// is deleted and the phase branch was rebased. It leaves the counters alone.
 fn record_validate_failure(project_root: &Path, state: &mut State) -> Result<bool, CliError> {
     // 999.78/WR-01 (D-07): the per-phase total accumulates on EVERY recorded
     // failure — including the arm below where the commit count could not be
@@ -3535,11 +3744,35 @@ fn record_validate_failure(project_root: &Path, state: &mut State) -> Result<boo
     // commits are only GSD's `.planning/` artifacts continues the streak.
     // D-13 (#304): the count is run-scoped, so it reads the base the run
     // recorded, like the handoff's count.
-    let measured_commit_count = agent_result::phase_source_commit_count(
+    //
+    // D-13.4: a deleted base is measured from the run's fork commit. A start that
+    // could not be read is a count that could not be taken (the `None` arm below).
+    // Only a rebased phase over a deleted base stops, before anything is written.
+    let git_flow =
+        devflow_core::config::git_flow_for_run(project_root, state.base_branch.as_deref());
+    let phase_branch = recorded_branch(state.phase);
+    let measured_commit_count = match measure_start(
         project_root,
-        &devflow_core::config::git_flow_for_run(project_root, state.base_branch.as_deref()),
-        state.phase,
-    );
+        &git_flow.develop,
+        state.base_fork_commit.as_deref(),
+        &phase_branch,
+    ) {
+        MeasureStart::At { revision, notice } => {
+            if let Some(notice) = notice {
+                eprintln!("note: {notice}");
+            }
+            agent_result::phase_source_commit_count_from(project_root, &revision, &phase_branch)
+        }
+        MeasureStart::Unmeasured { reason } => {
+            eprintln!("note: this failure's commits could not be counted: {reason}");
+            None
+        }
+        MeasureStart::Refused { message } => {
+            return Err(CliError::Message(format!(
+                "the Validate failure was not recorded: {message}"
+            )));
+        }
+    };
     commit(state, |s| {
         s.phase_validate_failures = s.phase_validate_failures.saturating_add(1);
         match measured_commit_count {
@@ -7774,6 +8007,183 @@ mod tests {
         assert_eq!(on_disk.phase_validate_failures, 2);
     }
 
+    /// `git args` in `root`, its trimmed stdout.
+    fn git_stdout_of(root: &Path, args: &[&str]) -> String {
+        let output = devflow_core::test_support::git_command(root)
+            .args(args)
+            .output()
+            .expect("spawn git");
+        assert!(output.status.success(), "git {args:?}: {output:?}");
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    }
+
+    /// A run at Validate whose recorded base `trunk` is deleted, saved with one
+    /// failure counted against a baseline of 1. Its phase branch has two source
+    /// commits. Returns the state and the commit the run forked from, which the
+    /// state records only with `record_fork`.
+    fn failed_run_without_its_base(
+        root: &Path,
+        phase: PhaseId,
+        record_fork: bool,
+    ) -> (State, String) {
+        repo_with_a_phase_branch_off(root, phase, "trunk");
+        commit_on_feature_branch(root, phase, "second");
+        let fork = git_stdout_of(root, &["rev-parse", "refs/heads/trunk"]);
+        git_stdout_of(root, &["branch", "-D", "trunk"]);
+        let mut state = State::new(
+            phase,
+            AgentKind::Claude,
+            Mode::Supervise,
+            root.to_path_buf(),
+        );
+        state.stage = Stage::Validate;
+        state.base_branch = Some("trunk".to_string());
+        state.base_fork_commit = record_fork.then(|| fork.clone());
+        state.consecutive_failures = 1;
+        state.phase_validate_failures = 1;
+        state.last_validate_failure_commit_count = Some(1);
+        workflow::save_state(&state).unwrap();
+        (state, fork)
+    }
+
+    /// The counters a Validate failure moves: `(per-phase total, streak, baseline)`.
+    fn failure_counters(root: &Path, phase: PhaseId) -> (u32, u32, Option<u32>) {
+        let state = workflow::load_state(root, phase).unwrap();
+        (
+            state.phase_validate_failures,
+            state.consecutive_failures,
+            state.last_validate_failure_commit_count,
+        )
+    }
+
+    /// D-13.4: with the base deleted, a Validate failure counts the phase's commits
+    /// from the commit the run forked from. Two commits against a baseline of 1 are
+    /// progress, so the streak restarts; stderr says that the base is gone.
+    #[test]
+    fn a_validate_failure_counts_from_the_fork_commit_when_the_base_is_gone() {
+        const NAME: &str = "pipeline_outcomes::tests::\
+                            a_validate_failure_counts_from_the_fork_commit_when_the_base_is_gone";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            let path_dir = agent_free_git_only_path_dir();
+            let out = crate::test_support::run_hermetic_test_in_child(
+                NAME,
+                path_dir.path(),
+                &[("RUST_TEST_NOCAPTURE", std::ffi::OsStr::new("1"))],
+            );
+            devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&out, NAME);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(
+                stderr
+                    .matches("note: the base branch `trunk` no longer exists")
+                    .count(),
+                1,
+                "{stderr}"
+            );
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5823);
+        let (mut state, _) = failed_run_without_its_base(root, phase, true);
+
+        record_validate_failure(root, &mut state).unwrap();
+
+        assert_eq!(failure_counters(root, phase), (2, 1, Some(2)));
+    }
+
+    /// D-13.4 (T-56-40): with the base deleted and no fork commit recorded, as in a
+    /// state an older binary wrote, nothing can be counted, and the failure still
+    /// is: the total and the streak go up and the baseline stays (999.77).
+    #[test]
+    fn a_validate_failure_with_a_deleted_base_and_no_fork_commit_is_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5824);
+        let (mut state, _) = failed_run_without_its_base(root, phase, false);
+
+        record_validate_failure(root, &mut state).expect("an unmeasured start is no error");
+
+        assert_eq!(failure_counters(root, phase), (2, 2, Some(1)));
+    }
+
+    /// D-13.4: with the base deleted and the phase branch rebuilt elsewhere, the
+    /// failure stops before anything is written, naming the base and the fork
+    /// commit. Control: the same state is counted before the rebuild.
+    #[test]
+    fn a_validate_failure_stops_before_its_state_commit_after_a_rebase() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5825);
+        let (mut state, fork) = failed_run_without_its_base(root, phase, true);
+        record_validate_failure(root, &mut state).expect("control: still an ancestor");
+        assert_eq!(failure_counters(root, phase).0, 2, "control: it is counted");
+
+        let rebuilt = git_stdout_of(root, &["commit-tree", "HEAD^{tree}", "-m", "rebuilt"]);
+        git_stdout_of(root, &["reset", "-q", "--soft", &rebuilt]);
+        let state_file = workflow::state_path(root, phase);
+        let before = std::fs::read(&state_file).unwrap();
+        let error = record_validate_failure(root, &mut state)
+            .expect_err("a rebased phase stops")
+            .to_string();
+
+        assert!(
+            error.contains("`trunk`") && error.contains(&fork),
+            "the base and the fork commit are named: {error}"
+        );
+        assert_eq!(
+            std::fs::read(&state_file).unwrap(),
+            before,
+            "nothing was written"
+        );
+    }
+
+    /// D-13.4 (T-56-40), over any counters on disk: with the base deleted, a failure
+    /// whose start is not known moves the total and the streak up by one and leaves the
+    /// baseline, whatever it was; and one that is refused moves nothing.
+    #[test]
+    fn an_uncounted_start_moves_both_counters_and_a_refused_one_moves_none() {
+        use proptest::prelude::*;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5826);
+        let (state, fork) = failed_run_without_its_base(root, phase, false);
+        let rebuilt = git_stdout_of(root, &["commit-tree", "HEAD^{tree}", "-m", "rebuilt"]);
+        git_stdout_of(root, &["reset", "-q", "--soft", &rebuilt]);
+        let counter = || prop_oneof![8 => 0..20u32, 1 => Just(u32::MAX)];
+        let inputs = (
+            counter(),
+            counter(),
+            proptest::option::of(counter()),
+            any::<bool>(),
+        );
+        let config = proptest::test_runner::Config {
+            cases: 48,
+            failure_persistence: None,
+            ..proptest::test_runner::Config::default()
+        };
+        proptest::test_runner::TestRunner::new(config)
+            .run(&inputs, |(total, streak, baseline, refused)| {
+                let mut state = state.clone();
+                state.phase_validate_failures = total;
+                state.consecutive_failures = streak;
+                state.last_validate_failure_commit_count = baseline;
+                state.base_fork_commit = refused.then(|| fork.clone());
+                workflow::save_state(&state).unwrap();
+
+                let recorded = record_validate_failure(root, &mut state);
+
+                prop_assert_eq!(recorded.is_err(), refused);
+                let expected = if refused {
+                    (total, streak, baseline)
+                } else {
+                    (total.saturating_add(1), streak.saturating_add(1), baseline)
+                };
+                prop_assert_eq!(failure_counters(root, phase), expected);
+                Ok(())
+            })
+            .unwrap();
+    }
+
     /// D-08: an infra outcome increments the counter on disk, not the caller's copy.
     #[test]
     fn an_infra_outcome_increments_the_on_disk_counter() {
@@ -11895,6 +12305,47 @@ exec '{}' "$@"
         (validate_state(root, phase, Mode::Supervise), gsd)
     }
 
+    /// #541 (Phase 56 D-20, D-21, D-22): a Validate gate opened over
+    /// `gaps_found` says approve runs a gap-closure pass and does not finish the
+    /// run, ends that clause with the note that a changed status decides, and no
+    /// longer states the generic rule, which read as accepting the result. The
+    /// short form is in the same gate file.
+    #[test]
+    fn a_gaps_found_gate_says_approve_runs_gap_closure() {
+        if !in_bounded_child(
+            "pipeline_outcomes::tests::a_gaps_found_gate_says_approve_runs_gap_closure",
+        ) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        init_repo(root);
+        let phase = PhaseId::new(5606);
+        let (mut state, _gsd) = supervise_gaps_state(root, phase);
+        let (gate, _) = at_the_validate_gate(root, phase, &abort_answer(), || {
+            let _ = handle_validate_outcome(root, &mut state, ValidateOutcome::Passed);
+        });
+        assert_eq!(gate["gate_kind"], "gaps_found", "{gate}");
+        let context = gate["context"].as_str().expect("a gate context");
+        assert!(
+            !context.contains("finishes the run only on `passed`"),
+            "the generic rule is gone at gaps_found: {context}"
+        );
+        assert!(
+            context.starts_with(
+                "Answers — approve: GSD's status is `gaps_found` (gaps remain), so approve runs \
+                 a gap-closure pass (Plan `--gaps`, Code `--gaps-only`, then Validate) and does \
+                 not finish the run (approve reads GSD's status again; if it has changed, the \
+                 new status decides); reject with a note: "
+            ),
+            "{context}"
+        );
+        assert_eq!(
+            gate["approve_clause"], "approve runs a gap-closure pass; it does not finish the run",
+            "{gate}"
+        );
+    }
+
     /// D-36 / D-45 rule 2 (interim arm): approving a supervise gate whose
     /// `gate_kind` is `gaps_found` runs the gap loop: the run moves to Plan with
     /// the gap-closure marker set, the gaps Plan intent is what Plan launches,
@@ -11923,9 +12374,9 @@ exec '{}' "$@"
             assert_eq!(gate["gate_kind"], "gaps_found", "{row}: {gate}");
             let context = gate["context"].as_str().expect("a gate context");
             // GATE-03 holds for how the gate reports GSD's status, the cause
-            // after the way-on sentence; the sentence's finish rule names
-            // `passed` on every verification gate (U10).
-            let sentence = way_on_sentence(GateKind::GapsFound, phase, Stage::Validate, None);
+            // after the way-on sentence.
+            let gaps = review_evidence(GsdStatus::GapsFound, false, ReviewFact::NotConfigured);
+            let sentence = way_on_sentence_over(GateKind::GapsFound, phase, &gaps);
             let cause = context
                 .strip_prefix(&sentence)
                 .unwrap_or_else(|| panic!("{row}: the gate leads with its way on: {context}"));
@@ -13729,6 +14180,724 @@ exec '{}' "$@"
         }
     }
 
+    // ---- 56-04 (#541, D-20 to D-22): what approve does, from the evidence ----
+
+    /// The approve clause where no GSD status decides it: a failed read, and the
+    /// gaps Plan gate. Written by hand, not taken from the code under test.
+    const GENERAL_APPROVE_RULE: &str = "does not accept this result; it reads GSD's status \
+         again and continues from what it finds, and the run finishes only on `passed` with a \
+         Validate pass on this commit over a clean tree";
+
+    /// [`GENERAL_APPROVE_RULE`]'s short form.
+    const GENERAL_SHORT_FORM: &str =
+        "approve reads GSD's status again; it does not accept this result";
+
+    /// The approve clause and the short form a gate of `kind` opened over
+    /// `evidence` must show, written by hand from the table in 56-RESEARCH.md. It
+    /// asks neither `next_step` nor `step_phrase`.
+    fn expected_approve(kind: GateKind, evidence: &Evidence) -> (&'static str, &'static str) {
+        let Some(status) = evidence.status() else {
+            return (GENERAL_APPROVE_RULE, GENERAL_SHORT_FORM);
+        };
+        match (status, evidence.agent_pass_on_head, &evidence.review) {
+            (GsdStatus::Passed, true, ReviewFact::NotConfigured | ReviewFact::Clean(_)) => (
+                "GSD's status is `passed`, so approve finishes the run (approve reads GSD's \
+                 status again; if it has changed, the new status decides)",
+                "approve finishes the run",
+            ),
+            (GsdStatus::Passed, true, ReviewFact::Due | ReviewFact::Failed { .. }) => (
+                "GSD's status is `passed`, so approve runs the external review round (a rerun \
+                 after a failure is not counted), then routes on its result (approve reads \
+                 GSD's status again; if it has changed, the new status decides)",
+                "approve runs the external review round",
+            ),
+            (GsdStatus::Passed, true, ReviewFact::BlockingUnderCap(_)) => (
+                "GSD's status is `passed`, so approve runs `/gsd-quick` with the review's \
+                 blocking findings, then Validate, then the next review round (approve reads \
+                 GSD's status again; if it has changed, the new status decides)",
+                "approve fixes the review's findings, then runs Validate",
+            ),
+            (GsdStatus::Passed, true, ReviewFact::BlockingAtCap(_)) => (
+                "GSD's status is `passed`, so approve finishes the run, overriding the findings \
+                 (approve reads GSD's status again; if it has changed, the new status decides)",
+                "approve finishes the run, overriding the findings",
+            ),
+            // The failure cap's own gate does not list the changed files, so its
+            // approve opens the gate that does (D-25).
+            (GsdStatus::Passed, true, ReviewFact::ReviewerChanged { .. })
+                if kind == GateKind::FailureCap =>
+            {
+                (
+                    "GSD's status is `passed`, so approve opens a new gate that lists the changed \
+                     reviewer files, whose approve runs the review round with the changed files \
+                     acknowledged (approve reads GSD's status again; if it has changed, the new \
+                     status decides)",
+                    "approve opens a new gate that lists the changed reviewer files",
+                )
+            }
+            (GsdStatus::Passed, true, ReviewFact::ReviewerChanged { .. }) => (
+                "GSD's status is `passed`, so approve runs the external review round (a rerun \
+                 after a failure is not counted), then routes on its result, with the changed \
+                 files acknowledged (approve reads GSD's status again; if it has changed, the \
+                 new status decides)",
+                "approve runs the external review round with the changed files acknowledged",
+            ),
+            (GsdStatus::Passed, false, _) => (
+                "GSD's status is `passed`, but no Validate pass counts on this commit, so approve \
+                 runs Validate again (approve reads GSD's status again; if it has changed, the \
+                 new status decides)",
+                "approve runs Validate again",
+            ),
+            (GsdStatus::GapsFound, _, _) => (
+                "GSD's status is `gaps_found` (gaps remain), so approve runs a gap-closure pass \
+                 (Plan `--gaps`, Code `--gaps-only`, then Validate) and does not finish the run \
+                 (approve reads GSD's status again; if it has changed, the new status decides)",
+                "approve runs a gap-closure pass; it does not finish the run",
+            ),
+            (GsdStatus::Stale, _, _) => (
+                "GSD's status is `stale` (the report is out of date), so approve relaunches Code \
+                 (plans not yet executed, else a re-verify pass), then Validate, or opens a gate \
+                 if the plans cannot be read (approve reads GSD's status again; if it has \
+                 changed, the new status decides)",
+                "approve relaunches Code (plans not yet executed, else a re-verify pass), or \
+                 opens a gate if the plans cannot be read",
+            ),
+            (GsdStatus::Missing, _, _) => (
+                "GSD's status is `missing` (there is no report), so approve relaunches Code (plans \
+                 not yet executed, else a re-verify pass), then Validate, or opens a gate if the \
+                 plans cannot be read (approve reads GSD's status again; if it has changed, the \
+                 new status decides)",
+                "approve relaunches Code (plans not yet executed, else a re-verify pass), or \
+                 opens a gate if the plans cannot be read",
+            ),
+            (GsdStatus::HumanNeeded, _, _) => (
+                "GSD's status is `human_needed` (a person must sign off), so approve opens a new \
+                 gate with the fresh evidence (approve reads GSD's status again; if it has \
+                 changed, the new status decides)",
+                "approve opens a new gate; it does not sign off",
+            ),
+        }
+    }
+
+    /// The seven review facts of the D-45 table.
+    fn every_review_fact() -> [ReviewFact; 7] {
+        let summary = review_summary(&["codex: unchecked unwrap"]);
+        [
+            ReviewFact::NotConfigured,
+            ReviewFact::Due,
+            ReviewFact::ReviewerChanged {
+                changes: vec![
+                    "scripts/lanes.sh deleted".to_string(),
+                    "scripts/review.sh 0123456789abcdef0123456789abcdef01234567".to_string(),
+                ],
+            },
+            ReviewFact::Clean(summary.clone()),
+            ReviewFact::BlockingUnderCap(summary.clone()),
+            ReviewFact::BlockingAtCap(summary),
+            ReviewFact::Failed {
+                round: 2,
+                cap: 3,
+                failure: ReviewFailure::Timeout,
+            },
+        ]
+    }
+
+    /// Every combination of a GSD status, whether the PASS is on HEAD, and a
+    /// review fact, and the failed read.
+    fn every_evidence_row() -> Vec<Evidence> {
+        let mut rows = vec![unread_evidence()];
+        for status in [
+            GsdStatus::Passed,
+            GsdStatus::GapsFound,
+            GsdStatus::Stale,
+            GsdStatus::Missing,
+            GsdStatus::HumanNeeded,
+        ] {
+            for on_head in [true, false] {
+                for review in every_review_fact() {
+                    rows.push(review_evidence(status, on_head, review));
+                }
+            }
+        }
+        rows
+    }
+
+    /// The approve clause of a way-on `sentence`.
+    fn approve_clause_of(sentence: &str) -> &str {
+        sentence
+            .strip_prefix("Answers — approve: ")
+            .and_then(|rest| rest.split_once("; reject with a note: "))
+            .unwrap_or_else(|| panic!("the sentence has no approve clause: {sentence}"))
+            .0
+    }
+
+    /// #541 (D-20, D-21, D-22, D-24): the approve clause and the short form of
+    /// every evidence row equal the hand-written ones, at a review's own gate
+    /// kind and at the failure cap. One kind covers two routes: `clean_pass` runs
+    /// Validate again or a review round. Over a capped, failed and
+    /// reviewer-changed review `failure_cap` says what its approve does.
+    #[test]
+    fn the_approve_clause_is_right_for_every_evidence_row() {
+        let phase = PhaseId::new(5607);
+        let shown = |kind: GateKind, evidence: &Evidence| {
+            let sentence = way_on_sentence_over(kind, phase, evidence);
+            (
+                approve_clause_of(&sentence).to_string(),
+                approve_short_form(kind, evidence),
+            )
+        };
+        let rows = every_evidence_row();
+        assert_eq!(
+            rows.len(),
+            71,
+            "5 statuses x 2 x 7 facts, and the failed read"
+        );
+        for evidence in &rows {
+            for kind in [GateKind::CleanPass, GateKind::FailureCap] {
+                let (clause, short) = expected_approve(kind, evidence);
+                assert_eq!(
+                    shown(kind, evidence),
+                    (clause.to_string(), short.to_string()),
+                    "{kind:?} over {evidence:?}"
+                );
+            }
+        }
+
+        // One kind, two routes, with the difference spelled here.
+        let validate_again = review_evidence(GsdStatus::Passed, false, ReviewFact::Due);
+        let round = review_evidence(GsdStatus::Passed, true, ReviewFact::Due);
+        let (again, _) = shown(GateKind::CleanPass, &validate_again);
+        let (review, _) = shown(GateKind::CleanPass, &round);
+        assert!(again.contains("approve runs Validate again"), "{again}");
+        assert!(
+            review.contains("approve runs the external review round"),
+            "{review}"
+        );
+    }
+
+    /// #541 (T-56-09): what the failure cap's clause says over a reviewer change
+    /// is what its approve does. The gate's context does not list the changed
+    /// files, so `approve_route` reopens rather than acknowledge them. Control:
+    /// the review's own gate lists them, and its approve runs the round.
+    #[test]
+    fn an_approve_at_the_failure_cap_acknowledges_no_undisclosed_reviewer_change() {
+        let state = State::new(
+            PhaseId::new(5608),
+            AgentKind::Claude,
+            Mode::Auto,
+            PathBuf::from("/nonexistent"),
+        );
+        let changed = || {
+            let [_, _, changed, ..] = every_review_fact();
+            review_evidence(GsdStatus::Passed, true, changed)
+        };
+        let step_after = |kind: GateKind, ceiling: bool| {
+            let evidence = changed();
+            let opening =
+                validate_gate_opening(kind, (AgentVerdict::Pass, &evidence), None, &state, ceiling);
+            match approve_route(Some(opening.label.kind), &opening.context, None, changed) {
+                ApproveRoute::Verification { step, .. } => (step.name(), opening),
+                other => panic!("a verification gate routes on evidence: {other:?}"),
+            }
+        };
+
+        let (step, capped) = step_after(GateKind::FailureCap, true);
+        assert_eq!(step, "reopen");
+        assert!(
+            capped
+                .context
+                .contains("approve opens a new gate that lists the changed reviewer files"),
+            "{}",
+            capped.context
+        );
+        assert_eq!(
+            capped.approve_clause,
+            "approve opens a new gate that lists the changed reviewer files"
+        );
+
+        let (step, disclosed) = step_after(GateKind::CleanPass, false);
+        assert_eq!(step, "review", "control: the disclosing gate");
+        assert_eq!(
+            disclosed.approve_clause,
+            "approve runs the external review round with the changed files acknowledged"
+        );
+    }
+
+    /// #541 (T-56-09), as a property over every input the D-45 rules are checked
+    /// with: at a gate that lists no reviewer change, the clause and the short
+    /// form name the step `approve_route` takes over the same evidence and no
+    /// other step.
+    #[test]
+    fn the_approve_clause_names_the_step_the_router_takes() {
+        /// A step's name, and the words the clause and the short form name it by.
+        const WORDS: [(&str, &str, &str); 7] = [
+            ("finish", "so approve finishes the run", "approve finishes"),
+            (
+                "validate_again",
+                "so approve runs Validate again",
+                "approve runs Validate",
+            ),
+            (
+                "gap_loop",
+                "so approve runs a gap-closure pass",
+                "approve runs a gap",
+            ),
+            (
+                "reverify",
+                "so approve relaunches Code",
+                "approve relaunches Code",
+            ),
+            (
+                "reopen",
+                "so approve opens a new gate",
+                "approve opens a new gate",
+            ),
+            (
+                "review",
+                "so approve runs the external review",
+                "approve runs the external",
+            ),
+            (
+                "review_fix",
+                "so approve runs `/gsd-quick`",
+                "approve fixes the review's",
+            ),
+        ];
+        let config = proptest::test_runner::Config {
+            cases: 4096,
+            failure_persistence: None,
+            ..proptest::test_runner::Config::default()
+        };
+        proptest::test_runner::TestRunner::new(config)
+            .run(&prop_inputs(), |input| {
+                let kind = GateKind::FailureCap;
+                let evidence = input.evidence();
+                let sentence = way_on_sentence_over(kind, PhaseId::new(1), &evidence);
+                let clause = approve_clause_of(&sentence);
+                let short = approve_short_form(kind, &evidence);
+                let ApproveRoute::Verification { step, .. } =
+                    approve_route(Some(kind), &sentence, None, || input.evidence())
+                else {
+                    panic!("a verification gate routes on evidence");
+                };
+                if input.status.is_none() {
+                    proptest::prop_assert_eq!(step.name(), "reopen");
+                    proptest::prop_assert!(clause.starts_with("does not accept"), "{}", clause);
+                    proptest::prop_assert!(short.ends_with("does not accept this result"));
+                    return Ok(());
+                }
+                for (name, in_clause, in_short) in WORDS {
+                    let taken = step.name() == name;
+                    proptest::prop_assert_eq!(clause.contains(in_clause), taken, "{}", clause);
+                    proptest::prop_assert_eq!(short.starts_with(in_short), taken, "{}", short);
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    /// #541: no verification gate over `gaps_found` states the old rule, whatever
+    /// its kind, and neither does the gaps Plan gate, which reads no evidence and
+    /// states the general rule.
+    #[test]
+    fn no_verification_gate_shows_the_old_rule_at_gaps_found() {
+        const OLD_RULE: &str = "finishes the run only on `passed`";
+        let phase = PhaseId::new(5609);
+        let gaps = review_evidence(GsdStatus::GapsFound, false, ReviewFact::NotConfigured);
+        let kinds: Vec<GateKind> = every_gate_kind()
+            .into_iter()
+            .flatten()
+            .filter(|kind| answer_family(Some(*kind)) == AnswerFamily::Verification)
+            .collect();
+        assert_eq!(kinds.len(), 10, "{kinds:?}");
+        for kind in kinds {
+            let sentence = way_on_sentence_over(kind, phase, &gaps);
+            assert!(!sentence.contains(OLD_RULE), "{kind:?}: {sentence}");
+            assert!(
+                sentence.contains("runs a gap-closure pass")
+                    && sentence.contains("does not finish the run"),
+                "{kind:?}: {sentence}"
+            );
+            let without_evidence = way_on_sentence(kind, phase, Stage::Plan, None);
+            assert!(
+                !without_evidence.contains(OLD_RULE)
+                    && without_evidence.contains("approve: does not accept this result"),
+                "{kind:?}, no evidence: {without_evidence}"
+            );
+        }
+    }
+
+    /// #541 (D-22): a Code failure over `gaps_found` opens its gate through
+    /// `code_gaps::after_code_failure`, which builds its own context: it holds the
+    /// same clause and short form as the Validate gate over that status.
+    #[test]
+    fn a_code_stage_gaps_found_gate_says_approve_runs_gap_closure() {
+        if !in_bounded_child(
+            "pipeline_outcomes::tests::a_code_stage_gaps_found_gate_says_approve_runs_gap_closure",
+        ) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5612);
+        let (mut state, _gsd) = code_failure_state(root, phase, &[gsd_says(GsdStatus::GapsFound)]);
+        let (gate, _) = at_the_gate(root, phase, Stage::Code, &abort_answer(), || {
+            let _ = crate::code_gaps::after_code_failure(root, &mut state, Some("failed".into()));
+        });
+        assert_eq!(gate["gate_kind"], "gaps_found", "{gate}");
+        let context = gate["context"].as_str().unwrap();
+        assert!(
+            context.starts_with(
+                "[never-silent] Answers — approve: GSD's status is `gaps_found` (gaps remain), so \
+                 approve runs a gap-closure pass (Plan `--gaps`, Code `--gaps-only`, then \
+                 Validate) and does not finish the run (approve reads GSD's status again; if it \
+                 has changed, the new status decides); reject with a note: "
+            ),
+            "{context}"
+        );
+        cause_starts_on_screen(context).unwrap_or_else(|why| panic!("{why}"));
+        assert_eq!(
+            gate["approve_clause"], "approve runs a gap-closure pass; it does not finish the run",
+            "{gate}"
+        );
+    }
+
+    /// #541 (D-22): the gate an approve over a fresh `human_needed` reopens holds
+    /// the clause and the short form for that fresh read, and so does the one it
+    /// reopens over a read that fails, which states the general rule.
+    #[test]
+    fn a_reopened_human_needed_gate_carries_its_clause() {
+        if !in_bounded_child(
+            "pipeline_outcomes::tests::a_reopened_human_needed_gate_carries_its_clause",
+        ) {
+            return;
+        }
+        let human = gsd_says(GsdStatus::HumanNeeded);
+        for (number, replies, reopened, clause, short) in [
+            (
+                5613,
+                vec![human, human],
+                "human_needed",
+                "Answers — approve: GSD's status is `human_needed` (a person must sign off), so \
+                 approve opens a new gate with the fresh evidence (approve reads GSD's status \
+                 again; if it has changed, the new status decides); reject with a note: ",
+                "approve opens a new gate; it does not sign off",
+            ),
+            (
+                5614,
+                vec![human],
+                "reader_failure",
+                "[never-silent] Answers — approve: does not accept this result; it reads GSD's \
+                 status again and continues from what it finds, and the run finishes only on \
+                 `passed` with a Validate pass on this commit over a clean tree; reject with a \
+                 note: ",
+                "approve reads GSD's status again; it does not accept this result",
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let phase = PhaseId::new(number);
+            let _gsd = validate_evidence(root, phase, &replies);
+            let mut state = validate_state(root, phase, Mode::Auto);
+            let answers = [approve_answer(), abort_answer()];
+            let gates = at_the_gates(root, phase, Stage::Validate, &answers, || {
+                let _ = handle_validate_outcome(root, &mut state, ValidateOutcome::Passed);
+            });
+            let gate = &gates[1];
+            assert_eq!(gate["gate_kind"], reopened, "{gate}");
+            let context = gate["context"].as_str().unwrap();
+            assert!(context.starts_with(clause), "{reopened}: {context}");
+            cause_starts_on_screen(context).unwrap_or_else(|why| panic!("{reopened}: {why}"));
+            assert_eq!(gate["approve_clause"], short, "{gate}");
+        }
+    }
+
+    /// D-22 (#658): the gate reopened because the phase changed a reviewer file has a short
+    /// form for `wait` to print. Its context stays what an approve compares it with.
+    #[test]
+    fn a_gate_reopened_for_changed_reviewers_has_a_short_form() {
+        if !in_bounded_child(
+            "pipeline_outcomes::tests::a_gate_reopened_for_changed_reviewers_has_a_short_form",
+        ) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5615);
+        let mut state = validate_state(root, phase, Mode::Auto);
+        let [_, _, changed, ..] = every_review_fact();
+        let evidence = review_evidence(GsdStatus::Passed, true, changed);
+        let (context, _) = review_gate_context(&evidence).expect("a review gate");
+        let (gate, _) = at_the_gate(root, phase, Stage::Validate, &abort_answer(), || {
+            let _ = reopen_verification_gate(root, &mut state, Stage::Validate, &evidence);
+        });
+        assert_eq!(gate["gate_kind"], "clean_pass", "{gate}");
+        assert_eq!(gate["context"], context.as_str());
+        assert_eq!(
+            gate["approve_clause"],
+            "approve runs the external review round with the changed files acknowledged",
+            "{gate}"
+        );
+    }
+
+    /// The `open_verification_gate(` calls in the production half of `source`:
+    /// each one's enclosing function and argument text. A comment line and the
+    /// function's own definition are not calls.
+    fn verification_gate_sites(source: &str) -> Vec<(String, String)> {
+        const CALL: &str = "open_verification_gate(";
+        let production = source.split("\nmod tests {").next().unwrap_or(source);
+        let code: String = production
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .map(|line| format!("{line}\n"))
+            .collect();
+        let mut sites = Vec::new();
+        for (at, _) in code.match_indices(CALL) {
+            let before = &code[..at];
+            if before.ends_with("fn ")
+                || before.ends_with(|c: char| c.is_alphanumeric() || c == '_')
+            {
+                continue;
+            }
+            let function = before
+                .rsplit("fn ")
+                .next()
+                .and_then(|rest| rest.split(['(', '<']).next())
+                .unwrap_or_default()
+                .to_string();
+            let mut depth = 1;
+            let arguments: String = code[at + CALL.len()..]
+                .chars()
+                .take_while(|c| {
+                    depth += match c {
+                        '(' => 1,
+                        ')' => -1,
+                        _ => 0,
+                    };
+                    depth > 0
+                })
+                .collect();
+            sites.push((function, arguments));
+        }
+        sites
+    }
+
+    /// The sites of `sites` whose prompt sets no short form.
+    fn sites_without_a_short_form(sites: &[(String, String)]) -> Vec<String> {
+        sites
+            .iter()
+            .filter(|(_, arguments)| !arguments.contains("approve_clause: Some("))
+            .map(|(function, arguments)| format!("{function}: {arguments}"))
+            .collect()
+    }
+
+    /// #541 (D-22): every production call that opens a verification gate sets the
+    /// short form, over the seven sites of the crate. Control: a planted call
+    /// without one is reported.
+    #[test]
+    fn every_verification_gate_site_sets_a_short_form() {
+        let mut sites = Vec::new();
+        let mut directories = vec![Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
+        while let Some(directory) = directories.pop() {
+            for entry in std::fs::read_dir(directory).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    directories.push(path);
+                } else if path.extension().is_some_and(|extension| extension == "rs") {
+                    let source = std::fs::read_to_string(&path).unwrap();
+                    sites.extend(verification_gate_sites(&source));
+                }
+            }
+        }
+        let mut functions: Vec<&str> = sites.iter().map(|(name, _)| name.as_str()).collect();
+        functions.sort_unstable();
+        assert_eq!(
+            functions,
+            [
+                "after_code_failure",
+                "handle_gaps_plan_outcome",
+                "handle_gaps_plan_outcome",
+                "handle_validate_outcome",
+                "reopen_verification_gate",
+                "reopen_verification_gate",
+                "run_review_step",
+            ],
+            "the seven sites, so a new one is looked at"
+        );
+        assert_eq!(sites_without_a_short_form(&sites), Vec::<String>::new());
+
+        let planted = "// open_verification_gate(a comment)\n\
+            fn planted() {\n    open_verification_gate(\n        root,\n        (stage, label),\n        \
+            (context, context).into(),\n        false,\n    )\n}\n\
+            fn set() { open_verification_gate(root, GatePrompt { approve_clause: Some(text) }) }\n\
+            \nmod tests {\n    fn t() { open_verification_gate(root) }\n}\n";
+        let planted = verification_gate_sites(planted);
+        assert_eq!(planted.len(), 2, "{planted:?}");
+        let reported = sites_without_a_short_form(&planted);
+        assert_eq!(reported.len(), 1, "control: {reported:?}");
+        assert!(reported[0].starts_with("planted: "), "{reported:?}");
+    }
+
+    /// `Ok` when the approve clause of a verification gate's `context` ends, and
+    /// the text after its way-on sentence starts, inside the display bound,
+    /// counted in characters.
+    fn cause_starts_on_screen(context: &str) -> Result<(), String> {
+        let after = |marker: &str| {
+            let at = context
+                .find(marker)
+                .unwrap_or_else(|| panic!("`{marker}` is not in the context: {context}"));
+            context[..at + marker.len()].chars().count()
+        };
+        let clause_end = after("; reject with a note: ");
+        let cause_start = after("abort: ends the run. ");
+        let bound = devflow_core::gates::GATE_CONTEXT_DISPLAY_CHARS;
+        if clause_end < bound && cause_start < bound {
+            Ok(())
+        } else {
+            Err(format!(
+                "the clause ends at {clause_end} and the cause starts at {cause_start}: {context}"
+            ))
+        }
+    }
+
+    /// Pitfall 8 (#541): for every evidence row under every verification kind it
+    /// can open, the whole approve clause, D-21's note included, and the start of
+    /// the cause are inside the 450 characters `status` and `gate list` show. A
+    /// gate the review opens has no way-on sentence and is skipped. Control: a
+    /// clause that is too long fails the same check.
+    #[test]
+    fn the_status_cause_starts_inside_the_display_bound() {
+        let state = State::new(
+            PhaseId::new(5610),
+            AgentKind::Claude,
+            Mode::Auto,
+            PathBuf::from("/nonexistent"),
+        );
+        let mut checked = std::collections::HashSet::new();
+        for evidence in every_evidence_row() {
+            for verdict in [
+                AgentVerdict::Pass,
+                AgentVerdict::Fail,
+                AgentVerdict::Ambiguous,
+            ] {
+                if evidence.agent_pass_on_head && verdict != AgentVerdict::Pass {
+                    continue; // Only a PASS is recorded on HEAD.
+                }
+                for ceiling in [false, true] {
+                    let kind = validate_gate_kind(verdict, &evidence.read, ceiling);
+                    if kind != GateKind::FailureCap && review_gate_context(&evidence).is_some() {
+                        continue;
+                    }
+                    let opening = validate_gate_opening(
+                        kind,
+                        (verdict, &evidence),
+                        Some("no verdict"),
+                        &state,
+                        ceiling,
+                    );
+                    for context in [&opening.context, &opening.event_context] {
+                        cause_starts_on_screen(context)
+                            .unwrap_or_else(|why| panic!("{kind:?} over {evidence:?}: {why}"));
+                        assert!(
+                            evidence.status().is_none()
+                                || context.contains(
+                                    "(approve reads GSD's status again; if it has changed, the \
+                                     new status decides); reject with a note: "
+                                ),
+                            "{kind:?}: the clause ends with the note: {context}"
+                        );
+                    }
+                    checked.insert(kind);
+                }
+            }
+        }
+        // Every verification kind but the gaps Plan gate's, which opens elsewhere.
+        assert_eq!(checked.len(), 9, "{checked:?}");
+        let at_plan = lead_with_way_on(
+            GateKind::NoGapClosurePlan,
+            (PhaseId::new(5610), Stage::Plan),
+            None,
+            "The gaps Plan pass wrote no plan.",
+        );
+        cause_starts_on_screen(&at_plan).unwrap_or_else(|why| panic!("{why}"));
+
+        let too_long = at_plan.replace("approve: ", &format!("approve: {}", "x".repeat(200)));
+        assert!(cause_starts_on_screen(&too_long).is_err(), "control");
+    }
+
+    /// D-22 (T-56-11): the contexts of the gates the external review opens are the
+    /// literals captured before #541's change, byte for byte, because an approve of
+    /// a reviewer-change gate compares its stored context with a fresh one. That
+    /// approve still runs the round with the changed files acknowledged. Control:
+    /// one changed byte in the stored context reopens the gate instead.
+    #[test]
+    fn review_gate_contexts_are_unchanged() {
+        const AT_CAP: &str = "[never-silent] External review round 2 of 3 still blocks. Answers \
+             — approve: finishes the run and records the open findings; reject with a note: runs \
+             `/gsd-quick` with the note, then Validate, then one more review round; abort: ends \
+             the run. Report: .devflow/reviews/phase-0551/round-2/report.md. Open: codex: \
+             unchecked unwrap";
+        const FAILED: &str = "[never-silent] External review round 2 of 3 failed (timeout). \
+             Answers — approve: runs the same round again, not counted; reject with a note: runs \
+             `/gsd-quick` with the note, then Validate, then the round; abort: ends the run. No \
+             answer finishes the run without a valid review.";
+        const FAILED_DETAIL: &str =
+            "the review command ran past its timeout_secs; its process group was killed";
+        const REVIEWER_CHANGED: &str = "[never-silent] This phase changed a file the review \
+             command runs, so the round would trust a reviewer the phase rewrote. Answers — \
+             approve: runs the review with the changed command and acknowledges these exact \
+             versions; reject with a note: runs `/gsd-quick` with the note, then Validate; \
+             abort: ends the run. Files:\nscripts/lanes.sh at deleted;\nscripts/review.sh at \
+             0123456789abcdef0123456789abcdef01234567";
+        let [_, _, changed, _, _, at_cap, failed] = every_review_fact();
+        let contexts = |fact: &ReviewFact| {
+            let evidence = review_evidence(GsdStatus::Passed, true, fact.clone());
+            let state = State::new(
+                PhaseId::new(5611),
+                AgentKind::Claude,
+                Mode::Supervise,
+                PathBuf::from("/nonexistent"),
+            );
+            let opening = validate_gate_opening(
+                GateKind::CleanPass,
+                (AgentVerdict::Pass, &evidence),
+                None,
+                &state,
+                false,
+            );
+            (opening.context, opening.event_context)
+        };
+        let same = |text: &str| (text.to_string(), text.to_string());
+        assert_eq!(contexts(&at_cap), same(AT_CAP));
+        assert_eq!(
+            contexts(&failed),
+            (
+                format!("{FAILED} Detail: {FAILED_DETAIL}"),
+                FAILED.to_string()
+            )
+        );
+        assert_eq!(contexts(&changed), same(REVIEWER_CHANGED));
+
+        let step = |stored: &str| {
+            let route = approve_route(Some(GateKind::CleanPass), stored, None, || {
+                review_evidence(GsdStatus::Passed, true, changed.clone())
+            });
+            match route {
+                ApproveRoute::Verification { step, .. } => step,
+                other => panic!("a verification gate routes on evidence: {other:?}"),
+            }
+        };
+        let ReviewFact::ReviewerChanged { changes } = &changed else {
+            panic!("the third fact is the reviewer change");
+        };
+        assert!(
+            matches!(step(REVIEWER_CHANGED), Step::Review { acknowledge } if &acknowledge == changes),
+            "the stored literal still matches"
+        );
+        let other = REVIEWER_CHANGED.replace("scripts/review.sh", "scripts/review2.sh");
+        assert_eq!(step(&other).name(), "reopen", "control");
+    }
+
     /// GATE-04, W3, D-39, C2: every gate writer leads its context with the
     /// sentence `way_on_sentence` renders for that gate from `approve_route`
     /// and `reject_route`, after any `[never-silent]` marker, and names no
@@ -13736,9 +14905,8 @@ exec '{}' "$@"
     /// kinds, both ceiling clauses, the two reopens and the two gaps Plan
     /// gates), the stage-failure gate at Plan, Code and Validate, the preflight
     /// gate and the checkpoint-declaration gate. A verification gate's approve
-    /// clause states the finish rule (U10), so a `clean_pass` gate over
-    /// `passed` with the PASS on HEAD and a `gaps_found` gate carry the same
-    /// one. Canary rows: under a refusing delivery canary the stage-failure
+    /// clause is the hand-written one for the evidence it was opened over (#541,
+    /// Phase 56 D-20). Canary rows: under a refusing delivery canary the stage-failure
     /// gate leads with the relaunch-refused route at every stage. Planted
     /// controls fail the same check: the old failure-cap and preflight answer
     /// texts after the sentence, the sentence after the cause, an approve
@@ -13761,7 +14929,7 @@ exec '{}' "$@"
         // D-06: on a `human_needed` gate, whose reject route is offered, the
         // one text admitted after the way-on is the post-run sign-off route,
         // which names `gate signoff`.
-        let check_human_needed = |row: &str, context: &str, phase: PhaseId| {
+        let check_human_needed = |row: &str, context: &str, phase: PhaseId, sentence: &str| {
             assert!(
                 !matches!(
                     reject_route_by_kind(Some(GateKind::HumanNeeded), None, RENDERED_NOTE),
@@ -13770,12 +14938,12 @@ exec '{}' "$@"
                 "{row}: the reject route is offered"
             );
             let allowed = post_run_sign_off_route(phase);
-            let sentence = way_on_sentence(GateKind::HumanNeeded, phase, Stage::Validate, None);
-            if let Err(why) = leads_with_only_allowing(context, &sentence, &allowed) {
+            if let Err(why) = leads_with_only_allowing(context, sentence, &allowed) {
                 panic!("{row}: {why}");
             }
         };
-        let mut verification_contexts: Vec<(String, String)> = Vec::new();
+        // Each verification gate's context with the clause its evidence takes.
+        let mut verification_contexts: Vec<(String, &str, String)> = Vec::new();
 
         // The Validate outcome's verification writers.
         // (mode, outcome, GSD status, kind, streak, per-phase total)
@@ -13886,6 +15054,12 @@ exec '{}' "$@"
             let phase = PhaseId::new(5700 + u32::try_from(index).unwrap());
             let replies: Vec<&str> = status.map(gsd_says).into_iter().collect();
             let _gsd = validate_evidence(root, phase, &replies);
+            // The evidence the row's outcome reads: a PASS counts on HEAD, any
+            // other verdict records none, and no review is configured.
+            let on_head = matches!(outcome, ValidateOutcome::Passed);
+            let evidence = status.map_or_else(unread_evidence, |status| {
+                review_evidence(status, on_head, ReviewFact::NotConfigured)
+            });
             let mut state = validate_state(root, phase, mode);
             state.consecutive_failures = streak;
             state.phase_validate_failures = total;
@@ -13895,21 +15069,16 @@ exec '{}' "$@"
             });
             assert_eq!(gate["gate_kind"], kind, "{row}: {gate}");
             let context = gate["context"].as_str().unwrap().to_string();
-            if kind == "human_needed" {
-                check_human_needed(&row, &context, phase);
-            } else if kind == "disagreement_over_human_needed" {
-                // #484: this kind's sentence carries the signoff clause.
-                let sentence = way_on_sentence(
-                    GateKind::DisagreementOverHumanNeeded,
-                    phase,
-                    Stage::Validate,
-                    None,
-                );
-                check(&row, &context, &sentence);
+            let kind: GateKind = serde_json::from_value(gate["gate_kind"].clone()).unwrap();
+            let sentence = way_on_sentence_over(kind, phase, &evidence);
+            if kind == GateKind::HumanNeeded {
+                check_human_needed(&row, &context, phase, &sentence);
             } else {
-                check(&row, &context, &verification_sentence(phase));
+                check(&row, &context, &sentence);
             }
-            verification_contexts.push((kind.to_string(), context));
+            let (clause, short) = expected_approve(kind, &evidence);
+            assert_eq!(gate["approve_clause"], short, "{row}: {gate}");
+            verification_contexts.push((row, clause, context));
         }
 
         // The reopens: an approve over a fresh `human_needed`, and over a read
@@ -13939,7 +15108,10 @@ exec '{}' "$@"
             let context = gates[1]["context"].as_str().unwrap();
             let row = format!("reopen {reopened}");
             if reopened == "human_needed" {
-                check_human_needed(&row, context, phase);
+                let fresh =
+                    review_evidence(GsdStatus::HumanNeeded, true, ReviewFact::NotConfigured);
+                let sentence = way_on_sentence_over(GateKind::HumanNeeded, phase, &fresh);
+                check_human_needed(&row, context, phase, &sentence);
             } else {
                 check(&row, context, &verification_sentence(phase));
             }
@@ -13960,13 +15132,18 @@ exec '{}' "$@"
             let _gsd = GsdStub::answering(root, &[]);
             let gate = gaps_plan_gate(root, &mut state);
             assert_eq!(gate["gate_kind"], "no_gap_closure_plan", "{gate}");
+            assert_eq!(gate["approve_clause"], GENERAL_SHORT_FORM, "{gate}");
             let context = gate["context"].as_str().unwrap();
             check(
                 &format!("no_gap_closure_plan (total {total})"),
                 context,
                 &way_on_sentence(GateKind::NoGapClosurePlan, phase, Stage::Plan, None),
             );
-            verification_contexts.push(("no_gap_closure_plan".into(), context.to_string()));
+            verification_contexts.push((
+                "no_gap_closure_plan".into(),
+                GENERAL_APPROVE_RULE,
+                context.to_string(),
+            ));
         }
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -13982,33 +15159,36 @@ exec '{}' "$@"
         let _gsd = GsdStub::answering(root, &["not json"]);
         let gate = gaps_plan_gate(root, &mut state);
         assert_eq!(gate["gate_kind"], "reader_failure", "{gate}");
+        assert_eq!(gate["approve_clause"], GENERAL_SHORT_FORM, "{gate}");
         check(
             "gaps Plan reader_failure",
             gate["context"].as_str().unwrap(),
             &way_on_sentence(GateKind::ReaderFailure, phase, Stage::Plan, None),
         );
 
-        // U10: every verification gate carries the same approve clause, the
-        // rule, whatever evidence it was opened over.
-        let sentence = verification_sentence(PhaseId::new(1));
-        assert!(
-            sentence.contains("approve: reads GSD's verification status again")
-                && sentence
-                    .contains("`passed` with a Validate pass on this commit over a clean tree"),
-            "the approve clause states the finish rule: {sentence}"
-        );
-        // The clauses after approve differ by kind (#484: the signoff clause),
-        // so only the approve clause is compared.
-        let (approve_clause, _) = sentence
-            .split_once("; reject")
-            .expect("the sentence names reject after approve");
-        for (kind, context) in &verification_contexts {
+        // #541 (Phase 56 D-20): each verification gate's approve clause is the
+        // hand-written one for the evidence it was opened over, not one clause
+        // for every gate.
+        for (row, clause, context) in &verification_contexts {
             assert!(
-                context.contains(approve_clause),
-                "{kind}: the same approve clause as every verification gate: {context}"
+                context.contains(&format!(
+                    "Answers — approve: {clause}; reject with a note: "
+                )),
+                "{row}: expected the approve clause `{clause}`: {context}"
             );
         }
-        // Control: an approve clause that predicts the finish fails the check.
+        // Control: the clause of one kind differs with its evidence, so one
+        // clause for a kind fails the loop above.
+        let failure_caps: Vec<&str> = verification_contexts
+            .iter()
+            .filter(|(row, _, _)| row.starts_with("failure_cap"))
+            .map(|(_, clause, _)| *clause)
+            .collect();
+        assert_eq!(failure_caps.len(), 2, "{failure_caps:?}");
+        assert_ne!(failure_caps[0], failure_caps[1], "control");
+        // Control: an approve clause that predicts the finish over a failed read
+        // fails the check.
+        let sentence = verification_sentence(PhaseId::new(1));
         let predicted = sentence.replace(VERIFICATION_APPROVE_RULE, "finishes the run");
         assert_ne!(predicted, sentence, "the planted clause differs");
         assert!(
@@ -16409,6 +17589,17 @@ exec '{}' "$@"
         workflow::load_state(root, phase).ok()
     }
 
+    /// Assert that the re-verify step's words, in the approve clause and in its short
+    /// form, name the branch a route just took with `words` (WR-02, #655): the step is
+    /// named before the plans are read, so it has to name every branch.
+    fn assert_the_reverify_words_name(words: &str) {
+        let stale = review_evidence(GsdStatus::Stale, true, ReviewFact::NotConfigured);
+        let short = approve_short_form(GateKind::ReverifyNeeded, &stale);
+        for text in [step_phrase(&Step::Reverify), &short] {
+            assert!(text.contains(words), "`{words}` is not in: {text}");
+        }
+    }
+
     /// #424 (D-03): a re-verify route over a phase whose GSD plan read lists
     /// an incomplete plan runs the full execute pass, so the plan is executed
     /// instead of skipped.
@@ -16440,6 +17631,7 @@ exec '{}' "$@"
             "{:?}",
             phase_events(root, phase)
         );
+        assert_the_reverify_words_name("plans not yet executed");
     }
 
     /// #424: a plan whose SUMMARY is `status: blocked` is not executed, even
@@ -16499,6 +17691,7 @@ exec '{}' "$@"
             "{after:?}: {:?}",
             phase_events(root, phase)
         );
+        assert_the_reverify_words_name("else a re-verify pass");
     }
 
     /// D-03 (T-54.7-16): a re-verify route whose GSD plan read fails opens the
@@ -16532,6 +17725,7 @@ exec '{}' "$@"
             "{:?}",
             phase_events(root, phase)
         );
+        assert_the_reverify_words_name("opens a gate if the plans cannot be read");
     }
 
     /// Control (D-04): a `stale` read after a plain supervise Validate still
@@ -17003,6 +18197,38 @@ exec '{}' "$@"
 
     /// Control: a lock left by an interrupted GSD process still blocks a pass
     /// and is named.
+    #[test]
+    fn the_exact_read_names_paths_as_git_has_them() {
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        crate::test_support::init_repo(root);
+        std::fs::write(root.join("old \u{e9}"), "a file that is moved\n").unwrap();
+        git_in(root, &["add", "."]);
+        git_in(root, &["commit", "-q", "-m", "a file"]);
+        git_in(root, &["mv", "old \u{e9}", "new name"]);
+        let untracked = ["a b", "caf\u{e9}/x", "d\"q", "new\nline"];
+        for path in untracked {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "").unwrap();
+        }
+        let entry = |xy: &str, path: &str| (xy.to_string(), path.to_string());
+
+        let mut exact = vec![entry("R ", "new name")];
+        exact.extend(untracked.map(|path| entry("??", path)));
+        assert_eq!(exact_tree_entries(root), Ok(exact));
+        assert_eq!(
+            raw_tree_entries(root),
+            Ok(vec![
+                entry("R ", "\"old \\303\\251\" -> \"new name\""),
+                entry("??", "\"a b\""),
+                entry("??", "\"caf\\303\\251/x\""),
+                entry("??", "\"d\\\"q\""),
+                entry("??", "\"new\\nline\""),
+            ])
+        );
+    }
+
     #[test]
     fn read_tree_still_reports_a_left_over_gsd_lock() {
         for lock in [".planning/.lock", ".planning/STATE.md.lock"] {

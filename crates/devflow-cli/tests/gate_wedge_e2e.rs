@@ -622,9 +622,9 @@ fn gate_abort_ends_the_run() {
     );
 }
 
-/// A `develop`-only repo whose ROADMAP names `phase` and which has no
-/// `.planning/config.json`, so `start --mode auto` parks at its Plan
-/// preflight gate. Same shape as start_lock_e2e.rs `init_repo`.
+/// A `develop`-only repo that is a valid project for `phase` (ROADMAP, CONTEXT.md and
+/// planning config) and whose plan needs a human, which no mode approves, so
+/// `start --mode auto` parks at its Plan preflight gate.
 fn init_start_repo(root: &Path, phase: PhaseId) {
     git(root, &["init", "-q"]);
     git(root, &["config", "user.email", "devflow@example.com"]);
@@ -640,9 +640,17 @@ fn init_start_repo(root: &Path, phase: PhaseId) {
     )
     .unwrap();
     let context = common::write_phase_context(root, phase);
+    let [config, plan] = common::write_plan_needing_a_human(root, phase);
     git(
         root,
-        &["add", "README.md", ".planning/ROADMAP.md", &context],
+        &[
+            "add",
+            "README.md",
+            ".planning/ROADMAP.md",
+            &context,
+            &config,
+            &plan,
+        ],
     );
     git(root, &["commit", "-q", "-m", "base"]);
 }
@@ -716,8 +724,8 @@ fn recorded_runner_pid(home: &common::HermeticHome, root: &Path, phase: PhaseId)
 
 /// Runs `start` to its return (D-11: it launches the runner unit through the fake
 /// `systemd-run`, then follows the run to its Plan preflight gate and exits 0, #376),
-/// then waits up to 20 s for the runner to be that gate's registered, live waiter.
-/// Returns the runner's pid.
+/// then waits up to 20 s for the runner to be that gate's registered, live waiter and
+/// checks that it parked because a plan needs a human. Returns the runner's pid.
 fn start_parked_runner(
     home: &common::HermeticHome,
     root: &Path,
@@ -747,6 +755,7 @@ fn start_parked_runner(
                 .iter()
                 .any(|(pid, _)| *pid == runner);
         if parked {
+            common::assert_parked_on_a_human_only_plan(root, phase);
             return runner;
         }
         assert!(

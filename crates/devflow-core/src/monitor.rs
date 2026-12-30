@@ -8,7 +8,7 @@
 use crate::agent_result::{
     CaptureDenial, IdleTimeoutCause, IdleTimeoutCommit, IdleTimeoutRecord, IdleTimeoutRecordOnDisk,
 };
-use crate::git::hermetic_command;
+use crate::git::{MeasureStart, Revision, hermetic_command, measure_start};
 use crate::phase_id::PhaseId;
 use crate::stage::Stage;
 use crate::state::AgentKind;
@@ -2025,10 +2025,18 @@ fn fire_idle_timeout(
 
     // 2. Write, flush, fsync. This completing is the ONLY thing that stops
     //    Layer 2 from later scoring partial commits as Success.
-    let write_error =
-        write_idle_timeout_record(project_root, phase, kill, child_pid, &commits, cause, torn)
-            .err()
-            .map(|err| err.to_string());
+    let enumerated = (&*commits, enumeration_note.as_deref());
+    let write_error = write_idle_timeout_record(
+        project_root,
+        phase,
+        kill,
+        child_pid,
+        enumerated,
+        cause,
+        torn,
+    )
+    .err()
+    .map(|err| err.to_string());
     if let Some(err) = &write_error {
         warn!("idle timeout: could not persist the verdict: {err}");
     }
@@ -2111,7 +2119,7 @@ fn withdraw_denial_suppression_unless_denied(
     }
     let (commits, enumeration_note) =
         enumerate_phase_commits(project_root, &suppressed.workdir, phase);
-    if let Some(note) = enumeration_note {
+    if let Some(note) = &enumeration_note {
         warn!("idle timeout: commit enumeration degraded: {note}");
     }
     let cause = crate::agent_result::idle_timeout_cause(project_root, phase);
@@ -2120,7 +2128,7 @@ fn withdraw_denial_suppression_unless_denied(
         phase,
         &suppressed.kill,
         suppressed.child_pid,
-        &commits,
+        (&commits, enumeration_note.as_deref()),
         cause,
         torn,
     ) {
@@ -2131,10 +2139,14 @@ fn withdraw_denial_suppression_unless_denied(
 /// Enumerate the commits on this phase's feature branch, as
 /// `(commits, degradation note)`.
 ///
-/// Same range construction `evaluate_layer2`'s commit COUNT uses
-/// (`{base}..{feature_prefix}phase-NN`) — the same question asked with
-/// `git log` instead of `rev-list --count`, so the two can never disagree
-/// about which commits are the agent's.
+/// Same range construction `evaluate_agent_result`'s commit COUNT uses (from
+/// what [`measure_start`] chooses to the phase branch's full ref): the same
+/// question asked with `git log` instead of `rev-list --count`, so the two can
+/// never disagree about which commits are the agent's.
+///
+/// With the base branch deleted, the names come from the run's recorded fork
+/// commit and the note says so. When that commit does not answer either, the
+/// list is empty and the note gives the reason (D-13.4).
 ///
 /// **`project_root` and `workdir` are deliberately distinct (45-01, review
 /// round 2).** The git-flow config resolves from `project_root` — the
@@ -2169,12 +2181,18 @@ fn enumerate_phase_commits(
     // it. A missing or unreadable state degrades to the
     // ambient resolution — the pre-existing behaviour, never an abort,
     // because losing the verdict is worse than losing the commit names.
-    let persisted_base = crate::workflow::load_state(project_root, phase)
-        .ok()
-        .and_then(|state| state.base_branch);
+    let (persisted_base, fork_commit) = crate::workflow::load_state(project_root, phase)
+        .map(|state| (state.base_branch, state.base_fork_commit))
+        .unwrap_or_default();
     let git_flow = crate::config::git_flow_for_run(project_root, persisted_base.as_deref());
     let branch = format!("{}phase-{}", git_flow.feature_prefix, phase.padded());
-    let range = format!("{}..{branch}", git_flow.develop);
+    let base = &git_flow.develop;
+    let (start, notice) = match measure_start(workdir, base, fork_commit.as_deref(), &branch) {
+        MeasureStart::At { revision, notice } => (revision, notice),
+        MeasureStart::Unmeasured { reason } => return (Vec::new(), Some(reason)),
+        MeasureStart::Refused { message } => return (Vec::new(), Some(message)),
+    };
+    let range = start.range_to(&Revision::local_branch(&branch));
 
     let output = match crate::git::git_command(workdir)
         .args(["log", "--format=%H %s", &range])
@@ -2188,7 +2206,9 @@ fn enumerate_phase_commits(
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         return (
             Vec::new(),
-            Some(format!("git log {range} failed: {stderr}")),
+            Some(format!(
+                "git log {range} (base branch `{base}`) failed: {stderr}"
+            )),
         );
     }
 
@@ -2211,7 +2231,7 @@ fn enumerate_phase_commits(
         })
         .collect();
 
-    (commits, None)
+    (commits, notice)
 }
 
 /// Write the idle-timeout verdict and get it onto the platter before returning.
@@ -2227,12 +2247,14 @@ fn enumerate_phase_commits(
 /// it is the budget in force at the kill, never the measured silence, so it is
 /// exact and free of scheduling jitter. The silence goes in `silence_secs`,
 /// beside the class, the budget and the open item (D-10).
+///
+/// `commits` come with the note [`enumerate_phase_commits`] gave about them.
 fn write_idle_timeout_record(
     project_root: &Path,
     phase: PhaseId,
     kill: &IdleKill,
     child_pid: u32,
-    commits: &[IdleTimeoutCommit],
+    (commits, commits_note): (&[IdleTimeoutCommit], Option<&str>),
     cause: IdleTimeoutCause,
     capture_torn_final_line: bool,
 ) -> std::io::Result<()> {
@@ -2254,6 +2276,7 @@ fn write_idle_timeout_record(
     on_disk.budget_secs = Some(kill.budget.as_secs());
     on_disk.silence_secs = Some(kill.silence.as_secs());
     on_disk.open_item = Some(kill.open_text());
+    on_disk.commits_note = commits_note.map(str::to_string);
     let json = serde_json::to_string(&on_disk)
         .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
 
@@ -2557,6 +2580,222 @@ mod tests {
             "the worktree has no config, so the swapped range falls back to the \
              default trunk and over-reports: {swapped:?}"
         );
+    }
+
+    /// The base of [`idle_commit_fixture`]'s phase branch.
+    const IDLE_BASE: &str = "workspace/example";
+    const IDLE_PHASE: PhaseId = PhaseId::new(4);
+
+    /// [`idle_commit_fixture`] with the run's state saved: its base, and the
+    /// commit it forked from when `recorded`. Returns that commit.
+    fn idle_run_on_a_base(root: &Path, recorded: bool) -> String {
+        idle_commit_fixture(root);
+        let fork = commit_id(root, IDLE_BASE);
+        let mut state = crate::state::State::new(
+            IDLE_PHASE,
+            crate::state::AgentKind::Claude,
+            crate::mode::Mode::Auto,
+            root.to_path_buf(),
+        );
+        state.base_branch = Some(IDLE_BASE.to_string());
+        state.base_fork_commit = recorded.then(|| fork.clone());
+        crate::workflow::save_state(&state).expect("save state");
+        fork
+    }
+
+    /// The commit the local branch `name` points to.
+    fn commit_id(root: &Path, name: &str) -> String {
+        let out = crate::test_support::git_command(root)
+            .args(["rev-parse", "--verify", &format!("refs/heads/{name}")])
+            .output()
+            .expect("spawn git");
+        assert!(out.status.success(), "no branch {name}");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    fn idle_subjects(commits: &[IdleTimeoutCommit]) -> Vec<&str> {
+        commits.iter().map(|c| c.subject.as_str()).collect()
+    }
+
+    /// D-13.4: with the base deleted, the commit names come from the recorded
+    /// fork commit, and the note says so. Control: while the base exists the
+    /// names are the same and there is no note.
+    #[test]
+    fn enumerate_phase_commits_uses_the_fork_commit_when_the_base_is_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let fork = idle_run_on_a_base(root, true);
+        let (before, none) = enumerate_phase_commits(root, root, IDLE_PHASE);
+        assert_eq!(idle_subjects(&before), ["agent-work commit"], "control");
+        assert_eq!(none, None, "control");
+
+        commit_range_git(root, &["branch", "-D", IDLE_BASE]);
+        let (commits, note) = enumerate_phase_commits(root, root, IDLE_PHASE);
+        assert_eq!(idle_subjects(&commits), idle_subjects(&before), "{note:?}");
+        let note = note.expect("a note with the notice");
+        assert!(
+            note.contains("`workspace/example`") && note.contains(&fork[..7]),
+            "{note}"
+        );
+    }
+
+    /// D-13.4: with the base deleted and the phase branch rebuilt elsewhere
+    /// there are no names to give, and the note names the base and the fork
+    /// commit. The timeout is still recorded and is still the verdict.
+    #[test]
+    fn enumerate_phase_commits_degrades_after_a_rebase() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let fork = idle_run_on_a_base(root, true);
+        commit_range_git(
+            root,
+            &[
+                "rebase",
+                "-q",
+                "--onto",
+                "develop",
+                IDLE_BASE,
+                "feature/phase-04",
+            ],
+        );
+        commit_range_git(root, &["branch", "-D", IDLE_BASE]);
+
+        let (commits, note) = enumerate_phase_commits(root, root, IDLE_PHASE);
+        assert_eq!(idle_subjects(&commits), [""; 0]);
+        let note = note.expect("a note with the refusal");
+        assert!(
+            note.contains("`workspace/example`") && note.contains(&fork),
+            "{note}"
+        );
+
+        idle_timeout_of_a_silent_agent(root);
+    }
+
+    /// Fire the idle timeout of [`IDLE_PHASE`] on an agent that says nothing. Gives the record
+    /// on disk and the reason of the verdict, which must be the timeout.
+    fn idle_timeout_of_a_silent_agent(root: &Path) -> (serde_json::Value, String) {
+        let mut agent = std::process::Command::new("sleep")
+            .arg("30")
+            .process_group(0)
+            .spawn()
+            .expect("spawn the silent agent");
+        let pid = agent.id();
+        let reaper = std::thread::spawn(move || agent.wait());
+        let kill = IdleKill {
+            class: idle_budget::BudgetClass::SingleWindow,
+            budget: Duration::from_secs(5),
+            silence: Duration::from_secs(5),
+            item: None,
+            at: Duration::from_secs(5),
+        };
+        assert!(fire_idle_timeout(root, IDLE_PHASE, root, pid, &kill).is_none());
+        let status = reaper.join().unwrap().expect("reap the agent");
+        assert!(!status.success(), "the agent was terminated: {status}");
+        let verdict = crate::agent_result::evaluate_layer1(root, IDLE_PHASE)
+            .expect("the timeout is the verdict");
+        assert_eq!(
+            verdict.status,
+            crate::agent_result::AgentStatus::IdleTimeout
+        );
+        let record = crate::agent_result::idle_timeout_path(root, IDLE_PHASE);
+        let record = std::fs::read(record).expect("the record");
+        (
+            serde_json::from_slice(&record).expect("the record is JSON"),
+            verdict.reason.expect("a reason"),
+        )
+    }
+
+    /// D-13.4, #658: a log that is off by default is no notice, so what the commits were
+    /// measured from is in the record and in the reason of the verdict. Control: while the base
+    /// exists neither says a word about it.
+    #[test]
+    fn an_idle_timeout_records_what_its_commits_were_measured_from() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let fork = idle_run_on_a_base(root, true);
+        let (record, reason) = idle_timeout_of_a_silent_agent(root);
+        assert_eq!(record.get("commits_note"), None, "control: {record}");
+        assert!(!reason.contains("workspace/example"), "control: {reason}");
+
+        commit_range_git(root, &["branch", "-D", IDLE_BASE]);
+        let (record, reason) = idle_timeout_of_a_silent_agent(root);
+        let note = record["commits_note"].as_str().unwrap_or_default();
+        for (name, text) in [("record", note), ("reason", &reason)] {
+            assert!(
+                text.contains("`workspace/example` no longer exists") && text.contains(&fork[..7]),
+                "{name}: {text:?}"
+            );
+        }
+        assert!(reason.contains("agent-work commit"), "{reason}");
+    }
+
+    /// D-13.4: a deleted base with no recorded fork commit gives no names and
+    /// the reason, not an error.
+    #[test]
+    fn enumerate_phase_commits_degrades_without_a_fork_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        idle_run_on_a_base(root, false);
+        commit_range_git(root, &["branch", "-D", IDLE_BASE]);
+
+        let (commits, note) = enumerate_phase_commits(root, root, IDLE_PHASE);
+        assert_eq!(idle_subjects(&commits), [""; 0]);
+        let note = note.expect("a note with the reason");
+        assert!(
+            note.contains("`workspace/example`") && note.contains("no fork commit was recorded"),
+            "{note}"
+        );
+    }
+
+    /// D-14: a tag, or a ref directly under `refs/`, named like the base or like
+    /// the phase branch changes no commit name. Control: with the bare names
+    /// git lists nothing.
+    #[test]
+    fn enumerate_phase_commits_ignores_a_tag_named_like_the_base() {
+        for (shadow, target) in [
+            ("refs/tags/workspace/example", "feature/phase-04"),
+            ("refs/workspace/example", "feature/phase-04"),
+            ("refs/tags/feature/phase-04", IDLE_BASE),
+            ("refs/feature/phase-04", IDLE_BASE),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            idle_run_on_a_base(root, true);
+            let target = commit_id(root, target);
+            commit_range_git(root, &["update-ref", shadow, &target]);
+            let bare = crate::test_support::git_command(root)
+                .args(["log", "--format=%H", "workspace/example..feature/phase-04"])
+                .output()
+                .expect("spawn git");
+            assert!(
+                bare.status.success() && bare.stdout.is_empty(),
+                "control: {shadow}: {bare:?}"
+            );
+
+            let (commits, note) = enumerate_phase_commits(root, root, IDLE_PHASE);
+            assert_eq!(idle_subjects(&commits), ["agent-work commit"], "{shadow}");
+            assert_eq!(note, None, "{shadow}");
+        }
+    }
+
+    /// D-14, review R8: the range starts at a commit id, so the note of a failed
+    /// `git log` names the base branch beside it.
+    #[test]
+    fn a_failed_commit_log_names_the_base() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let base = idle_run_on_a_base(root, true);
+        commit_range_git(root, &["checkout", "-q", "develop"]);
+        commit_range_git(root, &["branch", "-D", "feature/phase-04"]);
+
+        let (commits, note) = enumerate_phase_commits(root, root, IDLE_PHASE);
+        assert_eq!(idle_subjects(&commits), [""; 0]);
+        let note = note.expect("a note with git's error");
+        assert!(
+            note.contains(&format!("{base}..refs/heads/feature/phase-04")),
+            "the range is not the measured one: {note}"
+        );
+        assert!(note.contains("`workspace/example`"), "{note}");
     }
 
     // ---- close-rule fixtures ------------------------------------------

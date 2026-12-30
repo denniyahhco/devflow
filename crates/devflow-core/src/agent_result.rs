@@ -8,7 +8,7 @@
 //! 3. Process gone + commits exist (last resort warning)
 
 use crate::config::GitFlowConfig;
-use crate::git::git_command;
+use crate::git::{MeasureStart, Revision, git_command, measure_start};
 use crate::phase_id::PhaseId;
 use crate::stage::Stage;
 use crate::state::{AgentKind, State};
@@ -2040,6 +2040,9 @@ const MAX_CAUSE_TEXT_CHARS: usize = 160;
 /// Public so the CLI can pin this budget to its display bound in a test.
 pub const MAX_IDLE_TIMEOUT_CLAUSE_CHARS: usize = 200;
 
+/// The bound on the note about the commits read back from an idle-timeout record.
+const MAX_COMMITS_NOTE_CHARS: usize = 500;
+
 /// The bound on the class label read back from an idle-timeout record.
 const MAX_CLASS_LABEL_CHARS: usize = 64;
 
@@ -2113,6 +2116,10 @@ pub(crate) struct IdleTimeoutRecordOnDisk {
     /// (D-10).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) open_item: Option<String>,
+    /// What the operator should know about `commits`: that they were measured from the run's
+    /// fork commit, or why they could not be read (D-13.4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) commits_note: Option<String>,
 }
 
 impl IdleTimeoutRecordOnDisk {
@@ -2128,6 +2135,7 @@ impl IdleTimeoutRecordOnDisk {
             budget_secs: None,
             silence_secs: None,
             open_item: None,
+            commits_note: None,
         }
     }
 
@@ -2514,6 +2522,11 @@ fn parse_idle_timeout_side_channel(project_root: &Path, phase: PhaseId) -> Optio
             named.join("; ")
         )
     };
+    let commits_note = on_disk
+        .commits_note
+        .as_deref()
+        .map(|note| format!(" Note: {}.", bound_text(note, MAX_COMMITS_NOTE_CHARS)))
+        .unwrap_or_default();
 
     // D-15: the cause clause sits directly after the leading words, so it is
     // inside the gate context even when a long commit phrase is truncated away.
@@ -2554,8 +2567,8 @@ fn parse_idle_timeout_side_channel(project_root: &Path, phase: PhaseId) -> Optio
     Some(idle_timeout_result(
         format!(
             "{lead} the agent's output stream was silent for {silence}, so DevFlow \
-             terminated it (agent pid {}). {commit_phrase} Review the branch before deciding \
-             what to keep — this run is TERMINAL and is not retried automatically.",
+             terminated it (agent pid {}). {commit_phrase}{commits_note} Review the branch before \
+             deciding what to keep — this run is TERMINAL and is not retried automatically.",
             record.agent_pid
         ),
         Some(record.commits.len() as u32),
@@ -2656,7 +2669,10 @@ fn rate_limited_result(retry: String) -> AgentResult {
 ///
 /// Derives the branch name from `git_flow.feature_prefix` and the zero-padded
 /// `phase`, verifies the branch exists with `rev-parse --verify`, and on
-/// success counts `{git_flow.develop}..{branch}` with `rev-list --count`.
+/// success counts `{git_flow.develop}..{branch}` with `rev-list --count`, both
+/// as `refs/heads/<name>` (D-14). A deleted base gives `Some(0)` here; a caller
+/// that knows the run's fork commit asks [`measure_start`] and then
+/// [`phase_commit_count_from`] (D-13.4).
 /// This is the single implementation of that count — [`evaluate_layer2`],
 /// [`evaluate_layer3`] and `pipeline_outcomes::handle_validate_outcome`'s
 /// forward-progress check all call it rather than each re-deriving the branch
@@ -2716,7 +2732,11 @@ pub fn phase_commit_count(
     git_flow: &GitFlowConfig,
     phase: PhaseId,
 ) -> Option<u32> {
-    phase_commit_count_in(project_root, git_flow, phase, &[])
+    phase_commit_count_from(
+        project_root,
+        &Revision::local_branch(&git_flow.develop),
+        &phase_branch_name(git_flow, phase),
+    )
 }
 
 /// The pathspec that limits [`phase_source_commit_count`] to commits changing
@@ -2738,24 +2758,57 @@ pub fn phase_source_commit_count(
     git_flow: &GitFlowConfig,
     phase: PhaseId,
 ) -> Option<u32> {
-    phase_commit_count_in(project_root, git_flow, phase, &OUTSIDE_PLANNING)
+    phase_source_commit_count_from(
+        project_root,
+        &Revision::local_branch(&git_flow.develop),
+        &phase_branch_name(git_flow, phase),
+    )
 }
 
-/// [`phase_commit_count`]'s body, with `pathspec` appended to its `rev-list`.
+/// [`phase_commit_count`] from a chosen start: the commits `phase_branch` has
+/// and `start` does not (D-13.4). `phase_branch` is the plain branch name.
+///
+/// `start` comes from [`measure_start`], which knows a deleted base from an
+/// empty phase; here, as in the older function, a range git refuses is
+/// `Some(0)`.
+pub fn phase_commit_count_from(
+    project_root: &Path,
+    start: &Revision,
+    phase_branch: &str,
+) -> Option<u32> {
+    phase_commit_count_in(project_root, start, phase_branch, &[])
+}
+
+/// [`phase_source_commit_count`] from a chosen start, as
+/// [`phase_commit_count_from`] is to [`phase_commit_count`].
+pub fn phase_source_commit_count_from(
+    project_root: &Path,
+    start: &Revision,
+    phase_branch: &str,
+) -> Option<u32> {
+    phase_commit_count_in(project_root, start, phase_branch, &OUTSIDE_PLANNING)
+}
+
+/// The plain name of `phase`'s branch.
+fn phase_branch_name(git_flow: &GitFlowConfig, phase: PhaseId) -> String {
+    format!("{}phase-{}", git_flow.feature_prefix, phase.padded())
+}
+
+/// The body of all four counts, with `pathspec` appended to its `rev-list`.
 fn phase_commit_count_in(
     project_root: &Path,
-    git_flow: &GitFlowConfig,
-    phase: PhaseId,
+    start: &Revision,
+    phase_branch: &str,
     pathspec: &[&str],
 ) -> Option<u32> {
-    let branch = format!("{}phase-{}", git_flow.feature_prefix, phase.padded());
+    let tip = Revision::local_branch(phase_branch);
 
     // A-06: split on whether the command RAN, not on what it answered. An
     // `Err` means the child could not be executed — a measurement failure. An
     // `Ok` with an unsuccessful status means git ran and reported the branch
     // absent, which is a real observation of zero commits.
     match git_command(project_root)
-        .args(["rev-parse", "--verify", &branch])
+        .args(["rev-parse", "--verify", tip.as_str()])
         .output()
     {
         Err(_) => return None,
@@ -2763,7 +2816,7 @@ fn phase_commit_count_in(
         Ok(_) => {}
     }
 
-    let range = format!("{}..{branch}", git_flow.develop);
+    let range = start.range_to(&tip);
     // A-06 again, applied to the second step (CR-01, 35-REVIEW). This arm used
     // to be `.output().ok()?` followed by `.parse().ok()`, which split on
     // whether the output PARSED rather than on whether the command RAN — the
@@ -2829,14 +2882,26 @@ pub fn evaluate_layer2(
     git_flow: &GitFlowConfig,
     stage: Stage,
 ) -> Result<Option<AgentResult>, ResultError> {
+    let commits = phase_commit_count(project_root, git_flow, phase);
+    evaluate_layer2_with(project_root, phase, git_flow, stage, commits)
+}
+
+/// [`evaluate_layer2`] with the commit count already taken (`None`: it could
+/// not be measured).
+fn evaluate_layer2_with(
+    project_root: &Path,
+    phase: PhaseId,
+    git_flow: &GitFlowConfig,
+    stage: Stage,
+    commits: Option<u32>,
+) -> Result<Option<AgentResult>, ResultError> {
     let exit_path = devflow_dir(project_root).join(format!("phase-{}-exit", phase.padded()));
     let exit_code: i32 = match std::fs::read_to_string(&exit_path) {
         Ok(s) => s.trim().parse().unwrap_or(-1),
         Err(_) => return Ok(None), // fall to Layer 3
     };
 
-    let branch = format!("{}phase-{}", git_flow.feature_prefix, phase.padded());
-    let commits = phase_commit_count(project_root, git_flow, phase);
+    let branch = phase_branch_name(git_flow, phase);
     let commit_gated = matches!(stage, Stage::Plan | Stage::Code);
 
     // D-09 (999.87): an unmeasurable commit count is NOT evidence that no work
@@ -2949,7 +3014,6 @@ pub fn evaluate_layer3(
     phase: PhaseId,
     git_flow: &GitFlowConfig,
 ) -> Result<AgentResult, ResultError> {
-    let branch = format!("{}phase-{}", git_flow.feature_prefix, phase.padded());
     // F-4 (35-01): this layer used to run its OWN inline `rev-list --count`
     // that fell soft to a zero default, an independent copy of the same lossy
     // collapse `phase_commit_count` carried. Because every path that reaches
@@ -2958,7 +3022,15 @@ pub fn evaluate_layer3(
     // counter so the cascade's last layer measures the same way every other
     // consumer does.
     let commits = phase_commit_count(project_root, git_flow, phase);
+    Ok(evaluate_layer3_with(
+        &phase_branch_name(git_flow, phase),
+        commits,
+    ))
+}
 
+/// [`evaluate_layer3`] with the commit count already taken (`None`: it could
+/// not be measured).
+fn evaluate_layer3_with(branch: &str, commits: Option<u32>) -> AgentResult {
     let (status, reason) = match commits {
         Some(n) if n > 0 => (
             AgentStatus::Unknown,
@@ -2991,7 +3063,7 @@ pub fn evaluate_layer3(
         ),
     };
 
-    Ok(AgentResult {
+    AgentResult {
         status,
         exit_code: None,
         reason: Some(reason),
@@ -3000,7 +3072,7 @@ pub fn evaluate_layer3(
         verdict: None,
         decided_by_layer: Some(3),
         checkpoint: None,
-    })
+    }
 }
 
 /// Layer 0: run explicitly operator-approved external post-condition probes.
@@ -3346,20 +3418,35 @@ fn reconcile_stream_success_against_exit_code(
 }
 
 /// Full four-layer evaluation: returns the best available AgentResult.
+///
+/// Layers 2 and 3 count the phase's commits from what [`measure_start`] chooses
+/// for this run, so a deleted base does not read as "no work done" (D-13.4).
+/// The one error that choice can cause is its refusal, a deleted base whose
+/// recorded fork commit is no ancestor of the phase branch, and only where the
+/// count would have decided the verdict.
 pub fn evaluate_agent_result(
     project_root: &Path,
     state: &State,
     git_flow: &GitFlowConfig,
 ) -> Result<AgentResult, ResultError> {
     let approval = crate::verify::external_verification_approval();
-    evaluate_agent_result_inner(project_root, state, git_flow, approval.as_deref())
+    let mut stderr = std::io::stderr();
+    evaluate_agent_result_inner(
+        project_root,
+        state,
+        git_flow,
+        approval.as_deref(),
+        &mut stderr,
+    )
 }
 
+/// [`evaluate_agent_result`] with its approval and the stream for its notice.
 fn evaluate_agent_result_inner(
     project_root: &Path,
     state: &State,
     git_flow: &GitFlowConfig,
     approved_commands: Option<&[String]>,
+    out: &mut dyn std::io::Write,
 ) -> Result<AgentResult, ResultError> {
     // Layer 0: operator-authored external post-condition (authoritative failure)
     if let Some(result) = evaluate_layer0(project_root, state, approved_commands) {
@@ -3381,13 +3468,49 @@ fn evaluate_agent_result_inner(
         ));
     }
 
-    // Layer 2: Exit code + commit gate
-    if let Some(result) = evaluate_layer2(project_root, state.phase, git_flow, state.stage)? {
+    // Both remaining layers read the phase's commit count, so choose its start
+    // here and not earlier: a verdict above must not depend on the base.
+    let branch = phase_branch_name(git_flow, state.phase);
+    let start = measure_start(
+        project_root,
+        &git_flow.develop,
+        state.base_fork_commit.as_deref(),
+        &branch,
+    );
+    let commits = match &start {
+        MeasureStart::At { revision, notice } => {
+            if let Some(notice) = notice {
+                tracing::warn!("{notice}");
+                // The log is off unless the operator turned it on.
+                let _ = writeln!(out, "note: {notice}");
+            }
+            phase_commit_count_from(project_root, revision, &branch)
+        }
+        MeasureStart::Unmeasured { .. } | MeasureStart::Refused { .. } => None,
+    };
+
+    // Layer 2: Exit code + commit gate. It declines on a missing count only
+    // where the count would have decided, so a refusal is not raised before it.
+    if let Some(result) =
+        evaluate_layer2_with(project_root, state.phase, git_flow, state.stage, commits)?
+    {
         return Ok(result);
     }
 
     // Layer 3: Process existence + commits
-    evaluate_layer3(project_root, state.phase, git_flow)
+    let mut result = evaluate_layer3_with(&branch, commits);
+    match start {
+        MeasureStart::At { .. } => {}
+        MeasureStart::Unmeasured { reason } => {
+            result.reason = result.reason.map(|text| format!("{text} ({reason})"));
+        }
+        // `ResultError` is public and exhaustive, so the refusal gets no
+        // variant of its own.
+        MeasureStart::Refused { message } => {
+            return Err(ResultError::Io(std::io::Error::other(message)));
+        }
+    }
+    Ok(result)
 }
 
 /// Path to the .devflow directory for a project root.
@@ -4047,6 +4170,17 @@ mod tests {
     use crate::prompt::{FixType, StageIntent};
     use crate::stage::Stage;
     use crate::state::{AgentKind, State};
+
+    /// The function of that name, for the tests that read no notice.
+    fn evaluate_agent_result_inner(
+        project_root: &Path,
+        state: &State,
+        git_flow: &GitFlowConfig,
+        approved_commands: Option<&[String]>,
+    ) -> Result<AgentResult, ResultError> {
+        let out = &mut std::io::sink();
+        super::evaluate_agent_result_inner(project_root, state, git_flow, approved_commands, out)
+    }
 
     fn state_in(root: &Path, phase: PhaseId) -> State {
         let mut state = State::new(phase, AgentKind::Claude, Mode::Auto, root.to_path_buf());
@@ -7161,7 +7295,8 @@ mod tests {
     /// written only when set, so a record with an intact capture keeps the
     /// shape without it. The four class keys (`budget_class`, `budget_secs`,
     /// `silence_secs`, `open_item`, D-10) are written by every idle kill and
-    /// skipped when unset, so a record without them is the older shape.
+    /// skipped when unset, so a record without them is the older shape. `commits_note`
+    /// (#658) is written only when there is something to say about the commits.
     #[test]
     fn the_on_disk_idle_timeout_record_key_set_is_pinned() {
         let cause_keys: std::collections::BTreeSet<String> = [
@@ -7173,6 +7308,7 @@ mod tests {
             "budget_secs",
             "silence_secs",
             "open_item",
+            "commits_note",
         ]
         .into_iter()
         .map(str::to_string)
@@ -7196,6 +7332,7 @@ mod tests {
         full.budget_secs = Some(1800);
         full.silence_secs = Some(1800);
         full.open_item = Some("nothing open".to_string());
+        full.commits_note = Some("the base is gone".to_string());
         let expected: std::collections::BTreeSet<String> =
             record_keys.union(&cause_keys).cloned().collect();
         assert_eq!(
@@ -10445,6 +10582,313 @@ mod tests {
             "git RAN and reported the range unusable — a measurement, not a failure to \
              measure; `None` here is permanent for the whole checkout"
         );
+    }
+
+    const FORKED_PHASE: PhaseId = PhaseId::new(8);
+    const FORKED_BRANCH: &str = "feature/phase-08";
+
+    /// A phase branch one source commit ahead of the base `trunk`, which is one
+    /// commit ahead of `develop`; `HEAD` is on `develop`. Returns the run's
+    /// branch model and the commit the phase forked from.
+    fn forked_from_trunk(root: &Path) -> (GitFlowConfig, String) {
+        init_repo_with_feature_no_commit(root, FORKED_PHASE);
+        git(root, &["checkout", "-q", "-b", "trunk"]);
+        std::fs::write(root.join("on-trunk.txt"), "trunk\n").unwrap();
+        git(root, &["add", "on-trunk.txt"]);
+        git(root, &["commit", "-q", "-m", "on trunk"]);
+        let fork = rev_text(root, &["rev-parse", "refs/heads/trunk"]);
+        git(root, &["checkout", "-q", "-B", FORKED_BRANCH]);
+        std::fs::write(root.join("work.txt"), "work\n").unwrap();
+        git(root, &["add", "work.txt"]);
+        git(root, &["commit", "-q", "-m", "phase work"]);
+        git(root, &["checkout", "-q", "develop"]);
+        std::fs::create_dir_all(root.join(".devflow")).unwrap();
+        let flow = GitFlowConfig {
+            develop: "trunk".into(),
+            ..GitFlowConfig::default()
+        };
+        (flow, fork)
+    }
+
+    fn rev_text(root: &Path, args: &[&str]) -> String {
+        let output = crate::test_support::git_command(root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "git {args:?}: {output:?}");
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    }
+
+    /// Rebuild the phase branch on `develop`, so the fork commit is no longer
+    /// an ancestor of it.
+    fn rebase_off_trunk(root: &Path) {
+        git(
+            root,
+            &["rebase", "-q", "--onto", "develop", "trunk", FORKED_BRANCH],
+        );
+        git(root, &["checkout", "-q", "develop"]);
+    }
+
+    /// Evaluate a finished stage of the forked phase; `exit` is the content of
+    /// its exit file, or `None` for no file. No capture, so Layers 0 and 1
+    /// decline.
+    fn evaluate_forked(
+        root: &Path,
+        flow: &GitFlowConfig,
+        stage: Stage,
+        exit: Option<&str>,
+        fork_commit: Option<&str>,
+    ) -> Result<AgentResult, ResultError> {
+        evaluate_forked_to(root, flow, stage, exit, fork_commit).0
+    }
+
+    /// [`evaluate_forked`], and what it printed.
+    fn evaluate_forked_to(
+        root: &Path,
+        flow: &GitFlowConfig,
+        stage: Stage,
+        exit: Option<&str>,
+        fork_commit: Option<&str>,
+    ) -> (Result<AgentResult, ResultError>, String) {
+        let exit_path = exit_code_path(root, FORKED_PHASE);
+        match exit {
+            Some(code) => std::fs::write(exit_path, code).unwrap(),
+            None if exit_path.exists() => std::fs::remove_file(exit_path).unwrap(),
+            None => {}
+        }
+        let mut state = state_in(root, FORKED_PHASE);
+        state.stage = stage;
+        state.base_fork_commit = fork_commit.map(str::to_string);
+        let mut out = Vec::new();
+        let result = super::evaluate_agent_result_inner(root, &state, flow, None, &mut out);
+        (result, String::from_utf8(out).unwrap())
+    }
+
+    /// D-13.4, #658: a verdict that counts commits from the fork commit says so where the
+    /// operator reads it, at Layer 2 (exit 0) and at Layer 3 (no exit file). Control: while the
+    /// base is there it prints nothing.
+    #[test]
+    fn a_deleted_base_is_named_when_the_verdict_counts_commits() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (flow, fork) = forked_from_trunk(root);
+        let printed = |exit, layer| {
+            let (result, out) = evaluate_forked_to(root, &flow, Stage::Code, exit, Some(&fork));
+            let result = result.unwrap();
+            assert_eq!(result.commits, Some(1), "exit {exit:?}");
+            assert_eq!(result.decided_by_layer, Some(layer), "exit {exit:?}");
+            out
+        };
+        for (exit, layer) in [(Some("0"), 2), (None, 3)] {
+            assert_eq!(printed(exit, layer), "", "control, exit {exit:?}");
+        }
+        git(root, &["branch", "-D", "trunk"]);
+        for (exit, layer) in [(Some("0"), 2), (None, 3)] {
+            let out = printed(exit, layer);
+            assert!(
+                out.starts_with("note: the base branch `trunk` no longer exists")
+                    && out.contains(&fork[..7])
+                    && out.lines().count() == 1,
+                "exit {exit:?}: {out:?}"
+            );
+        }
+    }
+
+    /// D-13.4: with the base deleted, the phase's commits are counted from the
+    /// commit it forked from. Control: counted from the base's name, the same
+    /// repository gives a plain zero, which reads as "no work done".
+    #[test]
+    fn a_deleted_base_is_measured_from_the_fork_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (flow, fork) = forked_from_trunk(root);
+        git(root, &["branch", "-D", "trunk"]);
+        assert_eq!(
+            phase_commit_count(root, &flow, FORKED_PHASE),
+            Some(0),
+            "control"
+        );
+
+        for stage in [Stage::Plan, Stage::Code] {
+            let result = evaluate_forked(root, &flow, stage, Some("0"), Some(&fork)).unwrap();
+            assert_eq!(result.commits, Some(1), "{stage:?}: {result:?}");
+            assert_eq!(result.status, AgentStatus::Success, "{stage:?}");
+            assert_eq!(result.decided_by_layer, Some(2), "{stage:?}");
+        }
+    }
+
+    /// D-13.4: with the base deleted and the phase branch rebuilt elsewhere, a
+    /// verdict that rests on the count stops, at Layer 2 (exit 0) and at Layer 3
+    /// (no exit file). Control: the rebuilt branch with the base still there is
+    /// measured.
+    #[test]
+    fn a_rebased_phase_with_a_deleted_base_stops_with_the_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (flow, fork) = forked_from_trunk(root);
+        rebase_off_trunk(root);
+        for exit in [Some("0"), None] {
+            let result = evaluate_forked(root, &flow, Stage::Code, exit, Some(&fork)).unwrap();
+            assert_eq!(result.commits, Some(1), "control, exit {exit:?}");
+        }
+
+        git(root, &["branch", "-D", "trunk"]);
+        for exit in [Some("0"), None] {
+            let answer = evaluate_forked(root, &flow, Stage::Code, exit, Some(&fork));
+            let Err(ResultError::Io(err)) = answer else {
+                panic!("exit {exit:?}: expected the stop, got {answer:?}");
+            };
+            let message = err.to_string();
+            assert!(
+                message.contains("`trunk`") && message.contains(&fork),
+                "exit {exit:?}: {message}"
+            );
+        }
+    }
+
+    /// D-13.4, 999.87: a state an older binary wrote has no fork commit, so a
+    /// deleted base leaves nothing to count from. That is Unknown with the
+    /// reason, never "no work done" and never an error.
+    #[test]
+    fn a_deleted_base_with_no_fork_commit_is_unknown_and_not_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (flow, _) = forked_from_trunk(root);
+        git(root, &["branch", "-D", "trunk"]);
+
+        for exit in [Some("0"), None] {
+            let result = evaluate_forked(root, &flow, Stage::Code, exit, None).unwrap();
+            assert_eq!(result.status, AgentStatus::Unknown, "{exit:?}: {result:?}");
+            assert_eq!(result.decided_by_layer, Some(3), "{exit:?}");
+            assert_eq!(result.commits, None, "{exit:?}");
+            let reason = result.reason.unwrap();
+            assert!(
+                reason.contains("`trunk`") && reason.contains("no fork commit was recorded"),
+                "{exit:?}: {reason}"
+            );
+        }
+    }
+
+    /// D-13.4: a verdict the exit code alone decides stays what it was when the
+    /// base is gone, whether the start is unmeasured (no fork commit) or
+    /// refused (rebuilt branch), and names no number of commits.
+    #[test]
+    fn a_verdict_that_reads_no_count_ignores_a_deleted_base() {
+        let cases = [
+            (Stage::Code, "137", AgentStatus::ResourceKilled),
+            (Stage::Code, "127", AgentStatus::AgentUnavailable),
+            (Stage::Code, "3", AgentStatus::Failed),
+            (Stage::Validate, "0", AgentStatus::Success),
+        ];
+        for rebased in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let (flow, fork) = forked_from_trunk(root);
+            let recorded = rebased.then_some(fork.as_str());
+            let run = |stage, exit| {
+                evaluate_forked(root, &flow, stage, Some(exit), recorded)
+                    .unwrap_or_else(|err| panic!("{stage:?}, exit {exit}: stopped: {err}"))
+            };
+            let with_base = cases.map(|(stage, exit, _)| run(stage, exit));
+            if rebased {
+                rebase_off_trunk(root);
+            }
+            git(root, &["branch", "-D", "trunk"]);
+
+            for ((stage, exit, status), before) in cases.into_iter().zip(with_base) {
+                let case = format!("{stage:?}, exit {exit}, rebased: {rebased}");
+                let after = run(stage, exit);
+                assert_eq!(before.commits, Some(1), "control, {case}");
+                assert_eq!(before.status, status, "{case}");
+                assert_eq!(after.status, before.status, "{case}");
+                assert_eq!(after.exit_code, before.exit_code, "{case}");
+                assert_eq!(after.decided_by_layer, before.decided_by_layer, "{case}");
+                assert_eq!(after.commits, None, "{case}");
+                let reason = after.reason.unwrap();
+                assert!(
+                    reason.contains("an unmeasurable number of commits"),
+                    "{case}: {reason}"
+                );
+            }
+        }
+    }
+
+    /// D-14: a tag, or a ref directly under `refs/`, named like the base or like
+    /// the phase branch changes no count. Control: with the bare names git
+    /// counts nothing.
+    #[test]
+    fn a_tag_named_like_the_base_does_not_change_the_count() {
+        for (shadow, target) in [
+            ("refs/tags/trunk", FORKED_BRANCH),
+            ("refs/trunk", FORKED_BRANCH),
+            ("refs/tags/feature/phase-08", "trunk"),
+            ("refs/feature/phase-08", "trunk"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let (flow, fork) = forked_from_trunk(root);
+            let target = rev_text(root, &["rev-parse", &format!("refs/heads/{target}")]);
+            git(root, &["update-ref", shadow, &target]);
+            let bare = format!("trunk..{FORKED_BRANCH}");
+            assert_eq!(
+                rev_text(root, &["rev-list", "--count", &bare]),
+                "0",
+                "control: {shadow}"
+            );
+
+            let result = evaluate_forked(root, &flow, Stage::Code, Some("0"), None).unwrap();
+            assert_eq!(result.commits, Some(1), "{shadow}: {result:?}");
+            assert_eq!(
+                phase_commit_count(root, &flow, FORKED_PHASE),
+                Some(1),
+                "{shadow}"
+            );
+            assert_eq!(
+                phase_source_commit_count(root, &flow, FORKED_PHASE),
+                Some(1),
+                "{shadow}"
+            );
+            let start = Revision::commit(&fork);
+            assert_eq!(
+                phase_commit_count_from(root, &start, FORKED_BRANCH),
+                Some(1),
+                "{shadow}"
+            );
+            assert_eq!(
+                phase_source_commit_count_from(root, &start, FORKED_BRANCH),
+                Some(1),
+                "{shadow}"
+            );
+        }
+    }
+
+    /// The two counts from a chosen revision differ only in the pathspec, and
+    /// keep the contract of the older pair: `None` when git could not run, zero
+    /// for a range git refuses.
+    #[test]
+    fn counts_from_a_revision_keep_the_contract_of_the_older_pair() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (_, fork) = forked_from_trunk(root);
+        git(root, &["checkout", "-q", FORKED_BRANCH]);
+        std::fs::create_dir_all(root.join(".planning")).unwrap();
+        std::fs::write(root.join(".planning/STATE.md"), "state\n").unwrap();
+        git(root, &["add", ".planning/STATE.md"]);
+        git(root, &["commit", "-q", "-m", "planning only"]);
+
+        let absent = root.join("this-directory-does-not-exist");
+        let start = Revision::commit(&fork);
+        let gone = Revision::local_branch("no-such-base");
+        type Count = fn(&Path, &Revision, &str) -> Option<u32>;
+        for (count, expected) in [
+            (phase_commit_count_from as Count, 2),
+            (phase_source_commit_count_from as Count, 1),
+        ] {
+            assert_eq!(count(root, &start, FORKED_BRANCH), Some(expected));
+            assert_eq!(count(root, &gone, FORKED_BRANCH), Some(0));
+            assert_eq!(count(root, &start, "feature/phase-99"), Some(0));
+            assert_eq!(count(&absent, &start, FORKED_BRANCH), None);
+        }
     }
 
     #[test]

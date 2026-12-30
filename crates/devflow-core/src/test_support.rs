@@ -1824,6 +1824,18 @@ mod tests {
             "restores read access so the write-only append test can read the log back; \
              nothing is executed",
         ),
+        (
+            "crates/devflow-cli/src/init.rs",
+            "(replaced.permissions())",
+            "production code giving the rewritten devflow.toml the mode of the file it \
+             replaces; nothing is executed",
+        ),
+        (
+            "crates/devflow-cli/tests/init_e2e.rs",
+            "(&path, std::fs::Permissions::from_mode(0o604))",
+            "gives devflow.toml an unusual mode so the test sees init keep it; nothing is \
+             executed",
+        ),
     ];
 
     /// `path: line` for each non-comment line of `sources` that calls
