@@ -2147,6 +2147,54 @@ mod tests {
         assert_eq!(wrong, [""; 0]);
     }
 
+    /// WR-83 of #662, over every pair of files that can come in: the words about the file say
+    /// which base it names exactly when it names one and what replaces it would make the base
+    /// another, or cannot be read. A file that names none changes no base.
+    #[test]
+    fn the_base_a_moved_devflow_toml_names_is_said_exactly_when_it_is_lost() {
+        const NOTE: &str = "yours names the base";
+        // What each file's text makes the base: `None` where it cannot be known.
+        let files = [
+            ("capture_retention = 7\n", Some("develop")),
+            ("base_branch = \"develop\"\n", Some("develop")),
+            ("base_branch = \"trunk\"\n", Some("trunk")),
+            ("base_branch = \"wip;$x\"\n", Some("wip;$x")),
+            ("base_branch = [\n", None),
+        ];
+        let project = set_up_project();
+        let root = project.path();
+        std::fs::write(root.join(".git/info/exclude"), "devflow.toml\n").unwrap();
+        let branch = |number: usize| format!("theirs-{number}");
+        for (number, (theirs, _)) in files.iter().enumerate() {
+            git(root, &["switch", "-q", "-c", &branch(number), "develop"]);
+            write_settings(root, theirs);
+            git(root, &["add", "-f", "devflow.toml"]);
+            git(root, &["commit", "-q", "-m", "theirs"]);
+        }
+        git(root, &["switch", "-q", "develop"]);
+        let revisions: Vec<_> = (0..files.len())
+            .map(|number| Revision::local_branch(&branch(number)))
+            .collect();
+
+        for (mine, my_base) in files {
+            write_settings(root, mine);
+            let names_one = my_base.filter(|_| mine.contains("base_branch"));
+            for (first, (_, one)) in files.iter().enumerate() {
+                for (second, (_, other)) in files.iter().enumerate() {
+                    let incoming = [revisions[first].clone(), revisions[second].clone()];
+                    let text = settings_aside(root, "here", &incoming).unwrap();
+                    let lost = names_one.filter(|_| *one != my_base || *other != my_base);
+                    let case = format!("{mine:?} for {one:?} and {other:?}: {text}");
+                    assert_eq!(text.contains(NOTE), lost.is_some(), "{case}");
+                    if let Some(base) = lost {
+                        let flag = format!("`--base {}`", shell_word(base));
+                        assert!(text.contains(&flag), "{case}");
+                    }
+                }
+            }
+        }
+    }
+
     /// The invariant of #659 B, over every state: a text that names a merge says to move
     /// `devflow.toml` aside exactly when it is untracked where the merge runs and the incoming
     /// commit has one. Without those words the merge leaves the operator's bytes as they are, a
