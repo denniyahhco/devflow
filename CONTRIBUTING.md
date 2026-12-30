@@ -308,7 +308,7 @@ crates/
 **Required checks** — a PR must pass all five CI jobs before it can merge
 (mirrors [`.github/workflows/ci.yml`](.github/workflows/ci.yml) and [`.github/workflows/devcontainer.yml`](.github/workflows/devcontainer.yml)):
 
-- `scripts/check.sh test` (`cargo nextest run --workspace` with `--retries 0`, then `cargo test --workspace --doc`)
+- `scripts/check.sh test` (the source scans, `cargo nextest run --workspace` with `--retries 0`, then `cargo test --workspace --doc`)
 - `cargo clippy --workspace --all-targets -- -D warnings`
 - `cargo fmt --check`
 - `Build + test in devcontainer`

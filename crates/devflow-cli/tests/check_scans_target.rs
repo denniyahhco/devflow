@@ -36,6 +36,8 @@ fn check_sh(target: &str, fail_scans: bool) -> (bool, Vec<String>) {
         .current_dir(repo_root())
         .env("PATH", std::env::join_paths(dirs).unwrap())
         .env("CARGO_LOG", &log)
+        // Bash sources this file first, and it could put the real cargo in front.
+        .env_remove("BASH_ENV")
         .env("FAIL_SCANS", if fail_scans { "1" } else { "" })
         .status()
         .unwrap();
