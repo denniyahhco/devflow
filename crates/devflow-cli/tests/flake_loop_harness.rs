@@ -1302,8 +1302,8 @@ fn container_gate_memory_cap_can_be_raised_or_turned_off() {
 
 /// The gate waits for its turn in a `buildq` on PATH: once, before its one
 /// `docker run`, with its arguments and its exit status intact. A flake row
-/// (`exec`) does not wait there, since a campaign would hold the turn for hours,
-/// and neither does a run under `BUILDQ=off`.
+/// (`exec`) does not wait there, since each row's long loop would keep the
+/// machine's other builds waiting, and neither does a run under `BUILDQ=off`.
 #[test]
 fn container_gate_takes_a_turn_in_the_build_queue() {
     let cases: [(&[&str], bool, bool); 5] = [
@@ -1354,14 +1354,16 @@ fn container_gate_takes_a_turn_in_the_build_queue() {
             describe(&out)
         );
         let log = stub.argv_log();
-        let at = |start: &str| -> Vec<usize> {
+        // The stub buildq logs `run -- <command>`; any other `run` is docker's.
+        let at = |turn: bool| -> Vec<usize> {
             let lines = log.lines().enumerate();
             lines
-                .filter(|(_, line)| line.starts_with(start))
+                .filter(|(_, line)| line.starts_with("run "))
+                .filter(|(_, line)| line.starts_with("run -- ") == turn)
                 .map(|(index, _)| index)
                 .collect()
         };
-        let (runs, turns) = (at("run --rm "), at("run -- "));
+        let (runs, turns) = (at(false), at(true));
         assert_eq!(runs.len(), 1, "{case}: {log}");
         assert_eq!(turns.len(), usize::from(queued), "{case}: {log}");
         if let [turn] = turns[..] {
