@@ -44,10 +44,17 @@ run_clippy() {
     cargo clippy --workspace --all-targets -- -D warnings
 }
 
-# The tests that read the source tree and compare it with hand-kept lists. A change in one
-# file fails such a test in another, so a targeted run misses it (#667).
-# check_scans_target.rs checks that every name here still exists.
-SCANS='binary(auto_answer_surface_scan) + binary(bare_revision_scan) + binary(removed_surface_scan) + test(/^doc_check::/) + test(/^fixture_scan::/) + test(no_test_writes_an_executable_stub_outside_write_executable)'
+# Tests that read the source tree and compare it with hand-kept lists. A change in one file
+# fails such a test in another, so a targeted run misses it (#667). Not every such test is
+# here: some sit in the modules they check, and the full suite runs those.
+# check_scans_target.rs pins this list and checks that every name exists.
+SCANS="binary(auto_answer_surface_scan) + binary(bare_revision_scan) \
++ binary(hermetic_spawn_sites) + binary(removed_surface_scan) \
++ test(/^doc_check::/) + test(/^fixture_scan::/) \
++ test(no_test_writes_an_executable_stub_outside_write_executable) \
++ test(suites_using_common_never_spawn_devflow_raw_or_mutate_the_environment) \
++ test(no_source_in_either_crate_mutates_the_process_environment) \
++ test(suites_using_common_set_path_only_through_hermetic_path)"
 
 require_nextest() {
     if ! command -v cargo-nextest >/dev/null 2>&1; then
