@@ -2319,9 +2319,9 @@ fn a_no_worktree_start_keeps_the_ignored_settings_its_base_tracks() {
     assert_eq!(branch_tip(root, &phase_branch()), None, "{text}");
 }
 
-/// WR-83 of #662: whoever follows the refusal of a base that is behind, and then runs the
-/// command it names, starts from the same base, also when the `devflow.toml` that named it had
-/// to go for origin's. Control: the plain command then takes `develop` without a word.
+/// WR-83 of #662: whoever follows the refusal of a base that is behind forks from that base, also
+/// when the `devflow.toml` that named it had to go for origin's. Control: without the `--base`
+/// that the refusal ends on, the same start would take `develop`.
 #[test]
 fn the_steps_of_a_stale_base_refusal_keep_the_base() {
     let home = common::HermeticHome::new();
@@ -2330,6 +2330,7 @@ fn the_steps_of_a_stale_base_refusal_keep_the_base() {
     init_repo_with_other(origin);
     git(origin, &["checkout", "-q", "other"]);
     git(root, &["clone", "-q", origin.to_str().unwrap(), "."]);
+    git(root, &["config", "core.hooksPath", "/dev/null"]);
     git(root, &["branch", "develop", "refs/remotes/origin/develop"]);
     fs::write(origin.join("devflow.toml"), "capture_retention = 3\n").unwrap();
     git(origin, &["add", "devflow.toml"]);
@@ -2340,26 +2341,26 @@ fn the_steps_of_a_stale_base_refusal_keep_the_base() {
     let (out, _reaper) = start_phase(&home, root, &[]);
     let text = combined(&out);
     assert!(!out.status.success(), "{text}");
-    assert!(text.contains("yours names the base `other`"), "{text}");
+    assert!(text.contains("move `devflow.toml` out of"), "{text}");
     let named: Vec<_> = text.split('`').skip(1).step_by(2).collect();
     let merge = named.iter().find(|quoted| quoted.starts_with("git "));
     let words: Vec<_> = merge.unwrap().split(' ').skip(1).collect();
     fs::rename(root.join("devflow.toml"), origin.join("kept.toml")).unwrap();
     git(root, &words);
-    let again = named.last().unwrap().strip_prefix("devflow start");
-    let flags: Vec<_> = again.expect("no command").split_whitespace().collect();
 
-    let not_checked = |flags: &[&str]| {
-        let flags = [&["--dry-run"], flags].concat();
-        let (dry, _reaper) = start_phase(&home, root, &flags);
-        let text = combined(&dry);
-        assert!(dry.status.success(), "{text}");
-        assert!(!text.contains("commit(s) behind"), "{text}");
-        let line = text.lines().find(|line| line.contains("not checked by"));
-        line.unwrap().to_string()
-    };
-    let control = not_checked(&[]);
-    assert!(control.contains("on `develop`"), "control: {control}");
-    let line = not_checked(&flags);
-    assert!(line.contains("on `other`"), "{again:?}: {line}");
+    let (dry, _dry_reaper) = start_phase(&home, root, &["--dry-run"]);
+    let control = combined(&dry);
+    let line = control.lines().find(|line| line.contains("not checked by"));
+    assert!(line.unwrap().contains("on `develop`"), "{control}");
+
+    let flags: Vec<_> = named.last().unwrap().split(' ').collect();
+    assert_eq!(flags, ["--base", "other"], "{text}");
+    let (out, _reaper) = start_phase(&home, root, &flags);
+    assert_forked_from(root, &out, "other");
+    assert_eq!(
+        branch_tip(root, "other"),
+        branch_tip(origin, "other"),
+        "the steps did not bring origin's commit"
+    );
+    wait_for_settled(root);
 }

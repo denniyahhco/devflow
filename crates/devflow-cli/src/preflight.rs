@@ -545,9 +545,11 @@ fn base_ref_currency_to(
 /// How often a bounded fetch is polled for its exit.
 const FETCH_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
-/// Run `git fetch --quiet --no-tags origin +refs/heads/<base>:refs/remotes/origin/<base>` and
-/// report whether it succeeded within `bound`. Without `--no-tags` git also creates the tags on
-/// what it fetched, because the refspec has a destination (#662). The destination is named because a clone's
+/// Run `git fetch --quiet --no-tags --refmap= origin
+/// +refs/heads/<base>:refs/remotes/origin/<base>` and report whether it succeeded within
+/// `bound`. Without `--no-tags` git also creates the tags on what it fetched, because the
+/// refspec has a destination. Without the empty `--refmap` it also writes wherever the clone's
+/// `remote.origin.fetch` sends the base (#661, #662). The destination is named because a clone's
 /// `remote.origin.fetch` may leave the base out, and git then moves no remote-tracking ref;
 /// the `+` lets that ref follow a branch that was rewritten at origin (#658). Git writes
 /// through a symbolic ref, so with a destination that is one this would move the branch it
@@ -562,7 +564,7 @@ fn fetch_within(project_root: &Path, base: &str, bound: Duration) -> bool {
     let at_origin = Revision::local_branch(base);
     let tracking = Revision::origin_branch(base);
     let spawned = git_command(project_root)
-        .args(["fetch", "--quiet", "--no-tags", ORIGIN])
+        .args(["fetch", "--quiet", "--no-tags", "--refmap=", ORIGIN])
         .arg(format!("+{at_origin}:{tracking}"))
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -819,7 +821,8 @@ pub(crate) fn no_switch_to(name: &str) -> String {
 /// path** (WR-02 — on Linux a path embeds the operator's username, and this
 /// string reaches operator output). Names refs, commands and a path relative
 /// to the project root only. The commands name origin's branch by its full ref, and
-/// the fetch says where it goes, so a tag of the same name is not taken for it (#658).
+/// the fetch says where it goes, so a tag of the same name is not taken for it (#658), and
+/// writes nowhere else, like [`fetch_within`] (#661).
 /// `aside` goes before the command; [`crate::setup::place_to_join`] gives it and `holder`.
 pub(crate) fn stale_base_message(
     base: &str,
@@ -838,7 +841,7 @@ pub(crate) fn stale_base_message(
         ),
         None => {
             let refspec = shell_word(&format!("+{local}:{remote}"));
-            let fetch = format!("git fetch {ORIGIN} {refspec}");
+            let fetch = format!("git fetch --no-tags --refmap= {ORIGIN} {refspec}");
             let way_on = if switches_by_name(base) {
                 let update = format!(
                     "run `{fetch} && git checkout {base_word} && git merge --ff-only {remote_word}`"
@@ -861,19 +864,19 @@ pub(crate) fn stale_base_message(
     format!(
         "`{base}` is {count} commit(s) behind `{remote_ref}` and could not be safely \
          fast-forwarded ({why}) — `devflow start` refuses to fork a phase worktree from a \
-         stale base. {way_on}, then re-run `{}`.",
-        start_again(base, aside)
+         stale base. {way_on}, {}.",
+        start_again(base)
     )
 }
 
-/// The command to run again after a refusal about `base`. It names every base but the default,
-/// because a `--base` may be all that named it. After `aside` it names that one too: the
-/// `devflow.toml` that had to go may have named it, and the one that comes in another (#662).
-fn start_again(base: &str, aside: Option<&str>) -> String {
-    if aside.is_none() && base == devflow_core::config::DEVELOP {
-        return "devflow start".to_string();
-    }
-    format!("devflow start --base {}", shell_word(base))
+/// The end of a refusal about `base`: to run `start` again, always with the base. What named it
+/// may be a `--base`, or the `devflow.toml` that the steps before had moved away, and a plain
+/// `start` then forks from another base, from `develop` without a word (#662).
+fn start_again(base: &str) -> String {
+    format!(
+        "then re-run `devflow start` with `--base {}`",
+        shell_word(base)
+    )
 }
 
 /// How to join origin's commits to a `base` that git does not switch to and no worktree has: a
@@ -924,9 +927,8 @@ pub(crate) fn diverged_base_message(
     };
     format!(
         "`{base}` and `{remote_ref}` have diverged — neither is an ancestor of the other, so \
-         `devflow start` refuses to fork a phase worktree from either. {way_on}, then re-run \
-         `{}`.",
-        start_again(base, aside)
+         `devflow start` refuses to fork a phase worktree from either. {way_on}, {}.",
+        start_again(base)
     )
 }
 
@@ -3529,8 +3531,9 @@ mod tests {
     /// clone's `remote.origin.fetch` leaves it out: in a clone of another branch only, with the
     /// refspec removed, and after the remote's branch was rewritten, which needs the `+`.
     /// Control: the fetch without a destination succeeds and moves no remote-tracking ref.
-    /// A tag at origin on the fetched commit stays there (#662). Control: the same fetch, but
-    /// free to follow tags, brings it.
+    /// No other ref is created or moved, with a tag at origin on the fetched commit and, but for
+    /// "no refspec", a second fetch rule for the base (#661, #662). Control: the same fetch
+    /// without `--no-tags` and `--refmap=` writes them.
     #[test]
     fn a_moved_base_is_seen_when_the_fetch_refspec_leaves_it_out() {
         const TRACKING: &str = "refs/remotes/origin/develop";
@@ -3570,6 +3573,23 @@ mod tests {
             let before = tracking();
             run_git(root, &["fetch", "-q", "origin", "refs/heads/develop"]);
             assert_eq!(tracking(), before, "control, {case}");
+            let second = "+refs/heads/develop:refs/remotes/mirror/develop";
+            let mut written_by_control = vec!["refs/tags/v9"];
+            if case != "no refspec" {
+                run_git(root, &["config", "--add", "remote.origin.fetch", second]);
+                written_by_control.push("refs/remotes/mirror/develop");
+            }
+            let others = || {
+                // By its target, because `origin/HEAD` is a symbolic ref to the base's.
+                let target = "%(if)%(symref)%(then)%(symref)%(else)%(objectname)%(end)";
+                let shown = devflow_core::test_support::git_command(root)
+                    .args(["for-each-ref", &format!("--format=%(refname) {target}")])
+                    .output();
+                let shown = String::from_utf8(shown.unwrap().stdout).unwrap();
+                let other = |line: &&str| !line.starts_with(TRACKING);
+                shown.lines().filter(other).map(str::to_string).collect()
+            };
+            let others_before: Vec<String> = others();
 
             assert_eq!(base_ref_currency(root, "develop"), expected, "{case}");
             assert_eq!(
@@ -3578,17 +3598,14 @@ mod tests {
                 "{case}"
             );
 
-            let tags = || {
-                let shown = devflow_core::test_support::git_command(root)
-                    .args(["tag", "--list"])
-                    .output();
-                String::from_utf8(shown.unwrap().stdout).unwrap()
-            };
-            assert_eq!(tags(), "", "{case}: the check created a tag");
+            assert_eq!(others(), others_before, "{case}");
             run_git(root, &["update-ref", "-d", TRACKING]);
             let follows = format!("+refs/heads/develop:{TRACKING}");
             run_git(root, &["fetch", "-q", "origin", &follows]);
-            assert_eq!(tags(), "v9\n", "control, {case}");
+            let written = others().join("\n");
+            for name in written_by_control {
+                assert!(written.contains(name), "control, {case}: {written}");
+            }
         }
     }
 
@@ -4810,28 +4827,27 @@ mod tests {
         }
     }
 
-    /// WR-83 of #662: a refusal that has `devflow.toml` moved away, or that is about any base but
-    /// the default, names the base in the command to run again. The file or a `--base` may be all
-    /// that named it, and `start` then forks from `develop` without a word. Control: for
-    /// `develop` with no file to move, the plain command.
+    /// WR-83 of #662: every refusal of a stale or diverged base ends on the command with that
+    /// base, whatever goes before. A `--base`, or a `devflow.toml` that had to go, may be all that
+    /// named it, for `develop` too, and a plain `start` then takes another one.
     #[test]
     fn the_command_to_run_again_keeps_the_base() {
         let place = BaseHolder::UnderRoot(PathBuf::from("."));
-        for (base, aside, again) in [
-            ("develop", None, "`devflow start`"),
-            ("develop", Some("move it"), "`devflow start --base develop`"),
-            ("trunk", None, "`devflow start --base trunk`"),
-            ("trunk", Some("move it"), "`devflow start --base trunk`"),
-            ("wip;$x", None, "`devflow start --base 'wip;$x'`"),
+        for (base, word) in [
+            ("develop", "develop"),
+            ("trunk", "trunk"),
+            ("wip;$x", "'wip;$x'"),
         ] {
             let remote = format!("origin/{base}");
+            let end = format!(", then re-run `devflow start` with `--base {word}`.");
             for holder in [&place, &BaseHolder::Nowhere, &BaseHolder::Gone] {
-                for message in [
-                    stale_base_message(base, &remote, 1, holder, aside),
-                    diverged_base_message(base, &remote, holder, aside),
-                ] {
-                    let end = format!(", then re-run {again}.");
-                    assert!(message.ends_with(&end), "{base}, {aside:?}: {message}");
+                for aside in [None, Some("move it")] {
+                    let stale = stale_base_message(base, &remote, 1, holder, aside);
+                    assert!(stale.ends_with(&end), "{stale}");
+                    let own_fetch = stale.contains("git fetch --no-tags --refmap= origin ");
+                    assert_eq!(own_fetch, stale.contains("git fetch"), "{stale}");
+                    let diverged = diverged_base_message(base, &remote, holder, aside);
+                    assert!(diverged.ends_with(&end), "{diverged}");
                 }
             }
         }
