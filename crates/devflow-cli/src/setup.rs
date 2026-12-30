@@ -373,11 +373,40 @@ pub(crate) fn settings_aside(
     }
     let has_one = |at: &&Revision| has_settings(checkout, at).unwrap_or(false);
     let theirs = incoming.iter().find(has_one)?;
+    let base = lost_base(checkout, incoming.iter().filter(has_one)).map(|base| {
+        format!(
+            "; yours names the base `{base}`, so give `devflow start` and `devflow init` \
+             `--base {}` until the `{DEVFLOW_TOML}` there names it",
+            shell_word(&base)
+        )
+    });
     Some(format!(
         "move `{DEVFLOW_TOML}` out of {place} (git does not track it there, `{theirs}` has its \
          own, and git can replace yours without asking; what you still want of its settings you \
-         can take over afterwards)"
+         can take over afterwards{})",
+        base.unwrap_or_default()
     ))
+}
+
+/// The base that the `devflow.toml` in `checkout` names, when the one of any of `incoming` in
+/// its place would make it another, or cannot be read. `start` then takes that other base, the
+/// default one without a word (#662).
+fn lost_base<'a>(
+    checkout: &Path,
+    mut incoming: impl Iterator<Item = &'a Revision>,
+) -> Option<String> {
+    let (_, mine) = read_settings(checkout).ok()??;
+    let mine = mine.base_branch?;
+    let keeps_it = |at: &Revision| {
+        let theirs = git_read(checkout, &["show", &format!("{at}:{DEVFLOW_TOML}")]);
+        let theirs = theirs.ok().and_then(|bytes| String::from_utf8(bytes).ok());
+        let theirs = theirs.and_then(|text| parse_settings(&text).ok());
+        theirs.is_some_and(|theirs| {
+            let base = theirs.base_branch.as_deref();
+            base.unwrap_or(devflow_core::config::DEVELOP) == mine
+        })
+    };
+    incoming.any(|at| !keeps_it(at)).then_some(mine)
 }
 
 /// Where a printed command that joins `joined` to `base` runs, and what [`settings_aside`] says

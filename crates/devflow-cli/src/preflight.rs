@@ -545,8 +545,9 @@ fn base_ref_currency_to(
 /// How often a bounded fetch is polled for its exit.
 const FETCH_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
-/// Run `git fetch --quiet origin +refs/heads/<base>:refs/remotes/origin/<base>` and report
-/// whether it succeeded within `bound`. The destination is named because a clone's
+/// Run `git fetch --quiet --no-tags origin +refs/heads/<base>:refs/remotes/origin/<base>` and
+/// report whether it succeeded within `bound`. Without `--no-tags` git also creates the tags on
+/// what it fetched, because the refspec has a destination (#662). The destination is named because a clone's
 /// `remote.origin.fetch` may leave the base out, and git then moves no remote-tracking ref;
 /// the `+` lets that ref follow a branch that was rewritten at origin (#658). Git writes
 /// through a symbolic ref, so with a destination that is one this would move the branch it
@@ -561,7 +562,7 @@ fn fetch_within(project_root: &Path, base: &str, bound: Duration) -> bool {
     let at_origin = Revision::local_branch(base);
     let tracking = Revision::origin_branch(base);
     let spawned = git_command(project_root)
-        .args(["fetch", "--quiet", ORIGIN])
+        .args(["fetch", "--quiet", "--no-tags", ORIGIN])
         .arg(format!("+{at_origin}:{tracking}"))
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -860,8 +861,19 @@ pub(crate) fn stale_base_message(
     format!(
         "`{base}` is {count} commit(s) behind `{remote_ref}` and could not be safely \
          fast-forwarded ({why}) — `devflow start` refuses to fork a phase worktree from a \
-         stale base. {way_on}, then re-run `devflow start`."
+         stale base. {way_on}, then re-run `{}`.",
+        start_again(base, aside)
     )
+}
+
+/// The command to run again after a refusal about `base`. It names every base but the default,
+/// because a `--base` may be all that named it. After `aside` it names that one too: the
+/// `devflow.toml` that had to go may have named it, and the one that comes in another (#662).
+fn start_again(base: &str, aside: Option<&str>) -> String {
+    if aside.is_none() && base == devflow_core::config::DEVELOP {
+        return "devflow start".to_string();
+    }
+    format!("devflow start --base {}", shell_word(base))
 }
 
 /// How to join origin's commits to a `base` that git does not switch to and no worktree has: a
@@ -913,7 +925,8 @@ pub(crate) fn diverged_base_message(
     format!(
         "`{base}` and `{remote_ref}` have diverged — neither is an ancestor of the other, so \
          `devflow start` refuses to fork a phase worktree from either. {way_on}, then re-run \
-         `devflow start`."
+         `{}`.",
+        start_again(base, aside)
     )
 }
 
