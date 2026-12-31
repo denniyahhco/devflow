@@ -21,7 +21,10 @@
 
 use crate::CliError;
 use crate::config_parse::gate_timeout_secs;
-use crate::pipeline_launch::{GateWaitEnd, StageLaunch, close_gate, commit, launch_stage};
+use crate::pipeline_launch::{
+    GateWaitEnd, StageLaunch, UtilizationRoute, close_gate, commit, launch_stage,
+    route_on_utilization,
+};
 use crate::pipeline_outcomes::{Answer, FinishPermit, truncate_reason};
 use crate::wait::StopKind;
 use devflow_core::gates::{self, Claim, GateAction, GateFile, GateId, GateKind, GateLabel, Gates};
@@ -102,6 +105,8 @@ fn apply_boundary_halt(s: &mut State, reason: String, target: Stage) {
     s.code_fix_report = None;
     // U7: the run leaves the stage, so the stage's relaunch note goes.
     s.relaunch_note = None;
+    // FAIL-03 (D-11): the handoff note is for the stage being left.
+    s.handoff_note = None;
     // D-04: a finished reviews pass is spent here, as `enter_stage` would.
     s.reviews_pass = false;
     // #342: a halt at the boundary spends a pending pause, whichever halt it is.
@@ -143,7 +148,9 @@ fn end_paused_run(project_root: &Path, state: &State, completed: Stage) {
 /// writes nothing and leaves `state` untouched. On a halt the run stays at `stage`
 /// with no halt target, so `devflow resume` relaunches it (`resume_advance`); the
 /// answer stays with it: a reject's relaunch note, a fix and the gap-closure and
-/// reviews markers are kept.
+/// reviews markers are kept. The `None` target is also what keeps its resume from
+/// routing on utilization: it relaunches the stage the run stopped in, never a new
+/// pass (D-08 never mid-stage), unlike the loop-back halt, which records Code.
 pub(crate) fn pause_before_relaunch(
     project_root: &Path,
     state: &mut State,
@@ -296,8 +303,50 @@ pub(crate) fn transition(
                     "to": to.to_string(),
                 }),
             );
-            launch_stage(state, None, Some(from))
+            // FAIL-02 (D-08): the stage just entered goes to an unused rotation member
+            // when the finished stage's utilization reached the threshold. After the
+            // `enter_stage` commit, so the handoff's note is the entered stage's and the
+            // launch below renders it (D-10).
+            let phase = state.phase;
+            match route_on_utilization(project_root, state, phase, to)? {
+                UtilizationRoute::Stay => launch_stage(state, None, Some(from)),
+                // #583: a relaunch that fails after the hop names the handoff.
+                UtilizationRoute::HandedOff {
+                    from: left,
+                    to: new,
+                } => crate::pipeline_launch::relaunch_after_handoff(
+                    project_root,
+                    state,
+                    Some(from),
+                    utilization_relaunch(left, new),
+                ),
+                UtilizationRoute::AllRefused {
+                    refused,
+                    utilization,
+                    threshold,
+                } => crate::pipeline_outcomes::handle_utilization_exhausted(
+                    project_root,
+                    state,
+                    from,
+                    &refused,
+                    utilization,
+                    threshold,
+                ),
+            }
         }
+    }
+}
+
+/// The relaunch facts of a utilization hop from `from` to `to` (#583).
+fn utilization_relaunch(
+    from: devflow_core::state::AgentKind,
+    to: devflow_core::state::AgentKind,
+) -> crate::pipeline_launch::HandoffRelaunch {
+    crate::pipeline_launch::HandoffRelaunch {
+        from,
+        to,
+        rate_limit: None,
+        reason: crate::pipeline_launch::HandoffReason::Utilization,
     }
 }
 
@@ -332,6 +381,9 @@ pub(crate) fn enter_stage(state: &mut State, from: Stage, to: Stage) {
     state.code_fix_report = None;
     // U7: a relaunch note is for the stage being left, never the next one.
     state.relaunch_note = None;
+    // FAIL-03 (D-11): so is the handoff note; the next stage's agent inherits no
+    // handoff unless another one happens there.
+    state.handoff_note = None;
     // D-04: a reviews pass lives exactly as long as its Plan stage.
     state.reviews_pass = false;
     // #389: the mark a human_needed Validate-gate reject's quick pass carries
@@ -366,7 +418,7 @@ pub(crate) const FINISHED_STOP_REASON: &str =
 /// [`crate::pipeline_outcomes::can_finish`] makes (D-45 rule 1), so no run is
 /// recorded finished without a fresh `passed` and a Validate pass on HEAD.
 ///
-/// It emits `workflow_finished` with `{"reason":"finished","shipped":false}`,
+/// It emits `workflow_finished` with `{"reason":"finished","stage":"validate","shipped":false}`,
 /// then runs GSD's completion, then fires the notify command once and records
 /// `notify_fired`. It does not
 /// read `stop_until`: with `--until validate` a passing Validate is a finish,
@@ -376,8 +428,28 @@ pub(crate) fn finish_run(
     state: &mut State,
     permit: FinishPermit,
 ) -> Result<(), CliError> {
-    // D-45 rule 1: the permit is the proof `can_finish` held; it is spent here.
+    // D-15, D-22: record cap approval from the permit that allowed the finish.
+    let cap_approved = permit.over_blocking_review();
+    // D-45 rule 1: finishing spends the permit.
     let _ = permit;
+    // D-15 (289-R3): the approve that overrode a blocking result is in the event
+    // log, before the finish it allowed. The report is project-relative and the
+    // titles were bounded when the round was recorded (T-55.1-27).
+    if cap_approved {
+        events::try_emit(
+            project_root,
+            state.phase,
+            "review_cap_approved",
+            serde_json::json!({
+                "round": state.review_reports.len(),
+                "report": state.review_reports.last(),
+                "blocking_findings": state.review_findings,
+            }),
+        )
+        .map_err(|error| {
+            CliError::Message(format!("could not record review cap approval: {error}"))
+        })?;
+    }
     // Operator decision (2026-11-11): a permitted finish wins over a late
     // stop. A stop taken during the advance that reached this finish (after
     // the Validate gate was approved, or while an auto pass advanced) is not
@@ -398,6 +470,8 @@ pub(crate) fn finish_run(
         s.code_fix_note = None;
         s.code_fix_report = None;
         s.relaunch_note = None;
+        // FAIL-03 (D-11): the handoff note is for the stage being left.
+        s.handoff_note = None;
         s.gap_closure_pass = false;
     })?;
     registry::deregister(project_root, state.phase);
@@ -415,6 +489,8 @@ pub(crate) fn finish_run(
         "workflow_finished",
         serde_json::json!({
             "reason": "finished",
+            // For `wait` once the state is gone (#659).
+            "stage": Stage::Validate.to_string(),
             "shipped": false,
             "launch_id": state.launch_id,
         }),
@@ -426,17 +502,52 @@ pub(crate) fn finish_run(
         Stage::Validate,
         StopKind::Finished,
         &format!(
-            "phase {} finished: Validate passed; the worktree and branch are kept{}",
+            "phase {} finished: Validate passed; the worktree and branch are kept{}{}",
             state.phase,
-            finish_pause_note(cleared_pause)
+            finish_pause_note(cleared_pause),
+            finish_review_note(state, cap_approved)
         ),
     );
-    println!(
-        "phase {} finished — Validate passed; the worktree and branch are kept{}",
-        state.phase,
-        finish_pause_note(cleared_pause)
-    );
+    println!("{}", finish_line(state, cleared_pause, cap_approved));
     Ok(())
+}
+
+/// The line `finish_run` prints: the finish, its cleared pause and the external
+/// review's record (D-16, D-21).
+fn finish_line(state: &State, cleared_pause: bool, cap_approved: bool) -> String {
+    format!(
+        "phase {} finished — Validate passed; the worktree and branch are kept{}{}",
+        state.phase,
+        finish_pause_note(cleared_pause),
+        finish_review_note(state, cap_approved)
+    )
+}
+
+/// What the finish line and its notify context add for the external review:
+/// nothing when no round was recorded, otherwise the round count and every
+/// round's report. When `cap_approved` holds (the approve at the cap that let the
+/// run finish over open blocking findings, D-15) it names the open titles and that
+/// close-out records the review note by hand (D-17).
+fn finish_review_note(state: &State, cap_approved: bool) -> String {
+    if state.review_reports.is_empty() {
+        return String::new();
+    }
+    let mut note = format!(
+        "; external review: {} round(s), reports {}",
+        state.review_reports.len(),
+        state.review_reports.join(", ")
+    );
+    if cap_approved {
+        let findings = if state.review_findings.is_empty() {
+            "see the last report".to_string()
+        } else {
+            crate::review::findings_line(&state.review_findings)
+        };
+        note.push_str(&format!(
+            "; the run finished over open blocking findings approved at the cap: {findings}; close-out records the review note by hand (D-17)"
+        ));
+    }
+    note
 }
 
 /// What the finish line and its notify context add when the finish cleared a
@@ -503,6 +614,10 @@ pub(crate) enum LoopBackReason {
     /// adjudication. Makes no
     /// claim about the commit-count baseline, because none was consulted.
     GateResponse,
+    /// The external review's blocking findings under the round cap (55.1,
+    /// D-08). No human answered a gate, so it is kept apart from
+    /// `GateResponse` (IN-02).
+    ReviewFindings,
 }
 
 impl LoopBackReason {
@@ -514,6 +629,7 @@ impl LoopBackReason {
             LoopBackReason::ValidateFailure => "validate_failure",
             LoopBackReason::ValidateFailureNoBaseline => "validate_failure_no_commit_baseline",
             LoopBackReason::GateResponse => "gate_response",
+            LoopBackReason::ReviewFindings => "review_findings",
         }
     }
 }
@@ -558,7 +674,36 @@ pub(crate) fn loop_back_to_code(
         end_paused_run(project_root, state, from);
         return Ok(None);
     }
-    launch_stage(state, Some(prompt), Some(from))
+    // FAIL-02 (D-08): Code is the next stage launched here, so it is routed on the
+    // finished Validate's utilization. A handoff drops `prompt`, which the old driver
+    // rendered: the new driver renders the persisted Code intent (RESEARCH Pitfall 2,
+    // T-55-25).
+    let phase = state.phase;
+    match route_on_utilization(project_root, state, phase, Stage::Code)? {
+        UtilizationRoute::Stay => launch_stage(state, Some(prompt), Some(from)),
+        // #583: a relaunch that fails after the hop names the handoff.
+        UtilizationRoute::HandedOff {
+            from: left,
+            to: new,
+        } => crate::pipeline_launch::relaunch_after_handoff(
+            project_root,
+            state,
+            Some(from),
+            utilization_relaunch(left, new),
+        ),
+        UtilizationRoute::AllRefused {
+            refused,
+            utilization,
+            threshold,
+        } => crate::pipeline_outcomes::handle_utilization_exhausted(
+            project_root,
+            state,
+            from,
+            &refused,
+            utilization,
+            threshold,
+        ),
+    }
 }
 
 /// The state-mutating half of `loop_back_to_code`, split out so it's
@@ -573,7 +718,9 @@ pub(crate) fn loop_back_to_code(
 /// set it records the run stopped with [`pause_halt_reason`] of the stage that
 /// completed and clears the request, keeping the move to Code and the fix, so
 /// [`loop_back_to_code`] launches nothing and a resume relaunches the fix pass (see
-/// there for who meets this halt).
+/// there for who meets this halt). The halt records Code as its target, which
+/// `resume_advance` does not treat as an advance and `paused_at_a_loop_back_to_code`
+/// reads as the loop-back boundary a resume routes across on utilization (D-08).
 ///
 /// The same commit writes `validate_reject_quick_pass` (#389): `true` only for the
 /// quick pass of a reject at a `human_needed` Validate gate, `false` for every other
@@ -611,6 +758,18 @@ pub(crate) fn prepare_loop_back_to_code(
         s.code_fix_report = reverify_report.clone();
         // #389: armed or consumed in the same commit.
         s.validate_reject_quick_pass = validate_reject_quick_pass;
+        // 55.1 (review item 7): the run leaves Validate, so no review
+        // continuation survives the loop-back.
+        s.review_running = false;
+        // 55.1 (D-24, D-14; review item 10): every loop-back from Validate (a
+        // failure, a gate reject, the review's findings) starts a fix, and a fix
+        // at Validate must be reviewed before the run can finish even when it
+        // commits nothing and HEAD does not move. Marking it pending in this
+        // commit makes the next review round due and counts it toward the cap. A
+        // Code-gate loop-back fixes no Validate result and leaves the flag as is.
+        if gate_stage == Stage::Validate {
+            s.review_fix_pending = true;
+        }
         // GATE-03: another fix route replaces a gap-closure pass, in the same
         // commit; a gaps-only loop-back continues it.
         if fix != FixType::GapsOnly {
@@ -620,12 +779,23 @@ pub(crate) fn prepare_loop_back_to_code(
         // relaunch note itself; the prompt below is built with none, so the
         // prompt and the persisted state agree.
         s.relaunch_note = None;
+        // FAIL-03 (D-11): the handoff note is for the stage the handoff happened
+        // in. A Validate loop-back leaves it; a Code-gate loop-back (quick or
+        // verify-work) stays in Code, so the agent that inherited the work keeps it
+        // (#584 item 1).
+        if gate_stage != Stage::Code {
+            s.handoff_note = None;
+        }
         // #342 (operator OQ1): a pending pause halts here, at Code with the fix
-        // kept; with no halt target the resume relaunches Code, not an advance.
+        // kept. The halt records Code, the stage it already entered, as its target:
+        // the resume advances nowhere and relaunches Code with the fix pass, and the
+        // target tells this halt from `pause_before_relaunch`'s same-stage halt (which
+        // records none), so the resume routes the new fix pass on utilization as this
+        // loop-back does without a pause (D-08; operator decision 2026-12-16).
         if s.pause_requested {
             s.stopped = true;
             s.stop_reason = Some(pause_halt_reason(gate_stage));
-            s.until_halt_target = None;
+            s.until_halt_target = Some(Stage::Code);
             s.pause_requested = false;
         }
     })?;
@@ -647,10 +817,7 @@ pub(crate) fn prepare_loop_back_to_code(
             phase = state.phase
         );
     } else {
-        println!(
-            "looping back to Code ({} validate failure(s) this phase, {} in the current streak)",
-            state.phase_validate_failures, state.consecutive_failures
-        );
+        println!("{}", loop_back_line(state, reason));
     }
     Ok(devflow_core::agents::driver_for(state.agent).render_prompt(
         &devflow_core::prompt::StageIntent::Code {
@@ -661,6 +828,25 @@ pub(crate) fn prepare_loop_back_to_code(
             reverify_report,
         },
     ))
+}
+
+/// The line a loop-back to Code prints when no pause halts it. A loop-back for the
+/// external review's blocking findings names the review round it answers (the round
+/// count is the number of recorded reports), never a Validate failure count; every
+/// other reason names the Validate failure counts.
+fn loop_back_line(state: &State, reason: LoopBackReason) -> String {
+    match reason {
+        LoopBackReason::ReviewFindings => format!(
+            "looping back to Code: `/gsd-quick` for the blocking findings of external review round {}",
+            state.review_reports.len()
+        ),
+        LoopBackReason::ValidateFailure
+        | LoopBackReason::ValidateFailureNoBaseline
+        | LoopBackReason::GateResponse => format!(
+            "looping back to Code ({} validate failure(s) this phase, {} in the current streak)",
+            state.phase_validate_failures, state.consecutive_failures
+        ),
+    }
 }
 
 // A gate wait is a plain call in a normal build. The test build routes it through
@@ -970,6 +1156,27 @@ pub(crate) fn run_gate(
     )
 }
 
+/// The gate prompt and its approval intent, held by the waiter across refusals.
+pub(crate) struct GatePrompt<'a> {
+    pub(crate) context: &'a str,
+    pub(crate) event_context: &'a str,
+    pub(crate) retry_review: bool,
+    /// What an approve does, in a few words, for the gate file's own key (Phase
+    /// 56 D-22). `None` for a gate whose site states none.
+    pub(crate) approve_clause: Option<String>,
+}
+
+impl<'a> From<(&'a str, &'a str)> for GatePrompt<'a> {
+    fn from((context, event_context): (&'a str, &'a str)) -> Self {
+        Self {
+            context,
+            event_context,
+            retry_review: false,
+            approve_clause: None,
+        }
+    }
+}
+
 /// [`run_gate`] whose `gate_fired` event carries `event_context` instead of the
 /// gate's `context`, for a gate whose context holds text an event must not
 /// carry: GSD's message or git's stderr, which can name absolute paths
@@ -980,15 +1187,14 @@ pub(crate) fn run_gate_with_event_context(
     state: &mut State,
     stage: Stage,
     kind: impl Into<GateLabel>,
-    context: &str,
-    event_context: &str,
+    prompt: GatePrompt<'_>,
 ) -> Result<Answer, CliError> {
     open_and_await(
         project_root,
         state,
         stage,
         kind.into(),
-        (context, event_context),
+        prompt,
         gate_timeout_secs(),
     )
 }
@@ -1014,7 +1220,7 @@ pub(crate) fn run_gate_with_timeout(
         state,
         stage,
         kind.into(),
-        (context, context),
+        (context, context).into(),
         timeout_secs,
     )
 }
@@ -1208,7 +1414,7 @@ fn notify_question_gate(
 }
 
 /// The body [`run_gate_with_timeout`] and [`run_gate_with_event_context`] share.
-/// `contexts` is the gate's context and the one its `gate_fired` event carries.
+/// The prompt holds the original context and the one its `gate_fired` event carries.
 /// The gate's `label` is required, so no gate opens without a kind (D-39), and
 /// it is written by the same atomic write as the rest of the gate file (52-22).
 ///
@@ -1225,10 +1431,11 @@ fn open_and_await(
     state: &mut State,
     stage: Stage,
     label: GateLabel,
-    contexts: (&str, &str),
+    prompt: GatePrompt<'_>,
     timeout_secs: u64,
 ) -> Result<Answer, CliError> {
-    let (question, question_event) = contexts;
+    let question = prompt.context;
+    let question_event = prompt.event_context;
     let mut context = question.to_string();
     let mut event_context = question_event.to_string();
     // Operator OQ2 (#342): opening a gate clears a pending pause in the commit that
@@ -1254,8 +1461,15 @@ fn open_and_await(
     loop {
         // A crash inside this call before the publish leaves `gate_pending` with no
         // gate file, which `doctor`'s `check_gate_pending_without_gate` reports.
-        let (opened, registration) =
-            Gates::open_registered(project_root, state.phase, stage, label, &context)?;
+        // D-22: the short approve clause goes with every reopen, unchanged.
+        let (opened, registration) = Gates::open_registered_with_approve_clause(
+            project_root,
+            state.phase,
+            stage,
+            label,
+            &context,
+            prompt.approve_clause.as_deref(),
+        )?;
         if announce_cleared_pause {
             // Only once the gate is published, so a gate that never opened is never
             // announced.
@@ -1418,6 +1632,7 @@ fn open_and_await(
                     project_root,
                     state,
                     &gate_file,
+                    &prompt,
                     &response,
                     decision,
                 );
@@ -1583,6 +1798,7 @@ pub(crate) fn abort_recorded(
         "workflow_aborted",
         serde_json::json!({
             "reason": truncate_reason(reason),
+            "stage": state.stage.to_string(),
             "launch_id": state.launch_id,
         }),
     );
@@ -2851,6 +3067,55 @@ mod tests {
         assert!(notified > aborted, "notified after workflow_aborted");
     }
 
+    /// 56 D-17 (#658): the state is gone after an abort, so its event is the only place
+    /// `wait` can read the stage from.
+    #[test]
+    fn an_aborted_run_records_its_stage() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for (number, stage) in [(5565, Stage::Plan), (5566, Stage::Validate)] {
+            let phase = PhaseId::new(number);
+            let mut state = State::new(phase, AgentKind::Claude, Mode::Auto, root.to_path_buf());
+            state.stage = stage;
+            workflow::save_state(&state).unwrap();
+
+            abort(root, &state, "the ceiling was reached").unwrap();
+
+            let aborted =
+                devflow_core::events::last_event_of_kind_for_phase(root, phase, "workflow_aborted")
+                    .expect("the abort is recorded");
+            assert_eq!(aborted["stage"], stage.to_string(), "{aborted}");
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let outcome = crate::wait::wait(root, phase, &crate::wait::WaitFrom::Now, deadline);
+            assert_eq!(outcome.stage, Some(stage), "{outcome:?}");
+            assert_eq!(outcome.kind.name(), "aborted", "{outcome:?}");
+        }
+    }
+
+    /// Finding 8 of #659: once the state of a finished run is gone, `wait` has the stage from
+    /// its event alone. A finish is at Validate, the last stage.
+    #[test]
+    fn a_finished_run_records_its_stage() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5567);
+        let mut state = State::new(phase, AgentKind::Claude, Mode::Auto, root.to_path_buf());
+        state.stage = Stage::Validate;
+        workflow::save_state(&state).unwrap();
+
+        finish_run(root, &mut state, test_permit()).unwrap();
+        std::fs::remove_file(workflow::state_path(root, phase)).unwrap();
+
+        let finished =
+            devflow_core::events::last_event_of_kind_for_phase(root, phase, "workflow_finished")
+                .expect("the finish is recorded");
+        assert_eq!(finished["stage"], "validate", "{finished}");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let outcome = crate::wait::wait(root, phase, &crate::wait::WaitFrom::Now, deadline);
+        assert_eq!(outcome.stage, Some(Stage::Validate), "{outcome:?}");
+        assert_eq!(outcome.kind.name(), "finished", "{outcome:?}");
+    }
+
     /// R2-M4 follow-through: an abort answered at a gate, which reaches the variant that
     /// skips the `abort_started` record through `dispatch_answer`, fires the hook once,
     /// as a direct abort does.
@@ -2942,6 +3207,71 @@ mod tests {
         let fired = events_named(root, "notify_fired");
         assert_eq!(fired.len(), 1, "{fired:?}");
         fired[0].clone()
+    }
+
+    /// Phase 56 D-22: a refused answer reopens the gate under a new id, and the
+    /// reopened gate's file holds the same short approve clause as the first one's.
+    #[test]
+    fn the_short_form_survives_a_refused_answer() {
+        const SHORT: &str = "approve does the planted thing";
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        init_repo(root);
+        let (phase, stage) = (PhaseId::new(5605), Stage::Validate);
+        let mut state = State::new(phase, AgentKind::Claude, Mode::Auto, root.to_path_buf());
+        state.stage = stage;
+        workflow::save_state(&state).unwrap();
+        let root_owned = root.to_path_buf();
+        let handle = std::thread::spawn(move || {
+            let prompt = GatePrompt {
+                context: "the question",
+                event_context: "the question",
+                retry_review: false,
+                approve_clause: Some(SHORT.to_string()),
+            };
+            open_and_await(
+                &root_owned,
+                &mut state,
+                stage,
+                GateKind::GapsFound.into(),
+                prompt,
+                30,
+            )
+        });
+        let gate_path = Gates::gate_path(root, phase, stage);
+        let gate_other_than = |seen: Option<&str>| {
+            let read = || std::fs::read_to_string(&gate_path).unwrap_or_default();
+            wait_until("the gate was never written", || {
+                serde_json::from_str::<GateFile>(&read())
+                    .is_ok_and(|gate| Some(gate.gate_id.as_str()) != seen)
+            });
+            let text = read();
+            let gate: GateFile = serde_json::from_str(&text).unwrap();
+            (gate, gates::approve_clause_from_gate_text(&text))
+        };
+        let answer = |abort: bool| GateResponse {
+            approved: false,
+            abort,
+            note: None,
+            responded_by: Some("test".into()),
+        };
+
+        let (first, first_short) = gate_other_than(None);
+        // A reject without a note is refused at a verification gate.
+        answer_open_gate(root, phase, stage, &answer(false)).unwrap();
+        let (reopened, reopened_short) = gate_other_than(Some(&first.gate_id));
+        answer_open_gate(root, phase, stage, &answer(true)).unwrap();
+        handle.join().unwrap().expect("the abort resolves the gate");
+
+        assert_eq!(events_named(root, "gate_answer_refused").len(), 1);
+        assert_ne!(first.gate_id, reopened.gate_id, "control: a new gate");
+        assert!(
+            reopened.context.contains("was refused"),
+            "control: the context was rebuilt: {}",
+            reopened.context
+        );
+        assert_eq!(first_short.as_deref(), Some(SHORT));
+        assert_eq!(reopened_short.as_deref(), Some(SHORT));
     }
 
     /// D-10: a stage-failure gate notifies as `stage_failure_gate`; control: a
@@ -3737,7 +4067,11 @@ mod tests {
             after.stop_reason.as_deref(),
             Some("paused after validate completed (devflow pause)")
         );
-        assert_eq!(after.until_halt_target, None, "resume relaunches Code");
+        assert_eq!(
+            after.until_halt_target,
+            Some(Stage::Code),
+            "the loop-back halt names Code, the stage it entered"
+        );
         assert!(!after.pause_requested, "the halt clears the request");
         assert_eq!(paused_after(&after), Some(Stage::Validate));
         let names = event_names(root);
@@ -3789,6 +4123,610 @@ mod tests {
         );
         let after = workflow::load_state(root, phase).unwrap();
         assert!(!after.stopped, "no pause, no halt");
+    }
+
+    // ---- FAIL-02: routing the next stage on utilization (D-08, D-09) ----
+
+    /// A Supervise-mode run of `phase` on `agent` that has just finished Plan, at `root`
+    /// (a fresh repo), with `rotation` unused and its delivery canary recorded
+    /// `Confirmed`, so a Claude launch runs none. Saved; the copy is returned.
+    fn a_finished_plan(
+        root: &Path,
+        phase: PhaseId,
+        agent: AgentKind,
+        rotation: &[AgentKind],
+    ) -> State {
+        init_repo(root);
+        let mut state = State::new(phase, agent, Mode::Supervise, root.to_path_buf());
+        state.verification_baseline_captured = true;
+        state.stage = Stage::Plan;
+        state.fallback_agents = rotation.to_vec();
+        state.canary = Some(devflow_core::canary::CanaryOutcome::Confirmed);
+        workflow::save_state(&state).unwrap();
+        state
+    }
+
+    /// The stage launches [`crate::pipeline_launch::LAUNCH_PROBE`] recorded, in order.
+    type Launches = Vec<(Stage, AgentKind)>;
+
+    /// `transition` from Plan to Code for `state`, with the launches it made.
+    fn transition_to_code_recording_launches(
+        root: &Path,
+        state: &mut State,
+    ) -> (Result<Option<StageLaunch>, CliError>, Launches) {
+        crate::pipeline_launch::LAUNCH_PROBE.set(Some(Vec::new()));
+        let launch = transition(root, state, Stage::Code);
+        let probe = crate::pipeline_launch::LAUNCH_PROBE
+            .take()
+            .expect("the probe was set");
+        (launch, probe)
+    }
+
+    /// FAIL-02 (D-08, D-09, ROADMAP criterion 2): a finished Plan whose capture reads
+    /// 0.95 against `rotate_at_utilization = 0.9` hands Code to codex, the next unused
+    /// member, before any denial. One `agent_handoff` names the reason `utilization`,
+    /// the reading and the threshold, after the boundary's `transition`; the hop spends
+    /// claude like a denial, and the Code prompt ends with the handoff block (D-10).
+    #[test]
+    fn utilization_over_the_threshold_hands_the_next_stage_to_the_next_member() {
+        const NAME: &str = "pipeline_gate::tests::\
+                            utilization_over_the_threshold_hands_the_next_stage_to_the_next_member";
+        enter_path_isolated_child!(NAME, waiting_codex_dir());
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(6120);
+        let mut state = a_finished_plan(root, phase, AgentKind::Claude, &[AgentKind::Codex]);
+        write_rotate_at_utilization(root, "0.9");
+        write_utilization_capture(root, phase, 0.95);
+
+        let (launch, probe) = transition_to_code_recording_launches(root, &mut state);
+
+        assert_eq!(
+            probe,
+            vec![(Stage::Code, AgentKind::Codex)],
+            "Code launches under the next member"
+        );
+        let handoffs = events_named(root, "agent_handoff");
+        assert_eq!(handoffs.len(), 1, "one handoff: {handoffs:?}");
+        let handoff = &handoffs[0];
+        assert_eq!(handoff["reason"], "utilization", "{handoff}");
+        assert_eq!(handoff["utilization"], 0.95, "{handoff}");
+        assert_eq!(handoff["threshold"], 0.9, "{handoff}");
+        assert_eq!(handoff["from_agent"], "claude", "{handoff}");
+        assert_eq!(handoff["to_agent"], "codex", "{handoff}");
+        assert_eq!(handoff["stage"], "code", "{handoff}");
+        let names = event_names(root);
+        let moved_at = names.iter().position(|name| name == "transition");
+        let handed_at = names.iter().position(|name| name == "agent_handoff");
+        assert!(
+            moved_at.is_some() && moved_at < handed_at,
+            "the transition precedes the handoff: {names:?}"
+        );
+        let after = workflow::load_state(root, phase).unwrap();
+        assert_eq!(after.agent, AgentKind::Codex);
+        assert_eq!(after.stage, Stage::Code);
+        assert_eq!(
+            after.fallback_spent,
+            vec![AgentKind::Claude],
+            "claude is spent"
+        );
+        assert!(after.fallback_agents.is_empty(), "codex left the rotation");
+        assert_eq!(
+            after.handoff_note,
+            Some(devflow_core::state::HandoffNote::new(
+                AgentKind::Claude,
+                devflow_core::prompt::HandoffCause::Utilization
+            ))
+        );
+        let launch = launch
+            .expect("the transition launched")
+            .expect("Code was launched");
+        let block = devflow_core::prompt::handoff_block(
+            AgentKind::Claude,
+            devflow_core::prompt::HandoffCause::Utilization,
+        );
+        assert!(
+            launch.args.iter().any(|arg| arg.ends_with(&block)),
+            "the Code prompt ends with the handoff block: {:?}",
+            launch.args
+        );
+    }
+
+    /// #583, #584 item 11: a utilization handoff whose relaunch the preflight refuses
+    /// records `agent_handoff_relaunch_failed` naming the hop and the check's reason,
+    /// on disk while the preflight gate still waits; approving that gate still
+    /// launches. Control: the same refusal with no handoff (0.89 < 0.9) records none.
+    #[test]
+    fn a_failed_relaunch_after_a_utilization_handoff_names_the_handoff() {
+        const NAME: &str = "pipeline_gate::tests::\
+                            a_failed_relaunch_after_a_utilization_handoff_names_the_handoff";
+        // Claude too, so the control's launch on claude reaches its preflight.
+        let path_dir = waiting_codex_dir();
+        crate::test_support::add_agent_stub(path_dir.path(), "claude");
+        enter_path_isolated_child!(NAME, path_dir);
+        crate::preflight::PREFLIGHT_REFUSES.store(true, std::sync::atomic::Ordering::SeqCst);
+        for (number, utilization, hop) in [(6192, 0.95, true), (6193, 0.89, false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let phase = PhaseId::new(number);
+            let state = a_finished_plan(root, phase, AgentKind::Claude, &[AgentKind::Codex]);
+            write_rotate_at_utilization(root, "0.9");
+            write_utilization_capture(root, phase, utilization);
+
+            let (failed_while_waiting, launched) = std::thread::scope(|scope| {
+                let worker = scope.spawn(move || {
+                    let mut state = state;
+                    transition(root, &mut state, Stage::Code)
+                });
+                wait_for_open_gate(root, phase, Stage::Code);
+                let failed = events_named(root, "agent_handoff_relaunch_failed");
+                answer_open_gate(root, phase, Stage::Code, &approval()).unwrap();
+                (failed, worker.join().unwrap())
+            });
+            assert!(
+                launched.as_ref().is_ok_and(Option::is_some),
+                "the approved preflight gate launches: {:?}",
+                launched
+                    .as_ref()
+                    .map(|launch| launch.as_ref().map(|l| l.state.agent))
+            );
+            if hop {
+                assert_eq!(
+                    failed_while_waiting.len(),
+                    1,
+                    "the hop's refused relaunch is named while the gate waits: \
+                     {failed_while_waiting:?}"
+                );
+                let failed = &failed_while_waiting[0];
+                assert_eq!(failed["from_agent"], "claude", "{failed}");
+                assert_eq!(failed["to_agent"], "codex", "{failed}");
+                assert_eq!(failed["stage"], "code", "{failed}");
+                assert!(
+                    failed["reason"]
+                        .as_str()
+                        .is_some_and(|reason| reason.contains("the preflight refused")),
+                    "{failed}"
+                );
+            } else {
+                assert!(
+                    failed_while_waiting.is_empty(),
+                    "control: no handoff, no handoff event: {failed_while_waiting:?}"
+                );
+            }
+        }
+    }
+
+    /// #584 item 11, re-review 3: once a hop's refused preflight is approved, a launch
+    /// that then fails names the hop again with its own error, not the stale check (the
+    /// claude registration path is a non-empty directory, so its write fails). Control:
+    /// with nothing in the way the approved launch happens and only the preflight's
+    /// event is on record.
+    #[test]
+    fn a_launch_failing_after_an_approved_post_hop_preflight_names_the_hop() {
+        const NAME: &str = "pipeline_gate::tests::\
+                            a_launch_failing_after_an_approved_post_hop_preflight_names_the_hop";
+        let path_dir = waiting_codex_dir();
+        crate::test_support::add_agent_stub(path_dir.path(), "claude");
+        enter_path_isolated_child!(NAME, path_dir);
+        crate::preflight::PREFLIGHT_REFUSES.store(true, std::sync::atomic::Ordering::SeqCst);
+        for (number, blocked) in [(6194, true), (6195, false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let phase = PhaseId::new(number);
+            let mut state = State::new(phase, AgentKind::Claude, Mode::Supervise, root.into());
+            state.stage = Stage::Code;
+            state.canary = Some(devflow_core::canary::CanaryOutcome::Confirmed);
+            state.infra_failures = devflow_core::mode::MAX_INFRA_FAILURES - 1;
+            workflow::save_state(&state).unwrap();
+            if blocked {
+                let registration = crate::pipeline_launch::ask_registration_path(root, phase);
+                std::fs::create_dir_all(registration.join("occupied")).unwrap();
+            }
+            let relaunch = crate::pipeline_launch::HandoffRelaunch {
+                from: AgentKind::Codex,
+                to: AgentKind::Claude,
+                rate_limit: None,
+                reason: crate::pipeline_launch::HandoffReason::Utilization,
+            };
+            let launched = std::thread::scope(|scope| {
+                let worker = scope.spawn(move || {
+                    crate::pipeline_launch::relaunch_after_handoff(root, &mut state, None, relaunch)
+                });
+                wait_for_open_gate(root, phase, Stage::Code);
+                answer_open_gate(root, phase, Stage::Code, &approval()).unwrap();
+                worker.join().unwrap()
+            });
+            let failed = events_named(root, "agent_handoff_relaunch_failed");
+            if blocked {
+                assert_eq!(failed.len(), 2, "the refusal, then the launch: {failed:?}");
+                assert!(
+                    failed[1]["reason"]
+                        .as_str()
+                        .is_some_and(|reason| reason.contains("devflow_ask registration")),
+                    "the launch's own error: {}",
+                    failed[1]
+                );
+            } else {
+                assert!(
+                    launched.as_ref().is_ok_and(Option::is_some),
+                    "control: the approved launch happens: {:?}",
+                    launched.as_ref().map(Option::is_some)
+                );
+                assert_eq!(failed.len(), 1, "control: the refusal alone: {failed:?}");
+            }
+        }
+    }
+
+    /// FAIL-02 control (D-09): 0.89 is under 0.9, so Code stays on claude and no
+    /// `agent_handoff` is recorded. Claude's launch then fails on the codex-only PATH,
+    /// after the probe recorded it.
+    #[test]
+    fn utilization_below_the_threshold_keeps_the_agent() {
+        const NAME: &str = "pipeline_gate::tests::utilization_below_the_threshold_keeps_the_agent";
+        enter_path_isolated_child!(NAME, waiting_codex_dir());
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(6121);
+        let mut state = a_finished_plan(root, phase, AgentKind::Claude, &[AgentKind::Codex]);
+        write_rotate_at_utilization(root, "0.9");
+        write_utilization_capture(root, phase, 0.89);
+
+        let (_launch, probe) = transition_to_code_recording_launches(root, &mut state);
+
+        assert_eq!(
+            probe,
+            vec![(Stage::Code, AgentKind::Claude)],
+            "Code stays on claude"
+        );
+        assert!(events_named(root, "agent_handoff").is_empty(), "no handoff");
+        let after = workflow::load_state(root, phase).unwrap();
+        assert_eq!(after.agent, AgentKind::Claude);
+        assert_eq!(
+            after.fallback_agents,
+            vec![AgentKind::Codex],
+            "codex stays unused"
+        );
+    }
+
+    /// FAIL-02 boundary: a reading exactly at the threshold routes (`>=`).
+    #[test]
+    fn utilization_exactly_at_the_threshold_routes() {
+        const NAME: &str = "pipeline_gate::tests::utilization_exactly_at_the_threshold_routes";
+        enter_path_isolated_child!(NAME, waiting_codex_dir());
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(6122);
+        let mut state = a_finished_plan(root, phase, AgentKind::Claude, &[AgentKind::Codex]);
+        write_rotate_at_utilization(root, "0.9");
+        write_utilization_capture(root, phase, 0.9);
+
+        let (_launch, probe) = transition_to_code_recording_launches(root, &mut state);
+
+        assert_eq!(
+            probe,
+            vec![(Stage::Code, AgentKind::Codex)],
+            "0.9 at 0.9 routes"
+        );
+        let handoffs = events_named(root, "agent_handoff");
+        assert_eq!(handoffs.len(), 1, "{handoffs:?}");
+        assert_eq!(handoffs[0]["reason"], "utilization", "{}", handoffs[0]);
+    }
+
+    /// D-08: with no `rotate_at_utilization` configured, even 0.99 routes nothing.
+    #[test]
+    fn no_threshold_configured_never_routes_on_utilization() {
+        const NAME: &str =
+            "pipeline_gate::tests::no_threshold_configured_never_routes_on_utilization";
+        enter_path_isolated_child!(NAME, waiting_codex_dir());
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(6123);
+        let mut state = a_finished_plan(root, phase, AgentKind::Claude, &[AgentKind::Codex]);
+        write_utilization_capture(root, phase, 0.99);
+
+        let (_launch, probe) = transition_to_code_recording_launches(root, &mut state);
+
+        assert_eq!(
+            probe,
+            vec![(Stage::Code, AgentKind::Claude)],
+            "no key, no routing"
+        );
+        assert!(events_named(root, "agent_handoff").is_empty(), "no handoff");
+    }
+
+    /// D-08, operator Q2: over the threshold with no unused rotation member, the run
+    /// continues on the agent it is on, with no gate and no refusal.
+    #[test]
+    fn utilization_with_an_empty_rotation_continues_on_the_agent() {
+        const NAME: &str =
+            "pipeline_gate::tests::utilization_with_an_empty_rotation_continues_on_the_agent";
+        enter_path_isolated_child!(NAME, waiting_codex_dir());
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(6124);
+        let mut state = a_finished_plan(root, phase, AgentKind::Claude, &[]);
+        write_rotate_at_utilization(root, "0.9");
+        write_utilization_capture(root, phase, 0.99);
+
+        let (_launch, probe) = transition_to_code_recording_launches(root, &mut state);
+
+        assert_eq!(
+            probe,
+            vec![(Stage::Code, AgentKind::Claude)],
+            "Code stays on claude"
+        );
+        assert!(events_named(root, "agent_handoff").is_empty(), "no handoff");
+        assert!(
+            events_named(root, "agent_handoff_refused").is_empty(),
+            "no member, no refusal"
+        );
+        assert!(
+            !Gates::gate_path(root, phase, Stage::Code).exists(),
+            "no gate opened"
+        );
+    }
+
+    /// D-06, operator Q2: over the threshold with rotation `[codex, pi]` and neither
+    /// on the PATH, each member is refused once and the run waits at a plain blocking
+    /// gate with no timer (a rate-limit gate with no reset) that says the rotation is
+    /// exhausted, names the refused members, the reading and the threshold, and prints
+    /// the resume command with an explicit `--agent claude` (review round 1 item 8).
+    /// Refused members stay unused. The finished Plan's capture is archived under Plan
+    /// before the gate opens, so approving the gate leaves nothing for the Code launch
+    /// to archive under Code's label.
+    #[test]
+    fn utilization_with_every_member_refused_waits_at_a_plain_gate() {
+        const NAME: &str =
+            "pipeline_gate::tests::utilization_with_every_member_refused_waits_at_a_plain_gate";
+        enter_path_isolated_child!(NAME, agent_free_dir_with_agent_stub("claude"));
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(6126);
+        let state = a_finished_plan(
+            root,
+            phase,
+            AgentKind::Claude,
+            &[AgentKind::Codex, AgentKind::Pi],
+        );
+        write_rotate_at_utilization(root, "0.9");
+        write_utilization_capture(root, phase, 0.95);
+
+        let (gate, on_disk, capture_left, result) = std::thread::scope(|scope| {
+            let worker = scope.spawn(move || {
+                let mut state = state;
+                transition(root, &mut state, Stage::Code)
+            });
+            wait_for_open_gate(root, phase, Stage::Code);
+            let gate = read_gate_file(root, phase, Stage::Code).expect("the gate file reads");
+            let on_disk = workflow::load_state(root, phase).unwrap();
+            let capture_left = devflow_core::agent_result::stdout_path(root, phase).exists();
+            answer_open_gate(root, phase, Stage::Code, &approval()).unwrap();
+            (gate, on_disk, capture_left, worker.join().unwrap())
+        });
+
+        let refused = events_named(root, "agent_handoff_refused");
+        let targets: Vec<&serde_json::Value> =
+            refused.iter().map(|event| &event["to_agent"]).collect();
+        assert_eq!(
+            targets,
+            ["codex", "pi"],
+            "one refusal per member: {refused:?}"
+        );
+        assert!(events_named(root, "agent_handoff").is_empty(), "no hop");
+        assert_eq!(
+            gate.gate_kind,
+            Some(GateKind::RateLimit),
+            "{}",
+            gate.context
+        );
+        assert_eq!(gate.not_before, None, "no reset, so no timer");
+        // Operator decision 2026-12-16 (55-11, "own opening line now"): no limit was
+        // hit, so the gate leads with its own line, not the rate-limit way-on sentence.
+        let lead = "[never-silent] Utilization reached rotate_at_utilization (0.95 >= 0.90) \
+                    and every fallback member was refused.";
+        assert!(
+            gate.context.starts_with(lead),
+            "the gate leads with its own line: {}",
+            gate.context
+        );
+        assert!(
+            !gate.context.contains("into the same limit until it resets"),
+            "no rate-limit way-on wording: {}",
+            gate.context
+        );
+        for part in [
+            // IN-05: the agents open their own sentence.
+            ". Spent: none; refused: codex, pi.".to_string(),
+            "0.95".to_string(),
+            "0.90".to_string(),
+            format!("devflow resume --phase {phase} --agent claude"),
+            // #575: every answer the gate accepts is named.
+            "approve: continues code on claude".to_string(),
+            "reject with a note: relaunches code with the note".to_string(),
+            "abort: ends the run".to_string(),
+        ] {
+            assert!(
+                gate.context.contains(&part),
+                "`{part}` is not in: {}",
+                gate.context
+            );
+        }
+        // IN-05: the reading is stated once.
+        assert_eq!(gate.context.matches("0.95").count(), 1, "{}", gate.context);
+        // IN-05: both resume commands fit in the display cut; so does every answer (#575,
+        // round 11).
+        let shown = devflow_core::gates::render_gate_context(
+            &gate.context,
+            devflow_core::gates::GATE_CONTEXT_DISPLAY_CHARS,
+        );
+        for part in [
+            format!("`devflow resume --phase {phase} --agent claude`"),
+            format!("`devflow resume --phase {phase} --agent <other>`"),
+            "approve: continues code on claude".to_string(),
+            "reject with a note: relaunches code with the note".to_string(),
+            "abort: ends the run.".to_string(),
+        ] {
+            assert!(shown.contains(&part), "`{part}` inside the cut: {shown}");
+        }
+        assert_eq!(
+            on_disk.fallback_agents,
+            vec![AgentKind::Codex, AgentKind::Pi],
+            "refused members stay unused"
+        );
+        assert_eq!(on_disk.agent, AgentKind::Claude);
+        assert!(
+            !capture_left,
+            "the Plan capture was archived before the gate opened"
+        );
+        let names = event_names(root);
+        let archived_at = names.iter().position(|name| name == "capture_archived");
+        let fired_at = names.iter().position(|name| name == "gate_fired");
+        assert!(
+            archived_at.is_some() && archived_at < fired_at,
+            "the archive precedes the gate: {names:?}"
+        );
+        // The runner archives before each stage it runs; approving the gate launches
+        // Code, whose archive must find nothing left to relabel as Code's.
+        if let Ok(Some(launch)) = &result {
+            crate::pipeline_launch::archive_prior_capture(&launch.state, launch.archived_stage)
+                .unwrap();
+        }
+        let archived = events_named(root, "capture_archived");
+        assert_eq!(
+            archived.len(),
+            1,
+            "one archive, before the gate: {archived:?}"
+        );
+        assert_eq!(archived[0]["stage"], "plan", "{}", archived[0]);
+        assert_eq!(archived[0]["to_stage"], "code", "{}", archived[0]);
+    }
+
+    /// RESEARCH Pitfall 2, T-55-25: a utilization handoff at the Validate to Code
+    /// loop-back drops the old driver's fix prompt, so Code launches under codex with
+    /// codex's rendering of the persisted Code intent (with the handoff block), never
+    /// Claude's `/gsd-execute-phase` slash command.
+    #[test]
+    fn a_utilization_handoff_at_the_loop_back_renders_the_new_drivers_prompt() {
+        const NAME: &str = "pipeline_gate::tests::\
+                            a_utilization_handoff_at_the_loop_back_renders_the_new_drivers_prompt";
+        enter_path_isolated_child!(NAME, waiting_codex_dir());
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        init_repo(root);
+        let phase = PhaseId::new(6127);
+        let mut state = State::new(
+            phase,
+            AgentKind::Claude,
+            Mode::Supervise,
+            root.to_path_buf(),
+        );
+        state.verification_baseline_captured = true;
+        state.stage = Stage::Validate;
+        state.fallback_agents = vec![AgentKind::Codex];
+        state.canary = Some(devflow_core::canary::CanaryOutcome::Confirmed);
+        workflow::save_state(&state).unwrap();
+        write_rotate_at_utilization(root, "0.9");
+        write_utilization_capture(root, phase, 0.95);
+
+        crate::pipeline_launch::LAUNCH_PROBE.set(Some(Vec::new()));
+        let launch = loop_back_to_code(
+            root,
+            &mut state,
+            FixType::GapsOnly,
+            None,
+            None,
+            LoopBackReason::ValidateFailure,
+            false,
+        );
+        let probe = crate::pipeline_launch::LAUNCH_PROBE
+            .take()
+            .expect("the probe was set");
+
+        assert_eq!(
+            probe,
+            vec![(Stage::Code, AgentKind::Codex)],
+            "Code under codex"
+        );
+        let handoffs = events_named(root, "agent_handoff");
+        assert_eq!(handoffs.len(), 1, "{handoffs:?}");
+        assert_eq!(handoffs[0]["reason"], "utilization", "{}", handoffs[0]);
+        let launch = launch
+            .expect("the loop-back launched")
+            .expect("Code launched");
+        // #583 (re-review 4): the loop-back hop relaunches through the handoff's
+        // relaunch, so a start the runner cannot make names the hop.
+        let relaunch = launch
+            .relaunch
+            .as_ref()
+            .expect("the launch carries the hop");
+        assert_eq!(
+            (relaunch.from, relaunch.to, relaunch.reason),
+            (
+                AgentKind::Claude,
+                AgentKind::Codex,
+                crate::pipeline_launch::HandoffReason::Utilization
+            ),
+            "{relaunch:?}"
+        );
+        let codex_prompt = format!(
+            "{}\n\n{}",
+            devflow_core::agents::driver_for(AgentKind::Codex).render_prompt(
+                &devflow_core::prompt::StageIntent::Code {
+                    phase,
+                    fix: Some(FixType::GapsOnly),
+                    fix_note: None,
+                    relaunch_note: None,
+                    reverify_report: None,
+                }
+            ),
+            devflow_core::prompt::handoff_block(
+                AgentKind::Claude,
+                devflow_core::prompt::HandoffCause::Utilization
+            )
+        );
+        assert!(
+            launch.args.contains(&codex_prompt),
+            "codex's rendering of the Code intent: {:?}",
+            launch.args
+        );
+        assert!(
+            !launch
+                .args
+                .iter()
+                .any(|arg| arg.contains("/gsd-execute-phase")),
+            "no Claude slash command reaches codex: {:?}",
+            launch.args
+        );
+    }
+
+    /// T-55-24 (D-08): the telemetry is read only on the agent whose stream carries it.
+    /// A run on codex (a handoff committed before a crash) with a Claude-shaped capture
+    /// at 0.99 left behind routes nothing; claude is on the PATH, so a hop would launch.
+    #[test]
+    fn a_capture_left_by_another_agent_never_routes() {
+        const NAME: &str = "pipeline_gate::tests::a_capture_left_by_another_agent_never_routes";
+        enter_path_isolated_child!(NAME, {
+            let path_dir = waiting_codex_dir();
+            add_agent_stub(path_dir.path(), "claude");
+            path_dir
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(6125);
+        let mut state = a_finished_plan(root, phase, AgentKind::Codex, &[AgentKind::Claude]);
+        write_rotate_at_utilization(root, "0.9");
+        write_utilization_capture(root, phase, 0.99);
+
+        let (_launch, probe) = transition_to_code_recording_launches(root, &mut state);
+
+        assert_eq!(
+            probe,
+            vec![(Stage::Code, AgentKind::Codex)],
+            "Code stays on codex"
+        );
+        assert!(events_named(root, "agent_handoff").is_empty(), "no handoff");
+        let after = workflow::load_state(root, phase).unwrap();
+        assert_eq!(after.fallback_agents, vec![AgentKind::Claude]);
     }
 
     /// A PATH dir whose `codex` waits (bounded, about 60 s) for a file that never
@@ -3900,6 +4838,302 @@ mod tests {
         assert_eq!(after.stage, Stage::Code);
         assert!(!after.gate_pending);
         assert_eq!(after.code_fix, Some(FixType::GapsOnly));
+    }
+
+    // ---- 55.1: the review record across stage moves ----
+
+    /// The saved state of `phase` at `stage` after a quick loop-back for `reason`,
+    /// from a state that had no review fix pending.
+    fn looped_back_from(stage: Stage, number: u32, reason: LoopBackReason) -> State {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(number);
+        let mut state = State::new(phase, AgentKind::Claude, Mode::Auto, root.to_path_buf());
+        state.stage = stage;
+        state.review_fix_pending = false;
+        workflow::save_state(&state).unwrap();
+        prepare_loop_back_to_code(
+            root,
+            &mut state,
+            FixType::Quick,
+            Some("fix the finding".to_string()),
+            None,
+            reason,
+            false,
+        )
+        .unwrap();
+        workflow::load_state(root, phase).unwrap()
+    }
+
+    /// D-24, D-14: every loop-back from Validate makes the next review due in the
+    /// commit that moves the run to Code, so a fix that commits nothing is still
+    /// reviewed and still counts toward the cap. A Code-gate loop-back is no fix of a
+    /// Validate result and leaves the flag as it was.
+    #[test]
+    fn a_validate_loop_back_marks_the_review_fix_pending() {
+        for (number, reason) in [
+            (5511, LoopBackReason::GateResponse),
+            (5512, LoopBackReason::ReviewFindings),
+            (5513, LoopBackReason::ValidateFailure),
+        ] {
+            let looped = looped_back_from(Stage::Validate, number, reason);
+            assert_eq!(looped.stage, Stage::Code, "{reason:?}");
+            assert!(
+                looped.review_fix_pending,
+                "{reason:?}: a Validate loop-back marks the review fix pending"
+            );
+        }
+
+        let looped = looped_back_from(Stage::Code, 5514, LoopBackReason::GateResponse);
+        assert_eq!(looped.stage, Stage::Code);
+        assert!(
+            !looped.review_fix_pending,
+            "control: a Code-gate loop-back leaves the review fix pending unset"
+        );
+    }
+
+    /// The five review values a run carries to its finish line and close-out.
+    type ReviewRecord = (
+        Vec<String>,
+        Option<String>,
+        Option<bool>,
+        Vec<String>,
+        Option<String>,
+    );
+
+    /// `state`'s review record: reports, head, blocking, findings, base.
+    fn review_record(state: &State) -> ReviewRecord {
+        (
+            state.review_reports.clone(),
+            state.review_head.clone(),
+            state.review_blocking,
+            state.review_findings.clone(),
+            state.review_base.clone(),
+        )
+    }
+
+    /// `state` with two recorded rounds, the last one clean.
+    fn with_review_record(mut state: State) -> State {
+        state.review_reports = vec![
+            ".devflow/reviews/phase-07/round-1/report.md".to_string(),
+            ".devflow/reviews/phase-07/round-2/report.md".to_string(),
+        ];
+        state.review_head = Some("a".repeat(40));
+        state.review_blocking = Some(false);
+        state.review_findings = vec!["first title".to_string(), "second title".to_string()];
+        state.review_base = Some("b".repeat(40));
+        state
+    }
+
+    /// D-16, D-21: no stage move clears the review record, so it reaches the finish
+    /// line and close-out: `transition` into Code, the loop-back from Validate and
+    /// `finish_run`.
+    #[test]
+    fn stage_moves_keep_the_review_record() {
+        const NAME: &str = "pipeline_gate::tests::stage_moves_keep_the_review_record";
+        enter_path_isolated_child!(NAME, waiting_codex_dir());
+
+        // `transition` from Plan into Code, launching Code.
+        let dir = tempfile::tempdir().unwrap();
+        let phase = PhaseId::new(5515);
+        let mut state = with_review_record(noted_state(dir.path(), phase, Stage::Plan));
+        let expected = review_record(&state);
+        workflow::save_state(&state).unwrap();
+        let result = transition(dir.path(), &mut state, Stage::Code);
+        let moved = workflow::load_state(dir.path(), phase).unwrap();
+        result.unwrap();
+        assert_eq!(moved.stage, Stage::Code);
+        assert_eq!(review_record(&moved), expected, "transition into Code");
+
+        // The loop-back from Validate to Code.
+        let dir = tempfile::tempdir().unwrap();
+        let phase = PhaseId::new(5516);
+        let mut state = with_review_record(noted_state(dir.path(), phase, Stage::Validate));
+        workflow::save_state(&state).unwrap();
+        prepare_loop_back_to_code(
+            dir.path(),
+            &mut state,
+            FixType::Quick,
+            Some("fix the finding".to_string()),
+            None,
+            LoopBackReason::ReviewFindings,
+            false,
+        )
+        .unwrap();
+        let looped = workflow::load_state(dir.path(), phase).unwrap();
+        assert_eq!(looped.stage, Stage::Code);
+        assert_eq!(review_record(&looped), expected, "the loop-back to Code");
+
+        // `finish_run` from Validate.
+        let dir = tempfile::tempdir().unwrap();
+        let phase = PhaseId::new(5517);
+        let mut state = with_review_record(noted_state(dir.path(), phase, Stage::Validate));
+        workflow::save_state(&state).unwrap();
+        finish_run(dir.path(), &mut state, test_permit()).unwrap();
+        let finished = workflow::load_state(dir.path(), phase).unwrap();
+        assert!(finished.finished, "the run finished");
+        assert_eq!(review_record(&finished), expected, "finish_run");
+    }
+
+    /// `state` finished over its third review round, `blocking` as recorded, with two
+    /// open titles.
+    fn with_three_rounds(mut state: State, blocking: bool) -> State {
+        state.review_reports = (1..=3)
+            .map(|round| format!(".devflow/reviews/phase-07/round-{round}/report.md"))
+            .collect();
+        state.review_head = Some("a".repeat(40));
+        state.review_blocking = Some(blocking);
+        state.review_findings = vec!["first title".to_string(), "second title".to_string()];
+        state
+    }
+
+    /// D-15, D-16, D-17, D-21: the finish line lists every round's report; with the
+    /// cap approval flag it names the open titles and says close-out records the
+    /// review note by hand. The line follows the flag, not the stored result.
+    #[test]
+    fn the_finish_line_lists_the_review_reports() {
+        let mut state = State::new(
+            PhaseId::new(7),
+            AgentKind::Claude,
+            Mode::Auto,
+            std::path::PathBuf::from("/nonexistent"),
+        );
+        let plain = finish_line(&state, false, false);
+        assert_eq!(
+            plain, "phase 7 finished — Validate passed; the worktree and branch are kept",
+            "control: no reports, the existing finish text"
+        );
+
+        state.review_reports = vec![
+            ".devflow/reviews/phase-07/round-1/report.md".to_string(),
+            ".devflow/reviews/phase-07/round-2/report.md".to_string(),
+        ];
+        state.review_blocking = Some(false);
+        let clean = finish_line(&state, false, false);
+        assert!(clean.starts_with(&plain), "{clean}");
+        assert!(clean.contains("external review: 2 round(s)"), "{clean}");
+        assert!(
+            clean.contains(".devflow/reviews/phase-07/round-1/report.md"),
+            "{clean}"
+        );
+        assert!(
+            clean.contains(".devflow/reviews/phase-07/round-2/report.md"),
+            "{clean}"
+        );
+        assert!(!clean.contains("approved at the cap"), "{clean}");
+
+        state.review_blocking = Some(true);
+        state.review_findings = vec!["first title".to_string(), "second title".to_string()];
+        let capped = finish_line(&state, false, true);
+        assert!(capped.contains("approved at the cap"), "{capped}");
+        assert!(capped.contains("first title"), "{capped}");
+        assert!(capped.contains("second title"), "{capped}");
+        assert!(
+            capped.contains("records the review note by hand"),
+            "{capped}"
+        );
+        assert!(capped.contains("external review: 2 round(s)"), "{capped}");
+
+        let unflagged = finish_line(&state, false, false);
+        assert!(
+            !unflagged.contains("approved at the cap"),
+            "control: the line follows the flag, not the stored result: {unflagged}"
+        );
+    }
+
+    /// D-15, 289-R3: a finish over a blocking review result (the approve at the cap,
+    /// through the cap permit) records `review_cap_approved` before
+    /// `workflow_finished`, naming the round, its report and the open titles.
+    /// Control: a finish over a clean round, through `can_finish`, records none.
+    #[test]
+    fn a_finish_over_a_blocking_review_records_the_open_findings() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5519);
+        let mut state = with_three_rounds(noted_state(root, phase, Stage::Validate), true);
+        workflow::save_state(&state).unwrap();
+        finish_run(root, &mut state, test_cap_permit()).unwrap();
+
+        let approved = events_named(root, "review_cap_approved");
+        assert_eq!(approved.len(), 1, "{approved:#?}");
+        assert_eq!(approved[0]["round"], 3, "{}", approved[0]);
+        assert_eq!(
+            approved[0]["report"], ".devflow/reviews/phase-07/round-3/report.md",
+            "{}",
+            approved[0]
+        );
+        assert_eq!(
+            approved[0]["blocking_findings"],
+            serde_json::json!(["first title", "second title"]),
+            "{}",
+            approved[0]
+        );
+        assert!(
+            last_event_position(root, "review_cap_approved")
+                < last_event_position(root, "workflow_finished"),
+            "review_cap_approved comes before workflow_finished"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5520);
+        let mut state = with_three_rounds(noted_state(root, phase, Stage::Validate), false);
+        workflow::save_state(&state).unwrap();
+        finish_run(root, &mut state, test_permit()).unwrap();
+        assert!(workflow::load_state(root, phase).unwrap().finished);
+        assert!(
+            events_named(root, "review_cap_approved").is_empty(),
+            "control: a finish over a clean round records no cap approval"
+        );
+    }
+
+    #[test]
+    fn a_cap_approval_with_an_unwritable_event_log_cannot_finish() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5519);
+        let mut state = with_three_rounds(noted_state(root, phase, Stage::Validate), true);
+        workflow::save_state(&state).unwrap();
+        let log = events::events_path(root);
+        std::fs::create_dir(&log).unwrap();
+
+        let result = finish_run(root, &mut state, test_cap_permit());
+        assert!(!workflow::load_state(root, phase).unwrap().finished);
+        assert!(
+            result.is_err(),
+            "a missing audit event must fail the finish"
+        );
+
+        std::fs::remove_dir(log).unwrap();
+        finish_run(root, &mut state, test_cap_permit()).unwrap();
+        assert!(workflow::load_state(root, phase).unwrap().finished);
+        assert_eq!(events_named(root, "review_cap_approved").len(), 1);
+    }
+
+    /// A review loop-back names the external review round; every other reason keeps
+    /// the Validate failure counts.
+    #[test]
+    fn the_review_loop_back_line_names_the_review() {
+        let mut state = State::new(
+            PhaseId::new(5518),
+            AgentKind::Claude,
+            Mode::Auto,
+            std::path::PathBuf::from("/nonexistent"),
+        );
+        state.review_reports = vec![".devflow/reviews/phase-5518/round-1/report.md".to_string()];
+        state.phase_validate_failures = 2;
+        state.consecutive_failures = 1;
+
+        let review = loop_back_line(&state, LoopBackReason::ReviewFindings);
+        assert!(review.contains("external review round 1"), "{review}");
+        assert!(review.contains("/gsd-quick"), "{review}");
+        assert!(!review.contains("validate failure"), "{review}");
+
+        assert_eq!(
+            loop_back_line(&state, LoopBackReason::ValidateFailure),
+            "looping back to Code (2 validate failure(s) this phase, 1 in the current streak)",
+            "control: a Validate failure keeps its counts"
+        );
     }
 
     // ---- GATE-01 / U7: the relaunch note leaves with its stage ----
@@ -4091,6 +5325,151 @@ mod tests {
             prompt.contains(RELAUNCH_NOTE)
                 && prompt.contains(devflow_core::prompt::RELAUNCH_NOTE_INTRODUCTION),
             "control: the Code intent keeps the note:\n{prompt}"
+        );
+    }
+
+    /// FAIL-03 (#584 item 1): a loop-back from the Code gate (a quick or verify-work
+    /// fix) stays in Code, the stage the handoff happened in, so the agent that
+    /// inherited the work keeps its handoff note. Control: the Validate loop-back in
+    /// [`entering_the_next_stage_clears_the_handoff_note`] still clears it.
+    #[test]
+    fn a_code_gate_loop_back_keeps_the_handoff_note() {
+        const NAME: &str = "pipeline_gate::tests::a_code_gate_loop_back_keeps_the_handoff_note";
+        enter_path_isolated_child!(NAME, waiting_codex_dir());
+
+        for (number, fix) in [(6090, FixType::Quick), (6091, FixType::VerifyWork)] {
+            let dir = tempfile::tempdir().unwrap();
+            let phase = PhaseId::new(number);
+            let mut state = noted_state(dir.path(), phase, Stage::Code);
+            state.handoff_note = seeded_handoff();
+            workflow::save_state(&state).unwrap();
+            prepare_loop_back_to_code(
+                dir.path(),
+                &mut state,
+                fix,
+                None,
+                None,
+                LoopBackReason::GateResponse,
+                false,
+            )
+            .unwrap();
+            let looped = workflow::load_state(dir.path(), phase).unwrap();
+            assert_eq!(looped.stage, Stage::Code);
+            assert_eq!(
+                looped.handoff_note,
+                seeded_handoff(),
+                "{fix:?}: a Code-gate loop-back keeps the handoff note"
+            );
+        }
+    }
+
+    /// The handoff note the rows below seed: Codex took the stage over from Claude.
+    fn seeded_handoff() -> Option<devflow_core::state::HandoffNote> {
+        Some(devflow_core::state::HandoffNote::new(
+            AgentKind::Claude,
+            devflow_core::prompt::HandoffCause::RateLimited,
+        ))
+    }
+
+    /// FAIL-03 (D-11): `handoff_note` is for the stage the handoff happened in, so
+    /// it is `None` once the run leaves that stage: entering the next stage
+    /// (`enter_stage`, through `transition`), the Validate loop-back to Code
+    /// (`prepare_loop_back_to_code`), `finish_run` and the `--until` halt. Control,
+    /// so each cleared assertion can fail: a stop and resume at the same stage
+    /// keeps the note, because that agent is still the one that inherited the work.
+    #[test]
+    fn entering_the_next_stage_clears_the_handoff_note() {
+        const NAME: &str = "pipeline_gate::tests::entering_the_next_stage_clears_the_handoff_note";
+        enter_path_isolated_child!(NAME, waiting_codex_dir());
+
+        // `enter_stage`, through `transition` out of Plan and out of Code.
+        for (number, from, to) in [
+            (6064, Stage::Plan, Stage::Code),
+            (6065, Stage::Code, Stage::Validate),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let phase = PhaseId::new(number);
+            let mut state = noted_state(dir.path(), phase, from);
+            state.handoff_note = seeded_handoff();
+            workflow::save_state(&state).unwrap();
+            let result = transition(dir.path(), &mut state, to);
+            let moved = workflow::load_state(dir.path(), phase).unwrap();
+            result.unwrap();
+            assert_eq!(moved.stage, to);
+            assert_eq!(
+                moved.handoff_note, None,
+                "{from} -> {to}: entering the next stage clears the handoff note"
+            );
+        }
+
+        // Validate -> Code through the loop-back, which does not call `enter_stage`.
+        let dir = tempfile::tempdir().unwrap();
+        let phase = PhaseId::new(6066);
+        let mut state = noted_state(dir.path(), phase, Stage::Validate);
+        state.handoff_note = seeded_handoff();
+        workflow::save_state(&state).unwrap();
+        prepare_loop_back_to_code(
+            dir.path(),
+            &mut state,
+            FixType::GapsOnly,
+            None,
+            None,
+            LoopBackReason::GateResponse,
+            false,
+        )
+        .unwrap();
+        let looped = workflow::load_state(dir.path(), phase).unwrap();
+        assert_eq!(looped.stage, Stage::Code);
+        assert_eq!(
+            looped.handoff_note, None,
+            "the loop-back to Code clears Validate's handoff note"
+        );
+
+        // `finish_run` from Validate.
+        let dir = tempfile::tempdir().unwrap();
+        let phase = PhaseId::new(6067);
+        let mut state = noted_state(dir.path(), phase, Stage::Validate);
+        state.handoff_note = seeded_handoff();
+        workflow::save_state(&state).unwrap();
+        finish_run(dir.path(), &mut state, test_permit()).unwrap();
+        let finished = workflow::load_state(dir.path(), phase).unwrap();
+        assert!(finished.finished, "the run finished");
+        assert_eq!(
+            finished.handoff_note, None,
+            "the run's end clears the handoff note"
+        );
+
+        // The `--until` halt, `transition`'s early-return commit.
+        let dir = tempfile::tempdir().unwrap();
+        let phase = PhaseId::new(6068);
+        let mut state = noted_state(dir.path(), phase, Stage::Plan);
+        state.handoff_note = seeded_handoff();
+        state.stop_until = Some(Stage::Plan);
+        workflow::save_state(&state).unwrap();
+        transition(dir.path(), &mut state, Stage::Code).unwrap();
+        let halted = workflow::load_state(dir.path(), phase).unwrap();
+        assert!(halted.stopped, "the --until halt fired");
+        assert_eq!(
+            halted.handoff_note, None,
+            "the --until halt clears the handoff note"
+        );
+
+        // Control: a stop and resume at Plan, with no stage change, keeps it.
+        let dir = tempfile::tempdir().unwrap();
+        let phase = PhaseId::new(6069);
+        let mut state = noted_state(dir.path(), phase, Stage::Plan);
+        state.handoff_note = seeded_handoff();
+        state.stopped = true;
+        state.stop_reason = Some("stopped by the operator".to_string());
+        workflow::save_state(&state).unwrap();
+        let result = crate::pipeline_launch::resume(dir.path(), phase, None);
+        let resumed = workflow::load_state(dir.path(), phase).unwrap();
+        result.unwrap();
+        assert_eq!(resumed.stage, Stage::Plan);
+        assert_eq!(
+            resumed.handoff_note,
+            seeded_handoff(),
+            "control: a stop and resume at the same stage keeps the handoff note"
         );
     }
 
@@ -4456,8 +5835,73 @@ mod tests {
             }),
             agent_pass_on_head: true,
             no_pass_cause: None,
+            review: crate::review::ReviewFact::NotConfigured,
         };
         crate::pipeline_outcomes::can_finish(&evidence).expect("the evidence passes can_finish")
+    }
+
+    /// A permit through the D-15 cap check: GSD's `passed` with the Validate PASS
+    /// on HEAD over a clean tree, and the external review blocking at round 3 of 3.
+    fn test_cap_permit() -> FinishPermit {
+        let report = ".devflow/reviews/phase-07/round-3/report.md";
+        let evidence = crate::pipeline_outcomes::Evidence {
+            read: Ok(devflow_core::gsd_reader::StatusReport {
+                status: devflow_core::gsd_reader::GsdStatus::Passed,
+                route: String::new(),
+                next_action: None,
+                moved_files: Vec::new(),
+            }),
+            agent_pass_on_head: true,
+            no_pass_cause: None,
+            review: crate::review::ReviewFact::BlockingAtCap(crate::review::ReviewSummary {
+                round: 3,
+                cap: 3,
+                report: report.to_string(),
+                report_path: std::path::Path::new("/nonexistent").join(report),
+                findings: vec!["first title".to_string(), "second title".to_string()],
+            }),
+        };
+        crate::pipeline_outcomes::can_finish_at_cap(&evidence)
+            .expect("the evidence passes can_finish_at_cap")
+    }
+
+    /// D-15, D-22: the cap record follows the permit the run finished through, never
+    /// the stored `review_blocking`. A finish through the cap permit records
+    /// `review_cap_approved` before `workflow_finished`. Control, over the same review
+    /// fields: a finish through `can_finish` records the finish and no cap approval.
+    #[test]
+    fn only_the_cap_permit_records_a_cap_approval() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5594);
+        let mut state = with_three_rounds(noted_state(root, phase, Stage::Validate), true);
+        workflow::save_state(&state).unwrap();
+        finish_run(root, &mut state, test_cap_permit()).unwrap();
+        let approved = events_named(root, "review_cap_approved");
+        assert_eq!(approved.len(), 1, "{approved:#?}");
+        assert_eq!(approved[0]["round"], 3, "{}", approved[0]);
+        assert!(
+            last_event_position(root, "review_cap_approved")
+                < last_event_position(root, "workflow_finished"),
+            "review_cap_approved comes before workflow_finished"
+        );
+
+        // Control: the same review fields, finished through `can_finish`.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5595);
+        let mut state = with_three_rounds(noted_state(root, phase, Stage::Validate), true);
+        workflow::save_state(&state).unwrap();
+        finish_run(root, &mut state, test_permit()).unwrap();
+        assert_eq!(
+            events_named(root, "workflow_finished").len(),
+            1,
+            "control: the run finished"
+        );
+        assert!(
+            events_named(root, "review_cap_approved").is_empty(),
+            "control: a can_finish permit records no cap approval, whatever review_blocking reads"
+        );
     }
 
     /// 54.3 R2-C1: the `--until` halt's and the pause halt's `workflow_finished` name the

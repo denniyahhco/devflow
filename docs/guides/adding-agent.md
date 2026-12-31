@@ -1,6 +1,6 @@
 # Adding an Agent
 
-DevFlow supports four agents today (Claude Code, Codex, OpenCode, Pi) through the modular
+DevFlow supports three agents today (Claude Code, Codex, Pi) through the modular
 `AgentDriver` contract (999.31). Adding a new supported agent is a checklist, not a mystery.
 
 ## Checklist
@@ -58,7 +58,7 @@ impl AgentDriver for MyDriver {
 
 There is **no shared prompt**. A `StageIntent` carries the stage's *data* (phase, fix kind, review
 angles) with no agent-specific syntax; each driver's `render_prompt` turns that data into its own
-instruction. Claude and OpenCode render the legacy slash-command text byte-for-byte; Codex and Pi
+instruction. Claude renders the legacy slash-command text byte-for-byte; Codex and Pi
 render a workflow-file reference. Do **not** invent a new shared prompt or bypass
 `render_prompt`.
 

@@ -530,7 +530,7 @@ fn a_pi_stage_agent_asks_through_its_registration_and_finishes() {
 fn an_unregistered_agent_is_refused_before_it_starts() {
     let marker_body = r#"touch "$(dirname "$0")/ran"
 printf 'DEVFLOW_RESULT: {"status":"success"}\n'"#;
-    let fixture = Fixture::new(AgentKind::OpenCode, "opencode", marker_body);
+    let fixture = Fixture::new(AgentKind::Antigravity, "agy", marker_body);
     let mut runner = fixture.spawn_runner();
     let deadline = Instant::now() + RUNNER_WAIT;
     while runner.running() && !fixture.gate_path().exists() {
@@ -546,15 +546,15 @@ printf 'DEVFLOW_RESULT: {"status":"success"}\n'"#;
     let output = runner.wait();
     assert!(
         !fixture.beside_agent("ran").exists(),
-        "stub opencode ran: {}",
+        "stub agy ran: {}",
         shown(&output)
     );
     let events =
         fs::read_to_string(devflow_core::events::events_path(&fixture.root)).unwrap_or_default();
     let text = format!("{}\n{events}", shown(&output));
     assert!(
-        text.contains("opencode") && text.contains("devflow_ask"),
-        "the refusal does not name opencode and devflow_ask: {text}"
+        text.contains("antigravity") && text.contains("devflow_ask"),
+        "the refusal does not name antigravity and devflow_ask: {text}"
     );
     assert!(
         fixture.events_of("stage_launched").is_empty(),

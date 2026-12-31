@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::phase_id::PhaseId;
-use crate::{agent_result, calibration, events, gates::Gates, workflow};
+use crate::{agent_result, calibration, events, gates::Gates, recalibration, workflow};
 
 const SCOPED_DOCS: &[&str] = &[
     "README.md",
@@ -337,6 +337,15 @@ fn gitignore_covers_all_devflow_paths() {
         (
             "calibration::calibration_lock_path",
             calibration::calibration_lock_path(root),
+        ),
+        (
+            "recalibration::recalibration_path",
+            recalibration::recalibration_path(root),
+        ),
+        (
+            "a temp file of recalibration::recalibration_path",
+            recalibration::recalibration_path(root)
+                .with_file_name(format!(".{}.123.1.tmp", recalibration::RECALIBRATION_FILE)),
         ),
     ];
     let ignore = std::fs::read_to_string(workspace_root().join(".gitignore"))
@@ -854,39 +863,138 @@ fn row_findings(text: &str, rows: &[(&str, &str)]) -> Vec<String> {
         .collect()
 }
 
-/// OPERATIONS.md rows that must name the fallback (51-11): the flag and the
-/// `devflow.toml` key on `start`, and the flag on `resume`.
+/// OPERATIONS.md rows that must name the fallback rotation (51-11, Phase 55
+/// D-01): the flag and the `devflow.toml` key on `start`, and the flag on
+/// `resume`. The key is `fallback_agents`; the old `fallback_agent` is a
+/// substring of it, so it is never a fragment here (RESEARCH Pitfall 6). The
+/// events table's `agent_health_check_timed_out` row names `devflow resume
+/// --agent`, whose refused handoff records that event too (D-17, #287).
 const FALLBACK_ROW_FRAGMENTS: &[(&str, &str)] = &[
     ("| `devflow start", "--fallback-agent"),
-    ("| `devflow start", "fallback_agent"),
+    ("| `devflow start", "fallback_agents"),
     ("| `devflow resume", "--fallback-agent"),
+    ("| `agent_health_check_timed_out`", "devflow resume --agent"),
 ];
 
-/// The failover events and keys an operator reads in `events.jsonl`, which
-/// OPERATIONS.md must name (51-11). Only events this phase emits: none whose
-/// producer was dropped from it.
+/// The failover events, reasons and keys an operator reads in `events.jsonl`,
+/// which OPERATIONS.md must name (51-11, Phase 55). Only events the code emits:
+/// none whose producer was dropped.
 const FAILOVER_EVENT_FRAGMENTS: &[&str] = &[
     "agent_handoff",
     "agent_handoff_refused",
     "agent_handoff_relaunch_failed",
     "rate_limited",
+    // The `agent_handoff` reason, backticked: bare, it is a substring of
+    // `rotate_at_utilization` and `utilization_check_skipped`.
+    "`utilization`",
     "tree_dirty",
     "commit_count",
+    "agent_health_check_timed_out",
+    "canary_cleared_by_resume",
+    "utilization_check_skipped",
 ];
 
-/// The other operator docs and the fallback fragment each must hold (51-11).
+/// The other operator docs and the fallback fragment each must hold (51-11,
+/// Phase 55).
 const FALLBACK_GUIDE_FRAGMENTS: &[(&str, &str)] = &[
     ("README.md", "--fallback-agent"),
+    ("README.md", "fallback_agents"),
     ("docs/guides/unattended-mode.md", "--fallback-agent"),
-    ("docs/guides/configuration.md", "fallback_agent"),
+    ("docs/guides/configuration.md", "fallback_agents"),
+    ("docs/guides/configuration.md", "rotate_at_utilization"),
 ];
 
-/// 51-11 (D-01, D-02, D-03, D-04, D-07, D-10, R-3): the operator docs document
-/// the rate-limit fallback. Outside HTML comments, OPERATIONS.md's `devflow
-/// start` row names `--fallback-agent` and the `fallback_agent` key, its
-/// `devflow resume` row names `--fallback-agent`, and the text names the failover
-/// events and their keys; README.md and the unattended-mode guide name the flag, and the
-/// configuration guide names the key.
+/// The operator docs Phase 55 rewrote from a one-hop, Code-only fallback to a
+/// rotation walked at Plan, Code or Validate.
+const ROTATION_DOCS: &[&str] = &[
+    "OPERATIONS.md",
+    "README.md",
+    "docs/guides/configuration.md",
+    "docs/guides/unattended-mode.md",
+];
+
+/// Wording that describes the fallback as it was before Phase 55 (D-01..D-17):
+/// one hop, at Code only, a scalar `fallback_agent` key, and a relaunch failure
+/// that names Code rather than the stage.
+const CODE_ONLY_FALLBACK_WORDING: &[&str] = &[
+    "one hop per run",
+    "at Code only",
+    "fallback: armed",
+    "If the Code stage was rate-limited",
+    "fallback_agent = ",
+    "Code could not be relaunched under the fallback",
+    "never-silent Code gate",
+    "could not relaunch the code stage",
+    "does not relaunch Code",
+    "leaves the run waiting at the Code gate",
+];
+
+/// The members of `stale` that `text` contains once every whitespace run
+/// (line breaks included) is collapsed to one space, so a phrase wrapped
+/// across a Markdown line break still counts.
+fn stale_wording<'a>(text: &str, stale: &[&'a str]) -> Vec<&'a str> {
+    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    stale
+        .iter()
+        .copied()
+        .filter(|phrase| collapsed.contains(phrase))
+        .collect()
+}
+
+/// Phase 55 (D-01..D-17, review round 1): no operator doc still describes the
+/// one-hop, Code-only fallback. Each stale phrase is matched on
+/// whitespace-normalized text, outside HTML comments.
+#[test]
+fn operator_docs_describe_a_rotation_not_a_code_only_fallback() {
+    // Planted controls, through the same helper as the real check.
+    assert_eq!(
+        stale_wording(
+            "the fallback is used one hop per run, then waits",
+            CODE_ONLY_FALLBACK_WORDING
+        ),
+        vec!["one hop per run"],
+        "planted control: a text holding one stale phrase reports exactly it"
+    );
+    assert_eq!(
+        stale_wording(
+            "the relaunch failure opens the never-silent Code\n  gate for the stage",
+            CODE_ONLY_FALLBACK_WORDING
+        ),
+        vec!["never-silent Code gate"],
+        "planted control: a phrase split across a line wrap is still reported"
+    );
+    assert!(
+        stale_wording(
+            "set `fallback_agents = [\"codex\"]`; the old `fallback_agent` key is refused",
+            CODE_ONLY_FALLBACK_WORDING
+        )
+        .is_empty(),
+        "planted control: the new key and the refused old name are not stale wording"
+    );
+
+    let findings: Vec<String> = ROTATION_DOCS
+        .iter()
+        .flat_map(|&relative| {
+            stale_wording(&read_doc(relative), CODE_ONLY_FALLBACK_WORDING)
+                .into_iter()
+                .map(move |phrase| format!("{relative} still says {phrase:?}"))
+        })
+        .collect();
+    assert!(
+        findings.is_empty(),
+        "the operator docs still describe a one-hop, Code-only fallback:\n{}",
+        findings.join("\n")
+    );
+}
+
+/// 51-11 (D-01, D-02, D-03, D-04, D-07, D-10, R-3), Phase 55 (D-01..D-17): the
+/// operator docs document the fallback rotation. Outside HTML comments,
+/// OPERATIONS.md's `devflow start` row names `--fallback-agent` and the
+/// `fallback_agents` key, its `devflow resume` row names `--fallback-agent`, and
+/// the text names the failover events, the `utilization` reason and their keys;
+/// README.md names the flag and the key, the unattended-mode guide names the
+/// flag, and the configuration guide names `fallback_agents` and
+/// `rotate_at_utilization`.
 #[test]
 fn operations_md_documents_the_fallback_agent_and_its_events() {
     // Planted controls, through the same helpers as the real checks.
@@ -909,6 +1017,15 @@ fn operations_md_documents_the_fallback_agent_and_its_events() {
         row_findings(planted_table, &[("| `devflow status", "fallback")]),
         vec!["no row starts with \"| `devflow status\"".to_string()],
         "planted control: a missing row is reported"
+    );
+    assert_eq!(
+        row_findings(
+            "| `devflow start --fallback-agent x` | `fallback_agent` key |\n",
+            &[("| `devflow start", "fallback_agents")],
+        ),
+        vec!["the row starting \"| `devflow start\" lacks \"fallback_agents\"".to_string()],
+        "planted control: a start row naming only the old `fallback_agent` key lacks \
+         `fallback_agents`, so the substring cannot satisfy the check"
     );
     let every_event = FAILOVER_EVENT_FRAGMENTS.join("\n");
     assert_eq!(
@@ -953,6 +1070,107 @@ fn operations_md_documents_the_fallback_agent_and_its_events() {
         findings.is_empty(),
         "the operator docs do not document the fallback agent; outside HTML comments:\n{}",
         findings.join("\n")
+    );
+}
+
+/// Phase 55.1 D-03 and D-14 require both overrides on start and resume.
+const REVIEW_ROW_FRAGMENTS: &[(&str, &str)] = &[
+    ("| `devflow start", "--reviewers"),
+    ("| `devflow start", "--review-rounds"),
+    ("| `devflow resume", "--reviewers"),
+    ("| `devflow resume", "--review-rounds"),
+];
+
+/// The events, stop point, progress text and persisted review requirement
+/// that an operator sees (Phase 55.1 D-11, D-15, D-27 and D-29).
+const REVIEW_OPERATIONS_FRAGMENTS: &[&str] = &[
+    "review_started",
+    "review_finished",
+    "review_cap_approved",
+    "`review_findings`",
+    "safe point 5",
+    "reviewing, round",
+    "requires a review",
+];
+
+/// The review command contract (Phase 55.1 D-03, D-04, D-10, D-14, D-20,
+/// D-29 and operator Q1).
+const REVIEW_GUIDE_FRAGMENTS: &[&str] = &[
+    "[review]",
+    "requires a review",
+    "`min_lanes`",
+    "`timeout_secs`",
+    "`rounds`",
+    "`blocking_findings`",
+    "`citations`",
+    "DEVFLOW_REVIEW_RESULT",
+    "DEVFLOW_REVIEW_DIR",
+    "DEVFLOW_REVIEW_BASE",
+    "DEVFLOW_REVIEW_FROM",
+    "DEVFLOW_REVIEW_HEAD",
+    "DEVFLOW_REVIEW_ROUND",
+    "DEVFLOW_REVIEW_CAP",
+    "DEVFLOW_REVIEW_MIN_LANES",
+    "DEVFLOW_REVIEW_PHASE",
+    "DEVFLOW_REVIEW_PREVIOUS_REPORT",
+    "DEVFLOW_REVIEWERS",
+];
+
+#[test]
+fn operator_docs_document_the_review_loop() {
+    let reviewers = &[("| `devflow start", "--reviewers")];
+    assert_eq!(
+        row_findings("| `devflow start --phase N` | Begin |", reviewers),
+        ["the row starting \"| `devflow start\" lacks \"--reviewers\""]
+    );
+    assert!(
+        row_findings(
+            "| `devflow start --reviewers first,second` | Begin |",
+            reviewers
+        )
+        .is_empty()
+    );
+
+    let operations = read_doc("OPERATIONS.md");
+    let mut findings = row_findings(&operations, REVIEW_ROW_FRAGMENTS);
+    for (path, contents, fragments) in [
+        ("OPERATIONS.md", operations, REVIEW_OPERATIONS_FRAGMENTS),
+        (
+            "docs/guides/configuration.md",
+            read_doc("docs/guides/configuration.md"),
+            REVIEW_GUIDE_FRAGMENTS,
+        ),
+    ] {
+        findings.extend(
+            missing_fragments(&contents, fragments)
+                .into_iter()
+                .map(|fragment| format!("{path} does not name {fragment:?}")),
+        );
+    }
+
+    assert!(
+        findings.is_empty(),
+        "the operator docs do not document the review loop outside HTML comments:\n{}",
+        findings.join("\n")
+    );
+}
+
+/// When a model change ends a recalibration run (Phase 55.2 D-09), in the words
+/// OPERATIONS.md must use: a question that is not sent to Jev does not end it.
+const MODEL_CHANGE_ENDS_THE_RUN: &str =
+    "Changing `model` ends the run at the next question Jev scores";
+
+#[test]
+fn operations_md_says_which_question_ends_a_run_after_a_model_change() {
+    let one_line = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        !one_line("Changing `model` ends the run at the next question, without\na table.")
+            .contains(MODEL_CHANGE_ENDS_THE_RUN),
+        "planted control: any next question is not enough"
+    );
+    assert!(
+        one_line(&read_doc("OPERATIONS.md")).contains(MODEL_CHANGE_ENDS_THE_RUN),
+        "OPERATIONS.md does not say {MODEL_CHANGE_ENDS_THE_RUN:?}"
     );
 }
 

@@ -24,7 +24,7 @@ fn architecture_states_the_stream_reader_drain_bound() {
     for source_line in [
         "const READER_DRAIN_WAIT: Duration = crate::agent::TERMINATE_VERIFY_WAIT;",
         "threads.join_within(READER_DRAIN_WAIT)",
-        "capture_closed: close_shared_capture(&capture, wait),",
+        "close_shared_capture(&capture, &pending, &closed, wait)",
     ] {
         assert!(
             monitor.contains(source_line),

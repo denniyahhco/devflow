@@ -31,7 +31,7 @@ mod wait;
 mod preflight;
 
 mod pipeline_launch;
-use pipeline_launch::resume_with_fallback;
+use pipeline_launch::resume_with_review;
 
 mod pipeline_outcomes;
 
@@ -54,7 +54,7 @@ mod log_collapse;
 mod commands;
 use commands::{
     GateAnswerKind, cleanup, discard, doctor, gate_list, gate_respond, gate_show, gate_sweep,
-    history_cmd, logs, pause, start, status, stop,
+    history_cmd, logs, pause, start_with_review, status, stop,
 };
 use devflow_core::phase_id::PhaseId;
 
@@ -74,6 +74,14 @@ mod stop_record;
 
 mod discard_registry;
 
+mod setup;
+
+mod init;
+
+mod review;
+
+mod review_cover;
+
 #[derive(Debug, Parser)]
 #[command(
     name = "devflow",
@@ -87,6 +95,20 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Set a GSD project up for DevFlow: name its base branch in `devflow.toml` and commit the ignore rules its runs need.
+    ///
+    /// It makes at most one local commit, of `.gitignore` alone, on the base branch. It
+    /// never pushes and never creates or switches a branch. When it refuses, it has
+    /// changed nothing and says what to do.
+    Init {
+        /// The branch phases start from. Without it: the `base_branch` already in
+        /// `devflow.toml`, else `develop`, else the only branch with the planning files.
+        #[arg(long, value_name = "BRANCH")]
+        base: Option<String>,
+        /// Project root: the top directory of the repository.
+        #[arg(default_value = ".")]
+        project: PathBuf,
+    },
     /// Begin a phase's run (Plan → Code → Validate) and report its next stop point,
     /// exiting like `devflow wait`.
     ///
@@ -108,6 +130,11 @@ enum Command {
         /// isolated worktree (not recommended for unattended runs).
         #[arg(long)]
         no_worktree: bool,
+        /// Local branch this run forks from and is measured against. Applies to
+        /// this run only: it outranks DEVFLOW_BASE_BRANCH and devflow.toml's
+        /// base_branch, and is not written to devflow.toml.
+        #[arg(long, value_name = "BRANCH")]
+        base: Option<String>,
         /// Check, read-only, what a real start would refuse, then print the
         /// pipeline that would run; launches and writes nothing and names the
         /// start checks it skips.
@@ -122,25 +149,39 @@ enum Command {
         /// incorporating the phase's REVIEWS.md; refused without that file.
         #[arg(long)]
         reviews: bool,
-        /// A second agent that takes over the Code stage once if the agent is
-        /// rate-limited there (D-01, `51-CONTEXT.md`). Failover happens only at
-        /// Code; at any other stage a rate limit waits at the stage's gate.
+        /// An agent in the fallback rotation (FAIL-01, D-01); repeatable. The
+        /// rotation is the ordered list of agents that follow `--agent`: a rate
+        /// limit at any stage hands the run to the next unused member, in the
+        /// order the flags were given, and each member is used at most once.
         ///
         /// Persisted in the run state (`state-NN.json`) before the first
-        /// runner launches, and checked here as far as launch can tell: it
-        /// must differ from `--agent`, its binary must be installed, it must
-        /// have a `devflow_ask` registration (claude, codex or pi) and its
-        /// driver must be healthy. The full preflight runs again at the handoff
-        /// itself.
+        /// runner launches, and each member is checked here as far as launch can
+        /// tell: it must differ from `--agent`, its binary must be installed, it
+        /// must have a `devflow_ask` registration (claude, codex or pi) and its
+        /// driver must be healthy. The full preflight runs again at each handoff.
         ///
-        /// Overrides a `fallback_agent` key in `devflow.toml` when both are
-        /// given. No environment variable selects it.
-        #[arg(long)]
-        fallback_agent: Option<AgentKind>,
+        /// Replaces the `fallback_agents` key in `devflow.toml` when given. No
+        /// environment variable selects a member.
+        #[arg(long = "fallback-agent", value_name = "AGENT")]
+        fallback_agents: Vec<AgentKind>,
         /// Turn auto-answer off for this run: every question goes to the
         /// operator. Refused when devflow.toml does not enable auto-answer.
         #[arg(long)]
         no_auto_answer: bool,
+        /// External reviewers for this run's review rounds (overrides `[review]
+        /// reviewers` in devflow.toml); comma-separated or repeated. Refused
+        /// without a `[review] command`, and when it names fewer reviewers than
+        /// `[review] min_lanes`.
+        #[arg(long = "reviewers", value_name = "NAME", value_delimiter = ',')]
+        reviewers: Vec<String>,
+        /// Review rounds before the cap gate (overrides `[review] rounds`); at
+        /// least 1. Refused without a `[review] command`.
+        #[arg(
+            long = "review-rounds",
+            value_name = "N",
+            value_parser = clap::value_parser!(u32).range(1..)
+        )]
+        review_rounds: Option<u32>,
         /// Project root.
         #[arg(default_value = ".")]
         project: PathBuf,
@@ -222,19 +263,19 @@ enum Command {
         /// Hand the saved run to a different agent driver; omit to keep its saved agent.
         #[arg(long)]
         agent: Option<AgentKind>,
-        /// Re-arm the run's one-hop fallback for the Code stage (D-01,
-        /// `51-CONTEXT.md`): sets it to this agent and clears a spent mark, so a
-        /// run whose fallback was used can fail over once more. Accepted on a run
-        /// that is not live (stopped, or whose runner has ended);
-        /// refused over a live run like any resume.
+        /// An agent in the run's new fallback rotation (FAIL-01, D-03); repeatable.
+        /// The flags, in order, replace the unused rotation and re-arm it; the
+        /// agents the run already left stay recorded as spent. Accepted on a run
+        /// that is not live (stopped, or whose runner has ended); refused over a
+        /// live run like any resume.
         ///
-        /// Checked as on `devflow start`: it must differ from the agent the run
-        /// resumes under, its binary must be installed and its driver healthy, and
-        /// in `--mode auto` it must be `claude` or `antigravity`. Omit it to keep
-        /// the saved fallback as it is, spent or not. `resume` does not re-read the
-        /// `devflow.toml` key; only `start` does.
-        #[arg(long)]
-        fallback_agent: Option<AgentKind>,
+        /// Checked as on `devflow start`: no agent may be listed twice or be the
+        /// agent the run resumes under, and each member's binary must be installed,
+        /// with a `devflow_ask` registration and a healthy driver. Omit it to keep
+        /// the saved rotation as it is. `resume` does not read `devflow.toml`; only
+        /// `start` does.
+        #[arg(long = "fallback-agent", value_name = "AGENT")]
+        fallback_agents: Vec<AgentKind>,
         /// Rerun Plan as a reviews pass, `/gsd-plan-phase N --reviews`, on a run its
         /// `--until plan` cap halted after Plan; the cap still holds, so the run halts
         /// again after Plan. Refused in any other state and without the phase's
@@ -247,6 +288,20 @@ enum Command {
         /// setting.
         #[arg(long)]
         no_auto_answer: bool,
+        /// External reviewers for the run's review rounds from here on (overrides
+        /// `[review] reviewers` in devflow.toml); comma-separated or repeated.
+        /// Omit it to keep the list set at start, which is checked again against
+        /// `[review] min_lanes`.
+        #[arg(long = "reviewers", value_name = "NAME", value_delimiter = ',')]
+        reviewers: Vec<String>,
+        /// Review rounds before the cap gate (overrides `[review] rounds`); at
+        /// least 1. Omit it to keep the run's cap.
+        #[arg(
+            long = "review-rounds",
+            value_name = "N",
+            value_parser = clap::value_parser!(u32).range(1..)
+        )]
+        review_rounds: Option<u32>,
         /// Project root.
         #[arg(default_value = ".")]
         project: PathBuf,
@@ -291,6 +346,22 @@ enum Command {
         /// Seconds to wait, 1-600 (default 8).
         #[arg(long = "for", value_name = "SECONDS", value_parser = wait_for::parse_wait_for)]
         for_: Option<std::time::Duration>,
+        /// Print one JSON object that names the kind of stop, instead of the line.
+        ///
+        /// Its keys are always `kind`, `phase`, `stage`, `exit_code`, `message` (the line),
+        /// `gate_id`, `gate_kind` and `runner_exiting`; a value that is not known is null.
+        ///
+        /// Kinds with exit code 0: `gate_open`, `question_open`, `finished`, `until_cap`,
+        /// `paused`, `stopped`. Exit code 0 alone does not tell these stops apart: read `kind`.
+        ///
+        /// Kinds with exit code 1: `stage_failure_gate`, `rate_limit_gate`, `unknown_gate`,
+        /// `failed`, `aborted`, `runner_dead`, `no_run`, `state_unreadable`,
+        /// `liveness_unreadable`. With exit code 75: `running`.
+        ///
+        /// `finished` means the run ended after a passing Validate; it does not mean the phase
+        /// is merged.
+        #[arg(long)]
+        json: bool,
         /// Project root.
         #[arg(default_value = ".")]
         project: PathBuf,
@@ -322,18 +393,14 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Approve a threshold proposal that auto-answer calibration wrote; nothing
-    /// takes effect until the operator approves it.
-    Calibration {
-        #[command(subcommand)]
-        action: CalibrationCmd,
-    },
     /// Remove what a run record names once it is safe: a finished run's recorded
     /// worktree and state when its branch is merged into the base and its worktree
-    /// is clean, a dead start's reservation, and a recorded phase's merged branch,
-    /// with no run live. Keeps every worktree no run record names and says why it
-    /// keeps the rest, naming `devflow discard` (or `git worktree remove`, or
-    /// `devflow resume` for an incomplete run).
+    /// is clean (with no worktree left, its merged branch and its state), a dead
+    /// start's reservation, and a recorded phase's merged branch, with no run live.
+    /// Keeps every worktree no run record names and says why it keeps the rest,
+    /// naming the way on: `devflow cleanup` again for a finished run, otherwise
+    /// `devflow discard` (or `git worktree remove`, or `devflow resume` for an
+    /// incomplete run).
     Cleanup {
         /// Project root.
         #[arg(default_value = ".")]
@@ -358,8 +425,7 @@ enum Command {
     /// Show each phase's run: whether it is live, its stage, open gate, fallback and stop
     /// reason.
     Status {
-        /// Print every detail: project root, runner pid, fallback, worktree, branches and
-        /// calibration ids.
+        /// Print every detail: project root, runner pid, fallback, worktree and branches.
         #[arg(long)]
         verbose: bool,
         /// Project root.
@@ -435,20 +501,6 @@ enum LedgerCmd {
         /// A new free-text answer; an empty text is refused.
         #[arg(long)]
         text: Option<String>,
-        /// Project root.
-        #[arg(long, default_value = ".")]
-        project: PathBuf,
-    },
-}
-
-#[derive(Debug, Subcommand)]
-enum CalibrationCmd {
-    /// Put a pending calibration proposal in force. The operator's verb:
-    /// refused for an agent-marked caller, a stale or unknown proposal, or one
-    /// for another model; nothing is written then.
-    Approve {
-        /// The proposal id `devflow status` showed.
-        proposal_id: String,
         /// Project root.
         #[arg(long, default_value = ".")]
         project: PathBuf,
@@ -729,8 +781,8 @@ fn main() {
 /// Follow `phase` from `from` with one `wait` and exit with its code, its line the last
 /// one on stdout (#376, D-09, D-03, D-04); `None` (a dry run, an abort) returns at once.
 /// The deadline is taken here, when the follow starts: `bound` covers the follow, not the
-/// launch or answer before it (CONTEXT D-09 as amended). Only `wait` passes its `--for`;
-/// start, resume and the gate verbs pass [`wait::WAIT_BOUND`] (D-00b).
+/// launch or answer before it (CONTEXT D-09 as amended). Start, resume and the gate verbs
+/// pass [`wait::WAIT_BOUND`] (D-00b).
 fn follow_and_exit(
     root: &std::path::Path,
     phase: PhaseId,
@@ -741,10 +793,33 @@ fn follow_and_exit(
         return Ok(());
     };
     let outcome = wait::wait(root, phase, &from, std::time::Instant::now() + bound);
-    println!("{}", outcome.line);
+    print_and_exit(&outcome.line, outcome.code)
+}
+
+/// `devflow wait`: wait up to `bound` for `phase`'s next stop from now, print it and exit
+/// with its code. With `json`, stdout is the one object of [`wait::WaitOutcome::json`]
+/// instead of the line; only `wait` has it (56 D-15, D-19).
+fn wait_and_exit(
+    root: &std::path::Path,
+    phase: PhaseId,
+    bound: std::time::Duration,
+    json: bool,
+) -> Result<(), CliError> {
+    let deadline = std::time::Instant::now() + bound;
+    let outcome = wait::wait(root, phase, &wait::WaitFrom::Now, deadline);
+    if json {
+        print_and_exit(&outcome.json(phase).to_string(), outcome.code)
+    } else {
+        print_and_exit(&outcome.line, outcome.code)
+    }
+}
+
+/// Print `text` as the last line of stdout, then exit with `code`; 0 returns.
+fn print_and_exit(text: &str, code: i32) -> Result<(), CliError> {
+    println!("{text}");
     use std::io::Write as _;
     let _ = std::io::stdout().flush();
-    match outcome.code {
+    match code {
         0 => Ok(()),
         code => std::process::exit(code),
     }
@@ -769,27 +844,35 @@ fn run() -> Result<(), CliError> {
             agent,
             mode,
             no_worktree,
+            base,
             dry_run,
             until,
             reviews,
-            fallback_agent,
+            fallback_agents,
             no_auto_answer,
+            reviewers,
+            review_rounds,
             project,
         } => {
             // Worktree is the default; `--no-worktree` is the only switch.
             let worktree = !no_worktree;
             let root = project_root(project)?;
-            let follow = start(
+            let follow = start_with_review(
                 &root,
                 phase,
                 agent,
                 mode,
                 worktree,
+                base.as_deref(),
                 dry_run,
                 until,
                 reviews,
-                commands::FallbackSource::FlagOrConfig(fallback_agent),
+                commands::FallbackSource::FlagOrConfig(fallback_agents),
                 no_auto_answer,
+                review::ReviewFlags {
+                    reviewers,
+                    rounds: review_rounds,
+                },
             )?;
             follow_and_exit(&root, phase, follow, wait::WAIT_BOUND)
         }
@@ -835,14 +918,26 @@ fn run() -> Result<(), CliError> {
         Command::Resume {
             phase,
             agent,
-            fallback_agent,
+            fallback_agents,
             reviews,
             no_auto_answer,
+            reviewers,
+            review_rounds,
             project,
         } => {
             let root = project_root(project)?;
-            let follow =
-                resume_with_fallback(&root, phase, agent, fallback_agent, reviews, no_auto_answer)?;
+            let follow = resume_with_review(
+                &root,
+                phase,
+                agent,
+                fallback_agents,
+                reviews,
+                no_auto_answer,
+                review::ReviewFlags {
+                    reviewers,
+                    rounds: review_rounds,
+                },
+            )?;
             follow_and_exit(&root, phase, follow, wait::WAIT_BOUND)
         }
         Command::Gate { action } => match action {
@@ -943,12 +1038,13 @@ fn run() -> Result<(), CliError> {
         Command::Wait {
             phase,
             for_,
+            json,
             project,
-        } => follow_and_exit(
+        } => wait_and_exit(
             &project_root(project)?,
             phase,
-            Some(wait::WaitFrom::Now),
             for_.unwrap_or(wait::WAIT_BOUND),
+            json,
         ),
         Command::History {
             phase,
@@ -984,14 +1080,6 @@ fn run() -> Result<(), CliError> {
             commands::ledger_report(&project_root(project)?, phase, json)
                 .map(|report| println!("{report}"))
         }
-        Command::Calibration {
-            action:
-                CalibrationCmd::Approve {
-                    proposal_id,
-                    project,
-                },
-        } => commands::calibration_approve_report(&project_root(project)?, &proposal_id)
-            .map(|report| println!("{report}")),
         Command::Cleanup { project } => cleanup(&project_root(project)?),
         Command::Discard {
             phase,
@@ -1002,8 +1090,13 @@ fn run() -> Result<(), CliError> {
             phase,
             delete_unmerged_branch.as_deref(),
         ),
+        // The path as given: `project_root` would turn a directory below the project, or a
+        // linked worktree, into the main checkout, and `init` commits where it runs.
+        Command::Init { base, project } => init::init(&project, base.as_deref()),
         Command::Status { verbose, project } => status(&project_root(project)?, verbose),
-        Command::Doctor { json, project } => doctor(&project_root(project)?, json),
+        Command::Doctor { json, project } => {
+            doctor(&project_root(project.clone())?, &project, json)
+        }
         Command::Pause {
             phase,
             root,
@@ -1458,67 +1551,182 @@ mod tests {
         );
     }
 
-    /// The `fallback_agent` a `devflow start` command line parses to.
-    fn start_fallback(args: &[&str]) -> Result<Option<AgentKind>, clap::Error> {
+    /// The `fallback_agents` a `devflow start` command line parses to.
+    fn start_fallback(args: &[&str]) -> Result<Vec<AgentKind>, clap::Error> {
         let cli = Cli::try_parse_from(args)?;
-        let Command::Start { fallback_agent, .. } = cli.command else {
+        let Command::Start {
+            fallback_agents, ..
+        } = cli.command
+        else {
             panic!(
                 "`devflow start` parsed to another command: {:?}",
                 cli.command
             );
         };
-        Ok(fallback_agent)
+        Ok(fallback_agents)
+    }
+
+    /// The `devflow start` base command line the fallback flag tests extend.
+    const START_BASE: [&str; 8] = [
+        "devflow",
+        "start",
+        "--phase",
+        "51",
+        "--agent",
+        "claude",
+        "--mode",
+        "supervise",
+    ];
+
+    /// FAIL-01 (D-01): `--fallback-agent` is repeatable on `start`, and the
+    /// rotation keeps the order the flags were given.
+    #[test]
+    fn start_accepts_a_repeated_fallback_agent_flag() {
+        let mut args = START_BASE.to_vec();
+        args.extend_from_slice(&["--fallback-agent", "codex", "--fallback-agent", "pi"]);
+        assert_eq!(
+            start_fallback(&args).expect("a repeated flag parses"),
+            vec![AgentKind::Codex, AgentKind::Pi]
+        );
+        let mut reversed = START_BASE.to_vec();
+        reversed.extend_from_slice(&["--fallback-agent", "pi", "--fallback-agent", "codex"]);
+        assert_eq!(
+            start_fallback(&reversed).expect("a repeated flag parses"),
+            vec![AgentKind::Pi, AgentKind::Codex],
+            "the order is the flags' order"
+        );
+    }
+
+    /// The `--reviewers` and `--review-rounds` a `devflow start` or `devflow resume`
+    /// command line parses to.
+    fn review_args(args: &[&str]) -> Result<(Vec<String>, Option<u32>), clap::Error> {
+        let cli = Cli::try_parse_from(args)?;
+        match cli.command {
+            Command::Start {
+                reviewers,
+                review_rounds,
+                ..
+            }
+            | Command::Resume {
+                reviewers,
+                review_rounds,
+                ..
+            } => Ok((reviewers, review_rounds)),
+            other => panic!("parsed to neither start nor resume: {other:?}"),
+        }
+    }
+
+    /// D-03, D-14 (289-R3 boundary): `--reviewers` takes a comma-separated or repeated
+    /// list on `start` and `resume`, and `--review-rounds` takes a whole number from 1,
+    /// so `--review-rounds 0` is a parse error and `--review-rounds 1` is the smallest cap.
+    #[test]
+    fn start_accepts_reviewers_and_review_rounds() {
+        const START: [&str; 6] = ["devflow", "start", "--phase", "7", "--mode", "supervise"];
+        let with = |extra: &[&'static str]| {
+            let mut args = START.to_vec();
+            args.extend_from_slice(extra);
+            review_args(&args)
+        };
+        let both = (vec!["codex".to_string(), "agy".to_string()], Some(2));
+        assert_eq!(
+            with(&["--reviewers", "codex,agy", "--review-rounds", "2"]).expect("the flags parse"),
+            both
+        );
+        assert_eq!(
+            with(&[
+                "--reviewers",
+                "codex",
+                "--reviewers",
+                "agy",
+                "--review-rounds",
+                "2"
+            ])
+            .expect("a repeated flag parses"),
+            both,
+            "a repeated flag gives the same list"
+        );
+        assert_eq!(
+            review_args(&[
+                "devflow",
+                "resume",
+                "--phase",
+                "7",
+                "--reviewers",
+                "codex,pi"
+            ])
+            .expect("resume takes the flag"),
+            (vec!["codex".to_string(), "pi".to_string()], None)
+        );
+        assert_eq!(
+            with(&[]).expect("both flags are optional"),
+            (Vec::new(), None)
+        );
+        assert_eq!(
+            with(&["--review-rounds", "1"]).expect("one round is the smallest cap"),
+            (Vec::new(), Some(1))
+        );
+        assert!(
+            with(&["--review-rounds", "0"]).is_err(),
+            "--review-rounds 0 is a parse error"
+        );
+    }
+
+    /// The `fallback_agents` a `devflow resume --phase 51` command line with `extra`
+    /// parses to.
+    fn resume_fallback(extra: &[&str]) -> Result<Vec<AgentKind>, clap::Error> {
+        let mut args = vec!["devflow", "resume", "--phase", "51"];
+        args.extend_from_slice(extra);
+        let cli = Cli::try_parse_from(args)?;
+        let Command::Resume {
+            fallback_agents, ..
+        } = cli.command
+        else {
+            panic!(
+                "`devflow resume` parsed to another command: {:?}",
+                cli.command
+            );
+        };
+        Ok(fallback_agents)
     }
 
     #[test]
     fn resume_accepts_a_fallback_agent_flag() {
-        let parse = |extra: &[&'static str]| {
-            let mut args = vec!["devflow", "resume", "--phase", "51"];
-            args.extend_from_slice(extra);
-            let cli = Cli::try_parse_from(args)?;
-            let Command::Resume { fallback_agent, .. } = cli.command else {
-                panic!(
-                    "`devflow resume` parsed to another command: {:?}",
-                    cli.command
-                );
-            };
-            Ok::<_, clap::Error>(fallback_agent)
-        };
         assert_eq!(
-            parse(&["--fallback-agent", "antigravity"]).expect("a known agent parses"),
-            Some(AgentKind::Antigravity)
+            resume_fallback(&["--fallback-agent", "antigravity"]).expect("a known agent parses"),
+            vec![AgentKind::Antigravity]
         );
         assert!(
-            parse(&["--fallback-agent", ""]).is_err(),
+            resume_fallback(&["--fallback-agent", ""]).is_err(),
             "an empty fallback is a parse error"
         );
         assert_eq!(
-            parse(&[]).expect("the flag is optional"),
-            None,
+            resume_fallback(&[]).expect("the flag is optional"),
+            Vec::<AgentKind>::new(),
             "omitting the flag re-arms nothing"
+        );
+    }
+
+    /// FAIL-01 (D-03): `--fallback-agent` is repeatable on `resume`, and the
+    /// replacement rotation keeps the order the flags were given.
+    #[test]
+    fn resume_accepts_a_repeated_fallback_agent_flag() {
+        assert_eq!(
+            resume_fallback(&["--fallback-agent", "codex", "--fallback-agent", "pi"])
+                .expect("a repeated flag parses"),
+            vec![AgentKind::Codex, AgentKind::Pi]
         );
     }
 
     #[test]
     fn start_accepts_a_fallback_agent_flag() {
-        let base = [
-            "devflow",
-            "start",
-            "--phase",
-            "51",
-            "--agent",
-            "claude",
-            "--mode",
-            "supervise",
-        ];
         let with = |extra: &[&'static str]| {
-            let mut args = base.to_vec();
+            let mut args = START_BASE.to_vec();
             args.extend_from_slice(extra);
             start_fallback(&args)
         };
         assert_eq!(
             with(&["--fallback-agent", "codex"]).expect("a known agent parses"),
-            Some(AgentKind::Codex)
+            vec![AgentKind::Codex]
         );
         assert!(
             with(&["--fallback-agent", ""]).is_err(),
@@ -1530,7 +1738,7 @@ mod tests {
         );
         assert_eq!(
             with(&[]).expect("the flag is optional"),
-            None,
+            Vec::<AgentKind>::new(),
             "omitting the flag leaves no fallback"
         );
     }

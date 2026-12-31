@@ -10,7 +10,7 @@ DevFlow bakes in the specific methods and guardrails one developer converged on 
 
 ## The Problem
 
-You use AI coding agents (Claude Code, Codex, OpenCode) to build features. But every phase requires the same tedious mechanical work:
+You use AI coding agents (Claude Code, Codex, Pi) to build features. But every phase requires the same tedious mechanical work:
 
 1. Create a feature branch
 2. Launch the agent with the right command
@@ -56,8 +56,11 @@ curl -fsSL https://raw.githubusercontent.com/denniyahh/devflow/main/scripts/inst
 # Or build from source
 cargo install devflow
 
-# Start working on Phase 3 with Claude Code in auto mode — no init step required
+# Set the project up, once per checkout
 cd your-project
+devflow init
+
+# Start working on Phase 3 with Claude Code in auto mode
 devflow start --phase 3 --agent claude --mode auto
 
 # Check status and watch the agent, from any shell
@@ -77,7 +80,7 @@ Each run is a systemd user unit named from the project and the phase: `start` an
 Plan → Code → Validate
 ```
 
-The 3-stage pipeline is driven by GSD-native execution. State is persisted per-phase to `.devflow/state-NN.json` and survives restarts. A passing Validate ends the run and keeps the worktree and branch; DevFlow does not merge, tag or open a pull request. `--mode auto` runs unattended (gating only on repeated Validate failure or an unexpected stage crash); `--mode supervise` also gates at Validate for human review.
+The 3-stage pipeline is driven by GSD-native execution. State is persisted per-phase to `.devflow/state-NN.json` and survives restarts. After a passing Validate and any configured [external review](OPERATIONS.md#external-review-before-a-run-finishes), DevFlow can finish and keep the worktree and branch for integration. `--mode auto` runs unattended until it reaches a gate. `--mode supervise` also requires human approval before finishing.
 
 ## Architecture
 
@@ -89,11 +92,11 @@ crates/
 
 **Key design decisions:**
 
-- **Opinionated, not universal** — Claude Code, Codex, OpenCode, and Pi are supported today through the modular `AgentDriver` contract, but DevFlow is built around specific workflow decisions, not a lowest-common-denominator abstraction over every agent. Adding a supported agent follows a small checklist — see [ARCHITECTURE.md](ARCHITECTURE.md#extension-points--adding-an-agent).
+- **Opinionated, not universal** — Claude Code, Codex, and Pi are supported today through the modular `AgentDriver` contract, but DevFlow is built around specific workflow decisions, not a lowest-common-denominator abstraction over every agent. Adding a supported agent follows a small checklist — see [ARCHITECTURE.md](ARCHITECTURE.md#extension-points--adding-an-agent).
 - **Worktree isolation by default** — agents run in isolated git worktrees (`.worktrees/phase-NN/`) unless `--no-worktree` is passed, preventing cross-phase contamination.
 - **One user unit per run** — a runner under the systemd user manager runs the stages, waits at gates and auto-advances the state machine; `devflow stop` stops the unit. No cron, no polling, no tmux.
 - **Four-layer evaluation** — operator-declared external post-conditions can fail a stage before agent-controlled signals; ordinary work then uses `DEVFLOW_RESULT`, exit code + commit count, and the final commit heuristic.
-- **Per-stage prompts** — a `StageIntent` carries each stage's data (phase, fix kind) with no agent-specific syntax; each driver's `render_prompt` turns it into its own instruction (Claude/OpenCode render the legacy slash-command text; Codex/Pi render a workflow-file reference).
+- **Per-stage prompts** — a `StageIntent` carries each stage's data (phase, fix kind) with no agent-specific syntax; each driver's `render_prompt` turns it into its own instruction (Claude renders the legacy slash-command text; Codex/Pi render a workflow-file reference).
 
 ## Agent Protocol
 
@@ -114,7 +117,7 @@ DevFlow evaluates agent output in four layers:
 | 2. Exit code + commits | Exit 0 **and** commits on the feature branch = success; otherwise failed | Fallback |
 | 3. Commit heuristic | Exit code unknown: commits exist = probable success (with warning) | Last resort |
 
-In Claude's stream, DevFlow checks the final turn's latest top-level `rate_limit_event` for `rate_limit_info.status` set to `rejected` and its final top-level result for subtype `error_rate_limit`. For a single Claude JSON document, it checks for subtype `error_rate_limit` or a numeric 429 in `api_error_status`, `status`, or `status_code`. If the Code stage was rate-limited and an unused fallback agent is configured (`--fallback-agent`, or `fallback_agent` in `devflow.toml`), that agent takes over the run and relaunches Code in the same worktree on the same branch; a fallback that fails to relaunch stops at a gate, or aborts the run when it is at the infra-failure ceiling. Otherwise (a rate limit at any other stage, no fallback, a fallback refused before the handoff, or a spent fallback) the run waits at the stage's gate, which names `devflow resume --phase N` and the reset time when the denial carried one. See [OPERATIONS.md](OPERATIONS.md#rate-limit-failover).
+In Claude's stream, DevFlow checks the final turn's latest top-level `rate_limit_event` for `rate_limit_info.status` set to `rejected` and its final top-level result for subtype `error_rate_limit`. For a single Claude JSON document, it checks for subtype `error_rate_limit` or a numeric 429 in `api_error_status`, `status`, or `status_code`. A Codex `turn.failed` that carries one of Codex's quota messages counts as a rate limit too, unless the capture also holds a Claude `system`, `user` or `assistant` event or an Antigravity `init` event. When Plan, Code or Validate is rate-limited and the run's fallback rotation has an unused member (`--fallback-agent`, repeatable, in order, or `fallback_agents = ["codex", "pi"]` in `devflow.toml`), the next member takes over the run and relaunches that stage in the same worktree on the same branch; a later denial hands it to the member after that, and the rotation is walked once. A member refused at the handoff is passed over for the next, and a relaunch that fails after a handoff stops at the stage's gate, or aborts the run when it is at the infra-failure ceiling. With `rotate_at_utilization` set in `devflow.toml`, a Claude stage whose quota utilization reached it hands the next stage to the next member before any denial. Otherwise (no rotation, or every member used or refused) the run waits at the stage's gate, which names `devflow resume --phase N` and the reset time when the denial carried one, and says the rotation is exhausted once the run has used or refused a member. See [OPERATIONS.md](OPERATIONS.md#rate-limit-failover).
 
 ## Commands
 
@@ -122,12 +125,12 @@ In Claude's stream, DevFlow checks the final turn's latest top-level `rate_limit
 
 | Command | Description |
 |---|---|
-| `devflow start --phase N --agent X [--mode auto\|supervise] [--no-worktree]` | Begin a phase: branch/worktree → launch the run as a user unit → wait up to 8 s for its next stop (the bound covers the wait, not the launch) and exit 0, 1 or 75 like `devflow wait`, printing that one line |
-| `devflow status [--verbose]` | One headline per phase: its stage, what it is doing or waiting on and for how long, its mode, agent and age; a waiting question with its lettered options and the one command that answers it; and only the facts that need you. `--verbose` prints the full detail: project root, runner pid, fallback, worktree path, every open branch and worktree, and calibration ids. Colour is on only when stdout is a terminal and `NO_COLOR` is unset or empty |
+| `devflow start --phase N --agent X --mode auto\|supervise [--base <branch>] [--no-worktree] [--dry-run]` | Begin a phase: branch/worktree from the project's base branch, or from `--base` → launch the run as a user unit → wait up to 8 s for its next stop (the bound covers the wait, not the launch) and exit 0, 1 or 75 like `devflow wait`, printing that one line |
+| `devflow status [--verbose]` | One headline per phase: its stage, what it is doing or waiting on and for how long, its mode, agent and age; a waiting question with its lettered options, what Jev did with it, and the one command that answers it; and only the facts that need you. `--verbose` prints the full detail: project root, runner pid, fallback, worktree path, and every open branch and worktree. Colour is on only when stdout is a terminal and `NO_COLOR` is unset or empty |
 | `devflow gate list` | List gates awaiting a response |
 | `devflow gate approve\|reject <phase> [--stage STAGE] [--note "..."] [--gate-id ID]` | Answer a gate: a point where a run stops for your answer |
 | `devflow logs [--phase N] [--follow] [--stderr] [--attempt K]` | Print or follow (`-f`) an agent's captured output for a phase; a `devflow_ask` call waiting for an answer prints one waiting line and one closing line on stderr instead of a heartbeat every 30 s. `--attempt K` prints a finished launch's kept stdout. `devflow history` shows K as the launch's number among the phase's launches, and pruning old output never changes it. If the attempt was pruned, the error names the attempts still kept. |
-| `devflow wait --phase N [--for <seconds>] [PROJECT]` | Wait for the run's next stop point, so you know when to act: the run lives in a systemd user unit and keeps going after `start`, `resume` and `gate answer` return. Each call is bounded, 8 s by default or `--for` 1-600 s (0 or more than 600 is refused), under the 10 s after which Codex and Antigravity move a tool call to the background, and prints the stop in one line: exit 0 at a stop that expects an answer or a resume, 1 at a failure, 75 while it is still running. It only reads, so on 75 call it again. The wait inside `start`, `resume` and the gate answers stays 8 s |
+| `devflow wait --phase N [--for <seconds>] [--json] [PROJECT]` | Wait for the run's next stop point, so you know when to act: the run lives in a systemd user unit and keeps going after `start`, `resume` and `gate answer` return. Each call is bounded, 8 s by default or `--for` 1-600 s (0 or more than 600 is refused), under the 10 s after which Codex and Antigravity move a tool call to the background, and prints the stop in one line: exit 0 at a stop that expects an answer or a resume, 1 at a failure, 75 while it is still running. `--json` prints one JSON object instead, whose `kind` tells an open gate from a pause or a finished run, which exit 0 alone does not. It only reads, so on 75 call it again. The wait inside `start`, `resume` and the gate answers stays 8 s |
 | `devflow resume --phase N` | Continue a stopped or paused run from its saved stage, as a new unit |
 | `devflow stop --phase N [PROJECT]` | Stop the phase's run by stopping its user unit; `resume` continues it |
 | `devflow history [N] [--verbose]` | A phase's run grouped by stage at the local clock: each launch labelled (`Code, relaunch after rate limit`), each gate with why it fired and how long it waited, each question on one line (`devflow ledger N` has the detail), and a kept launch's output as `devflow logs --phase N --attempt K`. DevFlow's internal events are hidden; `--verbose` prints every event with its capture and review evidence |
@@ -137,12 +140,13 @@ In Claude's stream, DevFlow checks the final turn's latest top-level `rate_limit
 
 | Command | Description |
 |---|---|
+| `devflow init [--base <branch>]` | Set a GSD project up for DevFlow: commit the ignore rules its runs need and name its base branch in `devflow.toml` |
 | `devflow discard --phase N` | Remove a phase's worktree, run state, branch, and the gate files and hold temps a killed run left, after listing them; refuses a live run |
-| `devflow doctor` | Check that required tools and agents are installed |
+| `devflow doctor [--json]` | Check that the required tools and agents are installed and that the project is set up, with the repair for what is not; it changes nothing in the project |
 
 ## Configuration
 
-DevFlow stores runtime state per-phase in `.devflow/state-NN.json` (git-ignored). No init step is required. Workflow choices remain CLI flags; an optional minimal `devflow.toml` configures reliability knobs only.
+DevFlow stores runtime state per-phase in `.devflow/state-NN.json` (git-ignored). Run `devflow init` once in each checkout: it names the project's base branch in `devflow.toml` and commits the ignore rules a run needs. Workflow choices remain CLI flags; `devflow.toml` can also hold a few reliability settings:
 
 ```toml
 capture_retention = 5
@@ -159,9 +163,10 @@ Key flags:
 | Flag | Description |
 |---|---|
 | `--phase N` | Phase number to execute |
-| `--agent claude\|codex\|opencode\|pi` | Agent to launch |
-| `--mode auto\|supervise` | `auto` runs unattended and finishes on a passing Validate; `supervise` also gates at Validate for human review |
+| `--agent claude\|codex\|pi` | Agent to launch |
+| `--mode auto\|supervise` | `auto` can finish after a passing Validate and any configured [external review](OPERATIONS.md#external-review-before-a-run-finishes). `supervise` also requires human approval before finishing |
 | `--no-worktree` | Run directly in the primary checkout instead of an isolated worktree (worktree is the default) |
+| `--base <branch>` | Fork this run from another local branch than the project's base, and measure it against that branch |
 
 Gate responses and unattended-run notifications are file-based: a fired gate writes `.devflow/gates/NN-{stage}.json`, which names the gate's `gate_id`, and (if `DEVFLOW_GATE_NOTIFY_CMD` is set) runs that command with `DEVFLOW_GATE_PHASE`/`DEVFLOW_GATE_STAGE`/`DEVFLOW_GATE_CONTEXT` in its environment. `devflow gate approve|reject` fill the answer in for you (`--gate-id <ID>` binds it to the gate `gate list` or `gate show` displayed), first moving aside an answer in that gate's own slot that does not bind to it. To answer by hand, copy `gate_id` from the gate file and publish `.devflow/gates/NN-{stage}.{gate_id}.response.json` with `{"gate_id": "...", "approved": true, "note": "..."}` (`approved` is `true` or `false`, `note` is optional), writing it under another name and renaming it into place, because a partly written file is set aside. An answer with a missing or other id is never consumed or deleted: it is set aside as `NN-{stage}.{gate_id|noid}.{secs}.{pid}.{seq}.quarantined.json`, listed by `devflow status` and `devflow doctor`, and stays until you remove it by hand.
 
@@ -176,7 +181,7 @@ corresponding TOML values.
 |---|---|---|
 | Claude Code | `claude` | `--agent claude` |
 | OpenAI Codex | `codex` | `--agent codex` |
-| OpenCode | `opencode` | `--agent opencode` |
+| Pi | `pi` | `--agent pi` |
 
 Agents must be installed separately. Run `devflow doctor` to verify availability.
 
@@ -187,7 +192,7 @@ Agents must be installed separately. Run `devflow doctor` to verify availability
 - **A POSIX shell** (sh/bash)
 - **A systemd user manager** (`systemctl --user`), systemd 254 or later, to launch runs; lingering keeps a run alive past logout
 
-Agents (Claude Code, Codex, OpenCode) must be installed separately. See [DEPENDENCIES.md](DEPENDENCIES.md) for the full matrix.
+Agents (Claude Code, Codex, Pi) must be installed separately. See [DEPENDENCIES.md](DEPENDENCIES.md) for the full matrix.
 
 ## Installation
 

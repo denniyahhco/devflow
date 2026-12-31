@@ -24,9 +24,12 @@
 )]
 
 pub mod ask_client;
+pub mod jev_ask;
 
 use devflow_core::agents::driver_for;
+use devflow_core::gates::{GateFile, Gates};
 use devflow_core::phase_id::PhaseId;
+use devflow_core::stage::Stage;
 use devflow_core::state::AgentKind;
 use devflow_core::test_support::write_executable;
 use std::ffi::{OsStr, OsString};
@@ -409,23 +412,16 @@ const UNLAUNCHED_AGENT_NAMES: [&str; 2] = ["antigravity", "gemini"];
 /// Every [`AgentKind`]. [`listed_agent_kind`] matches on the enum
 /// exhaustively, so a new variant fails to compile there until it is added
 /// here too.
-const AGENT_KINDS: [AgentKind; 6] = [
+const AGENT_KINDS: [AgentKind; 4] = [
     AgentKind::Claude,
     AgentKind::Codex,
-    AgentKind::OpenCode,
     AgentKind::Pi,
     AgentKind::Antigravity,
-    AgentKind::Hermes,
 ];
 
 fn listed_agent_kind(kind: AgentKind) -> AgentKind {
     match kind {
-        AgentKind::Claude
-        | AgentKind::Codex
-        | AgentKind::OpenCode
-        | AgentKind::Pi
-        | AgentKind::Antigravity
-        | AgentKind::Hermes => kind,
+        AgentKind::Claude | AgentKind::Codex | AgentKind::Pi | AgentKind::Antigravity => kind,
     }
 }
 
@@ -830,6 +826,51 @@ pub fn write_phase_context(root: &Path, phase: PhaseId) -> String {
     fs::create_dir_all(path.parent().expect("a phase dir")).unwrap();
     fs::write(&path, "# Context\n").unwrap();
     relative
+}
+
+/// Write what parks an auto-mode run of `phase` at its Plan preflight gate over a
+/// valid project: a `.planning/config.json` holding `{}`, and a plan with a
+/// human-action checkpoint, which no mode approves. Return both paths relative to
+/// `root`, for the caller to commit. The check refuses the plan whether or not GSD
+/// can be asked about its progress, so no GSD stub is needed. The type is used and
+/// not the blocking-human gate, which also arms the route that resumes an agent that
+/// stopped there. [`assert_parked_on_a_human_only_plan`] checks the reason.
+pub fn write_plan_needing_a_human(root: &Path, phase: PhaseId) -> [String; 2] {
+    let config = ".planning/config.json".to_string();
+    let padded = phase.padded();
+    let plan = format!(".planning/phases/{padded}-fixture/{padded}-01-PLAN.md");
+    let path = root.join(&plan);
+    fs::create_dir_all(path.parent().expect("a phase dir")).unwrap();
+    fs::write(root.join(&config), "{}\n").unwrap();
+    fs::write(
+        &path,
+        format!(
+            "---\nphase: {padded}\nplan: 01\n---\n\n\
+             <task type=\"checkpoint:human-action\">\n</task>\n"
+        ),
+    )
+    .unwrap();
+    [config, plan]
+}
+
+/// Assert that `phase`'s open Plan gate under `root` was opened because a plan
+/// needs a human, and not because the base has no usable `.planning/config.json`.
+/// Call it once the gate file exists.
+pub fn assert_parked_on_a_human_only_plan(root: &Path, phase: PhaseId) {
+    let path = Gates::gate_path(root, phase, Stage::Plan);
+    let text = fs::read_to_string(&path)
+        .unwrap_or_else(|error| panic!("read the Plan gate at {}: {error}", path.display()));
+    let gate: GateFile = serde_json::from_str(&text)
+        .unwrap_or_else(|error| panic!("parse the Plan gate ({error}): {text}"));
+    let context = gate.context;
+    assert!(
+        context.contains("no plan declares a human-only checkpoint"),
+        "the run did not park on a plan that needs a human: {context}"
+    );
+    assert!(
+        !context.contains("GSD config can hold the chain flag"),
+        "the run parked on its planning config: {context}"
+    );
 }
 
 /// Poll `predicate` every 25ms until it is true, panicking with `what` once

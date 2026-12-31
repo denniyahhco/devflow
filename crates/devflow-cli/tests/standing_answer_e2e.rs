@@ -10,7 +10,7 @@ mod common;
 
 use common::ask_client::{AskClient, AskFixture, AskOverrides};
 use devflow_core::stage::Stage;
-use devflow_core::test_support::{FakeJev, FakeReply, jev_answer};
+use devflow_core::test_support::{FakeJev, FakeReply, jev_answer, jev_impact_answer};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -76,19 +76,22 @@ fn client_with_jev(fixture: &AskFixture, fake: &FakeJev) -> AskClient {
 }
 
 /// A fake Jev that picks `choice` of `research`/`skip` at accept 0.99 and
-/// probability 0.99, above both thresholds.
+/// probability 0.99, above both thresholds, then scores the impact routine.
 fn jev_deciding(choice: &str) -> FakeJev {
     let other = if choice == "research" {
         "skip"
     } else {
         "research"
     };
-    FakeJev::serve(vec![FakeReply::json(jev_answer(
-        MODEL,
-        0.99,
-        choice,
-        &[(choice, 0.99), (other, 0.01)],
-    ))])
+    FakeJev::serve(vec![
+        FakeReply::json(jev_answer(
+            MODEL,
+            0.99,
+            choice,
+            &[(choice, 0.99), (other, 0.01)],
+        )),
+        FakeReply::json(jev_impact_answer(MODEL, 0.1)),
+    ])
 }
 
 /// Ask `question` of `kind` under `id`, offering `options` (each id its own

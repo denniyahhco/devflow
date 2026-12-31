@@ -7,8 +7,8 @@
 //!   and a passing Validate finishes the run. No human gate fires unless
 //!   Validate fails [`MAX_CONSECUTIVE_FAILURES`] times in a row, which forces a
 //!   gate.
-//! - **Supervise:** Same pipeline, but Validate always fires a gate to Hermes →
-//!   Human before the run finishes.
+//! - **Supervise:** Same pipeline, but Validate always fires a gate to a
+//!   human before the run finishes.
 
 use crate::stage::Stage;
 use serde::{Deserialize, Serialize};
@@ -205,7 +205,7 @@ pub enum Mode {
     /// Run the pipeline without human gates to a passing Validate (or repeated
     /// failure).
     Auto,
-    /// Fire a Validate gate to Hermes → Human before the run finishes.
+    /// Fire a Validate gate to a human before the run finishes.
     Supervise,
 }
 

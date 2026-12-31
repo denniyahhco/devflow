@@ -203,6 +203,13 @@ pub struct State {
     /// resume reuses it. `None` means no halt recorded a target, OR the state
     /// was written by a binary predating this field: a resume then advances to
     /// [`Stage::next`] of the halted stage.
+    ///
+    /// A pause halt writes it too (#342): the target of the transition it
+    /// stopped, `None` before a same-stage relaunch, and Code at a loop-back to
+    /// Code, which has already entered Code, so that resume advances nowhere,
+    /// relaunches Code with its fix pass and routes on utilization (FAIL-02,
+    /// D-08). That resume uses it up: its commit clears it (IN-07), so a later
+    /// same-stage halt at Code cannot inherit it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub until_halt_target: Option<Stage>,
     /// Set by `transition()` when `stop_until` names the stage just
@@ -226,20 +233,32 @@ pub struct State {
     /// this field" — both behave identically.
     #[serde(default)]
     pub finished: bool,
-    /// The integration trunk this run resolved at `start` (45-01/D-01),
-    /// persisted rather than re-resolved: the value comes
-    /// from `DEVFLOW_BASE_BRANCH` or `devflow.toml`, but every later entry
-    /// point (`advance`, `resume`, and the checkout hooks that merge the
-    /// phase branch) runs in a SEPARATE process whose environment need not
-    /// carry the export. Re-resolving from ambient configuration there let a
-    /// `devflow resume` from a fresh shell merge phase work into `develop`
-    /// while reporting success (CR-02, 45-REVIEW.md).
+    /// The branch this run forks from and is measured against, by its plain
+    /// name, resolved at `start` (45-01/D-01, D-13) and persisted rather than
+    /// re-resolved: the value comes from `DEVFLOW_BASE_BRANCH` or
+    /// `devflow.toml`, but every later entry point (`advance`, `resume`) runs
+    /// in a SEPARATE process whose environment need not carry the export.
+    /// Re-resolving from ambient configuration there let a `devflow resume`
+    /// from a fresh shell use `develop` instead while reporting success
+    /// (CR-02, 45-REVIEW.md).
     ///
     /// `None` means EITHER "written by a binary predating this field" OR
     /// "nothing was configured" — both fall back to the resolver, which is
     /// the pre-existing behaviour.
     #[serde(default)]
     pub base_branch: Option<String>,
+    /// The commit this run's phase branch was forked from: what
+    /// [`Self::base_branch`] pointed to when `start` resolved it (D-13.1).
+    /// The commits the phase made are measured from it once the base branch
+    /// is gone (D-13.4). It never answers whether a branch is merged (D-13.5).
+    ///
+    /// Lifecycle: set once by `start`, before the fork; fixed for the rest of
+    /// the run.
+    ///
+    /// `None` means the state was written by a binary predating this field.
+    /// Such a run has nothing to fall back to once its base branch is deleted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_fork_commit: Option<String>,
     /// What this run's delivery canary established (D-13/D-15, 31-03),
     /// recorded by the first stage launch that routes through the Claude
     /// `stream-json` transport. `None` means EITHER "no canary has run for
@@ -293,7 +312,14 @@ pub struct State {
     /// R-2): a rate limit at any other stage waits at the stage's gate and
     /// leaves the fallback unused. One handoff sets [`Self::fallback_consumed`],
     /// after which a later rate limit waits at the gate too (D-05).
+    ///
+    /// Deprecated in Phase 55 (D-01): replaced by [`Self::fallback_agents`] and
+    /// [`Self::fallback_spent`]. Nothing reads it; it stays because removing a
+    /// `pub` field is a semver break.
     #[serde(default)]
+    #[deprecated(
+        note = "replaced by fallback_agents and fallback_spent (Phase 55, D-01); never read"
+    )]
     pub fallback_agent: Option<AgentKind>,
     /// Whether this run has already handed off to [`Self::fallback_agent`]
     /// (D-05). Set in the same state write that makes the fallback the run's
@@ -302,8 +328,39 @@ pub struct State {
     ///
     /// `false` means EITHER "the fallback has not been used" OR "the state was
     /// written by a binary predating this field" — both behave identically.
+    ///
+    /// Deprecated in Phase 55 (D-01) with [`Self::fallback_agent`].
     #[serde(default)]
+    #[deprecated(
+        note = "replaced by fallback_agents and fallback_spent (Phase 55, D-01); never read"
+    )]
     pub fallback_consumed: bool,
+    /// The run's unused fallback rotation (FAIL-01, D-01): the agents a denial
+    /// hands the run to, in the order the operator gave them, walked once at any
+    /// stage. The first member that differs from [`Self::agent`] takes the next
+    /// hop, and the handoff commit removes it from the list, so the agent the
+    /// run is on is never in its own rotation (D-02). There is no wrap-around.
+    ///
+    /// Empty means EITHER "no rotation was configured", "every member has been
+    /// used" OR "the state was written by a binary predating this field" — all
+    /// behave identically: a denial waits at the stage's gate. A state carrying
+    /// only the older [`Self::fallback_agent`] has no rotation (operator answer
+    /// Q1, 2026-12-14: no migration).
+    ///
+    /// Persisted for the reason [`Self::fallback_agent`] gives. Where it comes
+    /// from: `devflow start --fallback-agent` (repeatable) or `devflow.toml`,
+    /// and `devflow resume --fallback-agent`, which replaces it. It is never read
+    /// from an environment variable.
+    #[serde(default)]
+    pub fallback_agents: Vec<AgentKind>,
+    /// The agents a rotation hop left, in hop order (FAIL-01, D-02): the run's
+    /// hop history. A rate-limit hop appends the agent it leaves in the same
+    /// state write that removes its target from [`Self::fallback_agents`].
+    ///
+    /// Empty means EITHER "no rotation hop has happened" OR "the state was
+    /// written by a binary predating this field" — both behave identically.
+    #[serde(default)]
+    pub fallback_spent: Vec<AgentKind>,
     /// Whether this run's one automatic relaunch at a rate-limit gate has
     /// happened (D-16, D-27.3, D-38). Only the reset timer sets it, for the
     /// gate whose single claim takes the timer's answer; an operator's approve
@@ -368,6 +425,23 @@ pub struct State {
     /// fix pass rather than the stage.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relaunch_note: Option<String>,
+    /// The handoff the current stage's agent inherits (FAIL-03, D-10, D-11):
+    /// written in the handoff commit (a rate-limit hop, `devflow resume
+    /// --agent`), so a restart between that commit and the relaunch keeps it,
+    /// and rendered at every launch of the stage by
+    /// [`crate::prompt::handoff_block`]. Cleared once the run leaves the stage:
+    /// by `transition`, by the loop-back from Validate to Code, by an `--until`
+    /// halt and when the run finishes. A same-stage relaunch keeps it, because
+    /// that agent is still the one that inherited the work.
+    ///
+    /// It holds the two types, never rendered text, so nothing but the enums
+    /// reaches the prompt.
+    ///
+    /// `None` means EITHER "no handoff into this stage" OR "the state was
+    /// written by a binary predating this field" — both launch without the
+    /// block.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff_note: Option<HandoffNote>,
     /// The operator's abort of the run from a question gate (D-10): the abort's
     /// note, committed by the `devflow __ask` server before it closes the gate
     /// or replies, or by the runner when it finds an abort bound to a question
@@ -467,6 +541,87 @@ pub struct State {
     /// `None` also means "the state was written by a binary predating this field".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launch_failure: Option<String>,
+    /// The run's `--reviewers` override for the external review (55.1, D-03):
+    /// the lane names passed to the review command. Empty means the
+    /// `[review] reviewers` default from `devflow.toml`.
+    ///
+    /// Lifecycle: written at `start` and `resume`; no stage move clears it.
+    /// Empty also means "the state was written by a binary predating this field".
+    #[serde(default)]
+    pub review_reviewers: Vec<String>,
+    /// The run's `--review-rounds` override of the review round cap (55.1,
+    /// D-14). `None` means the `[review] rounds` value, else 3.
+    ///
+    /// Lifecycle: written at `start` and `resume`; no stage move clears it.
+    #[serde(default)]
+    pub review_round_cap: Option<u32>,
+    /// The base the first review round reviewed from: `git merge-base` of the
+    /// run's base branch and HEAD (55.1, D-10).
+    ///
+    /// Lifecycle: recorded once, in the start commit of round 1; fixed for the
+    /// rest of the run.
+    #[serde(default)]
+    pub review_base: Option<String>,
+    /// The project-relative report path of each valid review round, in order
+    /// (55.1, D-21). Its length is the number of rounds done; the next round's
+    /// number is that length plus one.
+    ///
+    /// Lifecycle: grows by exactly one in the commit that records a valid round;
+    /// a failed or stopped round adds nothing (D-11, D-13).
+    #[serde(default)]
+    pub review_reports: Vec<String>,
+    /// The HEAD the last valid review round reviewed (55.1, D-10).
+    ///
+    /// Lifecycle: set in the commit that records a valid round.
+    #[serde(default)]
+    pub review_head: Option<String>,
+    /// Whether the last valid review round blocked (55.1, D-04). `None` means
+    /// no valid round has run.
+    ///
+    /// Lifecycle: set in the commit that records a valid round.
+    #[serde(default)]
+    pub review_blocking: Option<bool>,
+    /// The bounded `blocking_findings` titles of the last valid round, for
+    /// display only: they never route (55.1, operator 2026-12-18).
+    ///
+    /// Lifecycle: replaced in the commit that records a valid round.
+    #[serde(default)]
+    pub review_findings: Vec<String>,
+    /// A fix pass ran at Validate since the last valid review round, so the next
+    /// round is due even on the same HEAD (55.1, D-08, review item 10).
+    ///
+    /// Lifecycle: set in the commit of a loop-back to Code for the review's
+    /// findings; cleared in the commit that records the next valid round.
+    /// `false` also means "the state was written by a binary predating this field".
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub review_fix_pending: bool,
+    /// The reviewer files acknowledged at a reviewer-changed gate (55.1, D-25,
+    /// review item 3): sorted `<project-relative path> <blob or "deleted">`
+    /// entries, one per changed reviewer file.
+    ///
+    /// Lifecycle: replaced by the approve of a reviewer-changed gate; no stage
+    /// move clears it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub review_command_ack: Vec<String>,
+    /// This run requires an external review (55.1, D-29, D-30): with it set, a
+    /// missing `[review]` table, a missing `command` or an invalid config is a
+    /// review failure, never "not configured", so editing `devflow.toml` cannot
+    /// drop the review silently.
+    ///
+    /// Lifecycle: set at `start` when `[review] command` is configured, and in
+    /// the start commit of every review round; never cleared during the run.
+    /// `false` also means "the state was written by a binary predating this field".
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub review_required: bool,
+    /// A review round is under way or unfinished (55.1, review item 7).
+    ///
+    /// Lifecycle: set in the commit before the review command is spawned;
+    /// cleared in the commit that records a valid round or loops the run back to
+    /// Code. A stop, a crash or a failed round leaves it set, so a resume knows a
+    /// round is still owed. `false` also means "the state was written by a
+    /// binary predating this field".
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub review_running: bool,
 }
 
 /// Supported coding agents.
@@ -477,14 +632,30 @@ pub enum AgentKind {
     Claude,
     /// OpenAI Codex CLI.
     Codex,
-    /// OpenCode CLI.
-    OpenCode,
     /// Pi coding-agent harness.
     Pi,
     /// Antigravity CLI (`agy`), stream-json transport (phase 41).
     Antigravity,
-    /// Hermes Agent CLI (`hermes`), headless oneshot (phase 42).
-    Hermes,
+}
+
+/// The handoff a stage's agent inherits (FAIL-03, D-11): the agent it took
+/// the stage over from and why, persisted in [`State::handoff_note`].
+///
+/// `#[non_exhaustive]` so a later field is additive, as for [`State`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct HandoffNote {
+    /// The agent the stage was taken over from.
+    pub from: AgentKind,
+    /// Why the stage moved.
+    pub cause: crate::prompt::HandoffCause,
+}
+
+impl HandoffNote {
+    /// A note that `from` handed the stage over for `cause`.
+    pub fn new(from: AgentKind, cause: crate::prompt::HandoffCause) -> Self {
+        HandoffNote { from, cause }
+    }
 }
 
 impl fmt::Display for AgentKind {
@@ -492,10 +663,8 @@ impl fmt::Display for AgentKind {
         let name = match self {
             AgentKind::Claude => "claude",
             AgentKind::Codex => "codex",
-            AgentKind::OpenCode => "opencode",
             AgentKind::Pi => "pi",
             AgentKind::Antigravity => "antigravity",
-            AgentKind::Hermes => "hermes",
         };
         f.write_str(name)
     }
@@ -508,10 +677,8 @@ impl FromStr for AgentKind {
         match value.to_ascii_lowercase().as_str() {
             "claude" => Ok(AgentKind::Claude),
             "codex" => Ok(AgentKind::Codex),
-            "opencode" | "open-code" => Ok(AgentKind::OpenCode),
             "pi" => Ok(AgentKind::Pi),
             "antigravity" => Ok(AgentKind::Antigravity),
-            "hermes" => Ok(AgentKind::Hermes),
             other => Err(AgentParseError(other.to_string())),
         }
     }
@@ -519,12 +686,14 @@ impl FromStr for AgentKind {
 
 /// Error returned when parsing an unsupported agent name.
 #[derive(Debug, Clone, thiserror::Error)]
-#[error("unsupported agent `{0}`; expected claude, codex, opencode, pi, antigravity, or hermes")]
+#[error("unsupported agent `{0}`; expected claude, codex, pi, or antigravity")]
 pub struct AgentParseError(String);
 
 impl State {
     /// Create a new state for starting a phase at the [`Stage::Plan`] stage, the first stage
     /// a run launches.
+    // D-01: the deprecated scalar fallback fields still need a value in the literal.
+    #[allow(deprecated)]
     pub fn new(phase: PhaseId, agent: AgentKind, mode: Mode, project_root: PathBuf) -> Self {
         State {
             stage: Stage::Plan,
@@ -548,16 +717,20 @@ impl State {
             stop_reason: None,
             finished: false,
             base_branch: None,
+            base_fork_commit: None,
             canary: None,
             gate_notify_cmd: None,
             fallback_agent: None,
             fallback_consumed: false,
+            fallback_agents: Vec::new(),
+            fallback_spent: Vec::new(),
             rate_limit_auto_relaunch_used: false,
             auto_answer_off: false,
             code_fix: None,
             code_fix_note: None,
             code_fix_report: None,
             relaunch_note: None,
+            handoff_note: None,
             abort_requested: None,
             pause_requested: false,
             validate_pass_head: None,
@@ -566,6 +739,17 @@ impl State {
             validate_reject_quick_pass: false,
             launch_id: None,
             launch_failure: None,
+            review_reviewers: Vec::new(),
+            review_round_cap: None,
+            review_base: None,
+            review_reports: Vec::new(),
+            review_head: None,
+            review_blocking: None,
+            review_findings: Vec::new(),
+            review_fix_pending: false,
+            review_command_ack: Vec::new(),
+            review_required: false,
+            review_running: false,
         }
     }
 }
@@ -587,11 +771,11 @@ mod tests {
         use crate::agents::driver_for;
         assert_eq!(driver_for(AgentKind::Claude).name(), "Claude Code");
         assert_eq!(driver_for(AgentKind::Codex).name(), "OpenAI Codex");
-        assert_eq!(driver_for(AgentKind::OpenCode).name(), "OpenCode");
+        assert_eq!(driver_for(AgentKind::Pi).name(), "Pi");
 
         assert_eq!(AgentKind::Claude.to_string(), "claude");
         assert_eq!(AgentKind::Codex.to_string(), "codex");
-        assert_eq!(AgentKind::OpenCode.to_string(), "opencode");
+        assert_eq!(AgentKind::Pi.to_string(), "pi");
     }
 
     #[test]
@@ -599,20 +783,17 @@ mod tests {
         assert_eq!("claude".parse::<AgentKind>().unwrap(), AgentKind::Claude);
         assert_eq!("CLAUDE".parse::<AgentKind>().unwrap(), AgentKind::Claude);
         assert_eq!("codex".parse::<AgentKind>().unwrap(), AgentKind::Codex);
-        assert_eq!(
-            "opencode".parse::<AgentKind>().unwrap(),
-            AgentKind::OpenCode
-        );
-        assert_eq!(
-            "open-code".parse::<AgentKind>().unwrap(),
-            AgentKind::OpenCode
-        );
+        assert_eq!("pi".parse::<AgentKind>().unwrap(), AgentKind::Pi);
     }
 
     #[test]
     fn agent_from_str_rejects_unknown() {
         let err = "aider".parse::<AgentKind>().unwrap_err();
         assert!(err.to_string().contains("aider"));
+        // #648: OpenCode and Hermes are no longer agents.
+        for removed in ["opencode", "open-code", "hermes"] {
+            assert!(removed.parse::<AgentKind>().is_err(), "{removed}");
+        }
     }
 
     /// CUT-01: a fresh run starts at Plan, not Define.
@@ -732,6 +913,7 @@ mod tests {
     /// file written before either field existed still loads, as "no fallback,
     /// unused".
     #[test]
+    #[allow(deprecated)] // D-01: pins the deprecated scalar fields' persisted keys
     fn fallback_fields_round_trip_and_tolerate_states_predating_them() {
         let mut state = State::new(
             PhaseId::new(1),
@@ -768,6 +950,94 @@ mod tests {
         let loaded: State = serde_json::from_str(predating).unwrap();
         assert_eq!(loaded.fallback_agent, None);
         assert!(!loaded.fallback_consumed);
+    }
+
+    /// FAIL-03 (D-11): a new run has no handoff note and writes no key for it;
+    /// a note is persisted as its two types (`from`, snake_case `cause`) and
+    /// survives a round trip.
+    #[test]
+    fn the_handoff_note_round_trips_and_is_absent_by_default() {
+        let mut state = State::new(
+            PhaseId::new(1),
+            AgentKind::Claude,
+            Mode::Auto,
+            PathBuf::from("/repo"),
+        );
+        assert_eq!(state.handoff_note, None, "a new run inherits no handoff");
+        let json = serde_json::to_string(&state).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert!(
+            value.get("handoff_note").is_none(),
+            "no handoff means no key: {json}"
+        );
+
+        state.handoff_note = Some(HandoffNote::new(
+            AgentKind::Codex,
+            crate::prompt::HandoffCause::Utilization,
+        ));
+        let json = serde_json::to_string(&state).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            value.get("handoff_note"),
+            Some(&serde_json::json!({"from": "codex", "cause": "utilization"})),
+            "the note is persisted as its two types: {json}"
+        );
+        let loaded: State = serde_json::from_str(&json).unwrap();
+        assert_eq!(loaded.handoff_note, state.handoff_note);
+    }
+
+    /// FAIL-01 (D-01, D-02): the unused rotation and the spent agents are
+    /// persisted under their own keys, in order, and survive a round trip; a
+    /// state file written before either field existed loads with both empty, as
+    /// "no rotation, no hop".
+    #[test]
+    fn rotation_fields_round_trip_and_tolerate_states_predating_them() {
+        let mut state = State::new(
+            PhaseId::new(1),
+            AgentKind::Claude,
+            Mode::Auto,
+            PathBuf::from("/repo"),
+        );
+        state.fallback_agents = vec![AgentKind::Pi, AgentKind::Codex];
+        state.fallback_spent = vec![AgentKind::Antigravity];
+        let json = serde_json::to_string(&state).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            value.get("fallback_agents"),
+            Some(&serde_json::json!(["pi", "codex"])),
+            "fallback_agents must be persisted under its own key, in order: {json}"
+        );
+        assert_eq!(
+            value.get("fallback_spent"),
+            Some(&serde_json::json!(["antigravity"])),
+            "fallback_spent must be persisted under its own key: {json}"
+        );
+        let loaded: State = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            loaded.fallback_agents,
+            vec![AgentKind::Pi, AgentKind::Codex]
+        );
+        assert_eq!(loaded.fallback_spent, vec![AgentKind::Antigravity]);
+
+        let predating = r#"{
+            "stage": "code",
+            "phase": 1,
+            "agent": "claude",
+            "mode": "auto",
+            "started_at": "0",
+            "project_root": "/repo",
+            "fallback_agent": "codex",
+            "fallback_consumed": false
+        }"#;
+        let loaded: State = serde_json::from_str(predating).unwrap();
+        assert!(
+            loaded.fallback_agents.is_empty(),
+            "no rotation predates the field"
+        );
+        assert!(
+            loaded.fallback_spent.is_empty(),
+            "no hop predates the field"
+        );
     }
 
     /// D-38: the run's automatic-relaunch flag is persisted under its own key,
@@ -1280,6 +1550,110 @@ mod tests {
         assert_eq!(loaded.session_id, None);
     }
 
+    /// D-13.1: the fork commit stays out of the JSON while unset, so a state
+    /// written before the field existed and one without a fork commit read the
+    /// same. Control: once set, the key is written and survives a round trip.
+    #[test]
+    fn base_fork_commit_is_skipped_when_unset_and_round_trips() {
+        let mut state = State::new(
+            PhaseId::new(7),
+            AgentKind::Claude,
+            Mode::Auto,
+            PathBuf::from("/repo"),
+        );
+        let unset = serde_json::to_value(&state).unwrap();
+        assert!(unset.get("base_fork_commit").is_none(), "{unset}");
+        let loaded: State = serde_json::from_value(unset).unwrap();
+        assert_eq!(loaded.base_fork_commit, None);
+
+        let id = "0123456789abcdef0123456789abcdef01234567";
+        state.base_fork_commit = Some(id.into());
+        let set = serde_json::to_value(&state).unwrap();
+        assert_eq!(set["base_fork_commit"], id);
+        let loaded: State = serde_json::from_value(set).unwrap();
+        assert_eq!(loaded.base_fork_commit.as_deref(), Some(id));
+    }
+
+    /// 55.1 (D-19): the review fields round-trip, a state written before they
+    /// existed loads with their defaults, and the flags and the acknowledgment
+    /// stay out of the JSON while unset.
+    #[test]
+    fn review_fields_round_trip_and_default_when_absent() {
+        const REVIEW_KEYS: [&str; 11] = [
+            "review_reviewers",
+            "review_round_cap",
+            "review_base",
+            "review_reports",
+            "review_head",
+            "review_blocking",
+            "review_findings",
+            "review_fix_pending",
+            "review_command_ack",
+            "review_required",
+            "review_running",
+        ];
+        let fresh = State::new(
+            PhaseId::new(7),
+            AgentKind::Claude,
+            Mode::Auto,
+            PathBuf::from("/repo"),
+        );
+        let mut state = fresh.clone();
+        state.review_reviewers = vec!["codex".into(), "antigravity".into()];
+        state.review_round_cap = Some(2);
+        state.review_base = Some("base-sha".into());
+        state.review_reports = vec![".devflow/reviews/phase-07/round-1/report.md".into()];
+        state.review_head = Some("head-sha".into());
+        state.review_blocking = Some(true);
+        state.review_findings = vec!["the cap is off by one".into()];
+        state.review_fix_pending = true;
+        state.review_command_ack = vec![
+            "scripts/a.sh 0123abcd".into(),
+            "scripts/b.sh deleted".into(),
+        ];
+        state.review_required = true;
+        state.review_running = true;
+        let json = serde_json::to_value(&state).unwrap();
+        for key in REVIEW_KEYS {
+            assert!(json.get(key).is_some(), "{key} is written when set: {json}");
+        }
+        let loaded: State = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&loaded).unwrap(), json);
+        assert_eq!(loaded.review_command_ack, state.review_command_ack);
+        assert!(loaded.review_required && loaded.review_running && loaded.review_fix_pending);
+
+        // A state predating the fields: none of the keys.
+        let mut legacy = serde_json::to_value(&fresh).unwrap();
+        let object = legacy.as_object_mut().unwrap();
+        for key in REVIEW_KEYS {
+            object.remove(key);
+        }
+        let loaded: State = serde_json::from_value(legacy).unwrap();
+        assert!(loaded.review_reviewers.is_empty());
+        assert_eq!(loaded.review_round_cap, None);
+        assert_eq!(loaded.review_base, None);
+        assert!(loaded.review_reports.is_empty());
+        assert_eq!(loaded.review_head, None);
+        assert_eq!(loaded.review_blocking, None);
+        assert!(loaded.review_findings.is_empty());
+        assert!(loaded.review_command_ack.is_empty());
+        assert!(!loaded.review_fix_pending && !loaded.review_required && !loaded.review_running);
+
+        // Unset flags and an empty acknowledgment are not written.
+        let written = serde_json::to_value(&fresh).unwrap();
+        for key in [
+            "review_fix_pending",
+            "review_required",
+            "review_running",
+            "review_command_ack",
+        ] {
+            assert!(
+                written.get(key).is_none(),
+                "{key} is skipped while unset: {written}"
+            );
+        }
+    }
+
     /// CR-02 (45-REVIEW.md): the base resolved at `start` only survives to
     /// the later, separate process that merges the phase branch if it is
     /// actually written to `state.json`.
@@ -1555,47 +1929,6 @@ mod tests {
         assert_eq!(
             crate::agents::driver_for(AgentKind::Antigravity).name(),
             "Antigravity"
-        );
-    }
-
-    // ------------------------------------------------------------------
-    // Phase 42 Task 2: AgentKind::Hermes (HRMS-01, D-05, D-06).
-    // ------------------------------------------------------------------
-
-    #[test]
-    fn agent_kind_hermes_from_str_is_case_insensitive() {
-        assert_eq!("hermes".parse::<AgentKind>().unwrap(), AgentKind::Hermes);
-        assert_eq!("HERMES".parse::<AgentKind>().unwrap(), AgentKind::Hermes);
-        assert_eq!("Hermes".parse::<AgentKind>().unwrap(), AgentKind::Hermes);
-    }
-
-    #[test]
-    fn agent_kind_hermes_display_is_lowercase() {
-        assert_eq!(AgentKind::Hermes.to_string(), "hermes");
-    }
-
-    #[test]
-    fn agent_kind_hermes_serde_round_trips_lowercase() {
-        let wire = serde_json::to_string(&AgentKind::Hermes).unwrap();
-        assert_eq!(wire, "\"hermes\"");
-        let back: AgentKind = serde_json::from_str(&wire).unwrap();
-        assert_eq!(back, AgentKind::Hermes);
-    }
-
-    #[test]
-    fn agent_kind_hermes_error_message_lists_it() {
-        let err = "aider".parse::<AgentKind>().unwrap_err();
-        assert!(
-            err.to_string().contains("hermes"),
-            "the parse error must advertise the new agent: {err}"
-        );
-    }
-
-    #[test]
-    fn agent_kind_hermes_driver_for_resolves() {
-        assert_eq!(
-            crate::agents::driver_for(AgentKind::Hermes).name(),
-            "Hermes"
         );
     }
 

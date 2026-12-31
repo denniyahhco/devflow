@@ -11,7 +11,7 @@ mod common;
 
 use common::ask_client::{AskClient, AskFixture, AskOverrides};
 use devflow_core::stage::Stage;
-use devflow_core::test_support::{FakeJev, FakeReply, jev_answer, refused_url};
+use devflow_core::test_support::{FakeJev, FakeReply, jev_answer, jev_impact_answer, refused_url};
 use serde_json::{Value, json};
 use std::time::Duration;
 
@@ -301,14 +301,19 @@ fn a_model_mismatch_falls_back_to_the_operator() {
 
 #[test]
 fn an_answering_model_decides_the_same_fixture() {
-    let fixture = auto_answer_fixture(1);
-    let fake = FakeJev::serve(vec![answer_as(MODEL, 0.9)]);
+    // Not 1 s: the impact call needs a whole second left after the scoring call.
+    let fixture = auto_answer_fixture(2);
+    let fake = FakeJev::serve(vec![
+        answer_as(MODEL, 0.9),
+        FakeReply::json(jev_impact_answer(MODEL, 0.1)),
+    ]);
     let mut client = auto_answer_client(&fixture, &fake.url());
     ask(&mut client, "How long should the budget be?");
 
     let reply = client.reply(CALL_ID, EVENT_WAIT).expect("the call replies");
     assert_ne!(reply["result"]["isError"], true, "{reply}");
     assert_eq!(auto_answers(&fixture).len(), 1, "auto-answer answered once");
+    assert_eq!(fake.request_count(), 2, "a scoring and an impact request");
     assert!(!fixture.gate_path().exists(), "a gate opened");
     assert!(
         fixture.events_named("auto_answer_fallback").is_empty(),

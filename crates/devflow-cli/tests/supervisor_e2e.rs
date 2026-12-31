@@ -1056,7 +1056,7 @@ fn a_completed_stream_run_reaches_its_advance_once_its_leftover_process_released
 //
 // Validate is the last stage. A passing Validate ends the run through
 // `finish_run`: one `workflow_finished` with `{"reason":"finished",
-// "shipped":false}`, one notify, the state kept and marked finished, the
+// "stage":"validate","shipped":false}`, one notify, the state kept and marked finished, the
 // worktree and branch kept. The `--until plan` halt is the opposite case.
 
 /// [`FINISHING_CLAUDE`] whose marker also reports `"verdict":"pass"`, so its
@@ -1303,7 +1303,7 @@ fn a_run_that_passes_validate_finishes_and_keeps_its_worktree() {
     let finish = &events[finished[0]];
     assert_eq!(
         payload_fields(finish),
-        serde_json::json!({"reason": "finished", "shipped": false}),
+        serde_json::json!({"reason": "finished", "stage": "validate", "shipped": false}),
         "the terminal payload; events:\n{log}"
     );
 
@@ -1463,7 +1463,7 @@ fn an_until_validate_run_that_passes_finishes_as_finished() {
 
     assert_eq!(
         finished_payloads(&rig),
-        vec![serde_json::json!({"reason": "finished", "shipped": false})],
+        vec![serde_json::json!({"reason": "finished", "stage": "validate", "shipped": false})],
         "one finish and no stopped_at; events:\n{log}"
     );
     assert_eq!(
@@ -1477,8 +1477,8 @@ fn an_until_validate_run_that_passes_finishes_as_finished() {
 }
 
 /// D-35: a finished run stays inspectable. `cleanup` without `--force` keeps
-/// its worktree, and `resume` refuses it, naming `devflow discard` and not
-/// `devflow start` (52.1 D-09.1), without launching a stage that already passed.
+/// its worktree, and `resume` refuses it, naming `devflow cleanup` and not
+/// `devflow start` (52.1 D-09.1, #643), without launching a stage that already passed.
 #[test]
 fn a_finished_run_is_kept_by_cleanup_and_refused_by_resume() {
     let phase = PhaseId::new(84);
@@ -1534,10 +1534,10 @@ fn a_finished_run_is_kept_by_cleanup_and_refused_by_resume() {
         String::from_utf8_lossy(&resume.stdout)
     );
     // 52.1 D-09.1: nothing re-runs a finished phase, so the refusal names the close-out
-    // and `discard`, never `start`.
+    // and `cleanup`, never `start`.
     assert!(
-        stderr.contains(&format!("devflow discard --phase {phase}")),
-        "the refusal names `devflow discard`: {stderr}"
+        stderr.contains("remove its run with `devflow cleanup`"),
+        "the refusal names `devflow cleanup`: {stderr}"
     );
     assert!(
         !stderr.contains("devflow start"),
@@ -1559,12 +1559,11 @@ fn a_finished_run_is_kept_by_cleanup_and_refused_by_resume() {
 
 /// GATE-03's never-lies rule for one gate context: a context names GSD's
 /// `status`, and says `passed` only when GSD returned `passed`. `Err` names
-/// the lie. The rule reads how the gate reports GSD's status, the cause after
-/// the way-on sentence: that sentence's finish rule names `passed` on every
-/// verification gate (GATE-04, U10), whatever GSD returned.
+/// the lie. At a `gaps_found` gate the rule reads the cause after the way-on
+/// sentence, so the status that sentence names cannot stand in for the cause's.
 fn never_lies(context: &str, status: &str) -> Result<(), String> {
     let body = context.strip_prefix("[never-silent] ").unwrap_or(context);
-    let context = body.strip_prefix(VERIFICATION_WAY_ON).unwrap_or(context);
+    let context = body.strip_prefix(GAPS_FOUND_WAY_ON).unwrap_or(context);
     if !context.contains(status) {
         return Err(format!(
             "the context does not name GSD's status {status}: {context}"
@@ -1624,6 +1623,10 @@ fn a_gaps_found_report_never_reads_as_passed() {
         .as_str()
         .expect("a gate context")
         .to_string();
+    assert!(
+        context.starts_with(GAPS_FOUND_WAY_ON),
+        "the gate says approve runs a gap-closure pass (#541): {context}"
+    );
     never_lies(&context, "gaps_found").unwrap_or_else(|lie| panic!("{lie}\nevents:\n{log}"));
     for mut event in rig.events() {
         if event["event"] == "gate_fired" {
@@ -1663,7 +1666,7 @@ fn a_gaps_found_report_never_reads_as_passed() {
     );
     assert!(
         never_lies(
-            &format!("{VERIFICATION_WAY_ON} GSD verification: passed. gaps_found"),
+            &format!("{GAPS_FOUND_WAY_ON} GSD verification: passed. gaps_found"),
             "gaps_found"
         )
         .is_err(),
@@ -1805,7 +1808,7 @@ fn a_gaps_found_validate_runs_plan_gaps_then_execute_gaps_only_then_passes() {
     );
     assert_eq!(
         finished_payloads(&rig),
-        vec![serde_json::json!({"reason": "finished", "shipped": false})],
+        vec![serde_json::json!({"reason": "finished", "stage": "validate", "shipped": false})],
         "the run finishes once; events:\n{log}"
     );
     assert!(
@@ -1855,7 +1858,7 @@ fn an_until_validate_run_with_gaps_runs_the_gap_loop() {
     );
     assert_eq!(
         finished_payloads(&rig),
-        vec![serde_json::json!({"reason": "finished", "shipped": false})],
+        vec![serde_json::json!({"reason": "finished", "stage": "validate", "shipped": false})],
         "exactly one finish; events:\n{log}"
     );
     // Plan 13: start writes its pre-follow notes on stderr.
@@ -1998,7 +2001,7 @@ fn always_passed() -> Vec<&'static str> {
 /// test commits one file on the phase branch in the run's worktree, then
 /// approves: no `workflow_finished`, and a second Validate launch. The second
 /// gate is approved: one `workflow_finished` `{"reason":"finished",
-/// "shipped":false}`. The first approve's `gate_resolved` names the
+/// "stage":"validate","shipped":false}`. The first approve's `gate_resolved` names the
 /// Validate-again route with `agent_pass_on_head: false`, the second names
 /// finish with `true`. Control in the same test: the second approve, over the
 /// same `passed` stub with the PASS on HEAD, finishes, so the no-finish
@@ -2046,7 +2049,7 @@ fn approving_a_clean_pass_after_a_new_commit_runs_validate_again() {
     let log = rig.events_text();
     assert_eq!(
         finished_payloads(&rig),
-        vec![serde_json::json!({"reason": "finished", "shipped": false})],
+        vec![serde_json::json!({"reason": "finished", "stage": "validate", "shipped": false})],
         "events:\n{log}"
     );
     let second = rig.resolved()[1].clone();
@@ -2142,7 +2145,7 @@ fn approving_a_clean_pass_over_an_uncommitted_change_runs_validate_again() {
     let log = rig.events_text();
     assert_eq!(
         finished_payloads(&rig),
-        vec![serde_json::json!({"reason": "finished", "shipped": false})],
+        vec![serde_json::json!({"reason": "finished", "stage": "validate", "shipped": false})],
         "events:\n{log}"
     );
     assert!(
@@ -2213,16 +2216,22 @@ fn rejecting_a_clean_validate_pass_runs_gsd_quick_with_the_note() {
     );
 }
 
-/// The sentence the way-on helper renders for every verification gate
-/// (GATE-04, U10): approve states the finish rule rather than a route chosen
-/// from the evidence the gate was opened over, reject runs `/gsd-quick` with
-/// the note, abort ends the run. The unit test
+/// The sentence a verification gate over a `passed` whose Validate pass counts
+/// leads with (GATE-04, #541): approve says what it runs over the evidence the
+/// gate was opened with, reject runs `/gsd-quick` with the note, abort ends the
+/// run. The unit test
 /// `pipeline_outcomes::tests::every_gate_names_only_the_routes_its_answers_run`
 /// pins the helper to the routers; this copy pins what a live gate file says.
-const VERIFICATION_WAY_ON: &str = "Answers — approve: reads GSD's verification status again \
-     and finishes the run only on `passed` with a Validate pass on this commit over a clean \
-     tree, otherwise taking the route the fresh read names; reject with a note: runs \
-     `/gsd-quick` with the note, then Validate; abort: ends the run.";
+const PASSED_WAY_ON: &str = "Answers — approve: GSD's status is `passed`, so approve finishes \
+     the run (approve reads GSD's status again; if it has changed, the new status decides); \
+     reject with a note: runs `/gsd-quick` with the note, then Validate; abort: ends the run.";
+
+/// [`PASSED_WAY_ON`]'s counterpart over `gaps_found`.
+const GAPS_FOUND_WAY_ON: &str = "Answers — approve: GSD's status is `gaps_found` (gaps remain), \
+     so approve runs a gap-closure pass (Plan `--gaps`, Code `--gaps-only`, then Validate) and \
+     does not finish the run (approve reads GSD's status again; if it has changed, the new \
+     status decides); reject with a note: runs `/gsd-quick` with the note, then Validate; \
+     abort: ends the run.";
 
 /// The answer files written under `rig`'s gates directory.
 fn response_files(rig: &FinishRig) -> Vec<String> {
@@ -2270,7 +2279,7 @@ fn a_validate_gate_names_the_route_its_reject_records_and_runs() {
     assert_eq!(gate["gate_kind"], "clean_pass", "{gate}");
     let context = gate["context"].as_str().unwrap_or_default();
     assert!(
-        context.starts_with(VERIFICATION_WAY_ON),
+        context.starts_with(PASSED_WAY_ON),
         "the gate leads with its way on: {context}"
     );
 
@@ -2336,6 +2345,250 @@ fn a_validate_gate_names_the_route_its_reject_records_and_runs() {
     );
 }
 
+// ---- 56 D-22, D-24: every surface keeps the words the gate opened with -----
+
+/// What approve does at a gate opened over `gaps_found`, as `gate show`, `gate list` and
+/// `status` print it (#541), written by hand.
+const GAPS_FOUND_APPROVE: &str = "approve: GSD's status is `gaps_found` (gaps remain), so \
+     approve runs a gap-closure pass (Plan `--gaps`, Code `--gaps-only`, then Validate) and \
+     does not finish the run (approve reads GSD's status again; if it has changed, the new \
+     status decides)";
+
+impl FinishRig {
+    /// The stdout of `devflow <args>` in a process of its own, its line breaks and
+    /// indents read as single spaces, since `status` wraps its text. It must exit 0.
+    fn printed(&self, args: &[&str]) -> String {
+        let output = common::hermetic_devflow(&self.home)
+            .args(args)
+            .current_dir(&self.root)
+            .output()
+            .expect("run devflow");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success(),
+            "devflow {args:?} exits 0\nstdout: {stdout}\nstderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        stdout.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    /// The line `devflow wait` prints at the open Validate gate, which must also be the
+    /// `message` of its `--json` object, beside that gate's id.
+    fn wait_line(&self) -> String {
+        let phase = self.phase.to_string();
+        let plain = self.printed(&["wait", "--phase", &phase]);
+        let object = self.printed(&["wait", "--phase", &phase, "--json"]);
+        let object: serde_json::Value = serde_json::from_str(&object).expect("one JSON object");
+        assert_eq!(object["message"], plain, "{object}");
+        assert_eq!(
+            object["gate_id"],
+            self.validate_gate()["gate_id"],
+            "{object}"
+        );
+        plain
+    }
+
+    /// The whole `wait` line at the Validate gate `id`, with `short` before the answers.
+    fn expected_wait_line(&self, id: &str, short: &str) -> String {
+        let phase = self.phase;
+        let target = format!("{phase} --stage validate --gate-id {id}");
+        format!(
+            "phase {phase}: waiting at its validate gate — {short}; answer it with \
+             `devflow gate approve {target}` or `devflow gate reject {target} --note <reason>`; \
+             end it with `devflow gate abort {target}` or `devflow stop --phase {phase}`"
+        )
+    }
+}
+
+/// D-21, D-22, D-24 (#541, #459): a gate opens over `gaps_found` with a Validate pass on
+/// HEAD, then GSD's status becomes `passed`. `gate show`, `gate list`, `status` and
+/// `wait`, each a process of its own, still print what the gate opened with, for that
+/// gate's id, and ask GSD nothing. The approve reads GSD again and finishes the run.
+///
+/// Control: the same gate with the status left at `gaps_found`. There the approve starts
+/// the gap-closure Plan and finishes nothing.
+#[test]
+fn four_surfaces_keep_the_opening_clause_and_approve_routes_on_fresh_evidence() {
+    const SHORT_FORM: &str = "approve runs a gap-closure pass; it does not finish the run";
+    let gaps_found = devflow_core::test_support::gsd_status_json(GsdStatus::GapsFound);
+    let phase = PhaseId::new(95);
+    let rig = FinishRig::new(phase);
+    rig.stub_gsd(&[gaps_found]);
+    let _reaper = common::LaunchedRunReaper::for_home(&rig.home, &rig.root, phase);
+
+    rig.assert_at_validate_gate(rig.follow(rig.start_in("supervise", &[]), None));
+    rig.wait_for_validate_gates(1);
+    let gate = rig.validate_gate();
+    assert_eq!(gate["gate_kind"], "gaps_found", "{gate}");
+    let id = gate["gate_id"].as_str().expect("a gate id");
+    assert_eq!(
+        rig.state().validate_pass_head,
+        Some(rig.git_out(&["rev-parse", "feature/phase-95"])),
+        "premise: a Validate pass on HEAD"
+    );
+
+    rig.stub_gsd(&always_passed());
+    let reads = rig.gsd_calls().len();
+    for (args, prints_id) in [
+        (vec!["gate", "show", "95"], true),
+        (vec!["gate", "list"], true),
+        (vec!["status"], false),
+        (vec!["status", "--verbose"], true),
+    ] {
+        let text = rig.printed(&args);
+        assert!(text.contains(GAPS_FOUND_APPROVE), "{args:?}: {text}");
+        assert_eq!(text.contains(id), prints_id, "{args:?}: {text}");
+    }
+    let brief = rig.printed(&["status"]);
+    assert!(
+        brief.contains("waiting for you: gate: gaps found"),
+        "{brief}"
+    );
+    let verbose = rig.printed(&["status", "--verbose"]);
+    assert!(verbose.contains("gate: pending (gaps found)"), "{verbose}");
+    assert_eq!(rig.wait_line(), rig.expected_wait_line(id, SHORT_FORM));
+    assert_eq!(rig.validate_gate(), gate, "the gate file is as it was");
+    assert_eq!(rig.gsd_calls().len(), reads, "no surface asked GSD");
+
+    assert_finished(phase, rig.answer_validate("approve"));
+    let resolved = rig.resolved()[0].clone();
+    assert_eq!(resolved["gate_id"], id, "{resolved}");
+    assert_eq!(resolved["gsd_status"], "passed", "{resolved}");
+    assert_eq!(resolved["route"], "finish", "{resolved}");
+    assert_eq!(
+        finished_payloads(&rig),
+        vec![serde_json::json!({"reason": "finished", "stage": "validate", "shipped": false})],
+        "events:\n{}",
+        rig.events_text()
+    );
+    assert!(runners_exited_within(&rig.home, EXIT_WAIT));
+
+    // Control: the status stays `gaps_found`.
+    let phase = PhaseId::new(96);
+    let control = FinishRig::with_claude(phase, |dir| gap_loop_claude(dir, phase));
+    let [_, gap_plan, passed] = gap_round_replies();
+    // `gaps_found` at the first Validate, then for each of an approve's two reads: the
+    // verb's and the runner's.
+    control.stub_gsd(&[gaps_found, gaps_found, gaps_found, gap_plan, passed]);
+    let _control_reaper = common::LaunchedRunReaper::for_home(&control.home, &control.root, phase);
+    control.assert_at_validate_gate(control.follow(control.start_in("supervise", &[]), None));
+    control.wait_for_validate_gates(1);
+    let gate = control.validate_gate();
+    let id = gate["gate_id"].as_str().expect("a gate id");
+    assert_eq!(
+        control.wait_line(),
+        control.expected_wait_line(id, SHORT_FORM)
+    );
+
+    control.assert_at_validate_gate(control.answer_validate("approve"));
+    control.wait_for_validate_gates(2);
+    let log = control.events_text();
+    let resolved = control.resolved()[0].clone();
+    assert_eq!(resolved["gate_id"], id, "{resolved}");
+    assert_eq!(resolved["gsd_status"], "gaps_found", "{resolved}");
+    assert_eq!(resolved["route"], "gap_loop", "{resolved}");
+    assert!(
+        control.positions("workflow_finished").is_empty(),
+        "control: the approve finishes nothing; events:\n{log}"
+    );
+    let answered = control.positions("gate_resolved")[0];
+    let next = control.events()[answered..]
+        .iter()
+        .find(|event| event["event"] == "stage_launched")
+        .cloned()
+        .unwrap_or_else(|| panic!("a stage follows the approve; events:\n{log}"));
+    assert_eq!(next["stage"], "plan", "control: {next}");
+    let prompts = logged_prompts(&control);
+    let validated = first_prompt_with(&prompts, "/gsd-validate-phase 96").expect("a Validate ran");
+    assert!(
+        prompts[validated + 1].contains("/gsd-plan-phase 96 --gaps"),
+        "control: the next stage is the gap-closure Plan; prompts: {prompts:?}"
+    );
+
+    let aborted = common::hermetic_devflow(&control.home)
+        .args(["gate", "abort", "96", "--stage", "validate"])
+        .args(["--note", "test teardown"])
+        .current_dir(&control.root)
+        .output()
+        .expect("run devflow gate abort");
+    assert!(aborted.status.success(), "gate abort exits 0: {aborted:?}");
+    assert!(runners_exited_within(&control.home, EXIT_WAIT));
+}
+
+/// D-22, D-24 (T-56-11): a gate over a reviewer the phase changed keeps its own context,
+/// written here by hand, because approve compares it with a fresh one. The approve
+/// matches and runs the review round, once, and the clean round finishes the run.
+#[test]
+fn a_reviewer_change_gate_still_approves() {
+    const REVIEWER: &str = r##"#!/bin/sh
+printf '# External review\n' > "$DEVFLOW_REVIEW_DIR/report.md"
+printf '%s\n' '{"blocking": false, "lanes": [{"name": "codex", "outcome": "clean"}, {"name": "antigravity", "outcome": "clean"}], "report": "report.md"}' > "$DEVFLOW_REVIEW_RESULT"
+"##;
+    const WORK: &str = r#"git commit -q --allow-empty -m "fake stage work""#;
+    const CODE_CHANGES_THE_REVIEWER: &str = r##"case "$turn" in
+  *gsd-execute-phase*)
+    printf '# changed by the phase\n' >> review.sh
+    git add review.sh
+    ;;
+esac
+git commit -q --allow-empty -m "fake stage work""##;
+    let phase = PhaseId::new(97);
+    let rig = FinishRig::with_claude(phase, |_| {
+        let claude = passing_claude();
+        assert_eq!(claude.matches(WORK).count(), 1, "premise: {claude}");
+        claude.replace(WORK, CODE_CHANGES_THE_REVIEWER)
+    });
+    devflow_core::test_support::write_executable(&rig.root.join("review.sh"), REVIEWER);
+    fs::write(
+        rig.root.join("devflow.toml"),
+        "[review]\ncommand = [\"./review.sh\"]\n",
+    )
+    .unwrap();
+    git(&rig.root, &["add", "review.sh", "devflow.toml"]);
+    git(&rig.root, &["commit", "-q", "-m", "a review command"]);
+    rig.stub_gsd(&always_passed());
+    let _reaper = common::LaunchedRunReaper::for_home(&rig.home, &rig.root, phase);
+
+    rig.assert_at_validate_gate(rig.follow(rig.start(&[]), None));
+    rig.wait_for_validate_gates(1);
+    let gate = rig.validate_gate();
+    let blob = rig.git_out(&["rev-parse", "feature/phase-97:review.sh"]);
+    assert_eq!(
+        gate["context"],
+        format!(
+            "[never-silent] This phase changed a file the review command runs, so the round \
+             would trust a reviewer the phase rewrote. Answers — approve: runs the review \
+             with the changed command and acknowledges these exact versions; reject with a \
+             note: runs `/gsd-quick` with the note, then Validate; abort: ends the run. \
+             Files:\nreview.sh at {blob}"
+        )
+    );
+    let id = gate["gate_id"].as_str().expect("a gate id");
+    assert_eq!(
+        rig.wait_line(),
+        rig.expected_wait_line(
+            id,
+            "approve runs the external review round with the changed files acknowledged"
+        )
+    );
+    assert!(
+        rig.positions("review_started").is_empty(),
+        "no round runs before the approve; events:\n{}",
+        rig.events_text()
+    );
+
+    assert_finished(phase, rig.answer_validate("approve"));
+    let log = rig.events_text();
+    assert_eq!(rig.resolved()[0]["route"], "review", "events:\n{log}");
+    assert_eq!(rig.positions("review_started").len(), 1, "events:\n{log}");
+    assert_eq!(rig.validate_gates(), 1, "no gate reopened; events:\n{log}");
+    assert_eq!(
+        rig.state().review_command_ack,
+        [format!("review.sh {blob}")],
+        "the round ran with the shown version acknowledged"
+    );
+    assert!(runners_exited_within(&rig.home, EXIT_WAIT));
+}
 // ---- 52-08 backstop: a --no-worktree run finishes the same way -----------
 //
 // When DevFlow runs in no-worktree mode the agent operates in the primary
@@ -2347,7 +2600,7 @@ fn a_validate_gate_names_the_route_its_reject_records_and_runs() {
 
 /// A run started with `--no-worktree` finishes the same way as a worktree
 /// run when Validate passes: one `workflow_finished` with
-/// `{"reason":"finished","shipped":false}`, `state.finished: true`,
+/// `{"reason":"finished","stage":"validate","shipped":false}`, `state.finished: true`,
 /// `notify_fired` once, no git mutation (no merge/push/tag/branch delete).
 /// `state.worktree_path` is `None`; the feature branch and HEAD are unchanged
 /// by the finish.
@@ -2368,7 +2621,7 @@ fn a_no_worktree_run_that_passes_validate_finishes_the_same_way() {
     let finish = &events[finished[0]];
     assert_eq!(
         payload_fields(finish),
-        serde_json::json!({"reason": "finished", "shipped": false}),
+        serde_json::json!({"reason": "finished", "stage": "validate", "shipped": false}),
         "the terminal payload; events:\n{log}"
     );
 

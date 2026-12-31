@@ -33,11 +33,11 @@ request, so integrating the branch is the operator's step.
 |-------|-----|------|
 | Claude Code | `claude` | `--agent claude` |
 | OpenAI Codex | `codex` | `--agent codex` |
-| OpenCode | `opencode` | `--agent opencode` |
+| Pi | `pi` | `--agent pi` |
 
 ## Key Design Decisions
 
-- **Opinionated, not universal** — Claude Code, Codex, and OpenCode are supported through one adapter contract today; DevFlow optimizes for the workflow decisions that hold up under real use, not maximum agent interchangeability.
+- **Opinionated, not universal** — Claude Code, Codex, and Pi are supported through one adapter contract today; DevFlow optimizes for the workflow decisions that hold up under real use, not maximum agent interchangeability.
 - **Worktree-first** — each phase runs in its own Git worktree by default.
 - **Evidence-first** — external probes, agent results, exits, and Git state are evaluated in order.
 - **Never-silent failures** — failures open an actionable gate instead of stalling invisibly.

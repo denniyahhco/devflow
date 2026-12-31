@@ -79,6 +79,7 @@ pub mod phase_id;
 pub mod plan_snapshot;
 pub mod prompt;
 pub mod question;
+pub mod recalibration;
 pub mod registry;
 pub mod reset_time;
 pub mod stage;

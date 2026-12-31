@@ -8,7 +8,7 @@ flowchart LR
     CLI --> CORE[devflow-core]
     CORE --> WT[Git worktree]
     CORE --> MON[Detached monitor]
-    MON --> AG[Claude, Codex, or OpenCode]
+    MON --> AG[Claude, Codex, or Pi]
     AG --> CAP[Phase captures]
     MON --> ADV[Advance phase]
     ADV --> GATE[Durable gate files]

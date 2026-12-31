@@ -3,8 +3,9 @@
 DevFlow is an opinionated CLI that drives a fixed 3-stage pipeline
 (Plan → Code → Validate) end-to-end: it launches a coding
 agent per stage, evaluates whether the agent succeeded, fires human gates at
-Validate, and ends the run when Validate passes, leaving the worktree and
-branch as Validate left them. This document describes the implementation as it
+Validate, and finishes after a passing Validate and any configured
+[external review](OPERATIONS.md#external-review-before-a-run-finishes),
+leaving the worktree and branch as Validate left them. This document describes the implementation as it
 actually exists; treat the named source files as the source of truth if this
 drifts.
 
@@ -30,7 +31,7 @@ Plan → Code → Validate
 ```
 
 - `Stage::next()` defines the linear transitions; `Validate` is terminal
-  (`next()` returns `None`), and a passing Validate ends the run.
+  (`next()` returns `None`). Any configured external review runs before finish.
 - `Stage::is_agent_stage()` is true for `Plan` and `Code` — these
   launch a headless coding agent driven by a GSD slash command
   (`Stage::gsd_command()`): `/gsd-plan-phase {N}`, `/gsd-execute-phase {N}`.
@@ -59,10 +60,11 @@ Agent backends are isolated behind a trait
   extra_writable_roots) -> (program, args)`, `parse_completion(output)`, `health(state)`,
   `environment()`, `capabilities()`, `interactivity_mode(stage)`, `test_contract()`. Each
   driver owns its prompt rendering, command building, completion parsing, and health.
-- Supported `AgentKind`s (`state.rs`): `Claude`, `Codex`, `OpenCode`, `Pi`.
-  Accepted names: `claude`, `codex`, `opencode` / `open-code`, `pi`.
+- Supported `AgentKind`s (`state.rs`): `Claude`, `Codex`, `Pi`, `Antigravity`.
+  Accepted names: `claude`, `codex`, `pi`, `antigravity` (refused at launch until it has a
+  `devflow_ask` registration).
 - `driver_for(kind)` returns the boxed driver for a kind
-  (`ClaudeDriver`/`CodexDriver`/`OpenCodeDriver`/`PiDriver`).
+  (`ClaudeDriver`/`CodexDriver`/`PiDriver`/`AntigravityDriver`).
 - **Pi subagent dispatch is user-installed and capability-detected.** A user
   installs `@bacnh85/pi-subagent` at **user scope** (`pi install
   npm:@bacnh85/pi-subagent`); DevFlow never ships or manages it. `PiDriver::
@@ -189,7 +191,7 @@ warns and returns — never aborts the workflow it records), and appends are a
 single `write_all` on an `O_APPEND` handle so concurrent phase monitors'
 lines interleave without tearing. The CLI emits events at every meaningful
 step — `workflow_started`, `advance_evaluated`, `transition`, `gate_fired`,
-`notify_fired`, `loop_back`, `workflow_finished`, `advance_failed` — so any frontend (Hermes plugin, a
+`notify_fired`, `loop_back`, `workflow_finished`, `advance_failed` — so any frontend (a plugin, a
 future TUI/web UI) can observe a running loop by tailing one file instead of
 integrating with DevFlow internals. `devflow logs`/`status` read it via
 `last_events_by_phase()` (one read+parse pass over the whole log).
@@ -197,7 +199,7 @@ integrating with DevFlow internals. `devflow logs`/`status` read it via
 ## Gate protocol
 
 A gate is a pause point where DevFlow writes a request to
-`.devflow/gates/` and waits for a human (or the Hermes cron poller) to drop an
+`.devflow/gates/` and waits for a human to drop an
 answer (`crates/devflow-core/src/gates.rs`, struct `Gates`). Phase and stage are
 a gate's location; its `gate_id`, fresh for every gate opened, is its identity.
 Files per gate (the waiter's registration and the question server's pickup receipt
@@ -209,7 +211,7 @@ written durably):
   `Gates::write_gate()`.
 - `.devflow/gates/{phase:02}-{stage}.{gate_id}.response.json` — the answer
   (`GateAnswer { gate_id, approved, note, responded_by }`), written by
-  `Gates::answer()` (the `devflow gate approve|reject` CLI path) or by hand/Hermes.
+  `Gates::answer()` (the `devflow gate approve|reject` CLI path) or by hand.
 - `.devflow/gates/{phase:02}-{stage}.{gate_id}.ack.json` — the consumption claim
   (`GateAck`, `Gates::claim()`): the first process to publish it consumes the
   answer.
@@ -331,11 +333,17 @@ For each stage the runner:
    hold that stdout open after the agent exits. The runner then waits up to
    `READER_DRAIN_WAIT` (3 s) for its pipe threads, then takes the capture file
    from the reader, within one more `READER_DRAIN_WAIT` when a capture write is
-   blocked, so at most 6 s in all (plus a poll interval per wait). A write
+   blocked, so at most 6 s in all (plus a poll interval per wait). When it
+   takes the capture, it first appends the bytes of a line the reader has
+   read but not seen end, with no newline, so a partial line held back by
+   such a process reaches the capture as a torn tail (the event's
+   `pending_bytes_appended`). A write
    still blocked after that keeps the capture file. It detaches the unfinished
    threads, records a `stream_wait_bounded` event, and signals nothing. The
-   detached reader keeps draining the pipe, discarding what it reads, until
-   the runner exits.
+   detached reader keeps draining the pipe until the runner exits: once the
+   close took the capture it discards what it reads; when a blocked write kept
+   the capture, it keeps writing whole lines to it, and a line that never ends
+   is held in memory (#585).
 3. Hands the exit back to the runner loop, which judges the stage and then
    opens a gate, launches the next stage in the same process, or ends the run.
    The phase is threaded in at launch, so a stage's identity never depends on
@@ -368,27 +376,33 @@ backs:
 `cleanup_merged`.
 
 DevFlow does not merge, open a pull request, bump a version, tag or delete a
-branch: there is no Ship stage. A passing Validate ends the run
-(`finish_run()`), leaving the worktree and `feature/phase-NN` as Validate left
-them; integrating the branch is the operator's step. `finish_run()` takes a
-`FinishPermit`, which only `can_finish` makes: GSD's fresh status is `passed`
-and the run's Validate agent PASS is recorded on the current commit over a
-clean tree (D-45, D-46). A permitted finish wins over a late `devflow stop`,
+branch. A passing Validate can finish the run after any configured
+[external review](OPERATIONS.md#external-review-before-a-run-finishes).
+`finish_run()` keeps the worktree and `feature/phase-NN` for the operator
+to integrate. It takes a `FinishPermit` from `can_finish` when GSD's fresh
+status is `passed`, the Validate agent PASS is recorded on the current
+commit over a clean tree, and any configured review is clean (D-45, D-46,
+55.1 D-22). `can_finish_at_cap` makes a permit with the same Validate
+evidence after the operator approves a blocking review at the cap (55.1 D-15). A permitted finish wins over a late `devflow stop`,
 which then reports that the run had already finished.
 
 ## Configuration
 
-DevFlow has no initialization step. Workflow options remain CLI flags to
-`devflow start` (`crates/devflow-cli/src/main.rs`, `Command::Start`). An
-optional minimal `devflow.toml` contains only reliability knobs:
-`capture_retention` and `external_verify_enabled`.
+`devflow init` (`crates/devflow-cli/src/init.rs`) sets a project up: it commits the
+ignore rules a run needs on the base branch and names that branch in `devflow.toml`.
+Workflow options remain CLI flags to `devflow start` (`crates/devflow-cli/src/main.rs`,
+`Command::Start`). `devflow.toml` can also hold reliability settings and external review
+configuration.
 
 | Flag | Purpose |
 |---|---|
 | `--phase N` | Phase number to work on |
-| `--agent claude\|codex\|opencode` | Agent to launch |
-| `--mode auto\|supervise` | `auto` runs unattended and finishes on a passing Validate (gating only on repeated Validate failure, plus never-silent failure gates); `supervise` also gates every Validate |
+| `--agent claude\|codex\|pi` | Agent to launch |
+| `--mode auto\|supervise` | `auto` can finish after a passing Validate and any configured external review. `supervise` also requires approval to finish |
+| `--reviewers <list>` | Override reviewer names for the run |
+| `--review-rounds <n>` | Override the review round cap for the run |
 | `--no-worktree` | Run in the primary checkout instead of an isolated worktree |
+| `--base <branch>` | Local branch this run forks from and is measured against, instead of the configured base |
 | `--dry-run` | Print the pipeline that would run without launching anything |
 
 `start` removes nothing: over a leftover phase worktree, branch or run state it
@@ -451,7 +465,7 @@ Key modules log via `tracing`'s `info!`/`warn!`/`debug!` macros:
 
 When `DEVFLOW_LOG_FORMAT=json`, each log event is a single JSON line
 containing `timestamp`, `level`, `target`, `fields`, and optional `span`
-information — for machine consumption (e.g. Hermes watching agent output).
+information — for machine consumption (e.g. a tool watching agent output).
 This is a separate stream from `events.jsonl` (append-only workflow events);
 JSON tracing output is DevFlow's own diagnostic logging.
 
@@ -467,7 +481,7 @@ it on), and a value that does not parse is a warning.
 
 ## Extension points — adding an agent
 
-DevFlow supports four agents today (Claude Code, Codex, OpenCode, Pi) through
+DevFlow supports three agents today (Claude Code, Codex, Pi) through
 the modular `AgentDriver` contract; agent-specific code lives only in
 `agents/*.rs` and the targeted result parsing. Adding a backend today is a
 checklist — keep these in sync or tests/builds fail:

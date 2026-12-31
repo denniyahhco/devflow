@@ -4,8 +4,8 @@
 //! Plan → Code → Validate. A passing Validate ends the run.
 //!
 //! - **Plan / Code** launch a coding agent driven by a GSD slash command.
-//! - **Validate** is the gate stage: it may fire a gate to Hermes (the human
-//!   interface) depending on the active [`Mode`](crate::mode::Mode).
+//! - **Validate** is the gate stage: it may fire a gate to a human,
+//!   depending on the active [`Mode`](crate::mode::Mode).
 
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -32,7 +32,7 @@ impl Stage {
         }
     }
 
-    /// Whether this stage fires a gate to Hermes (Validate only).
+    /// Whether this stage fires a gate to a human (Validate only).
     pub fn is_gate(self) -> bool {
         matches!(self, Stage::Validate)
     }

@@ -2,7 +2,7 @@
 //!
 //! Each driver knows how to render a stage prompt for its agent and wrap it
 //! into the CLI's non-interactive launch command. Prompt RENDERING is
-//! driver-owned ([`AgentDriver::render_prompt`]): Claude/OpenCode render the
+//! driver-owned ([`AgentDriver::render_prompt`]): Claude renders the
 //! legacy slash-command text, Codex renders a Codex-native instruction.
 
 use crate::phase_id::PhaseId;
@@ -255,7 +255,7 @@ pub trait AgentDriver {
 }
 
 /// Shared conformance checks every driver's `test_contract` runs (37-04).
-/// A future driver (Antigravity, Hermes) plugs in by passing these — the
+/// A future driver plugs in by passing these — the
 /// extensibility proof CONTEXT D-02 asks for.
 fn contract_checks<D: AgentDriver + ?Sized>(driver: &D) -> Vec<ContractResult> {
     let mut checks = vec![ContractResult {
@@ -307,31 +307,96 @@ fn ask_declarations_agree<D: AgentDriver + ?Sized>(driver: &D) -> bool {
     }
 }
 
+/// The prefix of every [`AgentDriver::health`] error that means the health
+/// probe did not finish within its bound and was killed (#287). A caller that
+/// must tell a hung check from a failed one tests for it with
+/// [`health_check_timed_out`].
+pub const HEALTH_CHECK_TIMED_OUT: &str = "health check timed out";
+
+/// Whether a [`AgentDriver::health`] error `reason` is a probe that timed out
+/// (it starts with [`HEALTH_CHECK_TIMED_OUT`]), as opposed to one that ran and
+/// reported the agent unhealthy (#287).
+pub fn health_check_timed_out(reason: &str) -> bool {
+    reason.starts_with(HEALTH_CHECK_TIMED_OUT)
+}
+
+/// The `health` error for a probe `command` that did not produce output: a
+/// [`HEALTH_CHECK_TIMED_OUT`] message naming the command and the bound when
+/// the bounded probe expired, otherwise the spawn failure. Names only the
+/// command and the bound, never probe output (T-55-09).
+fn health_probe_error(command: &str, error: &std::io::Error) -> String {
+    if error.kind() == std::io::ErrorKind::TimedOut {
+        format!(
+            "{HEALTH_CHECK_TIMED_OUT}: `{command}` did not finish within {}s",
+            probe::PROBE_TIMEOUT.as_secs()
+        )
+    } else if error
+        .get_ref()
+        .is_some_and(|inner| inner.is::<probe::ProbeLeftLiveGroupMember>())
+    {
+        // #584 item 13: the probe ran; it is not ready, not slow.
+        format!("`{command}` exited and left a process of its group running")
+    } else {
+        format!("could not run `{command}`: {error}")
+    }
+}
+
 /// Return the driver for a configured agent kind.
 pub fn driver_for(kind: AgentKind) -> Box<dyn AgentDriver> {
     match kind {
         AgentKind::Claude => Box::new(ClaudeDriver),
         AgentKind::Codex => Box::new(CodexDriver),
-        AgentKind::OpenCode => Box::new(OpenCodeDriver),
         AgentKind::Pi => Box::new(PiDriver),
         AgentKind::Antigravity => Box::new(AntigravityDriver),
-        AgentKind::Hermes => Box::new(HermesDriver),
     }
 }
 
 pub mod antigravity;
 pub mod claude;
 pub mod codex;
-pub mod hermes;
-pub mod opencode;
 pub mod pi;
+mod probe;
 
 pub use antigravity::AntigravityDriver;
 pub use claude::ClaudeDriver;
 pub use codex::CodexDriver;
-pub use hermes::HermesDriver;
-pub use opencode::OpenCodeDriver;
 pub use pi::PiDriver;
+
+/// Writes an executable `program` stub into `dir` that starts `sleep
+/// sleep_secs` in the background, records that child's pid to
+/// `<dir>/<program>.pid` and waits on it, so a health probe of `program` hangs
+/// until it is killed. `dir` gets a `sleep` link because the child tests put
+/// only `dir` on `PATH`.
+#[cfg(test)]
+fn write_hanging_stub(dir: &std::path::Path, program: &str, sleep_secs: u64) {
+    let script = format!(
+        "#!/bin/sh\nsleep {sleep_secs} &\nchild=$!\nprintf '%s\\n' \"$child\" > \"$0.pid\"\nwait \"$child\"\n"
+    );
+    crate::test_support::write_executable(&dir.join(program), &script);
+    let sleep = dir.join("sleep");
+    if !sleep.exists() {
+        // IN-06: the first sleep the host has, as preflight.rs's hung-pi stub does.
+        let target = ["/usr/bin/sleep", "/bin/sleep"]
+            .into_iter()
+            .find(|path| std::path::Path::new(path).exists())
+            .expect("a sleep utility at /usr/bin/sleep or /bin/sleep");
+        std::os::unix::fs::symlink(target, &sleep)
+            .expect("link the required sleep utility into the isolated PATH");
+    }
+}
+
+/// The pid [`write_hanging_stub`]'s `program` recorded for its `sleep` child,
+/// or `None` when that stub never ran.
+#[cfg(test)]
+fn hanging_stub_pid(dir: &std::path::Path, program: &str) -> Option<u32> {
+    let recorded = std::fs::read_to_string(dir.join(format!("{program}.pid"))).ok()?;
+    Some(
+        recorded
+            .trim()
+            .parse()
+            .expect("hanging stub pid is numeric"),
+    )
+}
 
 #[cfg(test)]
 mod tests {
@@ -339,14 +404,141 @@ mod tests {
     use crate::prompt::stage_prompt;
     use crate::stage::Stage;
 
+    /// #287: an expired probe reads as a named timeout that
+    /// `health_check_timed_out` recognises; a spawn failure keeps its
+    /// pre-#287 text and is not a timeout.
+    #[test]
+    fn health_probe_error_names_a_timeout_and_keeps_spawn_errors() {
+        let timed_out = health_probe_error(
+            "pi auth check",
+            &std::io::Error::new(std::io::ErrorKind::TimedOut, "probe did not exit within 5s"),
+        );
+        assert_eq!(
+            timed_out,
+            "health check timed out: `pi auth check` did not finish within 5s"
+        );
+        assert!(health_check_timed_out(&timed_out));
+
+        let missing = health_probe_error(
+            "pi auth check",
+            &std::io::Error::new(std::io::ErrorKind::NotFound, "No such file or directory"),
+        );
+        assert_eq!(
+            missing,
+            "could not run `pi auth check`: No such file or directory"
+        );
+        assert!(!health_check_timed_out(&missing));
+
+        // #584 item 13: a probe that exited with a live group member ran, so it
+        // is neither a timeout nor a failure to run it.
+        let left = health_probe_error(
+            "pi auth check",
+            &std::io::Error::other(probe::ProbeLeftLiveGroupMember),
+        );
+        assert_eq!(
+            left,
+            "`pi auth check` exited and left a process of its group running"
+        );
+        assert!(!health_check_timed_out(&left));
+        assert!(!health_check_timed_out(
+            "no provider credential resolves for provider `google`"
+        ));
+    }
+
+    /// D-17 (#287): with a hanging stub of every agent's launch program on
+    /// `PATH`, every driver's `health` returns within the probe bound plus
+    /// 5 s, and no probe's `sleep` descendant outlives the check. Fails if a
+    /// driver later adds an unbounded probe.
+    #[test]
+    fn every_driver_health_returns_within_the_probe_bound() {
+        const NAME: &str = "agents::tests::every_driver_health_returns_within_the_probe_bound";
+        const KINDS: [AgentKind; 4] = [
+            AgentKind::Claude,
+            AgentKind::Codex,
+            AgentKind::Pi,
+            AgentKind::Antigravity,
+        ];
+        // No wildcard arm: a new `AgentKind` variant fails to compile here
+        // until it is listed, and then belongs in `KINDS` too.
+        for kind in KINDS {
+            match kind {
+                AgentKind::Claude | AgentKind::Codex | AgentKind::Pi | AgentKind::Antigravity => {}
+            }
+        }
+        // The drivers whose health runs their program as a bounded probe; the
+        // others check only that it is on `PATH`, so their stub never runs.
+        const PROBED: [AgentKind; 1] = [AgentKind::Pi];
+        // The program each driver launches: the expression the CLI's
+        // `preflight::agent_program` wraps.
+        let program = |kind: AgentKind| driver_for(kind).build_command(PhaseId::new(0), "", &[]).0;
+
+        if crate::test_support::in_child_test(NAME) {
+            let bound = probe::PROBE_TIMEOUT + std::time::Duration::from_secs(5);
+            for kind in KINDS {
+                let state = crate::state::State::new(
+                    PhaseId::new(0),
+                    kind,
+                    crate::mode::Mode::Auto,
+                    PathBuf::from("/tmp"),
+                );
+                let started = std::time::Instant::now();
+                let health = driver_for(kind).health(&state);
+                assert!(
+                    started.elapsed() < bound,
+                    "{kind:?} health (`{}`) must return within {bound:?}, took {:?}",
+                    program(kind),
+                    started.elapsed()
+                );
+                // #584 item 15: a driver that probes its program reports the hung
+                // probe as a named timeout, so the bound is what ended it.
+                if PROBED.contains(&kind) {
+                    let error = health.expect_err("a hung probe is not healthy");
+                    assert!(
+                        health_check_timed_out(&error.to_string()),
+                        "{kind:?}: {error}"
+                    );
+                }
+            }
+            return;
+        }
+
+        let stub_dir = tempfile::tempdir().expect("create stub dir");
+        for kind in KINDS {
+            write_hanging_stub(stub_dir.path(), program(kind), 60);
+        }
+        let output = crate::test_support::run_test_in_child(
+            NAME,
+            stub_dir.path(),
+            &[("PI_CODING_AGENT_DIR", stub_dir.path().as_os_str())],
+        );
+        crate::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
+        for kind in KINDS {
+            // #584 item 15: a probed driver's stub must have run, or the bound
+            // above was never exercised for it. Any other driver whose stub ran
+            // is checked too, so a probe added later cannot leak its descendant
+            // (re-review 2).
+            let Some(pid) = hanging_stub_pid(stub_dir.path(), program(kind)) else {
+                assert!(
+                    !PROBED.contains(&kind),
+                    "{kind:?}'s stub never ran: no probe was bounded"
+                );
+                continue;
+            };
+            // SIGKILL returning does not mean the target is gone yet (999.232).
+            crate::test_support::wait_until(
+                std::time::Duration::from_secs(2),
+                &format!("{kind:?}'s timed-out probe descendant {pid} to be gone"),
+                || !crate::agent::agent_running(pid),
+            );
+        }
+    }
+
     #[test]
     fn driver_for_returns_correct_names() {
         assert_eq!(driver_for(AgentKind::Claude).name(), "Claude Code");
         assert_eq!(driver_for(AgentKind::Codex).name(), "OpenAI Codex");
-        assert_eq!(driver_for(AgentKind::OpenCode).name(), "OpenCode");
         assert_eq!(driver_for(AgentKind::Pi).name(), "Pi");
         assert_eq!(driver_for(AgentKind::Antigravity).name(), "Antigravity");
-        assert_eq!(driver_for(AgentKind::Hermes).name(), "Hermes");
     }
 
     /// 37-02: the drivers reproduce the legacy adapter byte-for-byte (the shim
@@ -365,16 +557,6 @@ mod tests {
         );
         assert_eq!(
             ClaudeDriver.render_prompt(&intent),
-            crate::prompt::render_claude_style(&intent)
-        );
-
-        // OpenCode (43-01): headless `run <prompt> --auto --format json` +
-        // byte-identical legacy prompt (D-02 unchanged by the argv update).
-        let (program, args) = OpenCodeDriver.build_command(PhaseId::new(7), "x", &[]);
-        assert_eq!(program, "opencode");
-        assert_eq!(args, ["run", "x", "--auto", "--format", "json"]);
-        assert_eq!(
-            OpenCodeDriver.render_prompt(&intent),
             crate::prompt::render_claude_style(&intent)
         );
     }
@@ -420,13 +602,11 @@ mod tests {
     /// declares the Plan interactivity requirement.
     #[test]
     fn every_driver_passes_the_conformance_suite() {
-        let drivers: [Box<dyn AgentDriver>; 6] = [
+        let drivers: [Box<dyn AgentDriver>; 4] = [
             Box::new(ClaudeDriver),
             Box::new(CodexDriver),
-            Box::new(OpenCodeDriver),
             Box::new(PiDriver),
             Box::new(AntigravityDriver),
-            Box::new(HermesDriver),
         ];
         for driver in &drivers {
             let results = driver.test_contract();
@@ -449,14 +629,13 @@ mod tests {
     /// F6: the Antigravity enrollment is PROVEN by a uniquely-named test —
     /// the generic `conformance` filter matched two pre-existing tests and
     /// would pass with zero Antigravity code, so the enrollment needed a name
-    /// that can only match this one. Asserts the hardcoded array is now 5
-    /// drivers AND that the Antigravity driver passes all 7 contract checks.
+    /// that can only match this one. Asserts the hardcoded array holds the
+    /// Antigravity driver AND that the Antigravity driver passes all 7 contract checks.
     #[test]
     fn antigravity_conformance_enrollment() {
-        let drivers: [Box<dyn AgentDriver>; 5] = [
+        let drivers: [Box<dyn AgentDriver>; 4] = [
             Box::new(ClaudeDriver),
             Box::new(CodexDriver),
-            Box::new(OpenCodeDriver),
             Box::new(PiDriver),
             Box::new(AntigravityDriver),
         ];
@@ -477,47 +656,7 @@ mod tests {
                 result.name
             );
         }
-        // The whole suite still passes with the 5th driver present.
-        for driver in &drivers {
-            assert!(
-                driver.test_contract().iter().all(|r| r.passed),
-                "{} must pass the shared conformance suite",
-                driver.name()
-            );
-        }
-    }
-
-    /// Phase 42 Task 2 (D-06): the Hermes enrollment is PROVEN by a uniquely-named test.
-    /// Asserts the hardcoded array is now 6 drivers AND that the Hermes driver
-    /// passes all 7 contract checks.
-    #[test]
-    fn hermes_conformance_enrollment() {
-        let drivers: [Box<dyn AgentDriver>; 6] = [
-            Box::new(ClaudeDriver),
-            Box::new(CodexDriver),
-            Box::new(OpenCodeDriver),
-            Box::new(PiDriver),
-            Box::new(AntigravityDriver),
-            Box::new(HermesDriver),
-        ];
-        let hermes = drivers
-            .iter()
-            .find(|d| d.name() == "Hermes")
-            .expect("the Hermes driver must be enrolled in the shared suite");
-        let results = hermes.test_contract();
-        assert_eq!(
-            results.len(),
-            6,
-            "1 name + 3 per-stage DEVFLOW_RESULT prompts + 1 program + 1 ask declaration"
-        );
-        for result in &results {
-            assert!(
-                result.passed,
-                "Hermes failed conformance case {:?}",
-                result.name
-            );
-        }
-        // The whole suite still passes with the 6th driver present.
+        // The whole suite still passes with the Antigravity driver present.
         for driver in &drivers {
             assert!(
                 driver.test_contract().iter().all(|r| r.passed),
@@ -550,7 +689,7 @@ mod tests {
     }
 
     /// D-02: every driver's ask declaration is part of the conformance suite.
-    /// claude and codex register the server; the other four refuse, with the
+    /// claude, codex and pi register the server; antigravity refuses, with the
     /// same text from the support query and the wiring, naming the driver and
     /// `devflow_ask`.
     #[test]
@@ -567,10 +706,8 @@ mod tests {
         for kind in [
             AgentKind::Claude,
             AgentKind::Codex,
-            AgentKind::OpenCode,
             AgentKind::Pi,
             AgentKind::Antigravity,
-            AgentKind::Hermes,
         ] {
             let driver = driver_for(kind);
             let name = driver.name();
@@ -614,10 +751,8 @@ mod tests {
         for kind in [
             AgentKind::Claude,
             AgentKind::Codex,
-            AgentKind::OpenCode,
             AgentKind::Pi,
             AgentKind::Antigravity,
-            AgentKind::Hermes,
         ] {
             let driver = driver_for(kind);
             let Ok(wiring) = driver.ask_wiring(&reg) else {
@@ -709,21 +844,15 @@ mod tests {
         );
     }
 
-    /// The shared-prompt invariant is retired (999.31 / 37-01): Claude and
-    /// OpenCode still render byte-identical legacy text, but Codex now renders
-    /// a Codex-native instruction instead of the shared `/gsd-*` slash command.
+    /// The shared-prompt invariant is retired (999.31 / 37-01): Claude still
+    /// renders the legacy text byte-for-byte, but Codex now renders a
+    /// Codex-native instruction instead of the shared `/gsd-*` slash command.
     #[test]
-    fn claude_and_opencode_stay_identical_but_codex_renders_native() {
+    fn claude_keeps_the_legacy_text_but_codex_renders_native() {
         let intent = crate::prompt::StageIntent::for_stage(Stage::Code, PhaseId::new(7));
         let claude = driver_for(AgentKind::Claude).render_prompt(&intent);
-        let opencode = driver_for(AgentKind::OpenCode).render_prompt(&intent);
         let codex = driver_for(AgentKind::Codex).render_prompt(&intent);
 
-        // Claude/OpenCode: byte-identical legacy text (zero regression).
-        assert_eq!(
-            claude, opencode,
-            "Claude and OpenCode must stay byte-identical after the migration"
-        );
         assert_eq!(
             claude,
             stage_prompt(Stage::Code, PhaseId::new(7)),
@@ -804,15 +933,6 @@ mod tests {
         assert!(joined.contains("--json"));
     }
 
-    #[test]
-    fn opencode_wraps_prompt_in_run() {
-        let prompt = stage_prompt(Stage::Code, PhaseId::new(7));
-        let (program, args) =
-            driver_for(AgentKind::OpenCode).build_command(PhaseId::new(7), &prompt, &[]);
-        assert_eq!(program, "opencode");
-        assert_eq!(args, ["run", prompt.as_str(), "--auto", "--format", "json"]);
-    }
-
     /// 13-06 dogfood regression (Codex leg): linked-worktree git metadata
     /// lives under the main repo's `.git/` — outside the workspace-write
     /// sandbox — and Codex read-only-mounts the cwd's resolved git dir, so
@@ -852,21 +972,16 @@ mod tests {
         assert!(env.contains(&("GIT_CONFIG_KEY_0".into(), "commit.gpgsign".into())));
         assert!(env.contains(&("GIT_CONFIG_KEY_1".into(), "tag.gpgsign".into())));
         assert!(driver_for(AgentKind::Claude).environment().is_empty());
-        assert!(driver_for(AgentKind::OpenCode).environment().is_empty());
+        assert!(driver_for(AgentKind::Pi).environment().is_empty());
     }
 
     /// D-13: `preflight`'s default body is `Ok(())` for every built-in
     /// adapter — none of Claude/Codex override it in Phase 17 (no
     /// reviewer-set storage exists yet in `state.rs`/`config.rs`, review
-    /// consensus #6). OpenCode is deliberately excluded here as of Phase 43
-    /// (43-02, OPCD-03/D-07): `OpenCodeDriver::health` now does a real
-    /// `Command::new("opencode")` credential check, so asserting on it in
-    /// this shared test would spawn the operator's real `opencode` binary on
-    /// every `cargo test` run (non-hermetic) and fail outright on any
-    /// machine/CI runner without OpenCode credentials configured (RESEARCH
-    /// Pitfall 4). OpenCode's own `health` behavior is covered by
-    /// `opencode.rs`'s `#[cfg(test)] mod tests` using the stub-binary
-    /// pattern instead.
+    /// consensus #6). A driver whose `health` runs its own CLI as a probe
+    /// (pi) is left out: asserting on it here would spawn the
+    /// operator's real binary on every test run. Those are covered in the
+    /// driver's own tests with a stub binary.
     #[test]
     fn default_preflight_is_ok_for_built_in_adapters() {
         let state = crate::state::State::new(

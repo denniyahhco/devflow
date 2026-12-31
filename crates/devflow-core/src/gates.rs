@@ -1,7 +1,7 @@
-//! Gate file protocol — the handoff between DevFlow and a human (via Hermes).
+//! Gate file protocol — the handoff between DevFlow and a human.
 //!
 //! A *gate* is a pause point where DevFlow writes a request to
-//! `.devflow/gates/` and waits for a human (or the Hermes cron poller) to drop
+//! `.devflow/gates/` and waits for a human to drop
 //! a response file. Phase and stage are a gate's location; its gate id, fresh for
 //! every gate opened, is its identity. The protocol is:
 //!
@@ -181,7 +181,7 @@ pub struct GateResponse {
     /// Optional free-text note (e.g. what to fix on a rejection).
     #[serde(default)]
     pub note: Option<String>,
-    /// Who responded (human name, or "hermes").
+    /// Who responded: a name the answering side gives.
     #[serde(default)]
     pub responded_by: Option<String>,
 }
@@ -676,7 +676,7 @@ impl Gates {
             stage,
             &GateId::new(),
             label.into(),
-            context,
+            context.into(),
             None,
         )
     }
@@ -697,12 +697,30 @@ impl Gates {
         label: impl Into<GateLabel>,
         context: &str,
     ) -> Result<(OpenedGate, WaiterRegistration), GateError> {
+        Self::open_registered_with_approve_clause(project_root, phase, stage, label, context, None)
+    }
+
+    /// [`open_registered`](Self::open_registered), the gate file also carrying
+    /// `approve_clause`, what an approve of this gate does in a few words, under
+    /// a top-level key of that name, published in the same atomic write (Phase
+    /// 56 D-22). [`approve_clause_from_gate_text`] reads it back.
+    pub fn open_registered_with_approve_clause(
+        project_root: &Path,
+        phase: PhaseId,
+        stage: Stage,
+        label: impl Into<GateLabel>,
+        context: &str,
+        approve_clause: Option<&str>,
+    ) -> Result<(OpenedGate, WaiterRegistration), GateError> {
         Self::open_registered_with_hooks(
             project_root,
             phase,
             stage,
             label.into(),
-            context,
+            GateText {
+                context,
+                approve_clause,
+            },
             || {},
             || {},
         )
@@ -716,7 +734,7 @@ impl Gates {
         phase: PhaseId,
         stage: Stage,
         kind: GateLabel,
-        context: &str,
+        text: GateText<'_>,
         before_publish: impl FnOnce(),
         after_publish: impl FnOnce(),
     ) -> Result<(OpenedGate, WaiterRegistration), GateError> {
@@ -724,7 +742,7 @@ impl Gates {
         let registration = Self::register_waiter(project_root, phase, stage, &gate_id)?;
         before_publish();
         let opened =
-            match Self::open_gate_as(project_root, phase, stage, &gate_id, kind, context, None) {
+            match Self::open_gate_as(project_root, phase, stage, &gate_id, kind, text, None) {
                 Ok(opened) => opened,
                 Err(error) => {
                     registration.finish();
@@ -754,7 +772,7 @@ impl Gates {
             stage,
             &gate_id,
             GateKind::StageFailure.into(),
-            context,
+            context.into(),
             None,
         )?;
         after_publish();
@@ -771,15 +789,15 @@ impl Gates {
         stage: Stage,
         gate_id: &GateId,
         kind: GateLabel,
-        context: &str,
-        question: Option<&QuestionSpec>,
+        text: GateText<'_>,
+        question: Option<PublishedQuestion<'_>>,
     ) -> Result<OpenedGate, GateError> {
         let _lock = gate_lock(project_root, phase)?;
         let (_, _, disposal) =
             Self::set_aside_stage_answers(project_root, phase, stage, &mut |_| {});
         disposal?;
         let opened =
-            Self::write_gate_file(project_root, phase, stage, gate_id, kind, context, question)?;
+            Self::write_gate_file(project_root, phase, stage, gate_id, kind, text, question)?;
         consume_preanswer(project_root, phase, stage, gate_id)?;
         Ok(opened)
     }
@@ -794,6 +812,19 @@ impl Gates {
         stage: Stage,
         spec: &QuestionSpec,
     ) -> Result<(OpenedGate, WaiterRegistration), GateError> {
+        Self::open_question_registered_with(project_root, phase, stage, spec, None)
+    }
+
+    /// [`open_question_registered`](Self::open_question_registered), the gate
+    /// file also carrying the question's `auto_answer` object under a top-level
+    /// key of that name, published in the same atomic write (Phase 55.2 D-16).
+    pub fn open_question_registered_with(
+        project_root: &Path,
+        phase: PhaseId,
+        stage: Stage,
+        spec: &QuestionSpec,
+        auto_answer: Option<&serde_json::Value>,
+    ) -> Result<(OpenedGate, WaiterRegistration), GateError> {
         let gate_id = GateId::new();
         let registration = Self::register_waiter(project_root, phase, stage, &gate_id)?;
         let context = crate::question::render_question_context(spec);
@@ -803,8 +834,8 @@ impl Gates {
             stage,
             &gate_id,
             GateKind::Question.into(),
-            &context,
-            Some(spec),
+            context.as_str().into(),
+            Some(PublishedQuestion { spec, auto_answer }),
         ) {
             Ok(opened) => opened,
             Err(error) => {
@@ -813,6 +844,28 @@ impl Gates {
             }
         };
         Ok((opened, registration))
+    }
+
+    /// The `auto_answer` object the stage's gate file carries, when that file is
+    /// the gate `expected_gate_id`; `None` for another gate, no gate file, or a
+    /// gate without the object. The id and the object come from one read, so
+    /// the object is never another gate's.
+    pub fn read_question_auto_answer_for_gate(
+        project_root: &Path,
+        phase: PhaseId,
+        stage: Stage,
+        expected_gate_id: &str,
+    ) -> Result<Option<serde_json::Value>, GateError> {
+        match std::fs::read_to_string(Self::gate_path(project_root, phase, stage)) {
+            Ok(contents) => {
+                let snapshot = serde_json::from_str::<AutoAnswerSnapshot>(&contents)?;
+                Ok(snapshot
+                    .auto_answer
+                    .filter(|_| snapshot.gate_id == expected_gate_id))
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+        }
     }
 
     /// The question spec the stage's gate file carries, or `None` when there is
@@ -1806,21 +1859,22 @@ impl Gates {
         Self::open_gate(project_root, phase, stage, kind, context).map(|gate| gate.path)
     }
 
-    /// Write a gate file under `gate_id`, with `question` under its own top-level
-    /// key when there is one. Disposes of nothing.
+    /// Write a gate file under `gate_id`, with `text`'s approve clause and
+    /// `question`'s spec and auto-answer object under their own top-level keys
+    /// when there are any. Disposes of nothing.
     fn write_gate_file(
         project_root: &Path,
         phase: PhaseId,
         stage: Stage,
         gate_id: &GateId,
         label: GateLabel,
-        context: &str,
-        question: Option<&QuestionSpec>,
+        text: GateText<'_>,
+        question: Option<PublishedQuestion<'_>>,
     ) -> Result<OpenedGate, GateError> {
         let gate = GateFile {
             phase,
             stage,
-            context: context.to_string(),
+            context: text.context.to_string(),
             timestamp: unix_now(),
             gate_id: gate_id.to_string(),
             gate_kind: Some(label.kind),
@@ -1831,7 +1885,9 @@ impl Gates {
         info!("writing gate {} for phase {phase}", stage);
         let body = WithQuestion {
             gate: &gate,
-            question,
+            question: question.map(|published| published.spec),
+            auto_answer: question.and_then(|published| published.auto_answer),
+            approve_clause: text.approve_clause,
         };
         write_atomic(&path, &serde_json::to_string_pretty(&body)?)?;
         Ok(OpenedGate {
@@ -2670,14 +2726,70 @@ const REASON_LEGACY_UNKEYED: &str = "legacy_unkeyed";
 /// The label of a quarantined body that names no usable gate id.
 const NO_GATE_ID_LABEL: &str = "noid";
 
-/// A gate file as written: the [`GateFile`], plus a question gate's spec under
-/// its own key. A reader of [`GateFile`] ignores the extra key.
+/// What a question gate's file carries besides the [`GateFile`].
+#[derive(Clone, Copy)]
+struct PublishedQuestion<'a> {
+    spec: &'a QuestionSpec,
+    auto_answer: Option<&'a serde_json::Value>,
+}
+
+/// The text a gate opens with: its context, and what an approve does in a few
+/// words, which has a key of its own (Phase 56 D-22).
+#[derive(Clone, Copy)]
+struct GateText<'a> {
+    context: &'a str,
+    approve_clause: Option<&'a str>,
+}
+
+impl<'a> From<&'a str> for GateText<'a> {
+    fn from(context: &'a str) -> Self {
+        Self {
+            context,
+            approve_clause: None,
+        }
+    }
+}
+
+/// A gate file as written: the [`GateFile`], plus a question gate's spec and
+/// its auto-answer object and a verification gate's short approve clause, each
+/// under its own key. A reader of [`GateFile`] ignores the extra keys.
 #[derive(Serialize)]
 struct WithQuestion<'a> {
     #[serde(flatten)]
     gate: &'a GateFile,
     #[serde(skip_serializing_if = "Option::is_none")]
     question: Option<&'a QuestionSpec>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    auto_answer: Option<&'a serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    approve_clause: Option<&'a str>,
+}
+
+/// The `gate_id` and `auto_answer` keys of a gate file, read together.
+#[derive(Deserialize)]
+struct AutoAnswerSnapshot {
+    gate_id: String,
+    #[serde(default)]
+    auto_answer: Option<serde_json::Value>,
+}
+
+/// What an approve of a gate does in a few words, from `text`, the content of
+/// its gate file: the `approve_clause` key
+/// [`Gates::open_registered_with_approve_clause`] writes. `None` for a gate
+/// without the key, an older binary's included, and for text that does not
+/// parse. It takes the text so a caller that already read the file gets the gate
+/// and its clause from one read (Phase 56 D-22).
+pub fn approve_clause_from_gate_text(text: &str) -> Option<String> {
+    serde_json::from_str::<ApproveClauseKey>(text)
+        .ok()?
+        .approve_clause
+}
+
+/// The `approve_clause` key of a gate file, read on its own.
+#[derive(Deserialize)]
+struct ApproveClauseKey {
+    #[serde(default)]
+    approve_clause: Option<String>,
 }
 
 /// The `question` key of a gate file, read on its own.
@@ -2799,6 +2911,118 @@ fn unix_secs() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Phase 55.2 D-16: the auto-answer object is published in the gate file
+    /// under its own key, and read back only for the gate it was written for.
+    #[test]
+    fn a_question_gate_publishes_its_auto_answer_outcome() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5521);
+        let stage = Stage::Code;
+        let spec = QuestionSpec {
+            question_id: crate::question::new_question_id(),
+            question: "Pick a layout".to_string(),
+            options: vec![crate::question::QuestionOption {
+                id: "flat".to_string(),
+                label: "Flat".to_string(),
+                description: None,
+            }],
+            context: None,
+            kind: crate::question::QuestionKind::Decision,
+            recommended: None,
+        };
+        let object = serde_json::json!({
+            "outcome": "escalated", "reason": "material_impact", "impact": 0.9,
+        });
+        let read = |gate_id: &str| {
+            Gates::read_question_auto_answer_for_gate(root, phase, stage, gate_id).unwrap()
+        };
+        assert_eq!(read("absent"), None, "no gate file, no object");
+
+        let (opened, registration) =
+            Gates::open_question_registered_with(root, phase, stage, &spec, Some(&object)).unwrap();
+        let text = std::fs::read_to_string(&opened.path).unwrap();
+        assert_eq!(read(opened.gate_id.as_str()), Some(object), "{text}");
+        assert_eq!(read("another-gate"), None, "{text}");
+        assert_eq!(
+            Gates::read_question(root, phase, stage).unwrap(),
+            Some(spec.clone()),
+            "{text}"
+        );
+        let gate: GateFile = serde_json::from_str(&text).unwrap();
+        assert_eq!(gate.gate_id, opened.gate_id.as_str(), "{text}");
+        registration.finish();
+
+        let (plain, registration) =
+            Gates::open_question_registered(root, phase, stage, &spec).unwrap();
+        let text = std::fs::read_to_string(&plain.path).unwrap();
+        assert_eq!(read(plain.gate_id.as_str()), None, "{text}");
+        assert!(!text.contains("auto_answer"), "{text}");
+        registration.finish();
+    }
+
+    /// Phase 56 D-22: the short approve clause is published in the gate file's
+    /// own write, under its own key, and read back from the file's text. A file
+    /// with the key still parses as a `GateFile`. Controls: a gate opened without
+    /// one carries no key, and a file as an older binary wrote it, or one that
+    /// does not parse, reads as `None`.
+    #[test]
+    fn approve_clause_is_stored_beside_the_gate_and_read_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, phase, stage) = (dir.path(), PhaseId::new(5604), Stage::Validate);
+        let label = GateLabel {
+            kind: GateKind::GapsFound,
+            gsd_status: Some(crate::gsd_reader::GsdStatus::GapsFound),
+            not_before: None,
+        };
+        let clause = "approve does \"this\"; it does not do that";
+
+        let (opened, registration) = Gates::open_registered_with_approve_clause(
+            root,
+            phase,
+            stage,
+            label,
+            "the context",
+            Some(clause),
+        )
+        .unwrap();
+        let text = std::fs::read_to_string(&opened.path).unwrap();
+        assert_eq!(
+            approve_clause_from_gate_text(&text).as_deref(),
+            Some(clause),
+            "{text}"
+        );
+        let raw: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            raw["approve_clause"], clause,
+            "its own top-level key: {text}"
+        );
+        let gate: GateFile = serde_json::from_str(&text).unwrap();
+        assert_eq!(gate.gate_id, opened.gate_id.as_str(), "{text}");
+        assert_eq!(gate.context, "the context", "{text}");
+        assert_eq!(gate.gate_kind, Some(GateKind::GapsFound), "{text}");
+        registration.finish();
+
+        for through_plain_open in [true, false] {
+            let (opened, registration) = if through_plain_open {
+                Gates::open_registered(root, phase, stage, label, "the context")
+            } else {
+                let context = "the context";
+                Gates::open_registered_with_approve_clause(root, phase, stage, label, context, None)
+            }
+            .unwrap();
+            let text = std::fs::read_to_string(&opened.path).unwrap();
+            assert!(!text.contains("approve_clause"), "{text}");
+            assert_eq!(approve_clause_from_gate_text(&text), None, "{text}");
+            registration.finish();
+        }
+
+        let older = r#"{"phase":5604,"stage":"validate","context":"c","timestamp":"1","gate_id":"g","gate_kind":"gaps_found"}"#;
+        serde_json::from_str::<GateFile>(older).expect("control: an older gate file parses");
+        assert_eq!(approve_clause_from_gate_text(older), None);
+        assert_eq!(approve_clause_from_gate_text("{ torn"), None);
+    }
 
     /// Phase 53: a question gate publishes its spec under the `question` key,
     /// and the spec survives the answer and the claim, neither of which
@@ -6598,7 +6822,7 @@ mod tests {
             phase,
             stage,
             GateKind::StageFailure.into(),
-            "ctx",
+            "ctx".into(),
             || {},
             || shipped_read = Some(answer_if_registered(shipped.path(), phase, stage)),
         )
@@ -6660,7 +6884,7 @@ mod tests {
                 phase,
                 stage,
                 GateKind::StageFailure.into(),
-                "ctx",
+                "ctx".into(),
                 || kill_at(BEFORE_PUBLISH),
                 || kill_at(AFTER_PUBLISH),
             );
@@ -6726,7 +6950,7 @@ mod tests {
             phase,
             stage,
             GateKind::StageFailure.into(),
-            "ctx",
+            "ctx".into(),
             || registered_at_publish = Some(waiter_files(dir.path()).len()),
             || panic!("the publish must fail"),
         );

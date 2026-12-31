@@ -8,7 +8,7 @@
 //!
 //! Every line carries `v`, `ts` (unix seconds), `phase`, and `event`; the
 //! remaining fields are kind-specific. The log exists so any frontend (TUI,
-//! Hermes plugin, web) can observe a running loop by tailing one file instead
+//! plugin, web) can observe a running loop by tailing one file instead
 //! of integrating with DevFlow internals — it is the read side of the gate
 //! notify hook's push side.
 //!

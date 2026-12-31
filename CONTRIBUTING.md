@@ -9,11 +9,15 @@ git clone https://github.com/denniyahh/devflow.git
 cd devflow
 cargo build
 scripts/install-nextest.sh   # the pinned, checksum-verified cargo-nextest the gate runs
-scripts/check.sh test        # the gate: cargo nextest run --workspace, then the doctests
+scripts/check.sh test        # the gate: the source scans, cargo nextest run --workspace, then the doctests
 ```
 
 The gate runs every test in its own process under cargo-nextest. Plain `cargo test` is still a
 valid local runner, but it is not the gate: it shares one process per test binary.
+
+`scripts/check.sh scans` runs the main tests that compare the source tree with hand-kept lists, and those tests' own
+tests. Run it before a commit: a change in one file can fail such a test in another. The gate runs them first and
+stops if one fails.
 
 Flaky tests are measured with `scripts/flake-loop.sh`, which repeats one named test a counted number of times under a
 pinned load and a wall-time cap and writes a one-line result, and `scripts/flake-campaign.sh`, which runs a queue of
@@ -21,6 +25,11 @@ such loops detached, one at a time, each capped from its start, and gates on the
 the pinned image goes through `scripts/check-in-container.sh exec <command> [args...]`: the gate's image, mounts, CPU
 pin, lock and nextest install, run in a container named by `FLAKE_CONTAINER_NAME` (`devflow-flake-…`), with every
 `FLAKE_*` variable forwarded and the `FLAKE_SCRATCH` directory mounted at its own path.
+
+A `scripts/check-in-container.sh` container may use 8 GB of memory and no swap, where Docker can enforce it. A run that
+needs more is killed, and the output says `OUT OF MEMORY`. Set `DEVFLOW_CI_MEMORY=12g` for a higher cap, or `DEVFLOW_CI_MEMORY=none` for no cap. If a `buildq`
+command is on `PATH`, the check waits there for its turn among the machine's other builds first; `BUILDQ=off` skips that,
+and a flake row (`exec`) never waits there.
 
 ### Pre-push hook (optional, recommended)
 
@@ -157,7 +166,7 @@ environment without installing Rust locally.
 # Build
 cargo build
 
-# Run all tests the way the gate does (cargo nextest run --workspace + doctests)
+# Run all tests the way the gate does (source scans, cargo nextest run --workspace, doctests)
 scripts/check.sh test
 
 # Quick local run (needs scripts/install-nextest.sh once; plain `cargo test` also works)
@@ -213,7 +222,7 @@ The default shared branches contain **only** source code, tests, documentation, 
 - **Pre-commit & Pre-push guards (enforced)**: `scripts/hooks/pre-commit` and `scripts/hooks/pre-push` actively refuse commits and pushes that contain personal artifacts (`.agents/`, `.codex/`, `.claude/`, `.planning/`, `.gsd/`, `.mcp.json`, `CLAUDE.md`, `skills/`) on any non-workspace branch.
 
 ### 2. Personal Workspace Branches (`workspace/<handle>`)
-If you use AI agent harnesses (Claude Code, Codex, Antigravity, Hermes), custom MCP servers, or local workflow planners (GSD), keep them versioned on a personal workspace branch:
+If you use AI agent harnesses (Claude Code, Codex, Antigravity), custom MCP servers, or local workflow planners (GSD), keep them versioned on a personal workspace branch:
 
 - Name your branch after your GitHub handle (e.g. `workspace/<handle>` or `personal/<handle>`).
 - You can commit your agent definitions, custom prompts, skills, and planning dossiers to your workspace branch and push it to GitHub so your environment is accessible anywhere.
@@ -301,7 +310,7 @@ crates/
 **Required checks** — a PR must pass all five CI jobs before it can merge
 (mirrors [`.github/workflows/ci.yml`](.github/workflows/ci.yml) and [`.github/workflows/devcontainer.yml`](.github/workflows/devcontainer.yml)):
 
-- `scripts/check.sh test` (`cargo nextest run --workspace` with `--retries 0`, then `cargo test --workspace --doc`)
+- `scripts/check.sh test` (the source scans, `cargo nextest run --workspace` with `--retries 0`, then `cargo test --workspace --doc`)
 - `cargo clippy --workspace --all-targets -- -D warnings`
 - `cargo fmt --check`
 - `Build + test in devcontainer`
@@ -324,7 +333,7 @@ it never skips. The pre-push hook runs it on the host after the container
 gate, and CI's advisory `service` job runs it on a hosted VM.
 
 Ordinary code contributions need no agent credentials or API keys — the build
-and the full test suite run offline. Agent CLIs (Claude, Codex, OpenCode) are
+and the full test suite run offline. Agent CLIs (Claude, Codex, Pi) are
 only needed to exercise `devflow start` against a live agent, not to build,
 test, or pass CI.
 
@@ -542,7 +551,7 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for design documentation.
 
 ### Adding a New Agent
 
-DevFlow supports four agents today (Claude Code, Codex, OpenCode, Pi) through the
+DevFlow supports three agents today (Claude Code, Codex, Pi) through the
 modular `AgentDriver` contract; agent-specific code lives only under
 `crates/devflow-core/src/agents/`. Adding a backend today is
 a short checklist — keep these in sync or tests/builds fail:

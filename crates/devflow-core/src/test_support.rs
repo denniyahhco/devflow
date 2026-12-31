@@ -939,6 +939,77 @@ pub fn jev_answer(model: &str, accept: f64, choice: &str, probabilities: &[(&str
     .to_string()
 }
 
+/// A Jev reply to an impact request, in the live shape of a two-level `score`
+/// answer: `score` is the probability of level 1.
+pub fn jev_impact_answer(model: &str, score: f64) -> String {
+    serde_json::json!({
+        "model": model,
+        "answers": {
+            "impact": {
+                "type": "score",
+                "score": score,
+                "confidence": score.max(1.0 - score),
+                "legend": {"0": "not at all", "1": "materially"},
+                "probabilities": {"0": 1.0 - score, "1": score},
+            },
+        },
+        "usage": {"input_tokens": 120, "output_tokens": 4},
+    })
+    .to_string()
+}
+
+/// A live Claude `rate_limit_event`, committed byte for byte (D-14).
+///
+/// Source: line 11 of
+/// `.planning/milestones/v2.8.0-phases/44-codex-end-to-end-verification/44-evidence/dogfood-run-01-define-stdout.jsonl`,
+/// copied with `sed -n 11p` on 2026-12-15. Its `rate_limit_info.status` is
+/// `allowed_warning`, it carries `utilization` and `unifiedWindows`, and its
+/// top-level keys are `type`, `rate_limit_info`, `uuid` and `session_id`.
+/// `.planning/` is absent on `develop`, so tests read this copy, never the
+/// source.
+///
+/// Do not edit the fixture to make a test pass: it is the evidence of the live
+/// shape, and a test that disagrees with it is the thing to fix.
+pub const LIVE_RATE_LIMIT_EVENT_PHASE44: &str =
+    include_str!("../tests/fixtures/rate-limit-events/phase44-allowed-warning.jsonl");
+
+/// A newer live Claude `rate_limit_event` whose `unifiedWindows` entries carry
+/// their own `status`, committed byte for byte (D-14, operator answer Q7).
+///
+/// Source: line 21 of the main checkout's `.devflow/phase-53.2-stdout`
+/// (gitignored, so local only), copied with `sed -n 21p` on 2026-12-15. Its
+/// top-level keys are the phase 44 line's: `type`, `rate_limit_info`, `uuid`
+/// and `session_id` (no `written_at`). Its `rate_limit_info.status` is
+/// `allowed`, and it also carries the `overageStatus: "rejected"` trap.
+///
+/// Do not edit the fixture to make a test pass.
+pub const LIVE_RATE_LIMIT_EVENT_WINDOW_STATUS: &str =
+    include_str!("../tests/fixtures/rate-limit-events/windows-with-status.jsonl");
+
+/// A quota denial in the live event shape: `live` (one of the committed live
+/// lines above) with only `rate_limit_info.status` set to `rejected`, and
+/// `rate_limit_info.resetsAt` set when `resets_at` is `Some`.
+///
+/// Every denial fixture is synthetic in its status: no real `rejected` event
+/// exists in the local captures, so the shape of a real one is unverified.
+/// Nested `unifiedWindows.*.status` fields are left as captured.
+///
+/// # Panics
+/// When `live` is not a JSON object with a `rate_limit_info` object.
+pub fn live_shape_denial_event(live: &str, resets_at: Option<i64>) -> String {
+    let mut event: serde_json::Value =
+        serde_json::from_str(live).expect("a live rate_limit_event line is JSON");
+    let info = event
+        .get_mut("rate_limit_info")
+        .and_then(serde_json::Value::as_object_mut)
+        .expect("a live rate_limit_event carries a rate_limit_info object");
+    info.insert("status".to_owned(), serde_json::json!("rejected"));
+    if let Some(resets_at) = resets_at {
+        info.insert("resetsAt".to_owned(), serde_json::json!(resets_at));
+    }
+    serde_json::to_string(&event).expect("a JSON value serializes")
+}
+
 // ## Why there is no in-process absent-`git` harness in THIS crate
 //
 // 35-01 planned one empty-`PATH` guard per crate, so that criterion 6's tests
@@ -1693,6 +1764,12 @@ mod tests {
     /// fixed fragment of the line, why the site cannot go through `write_executable`).
     const KEPT_PERMISSION_SETTERS: &[(&str, &str, &str)] = &[
         (
+            "crates/devflow-core/src/agent_result.rs",
+            "(&capture, std::fs::Permissions::from_mode(0o000))",
+            "makes a capture unreadable so the rollover's marker-first check is observable; \
+             nothing is executed",
+        ),
+        (
             "crates/devflow-core/src/test_support.rs",
             "(path, std::fs::Permissions::from_mode(0o755))",
             "write_executable's own chmod: it runs after the writing shell exits, so this \
@@ -1703,6 +1780,12 @@ mod tests {
             "(&stub, std::fs::Permissions::from_mode(0o755))",
             "the ETXTBSY control writes the stub in-process on purpose, so a held fork \
              makes it text-busy",
+        ),
+        (
+            "crates/devflow-cli/src/review.rs",
+            "(&report, std::fs::Permissions::from_mode(mode))",
+            "makes a review report unreadable so the round fails as no report (#605); \
+             nothing is executed",
         ),
         (
             "crates/devflow-core/src/gsd_reader.rs",
@@ -1740,6 +1823,18 @@ mod tests {
             "(path, std::fs::Permissions::from_mode(0o600))",
             "restores read access so the write-only append test can read the log back; \
              nothing is executed",
+        ),
+        (
+            "crates/devflow-cli/src/init.rs",
+            "(replaced.permissions())",
+            "production code giving the rewritten devflow.toml the mode of the file it \
+             replaces; nothing is executed",
+        ),
+        (
+            "crates/devflow-cli/tests/init_e2e.rs",
+            "(&path, std::fs::Permissions::from_mode(0o604))",
+            "gives devflow.toml an unusual mode so the test sees init keep it; nothing is \
+             executed",
         ),
     ];
 

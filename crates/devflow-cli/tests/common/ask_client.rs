@@ -224,6 +224,11 @@ impl AskClient {
         }
     }
 
+    /// The server's process id.
+    pub fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
     /// Close the server's stdin, as a client that has gone leaves it.
     pub fn close_stdin(&mut self) {
         drop(self.stdin.take());
@@ -251,8 +256,8 @@ impl AskClient {
         }
     }
 
-    /// Close the server's input and wait for it to exit, so work it does
-    /// after a reply (calibration) has finished; returns its exit status.
+    /// Close the server's input and wait for it to exit, so nothing it does
+    /// after a reply is still to come; returns its exit status.
     /// Kills it and panics if it is still running after [`FINISH_WAIT`].
     pub fn finish(mut self) -> std::process::ExitStatus {
         drop(self.stdin.take());
