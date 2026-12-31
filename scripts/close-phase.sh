@@ -12,13 +12,17 @@
 #                                       push, open the PR, wait for checks (required
 #                                       and org-ruleset workflows such as merge-guard),
 #                                       print any Graphify review (optional) and the merge command.
+#                                       A re-run after a fix on the phase branch adds the
+#                                       fix to the open PR.
 #                                       Each --include <sha> (or --include=<sha>) goes to the
 #                                       cutter, to replay a commit a previous cut skipped
 #   scripts/close-phase.sh finish <N>   after the operator merged the PR: merge the
 #                                       phase back, sync develop, push, reinstall devflow
 #
 # A re-run of pr cuts again over a local PR branch only when its tip is the one this
-# script's last cut left (cut.made); any other PR branch, and one on the remote, is refused.
+# script's last cut left (cut.made). Once the PR branch is on the remote, a re-run replays
+# the commits the phase branch gained since that cut on top of it, and pushes without force.
+# Any other PR branch is refused.
 #
 # It never merges a PR, never runs devflow cleanup or discard, never deletes a branch, and
 # removes only its own .worktrees/_close-out-push. Those steps are printed.
@@ -335,19 +339,86 @@ reject_unapproved_pr_branch() {
     die "a PR branch $PR_BRANCH exists that this script did not approve; inspect it, delete it yourself, and re-run"
 }
 
-# Drops skipped-commit lines for commits made before the phase forked from the
-# workspace: they never reach develop under their own ids and are not the
-# phase's to replay. Keeps every other line, and any id git cannot resolve.
+# Drops skipped-commit lines for commits the workspace branch already has: they never
+# reach develop under their own ids and are not the phase's to replay. The test is against
+# the branch, not a merge base: with develop merged into both branches there are several,
+# and git merge-base prints one (#664). Keeps every other line, and any id git cannot resolve.
 phase_problems() {
-    local fork line sha
-    fork="$(git merge-base "$WORKSPACE_BRANCH" "$PHASE_BRANCH")"
+    local line sha
     while IFS= read -r line; do
         sha="$(sed -nE 's/^ *skipped ([0-9a-f]+) .*/\1/p' <<<"$line")"
-        if [ -n "$sha" ] && git merge-base --is-ancestor "$sha" "$fork" 2>/dev/null; then
+        if [ -n "$sha" ] && git merge-base --is-ancestor "$sha" "$WORKSPACE_BRANCH" 2>/dev/null; then
             continue
         fi
         printf '%s\n' "$line"
     done
+}
+
+# Succeeds when the PR branch on the remote is one this script pushed and the local one is
+# its last approved cut, so new phase commits can go on top. The remote may be behind that
+# cut (an earlier replay that was not pushed), never ahead of it.
+pr_branch_takes_fixes() {
+    local approved remote
+    [ -f "$STATE_DIR/cut.ok" ] || return 1
+    approved="$(state_get cut.ok pr_branch)"
+    remote="$(remote_tip "$PR_BRANCH")"
+    [ -n "$remote" ] && [ "$(branch_tip "$PR_BRANCH")" = "$approved" ] &&
+        git merge-base --is-ancestor "$remote" "$approved" 2>/dev/null
+}
+
+# Sets NEVER_UPSTREAM to pathspecs excluding what cut-pr-branch.sh never replays: its
+# FORBIDDEN_PATHS and the phase branch's `only` paths.
+read_never_upstream() {
+    local builtin kind entry
+    local paths=()
+    builtin="$(sed -n 's/^FORBIDDEN_PATHS=(\(.*\))$/\1/p' "$REPO_ROOT/scripts/cut-pr-branch.sh")"
+    read -r -a paths <<<"$builtin"
+    [ "${#paths[@]}" -gt 0 ] || die "could not read FORBIDDEN_PATHS from scripts/cut-pr-branch.sh"
+    while read -r kind entry _; do
+        [ "$kind" != only ] || [ -z "$entry" ] || paths+=("$entry")
+    done < <(git show "$PHASE_BRANCH:.workspace-divergence" 2>/dev/null || true)
+    NEVER_UPSTREAM=()
+    for entry in "${paths[@]}"; do
+        NEVER_UPSTREAM+=(":(top,exclude,literal)${entry%/}")
+    done
+}
+
+# replay_fixes <phase tip>: puts every commit the phase branch gained since the last
+# approved cut on top of the PR branch, minus its never-upstream paths (#666). The commits
+# are built on a detached HEAD, so the PR branch moves only when all of them applied.
+replay_fixes() {
+    local source="$1" path="$REPO_ROOT/$PUSH_WORKTREE_REL" patch="$STATE_DIR/fix.patch"
+    local cut_source old new commits commit count=0
+    cut_source="$(state_get cut.ok source)"
+    old="$(state_get cut.ok pr_branch)"
+    git merge-base --is-ancestor "$cut_source" "$source" 2>/dev/null ||
+        die "$PHASE_BRANCH was rewritten since $PR_BRANCH was cut from $cut_source, so its new commits cannot be told apart; put the fix on $PR_BRANCH yourself"
+    [ -z "$(git rev-list --merges "$cut_source..$source")" ] ||
+        die "$PHASE_BRANCH gained a merge commit since $PR_BRANCH was cut from $cut_source; replay handles plain commits only, so put the fix on $PR_BRANCH yourself"
+    [ "${#INCLUDE_ARGS[@]}" -eq 0 ] || say "Fixes: --include is not needed here; every new commit is replayed"
+    read_never_upstream
+    commits="$(git rev-list --reverse "$cut_source..$source")"
+    remove_push_worktree
+    trap remove_push_worktree EXIT
+    git worktree add --quiet --detach "$path" "$old"
+    for commit in $commits; do
+        git diff-tree -p --binary --full-index --no-renames --no-ext-diff --no-textconv \
+            "$commit^" "$commit" -- ':(top)' "${NEVER_UPSTREAM[@]}" >"$patch"
+        [ -s "$patch" ] || continue
+        git -C "$path" apply --index --3way --whitespace=nowarn "$patch" ||
+            die "$commit does not apply to $PR_BRANCH, which is unchanged; put the fix on it yourself"
+        ! git -C "$path" diff --cached --quiet || continue
+        git -C "$path" -c core.hooksPath=/dev/null commit --quiet --no-verify -C "$commit"
+        count=$((count + 1))
+    done
+    new="$(git -C "$path" rev-parse HEAD)"
+    remove_push_worktree
+    trap - EXIT
+    git update-ref "refs/heads/$PR_BRANCH" "$new" "$old"
+    printf 'source=%s\npr_branch=%s\n' "$source" "$new" | tee "$STATE_DIR/cut.made" >"$STATE_DIR/cut.ok"
+    say "Fixes: replayed $count commit(s) made since the cut onto $PR_BRANCH ($old..$new)"
+    [ "$count" -eq 0 ] ||
+        say "Fixes: an earlier review note still satisfies the note check below, so make sure these commits were reviewed too"
 }
 
 # Prints the step after which a re-run of pr goes on: a re-run cuts again over a local
@@ -372,6 +443,10 @@ cut_step() {
     source="$(git rev-parse "$PHASE_BRANCH")"
     if cut_approved "$source"; then
         say "Cut: skipped, $PR_BRANCH already cut from $source"
+        return
+    fi
+    if pr_branch_takes_fixes; then
+        replay_fixes "$source"
         return
     fi
     reject_unapproved_pr_branch

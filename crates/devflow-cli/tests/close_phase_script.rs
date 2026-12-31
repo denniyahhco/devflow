@@ -18,6 +18,8 @@ use devflow_core::test_support::{
 
 const SCRIPT: &str = "scripts/close-phase.sh";
 const SYNC_SCRIPT: &str = "scripts/sync-workspace.sh";
+/// Never run here (the cutter is a fake): close-phase.sh reads its never-upstream list.
+const CUT_SCRIPT: &str = "scripts/cut-pr-branch.sh";
 const PHASE: &str = "7.1";
 const PHASE_BRANCH: &str = "feature/phase-7.1";
 const PR_BRANCH: &str = "feature/phase-7.1-pr";
@@ -216,7 +218,7 @@ impl Fixture {
         let repo = self.repo();
         self.git_in(&repo, &["config", "user.email", "test@example.com"]);
         self.git_in(&repo, &["config", "user.name", "test"]);
-        for script in [SCRIPT, SYNC_SCRIPT] {
+        for script in [SCRIPT, SYNC_SCRIPT, CUT_SCRIPT] {
             self.write(script, &read_repo_file(script));
         }
         self.write(ROADMAP, ROADMAP_TEXT);
@@ -869,6 +871,274 @@ fn pr_ignores_a_skipped_commit_made_before_the_phase_forked() {
         "an inherited workspace commit must not stop the cut: {}",
         describe(&out)
     );
+}
+
+/// Merges a new develop commit into the workspace and the phase branch after the fork, so
+/// they have two merge bases and git prints develop's. Returns a workspace commit from
+/// before the fork, which that merge base does not contain.
+fn sync_develop_into_both_branches(fixture: &Fixture) -> String {
+    let worktree = fixture.worktree();
+    fixture.write("workspace.txt", "workspace history\n");
+    fixture.git(&["add", "workspace.txt"]);
+    fixture.git(&["commit", "-q", "-m", "chore: workspace history"]);
+    let old = fixture.git(&["rev-parse", "HEAD"]);
+    fixture.git_in(&worktree, &["rebase", "-q", "workspace/x"]);
+
+    fixture.git(&["checkout", "-q", "develop"]);
+    fixture.write("develop.txt", "develop moved\n");
+    fixture.git(&["add", "develop.txt"]);
+    // git prints the newest merge base first.
+    let commit = fixture
+        .hermetic("git", &fixture.repo())
+        .env("GIT_COMMITTER_DATE", "2099-01-01T00:00:00Z")
+        .args(["commit", "-q", "-m", "feat: develop moved"])
+        .output()
+        .expect("commit on develop");
+    assert!(commit.status.success(), "{}", describe(&commit));
+    let develop = fixture.git(&["rev-parse", "HEAD"]);
+    fixture.git(&["checkout", "-q", "workspace/x"]);
+    fixture.git(&["merge", "-q", "--no-ff", "--no-edit", "develop"]);
+    fixture.git_in(
+        &worktree,
+        &["merge", "-q", "--no-ff", "--no-edit", "develop"],
+    );
+    assert_eq!(
+        fixture.git(&["merge-base", "workspace/x", PHASE_BRANCH]),
+        develop,
+        "the fixture must make git print develop's merge base"
+    );
+    old
+}
+
+/// #664: with develop merged into both branches, a workspace commit from before the fork
+/// is still not the phase's to replay.
+#[test]
+fn pr_ignores_old_workspace_commits_after_develop_was_merged_into_both_branches() {
+    let fixture = Fixture::new("passed");
+    let old = sync_develop_into_both_branches(&fixture);
+    fixture.ctl(
+        "cutter-out",
+        &format!("  skipped {} chore: workspace history\n", &old[..7]),
+    );
+    let out = fixture.run("pr");
+    assert!(
+        fixture.state_dir().join("cut.ok").exists(),
+        "an old workspace commit must not stop the cut: {}",
+        describe(&out)
+    );
+}
+
+/// #664 control: in the same history, a skipped commit made on the phase branch still stops
+/// the cut, and only that commit is reported.
+#[test]
+fn pr_still_stops_on_a_phase_commit_after_develop_was_merged_into_both_branches() {
+    let fixture = Fixture::new("passed");
+    let old = sync_develop_into_both_branches(&fixture);
+    let sha = commit_on_phase(&fixture, "stray.txt", "stray\n", "fix(x): y");
+    let line = format!("  skipped {} fix(x): y", &sha[..7]);
+    fixture.ctl(
+        "cutter-out",
+        &format!("  skipped {} chore: workspace history\n{line}\n", &old[..7]),
+    );
+    let out = fixture.run("pr");
+    assert_refused(&out, &line);
+    assert!(
+        !String::from_utf8_lossy(&out.stderr).contains(&old[..7]),
+        "{}",
+        describe(&out)
+    );
+    assert!(!fixture.state_dir().join("cut.ok").exists());
+}
+
+/// Commits `content` to `file` on the phase branch and returns the commit id.
+fn commit_on_phase(fixture: &Fixture, file: &str, content: &str, subject: &str) -> String {
+    let worktree = fixture.worktree();
+    std::fs::write(worktree.join(file), content).expect("write phase file");
+    fixture.git_in(&worktree, &["add", "-A"]);
+    fixture.git_in(&worktree, &["commit", "-q", "-m", subject]);
+    fixture.git_in(&worktree, &["rev-parse", "HEAD"])
+}
+
+/// A fixture whose `pr` run passed with a replayed cut (new commit ids), and the PR tip
+/// it pushed.
+fn fixture_with_an_open_pr() -> (Fixture, String) {
+    let fixture = Fixture::new("passed");
+    fixture.ctl("cutter-replay", "");
+    assert_succeeded(&fixture.run("pr"));
+    let tip = fixture.git(&["rev-parse", PR_BRANCH]);
+    assert_eq!(remote_pr_tip(&fixture), tip);
+    (fixture, tip)
+}
+
+fn remote_pr_tip(fixture: &Fixture) -> String {
+    let line = fixture.git(&["ls-remote", "origin", &format!("refs/heads/{PR_BRANCH}")]);
+    line.split('\t').next().unwrap_or_default().to_owned()
+}
+
+/// Asserts `pr` was refused for `needle` with the cutter not run again and the PR branch
+/// on origin and locally still at the given tips.
+fn assert_fix_refused(fixture: &Fixture, needle: &str, local: &str, remote: &str) {
+    let out = fixture.run("pr");
+    assert_refused(&out, needle);
+    assert_eq!(fixture.log_lines("cutter.log"), 1, "{}", describe(&out));
+    assert_eq!(fixture.git(&["rev-parse", PR_BRANCH]), local);
+    assert_eq!(remote_pr_tip(fixture), remote);
+    assert!(
+        !fixture.repo().join(".worktrees/_close-out-push").exists(),
+        "the scratch worktree must be removed: {}",
+        describe(&out)
+    );
+}
+
+/// #666: commits made on the phase branch after the PR was cut land on top of the PR branch,
+/// without their never-upstream paths, and `finish` accepts the merged PR.
+#[test]
+fn pr_replays_a_fix_made_after_the_cut_and_finish_accepts_it() {
+    let (fixture, first) = fixture_with_an_open_pr();
+    std::fs::write(fixture.worktree().join("CLAUDE.md"), "agent file\n").expect("write agent file");
+    std::fs::write(fixture.worktree().join(LEARNINGS), "# More\n").expect("write learnings");
+    commit_on_phase(
+        &fixture,
+        "phase.txt",
+        "phase work, fixed\n",
+        "fix(7.1-fix): one",
+    );
+    std::fs::write(fixture.worktree().join(LEARNINGS), "# Even more\n").expect("write learnings");
+    fixture.git_in(&fixture.worktree(), &["commit", "-qam", "docs(7.1): notes"]);
+    commit_on_phase(&fixture, "two.txt", "two\n", "fix(anything): two");
+
+    let out = fixture.run("pr");
+    assert_succeeded(&out);
+    assert_eq!(fixture.log_lines("cutter.log"), 1, "{}", describe(&out));
+    let tip = fixture.git(&["rev-parse", PR_BRANCH]);
+    assert_eq!(remote_pr_tip(&fixture), tip);
+    let range = format!("{first}..{tip}");
+    assert_eq!(
+        fixture.git(&["log", "--reverse", "--format=%s", &range]),
+        "fix(7.1-fix): one\nfix(anything): two"
+    );
+    assert_eq!(
+        fixture.git(&["diff", "--name-only", &first, &tip]),
+        "phase.txt\ntwo.txt",
+        "never-upstream paths must stay off the PR"
+    );
+    assert_eq!(
+        fixture.git(&["show", &format!("{tip}:phase.txt")]),
+        "phase work, fixed"
+    );
+    fixture.git(&["merge-base", "--is-ancestor", &first, &tip]);
+
+    fixture.ctl("gh-view-state", "MERGED");
+    fixture.ctl("gh-view-merge", "@develop");
+    fixture.cargo_updates_version();
+    assert_succeeded(&fixture.run("finish"));
+    fixture.git(&["merge-base", "--is-ancestor", PHASE_BRANCH, "HEAD"]);
+}
+
+/// #666: a planning-only commit after the cut leaves the PR as it is and is recorded, so
+/// `finish` does not refuse the moved phase branch.
+#[test]
+fn pr_records_a_planning_only_commit_made_after_the_cut() {
+    let (fixture, first) = fixture_with_an_open_pr();
+    let phase_tip = commit_on_phase(&fixture, LEARNINGS, "# More\n", "docs(7.1): notes");
+    assert_succeeded(&fixture.run("pr"));
+    assert_eq!(remote_pr_tip(&fixture), first);
+    let recorded = std::fs::read_to_string(fixture.state_dir().join("pr")).expect("read pr state");
+    assert_eq!(
+        recorded,
+        format!("number=7\nhead={first}\nphase_tip={phase_tip}\n")
+    );
+}
+
+/// #666: a replay that never reached origin does not block the next fix.
+#[test]
+fn pr_replays_a_second_fix_after_the_first_failed_to_push() {
+    let (fixture, first) = fixture_with_an_open_pr();
+    commit_on_phase(&fixture, "one.txt", "one\n", "fix(7.1): one");
+    fixture.ctl("pre-push-exit", "1");
+    assert_refused(&fixture.run("pr"), "pushing feature/phase-7.1-pr exited");
+    assert_eq!(remote_pr_tip(&fixture), first);
+    std::fs::remove_file(fixture.ctl_dir().join("pre-push-exit")).expect("let pushes pass");
+    commit_on_phase(&fixture, "two.txt", "two\n", "fix(7.1): two");
+    assert_succeeded(&fixture.run("pr"));
+    assert_eq!(
+        fixture.git(&[
+            "log",
+            "--reverse",
+            "--format=%s",
+            &format!("{first}..origin/{PR_BRANCH}")
+        ]),
+        "fix(7.1): one\nfix(7.1): two"
+    );
+}
+
+/// #666 control: a PR branch someone else moved on origin is still refused.
+#[test]
+fn pr_refuses_a_fix_when_the_pr_branch_moved_on_origin() {
+    let (fixture, first) = fixture_with_an_open_pr();
+    let foreign = fixture.git(&[
+        "commit-tree",
+        &format!("{first}^{{tree}}"),
+        "-p",
+        &first,
+        "-m",
+        "foreign",
+    ]);
+    fixture.git(&[
+        "push",
+        "-q",
+        "--no-verify",
+        "origin",
+        &format!("{foreign}:refs/heads/{PR_BRANCH}"),
+    ]);
+    commit_on_phase(&fixture, "one.txt", "one\n", "fix(7.1): one");
+    assert_fix_refused(
+        &fixture,
+        "that this script did not approve",
+        &first,
+        &foreign,
+    );
+}
+
+/// #666 control: a rewritten phase branch no longer contains what the PR was cut from.
+#[test]
+fn pr_refuses_a_fix_when_the_phase_branch_was_rewritten() {
+    let (fixture, first) = fixture_with_an_open_pr();
+    fixture.git_in(
+        &fixture.worktree(),
+        &["commit", "-q", "--amend", "-m", "feat(7.1-01): reworded"],
+    );
+    assert_fix_refused(&fixture, "was rewritten since", &first, &first);
+}
+
+/// #666 control: a merge made after the cut may carry changes no single commit holds.
+#[test]
+fn pr_refuses_a_fix_when_the_phase_branch_gained_a_merge() {
+    let (fixture, first) = fixture_with_an_open_pr();
+    fixture.write("workspace.txt", "more\n");
+    fixture.git(&["add", "workspace.txt"]);
+    fixture.git(&["commit", "-q", "-m", "chore: workspace"]);
+    fixture.git_in(
+        &fixture.worktree(),
+        &["merge", "-q", "--no-ff", "--no-edit", "workspace/x"],
+    );
+    assert_fix_refused(&fixture, "gained a merge commit", &first, &first);
+}
+
+/// #666 control: a fix that does not apply to the PR branch stops with its commit named, and
+/// the fix before it is not left on the PR branch.
+#[test]
+fn pr_refuses_a_fix_that_conflicts_with_the_pr_branch() {
+    let fixture = Fixture::new("passed");
+    // The cut lacks this file, as when a commit was left out of the PR.
+    fixture.ctl("cutter-replay", "");
+    commit_on_phase(&fixture, "absent.txt", "a\n", "chore: not in the PR");
+    fixture.ctl("cutter-replay-tree", "feature/phase-7.1^^{tree}");
+    assert_succeeded(&fixture.run("pr"));
+    let first = fixture.git(&["rev-parse", PR_BRANCH]);
+    commit_on_phase(&fixture, "one.txt", "one\n", "fix(7.1): one");
+    let bad = commit_on_phase(&fixture, "absent.txt", "b\n", "fix(7.1): two");
+    assert_fix_refused(&fixture, &format!("{bad} does not apply"), &first, &first);
 }
 
 /// The foreign-branch control under D-23 (#522): a PR branch made by hand before any
