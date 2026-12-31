@@ -40,9 +40,9 @@ from the OpenCode and Hermes removal listed under Breaking.
   reports a quota utilization at or above it. Off unless set
 - Phase 55.1: with a `[review]` table that names a command, a passing Validate is reviewed by that command before the run
   can finish. Blocking findings go to a fix pass and Validate runs again, for up to `rounds` rounds; at the cap the run
-  waits for your decision. A failed review, or a phase that changed its own review command, also stops at a gate.
+  waits for your decision. A failed review, or a phase that changed a file its reviewer runs, also stops at a gate.
   `rounds` is 3 and `min_lanes`, the reviews a round needs, is 2 unless set; `--reviewers` and `--review-rounds` on
-  `start` and `resume` override the table for one run. A run started without a command has no review; one started with a
+  `start` and `resume` override the table for one run. A run whose project has no command has no review; one started with a
   command needs it to the end
 - Phase 55.2: a second Jev check sends a question with material impact to you however confident Jev is
   (`impact_threshold`, 0.5 by default). It covers the architecture, the primary functionality and the safety of work and
@@ -82,10 +82,10 @@ from the OpenCode and Hermes removal listed under Breaking.
 - A verification gate says what `approve` does for the GSD status it opened over: at `gaps_found` it runs a gap-closure
   pass and does not finish the run. `devflow wait` shows a short form, and `devflow status` names the kind of gate. No
   route changed (#541, #459)
-- When a run's base branch is deleted, its commits and its review are measured from the commit it forked from.
-  `devflow cleanup` keeps such a run and `devflow discard` refuses it, also with `--delete-unmerged-branch`, and both say
-  that the merge cannot be checked until the base is recreated. A run started by an earlier version has no recorded fork
-  commit (#186)
+- When a run's base branch is deleted, its commits and its review are measured from the commit it forked from. While the
+  phase's branch exists, `devflow cleanup` keeps such a run and `devflow discard` refuses it, also with
+  `--delete-unmerged-branch`, and both say that the merge cannot be checked until the base is recreated. A run started
+  by an earlier version has no recorded fork commit (#186)
 - The refusals of a stale or diverged base name a command that works while another worktree has the base checked out
 - The `devflow_ask` tool tells agents that a `blocking-human` question is never auto-answered (#652)
 
