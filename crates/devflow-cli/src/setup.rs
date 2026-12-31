@@ -373,11 +373,48 @@ pub(crate) fn settings_aside(
     }
     let has_one = |at: &&Revision| has_settings(checkout, at).unwrap_or(false);
     let theirs = incoming.iter().find(has_one)?;
-    Some(format!(
-        "move `{DEVFLOW_TOML}` out of {place} (git does not track it there, `{theirs}` has its \
-         own, and git can replace yours without asking; what you still want of its settings, a \
-         `base_branch` above all, you can take over afterwards)"
-    ))
+    let theirs = format!("`{theirs}` has its own");
+    Some(move_settings(place, &theirs, TAKE_OVER))
+}
+
+/// What to do with the moved file where the checkout has another one after the command.
+const TAKE_OVER: &str = "what you still want of its settings, a `base_branch` above all, you can take \
+                         over afterwards";
+
+/// The words of [`settings_aside`], where `theirs` says what brings another `devflow.toml` and
+/// `then` what to do with the moved one afterwards.
+fn move_settings(place: &str, theirs: &str, then: &str) -> String {
+    format!(
+        "move `{DEVFLOW_TOML}` out of {place} (git does not track it there, {theirs}, and git can \
+         replace yours without asking; {then})"
+    )
+}
+
+/// [`settings_aside`] before a `git switch` in `root` to a branch that the operator picks. Git
+/// makes the local branch from a remote's when only that has it (#661), and which ref it takes
+/// is up to the remotes' fetch rules. So this asks for any commit below any ref that touched the
+/// file: without one no branch can have it. The text around this names the condition.
+pub(crate) fn settings_aside_for_any_branch(root: &Path, place: &str) -> Option<String> {
+    if !has_untracked_settings(root) {
+        return None;
+    }
+    let touches = git_read(
+        root,
+        &[
+            "rev-list",
+            "-n",
+            "1",
+            "--full-history",
+            "--all",
+            "--",
+            DEVFLOW_TOML,
+        ],
+    );
+    // No answer counts as a branch that has the file, because this decides on a warning.
+    let theirs = "a branch that only a remote has counts too";
+    touches
+        .map_or(true, |commit| !commit.is_empty())
+        .then(|| move_settings(place, theirs, TAKE_OVER))
 }
 
 /// Where a printed command that joins `joined` to `base` runs, and what [`settings_aside`] says
@@ -398,6 +435,50 @@ pub(crate) fn place_to_join(
         incoming.insert(0, Revision::local_branch(base));
     }
     let aside = settings_aside(&checkout, &holder.place(base), &incoming);
+    (holder, aside)
+}
+
+/// [`place_to_join`] for a `base` that has diverged from `onto`. Where no worktree has `base` the
+/// command is a rebase, which replays each commit of `base` in the checkout. So one that had a
+/// `devflow.toml` replaces the operator's, also when a later one removes it and neither tip has
+/// any (#661). Git skips a commit that `onto` has too, and this may name it nevertheless.
+pub(crate) fn place_to_rebase(
+    root: &Path,
+    base: &str,
+    onto: &Revision,
+) -> (BaseHolder, Option<String>) {
+    let (holder, aside) = place_to_join(root, base, onto);
+    let rebases = holder == BaseHolder::Nowhere && switches_by_name(base);
+    if aside.is_some() || !rebases || !has_untracked_settings(root) {
+        return (holder, aside);
+    }
+    let local = Revision::local_branch(base);
+    let replayed = onto.range_to(&local);
+    // With the full history, because git else leaves out a merged side branch that added the
+    // file and removed it, and the rebase replays its commits too.
+    let touches = git_read(
+        root,
+        &[
+            "rev-list",
+            "-n",
+            "1",
+            "--full-history",
+            &replayed,
+            "--",
+            DEVFLOW_TOML,
+        ],
+    );
+    // No answer counts as a commit that has the file, because this decides on a warning.
+    let aside = touches.map_or(true, |commit| !commit.is_empty()).then(|| {
+        let theirs = format!("the rebase can replay commits of `{local}` that had their own");
+        // Neither tip has the file, so none is there after most rebases. One that leaves out a
+        // merge which removed the file can end with it.
+        move_settings(
+            &holder.place(base),
+            &theirs,
+            "move it back afterwards, unless there is another one then",
+        )
+    });
     (holder, aside)
 }
 
