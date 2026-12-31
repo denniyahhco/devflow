@@ -1397,7 +1397,7 @@ fn keeps_settings(from: &Path, there: &Path, text: &str, heeds: bool, mine: &str
 
 /// #661 item 3: on a detached `HEAD`, `init` names `git switch <branch>`, and git makes a local
 /// branch from one that only a remote has, whatever the remote and the branch are called and
-/// wherever the clone keeps its branches. So the move is named whenever the file is untracked.
+/// wherever the clone keeps its branches. So the move is named when any ref leads to one.
 /// Control: without the move the same switch loses the operator's file. Second control: with no
 /// file there is nothing to move.
 #[test]
@@ -1645,6 +1645,12 @@ fn no_command_of_init_or_doctor_replaces_an_untracked_devflow_toml() {
             heeds,
             "{text}"
         );
+        // Control: no branch has the file.
+        git(root, &["switch", "-q", "--detach", "topic"]);
+        git(root, &["branch", "-q", "-D", "develop"]);
+        write(root, "devflow.toml", MINE);
+        let text = refused(&home, &[], root);
+        assert!(!says_to_move(&text), "{text}");
     }
 }
 

@@ -75,6 +75,8 @@
   `git switch <branch>` can check out a branch that only a remote has
 - `devflow start` no longer moves a base that another process changed after `start` compared it with origin. It could
   drop a commit made in that moment from the branch; now it refuses and leaves the branch as it is (#653)
+- For a base that is a symbolic ref and lacks commits of origin's, `devflow start` refuses and says so. An update moved
+  the branch it points to, also under a checkout (#661)
 - For a base named `@`, which git reads as `HEAD`, the same refusals no longer name a `git checkout` or `git switch`. A
   merge or rebase after that checkout changed whatever branch was checked out (#659)
 

@@ -912,6 +912,19 @@ fn moved_base_message(base: &str, remote_ref: &str) -> String {
     )
 }
 
+/// The refusal for a `base` that lacks commits of origin's and is a symbolic ref to `target`. An
+/// update of it, by `start` or by a command named here, would move `target`, which a worktree can
+/// have checked out without git listing `base` for it (#661).
+fn pointing_base_message(base: &str, remote_ref: &str, target: &str) -> String {
+    format!(
+        "`{base}` lacks commits that `{remote_ref}` has, and it is no branch of its own: it only \
+         points to `{target}`. An update would change that one, so `devflow start` changed nothing. \
+         Start from a local branch, with its name after `--base`, or make `{base}` a \
+         branch of its own, {}.",
+        start_again(base)
+    )
+}
+
 /// How to join origin's commits to a `base` that git does not switch to and no worktree has: a
 /// worktree can have such a branch, and in words, because no one command does it.
 pub(crate) fn join_in_a_worktree(base: &str) -> String {
@@ -1009,6 +1022,9 @@ pub(crate) fn base_is_checked_out_anywhere(project_root: &Path, base: &str) -> b
 /// backwards onto a non-descendant if the ref changed between the caller's
 /// read and this write.
 ///
+/// It writes the ref itself and through no symbolic ref (`--no-deref`), so no
+/// other branch moves.
+///
 /// Returns `false` on a spawn error or a non-zero exit (including a
 /// mismatched `expected_old`), never panics.
 pub(crate) fn fast_forward_base_ref(
@@ -1020,6 +1036,7 @@ pub(crate) fn fast_forward_base_ref(
     git_command(project_root)
         .args([
             "update-ref",
+            "--no-deref",
             &format!("refs/heads/{base}"),
             new,
             expected_old,
@@ -1136,6 +1153,16 @@ fn settle_base_ref(
     base: &str,
     (currency, tips): (BaseRefCurrency, Option<ComparedTips>),
 ) -> Result<(), CliError> {
+    if matches!(
+        currency,
+        BaseRefCurrency::Behind { .. } | BaseRefCurrency::Diverged
+    ) && let TrackingRef::PointsTo(target) =
+        tracking_ref_kind(project_root, &Revision::local_branch(base))
+    {
+        let remote_ref = format!("{ORIGIN}/{base}");
+        let message = pointing_base_message(base, &remote_ref, &target);
+        return Err(CliError::Message(message));
+    }
     match currency {
         BaseRefCurrency::Current | BaseRefCurrency::Ahead => Ok(()),
         // FAIL DIRECTION: OPEN. This arm is what allows a local-only
@@ -4921,6 +4948,9 @@ mod tests {
             let message = refusal(root);
             let replays_one = history != "never" && held == "nowhere";
             assert_eq!(message.contains(ASIDE), replays_one, "{case}: {message}");
+            let back =
+                message.contains("; move it back afterwards, unless there is another one then)");
+            assert_eq!(back, replays_one, "{case}: {message}");
             let elsewhere = tempfile::tempdir().unwrap();
             let kept_at = elsewhere.path().join("kept.toml");
             if replays_one && heeds {
@@ -4958,6 +4988,7 @@ mod tests {
             "nowhere",
             "nowhere, origin's did",
             "a commit of its own",
+            "a commit in its checkout",
             "an older commit",
             "deleted",
         ] {
@@ -4967,7 +4998,9 @@ mod tests {
             run_git(root, &["push", "-q", "origin", "develop:refs/heads/sent"]);
             run_git(remote.path(), &["merge", "-q", "--ff-only", "sent"]);
             advance_remote(remote.path(), "remote.txt");
-            run_git(root, &["checkout", "-q", "-b", "other"]);
+            if moved_to != "a commit in its checkout" {
+                run_git(root, &["checkout", "-q", "-b", "other"]);
+            }
             let compared = base_ref_currency_to(&mut Vec::new(), root, "develop");
             assert_eq!(compared.0, BaseRefCurrency::Behind { count: 1 });
             let origin = tip_of(root, &Revision::origin_branch("develop"));
@@ -4984,6 +5017,7 @@ mod tests {
                     advance_remote(root, "late.txt");
                     run_git(root, &["update-ref", BASE, "HEAD"]);
                 }
+                "a commit in its checkout" => advance_remote(root, "late.txt"),
                 "an older commit" => run_git(root, &["update-ref", BASE, "develop~1"]),
                 _ => run_git(root, &["update-ref", "-d", BASE]),
             }
@@ -5004,6 +5038,62 @@ mod tests {
                 "{moved_to}: {refusal}"
             );
             assert!(refusal.ends_with("with `--base develop`."), "{refusal}");
+        }
+    }
+
+    /// #661: git writes through a base that is a symbolic ref, so an update would move the branch it
+    /// points to, under a checkout too. `start` refuses, moves neither and names no git command,
+    /// also when the pointer is made after the comparison. Control: once the base is a branch of its
+    /// own, at the same commit, the same state is fast-forwarded and the other branch stays.
+    #[test]
+    fn a_base_that_points_to_another_branch_is_not_moved() {
+        const BASE: &str = "refs/heads/develop";
+        for (diverged, checked_out, late) in [
+            (false, true, false),
+            (false, true, true),
+            (false, false, false),
+            (false, false, true),
+            (true, true, false),
+        ] {
+            let case = format!("diverged: {diverged}, checked out: {checked_out}, late: {late}");
+            let (remote, local) = currency_fixture();
+            let root = local.path();
+            advance_remote(remote.path(), "remote.txt");
+            if diverged {
+                advance_remote(root, "local.txt");
+            }
+            run_git(root, &["checkout", "-q", "-b", "other"]);
+            if !checked_out {
+                run_git(root, &["checkout", "-q", "-b", "third"]);
+            }
+            let point = || run_git(root, &["symbolic-ref", BASE, "refs/heads/other"]);
+            if !late {
+                point();
+            }
+            let compared = base_ref_currency_to(&mut Vec::new(), root, "develop");
+            if late {
+                point();
+            }
+            let other = || commit_of(root, "refs/heads/other");
+            let before = other();
+            let settled = settle_base_ref(&mut Vec::new(), root, "develop", compared);
+            let refusal = settled.expect_err(&case).to_string();
+            assert_eq!(other(), before, "{case}: {refusal}");
+            let kind = tracking_ref_kind(root, &Revision::local_branch("develop"));
+            assert_eq!(kind, TrackingRef::PointsTo("refs/heads/other".to_string()));
+            assert!(
+                refusal.contains("only points to `refs/heads/other`")
+                    && !refusal.contains("`git ")
+                    && refusal.ends_with("with `--base develop`."),
+                "{case}: {refusal}"
+            );
+            if !diverged {
+                run_git(root, &["symbolic-ref", "-d", BASE]);
+                run_git(root, &["update-ref", BASE, &before]);
+                assert!(ensure_base_ref_current(root, "develop").is_ok(), "{case}");
+                assert_eq!(commit_of(root, BASE), commit_of(root, "origin/develop"));
+                assert_eq!(other(), before, "{case}");
+            }
         }
     }
 
