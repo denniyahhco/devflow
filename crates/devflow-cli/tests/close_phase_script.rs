@@ -1141,6 +1141,230 @@ fn pr_refuses_a_fix_that_conflicts_with_the_pr_branch() {
     assert_fix_refused(&fixture, &format!("{bad} does not apply"), &first, &first);
 }
 
+/// Review of d175cf4: the last `only` line counts without a trailing newline, and a PR
+/// branch without the phase's planning files stays without them.
+#[test]
+fn pr_keeps_declared_workspace_paths_off_a_replayed_fix() {
+    let fixture = Fixture::new("passed");
+    fixture.ctl("cutter-replay", "");
+    fixture.ctl("cutter-replay-tree", "develop^{tree}");
+    assert_refused(&fixture.run("pr"), "record-external-review");
+    let first = fixture.git(&["rev-parse", PR_BRANCH]);
+    fixture.git(&[
+        "notes",
+        "--ref=external-review",
+        "add",
+        "-m",
+        "lanes: codex",
+        &first,
+    ]);
+    fixture.git(&[
+        "push",
+        "-q",
+        "--no-verify",
+        "origin",
+        "refs/notes/external-review",
+    ]);
+    assert_succeeded(&fixture.run("pr"));
+    let worktree = fixture.worktree();
+    std::fs::write(
+        worktree.join(".workspace-divergence"),
+        "only one.sh\nonly private",
+    )
+    .expect("write manifest");
+    std::fs::write(worktree.join("one.sh"), "x\n").expect("write workspace-only file");
+    std::fs::write(worktree.join("private"), "x\n").expect("write workspace-only file");
+    std::fs::write(worktree.join(LEARNINGS), "# More\n").expect("write learnings");
+    commit_on_phase(&fixture, "code.txt", "fix\n", "fix(7.1): one");
+    assert_succeeded(&fixture.run("pr"));
+    assert_eq!(
+        fixture.git(&["diff", "--name-only", &first, PR_BRANCH]),
+        "code.txt"
+    );
+}
+
+/// Review of d175cf4: a PR branch someone moved back on origin is not the one this script
+/// pushed, although it is an ancestor of it.
+#[test]
+fn pr_refuses_a_fix_when_the_pr_branch_was_moved_back_on_origin() {
+    let (fixture, first) = fixture_with_an_open_pr();
+    let older = fixture.git(&["rev-parse", &format!("{first}^")]);
+    fixture.git(&[
+        "push",
+        "-q",
+        "--no-verify",
+        "--force",
+        "origin",
+        &format!("{older}:refs/heads/{PR_BRANCH}"),
+    ]);
+    commit_on_phase(&fixture, "one.txt", "one\n", "fix(7.1): one");
+    assert_fix_refused(&fixture, "that this script did not approve", &first, &older);
+}
+
+/// Review of d175cf4: a fix that failed the pre-push hook may be amended, since origin never
+/// had it.
+#[test]
+fn pr_replays_an_amended_fix_after_its_push_failed() {
+    let (fixture, first) = fixture_with_an_open_pr();
+    commit_on_phase(&fixture, "one.txt", "bad\n", "fix(7.1): one");
+    fixture.ctl("pre-push-exit", "1");
+    assert_refused(&fixture.run("pr"), "pushing feature/phase-7.1-pr exited");
+    std::fs::remove_file(fixture.ctl_dir().join("pre-push-exit")).expect("let pushes pass");
+    std::fs::write(fixture.worktree().join("one.txt"), "good\n").expect("write fix");
+    fixture.git_in(
+        &fixture.worktree(),
+        &["commit", "-qa", "--amend", "--no-edit"],
+    );
+    assert_succeeded(&fixture.run("pr"));
+    let tip = remote_pr_tip(&fixture);
+    assert_eq!(fixture.git(&["rev-parse", &format!("{tip}^")]), first);
+    assert_eq!(fixture.git(&["show", &format!("{tip}:one.txt")]), "good");
+}
+
+/// Review of d175cf4: a run killed after the PR branch moved, before `cut.ok` was written,
+/// does not block the next one.
+#[test]
+fn pr_recovers_from_a_replay_interrupted_before_it_was_recorded() {
+    let (fixture, first) = fixture_with_an_open_pr();
+    let cut_ok = fixture.state_dir().join("cut.ok");
+    let before = std::fs::read(&cut_ok).expect("read cut.ok");
+    commit_on_phase(&fixture, "one.txt", "one\n", "fix(7.1): one");
+    fixture.ctl("pre-push-exit", "1");
+    assert_refused(&fixture.run("pr"), "pushing feature/phase-7.1-pr exited");
+    std::fs::remove_file(fixture.ctl_dir().join("pre-push-exit")).expect("let pushes pass");
+    std::fs::write(&cut_ok, before).expect("restore the earlier cut.ok");
+    assert_succeeded(&fixture.run("pr"));
+    let tip = remote_pr_tip(&fixture);
+    assert_eq!(fixture.git(&["rev-parse", &format!("{tip}^")]), first);
+}
+
+/// Review of d175cf4: moving a branch checked out elsewhere would leave that worktree with
+/// the fix staged in reverse.
+#[test]
+fn pr_refuses_a_fix_while_the_pr_branch_is_checked_out() {
+    let (fixture, first) = fixture_with_an_open_pr();
+    let other = fixture.root.join("review");
+    fixture.git(&["worktree", "add", "-q", &other.to_string_lossy(), PR_BRANCH]);
+    commit_on_phase(&fixture, "one.txt", "one\n", "fix(7.1): one");
+    assert_fix_refused(&fixture, "is checked out in", &first, &first);
+    assert_eq!(fixture.git_in(&other, &["status", "--porcelain"]), "");
+}
+
+/// Review of d175cf4: an unreachable origin is reported as that, once.
+#[test]
+fn pr_names_an_unreachable_origin_when_a_fix_waits() {
+    let (fixture, _) = fixture_with_an_open_pr();
+    commit_on_phase(&fixture, "one.txt", "one\n", "fix(7.1): one");
+    fixture.git(&["remote", "set-url", "origin", "/nonexistent"]);
+    let out = fixture.run("pr");
+    assert_refused(&out, "cannot reach origin");
+    assert_eq!(
+        combined(&out).matches("cannot reach origin").count(),
+        1,
+        "{}",
+        describe(&out)
+    );
+}
+
+/// Makes every later git call with `argument` among its arguments exit 128.
+fn break_git(fixture: &Fixture, argument: &str) {
+    let found = Command::new("sh")
+        .args(["-c", "command -v git"])
+        .output()
+        .expect("find git");
+    let git = String::from_utf8_lossy(&found.stdout).trim().to_owned();
+    write_executable(
+        &fixture.root.join("fakes/git"),
+        &format!(
+            "#!/bin/sh\ncase \" $* \" in *\" {argument} \"*) echo 'fake git: broken' >&2; exit 128 ;; esac\nexec {git} \"$@\"\n"
+        ),
+    );
+}
+
+/// Review round 2: without a new phase commit, a PR branch moved back on origin is refused
+/// too, not pushed forward again.
+#[test]
+fn pr_refuses_an_unchanged_rerun_when_the_pr_branch_was_moved_back_on_origin() {
+    let (fixture, first) = fixture_with_an_open_pr();
+    let older = fixture.git(&["rev-parse", &format!("{first}^")]);
+    fixture.git(&[
+        "push",
+        "-q",
+        "--no-verify",
+        "--force",
+        "origin",
+        &format!("{older}:refs/heads/{PR_BRANCH}"),
+    ]);
+    assert_fix_refused(&fixture, "that this script did not push", &first, &older);
+}
+
+/// Review round 2: a run killed between its push and the cut.pushed record, then a fix whose
+/// push fails and is amended, still leaves a PR branch the script knows.
+#[test]
+fn pr_recovers_when_the_push_was_never_recorded_and_the_next_one_fails() {
+    let (fixture, first) = fixture_with_an_open_pr();
+    std::fs::remove_file(fixture.state_dir().join("cut.pushed")).expect("lose the push record");
+    commit_on_phase(&fixture, "one.txt", "bad\n", "fix(7.1): one");
+    fixture.ctl("pre-push-exit", "1");
+    assert_refused(&fixture.run("pr"), "pushing feature/phase-7.1-pr exited");
+    std::fs::remove_file(fixture.ctl_dir().join("pre-push-exit")).expect("let pushes pass");
+    std::fs::write(fixture.worktree().join("one.txt"), "good\n").expect("write fix");
+    fixture.git_in(
+        &fixture.worktree(),
+        &["commit", "-qa", "--amend", "--no-edit"],
+    );
+    assert_succeeded(&fixture.run("pr"));
+    let tip = remote_pr_tip(&fixture);
+    assert_eq!(fixture.git(&["rev-parse", &format!("{tip}^")]), first);
+    assert_eq!(fixture.git(&["show", &format!("{tip}:one.txt")]), "good");
+}
+
+/// Review round 2: a remote that cannot be read just before the push stops the run.
+#[test]
+fn pr_stops_when_the_remote_tip_cannot_be_read_before_the_push() {
+    let (fixture, _) = fixture_with_an_open_pr();
+    break_git(
+        &fixture,
+        &format!("ls-remote origin refs/heads/{PR_BRANCH}"),
+    );
+    let pushes = fixture.log_lines("push-count");
+    let out = fixture.run("pr");
+    assert_refused(&out, "cannot reach origin");
+    assert_eq!(
+        fixture.log_lines("push-count"),
+        pushes,
+        "{}",
+        describe(&out)
+    );
+}
+
+/// Review round 2: a caller's literal pathspec mode must not turn the replay into nothing.
+#[test]
+fn pr_replays_a_fix_under_literal_pathspecs() {
+    let (fixture, first) = fixture_with_an_open_pr();
+    commit_on_phase(&fixture, "one.txt", "one\n", "fix(7.1): one");
+    let out = fixture
+        .hermetic("bash", &fixture.repo())
+        .env("GIT_LITERAL_PATHSPECS", "1")
+        .args([SCRIPT, "pr", PHASE])
+        .output()
+        .expect("run close-phase.sh");
+    assert_succeeded(&out);
+    assert_eq!(
+        fixture.git(&["diff", "--name-only", &first, PR_BRANCH]),
+        "one.txt"
+    );
+}
+
+/// Review of d175cf4: when git cannot answer the merge question, the replay stops.
+#[test]
+fn pr_stops_when_the_merge_check_itself_fails() {
+    let (fixture, first) = fixture_with_an_open_pr();
+    commit_on_phase(&fixture, "one.txt", "one\n", "fix(7.1): one");
+    break_git(&fixture, "--merges");
+    assert_fix_refused(&fixture, "fake git: broken", &first, &first);
+}
+
 /// The foreign-branch control under D-23 (#522): a PR branch made by hand before any
 /// run is not one this script cut, so it is refused and the cutter never runs. (Before
 /// D-23 this test asserted the opposite case: a re-run refusing the script's own cut.)

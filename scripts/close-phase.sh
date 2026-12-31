@@ -31,6 +31,9 @@
 # The only override is CLOSE_PHASE_CUTTER (the cut script, a test seam).
 set -euo pipefail
 
+# The path exclusions below are magic pathspecs; literal mode would match nothing.
+unset GIT_LITERAL_PATHSPECS
+
 readonly REMOTE=origin
 readonly BASE_BRANCH=develop
 readonly PUSH_TIMEOUT=45m
@@ -354,69 +357,107 @@ phase_problems() {
     done
 }
 
-# Succeeds when the PR branch on the remote is one this script pushed and the local one is
-# its last approved cut, so new phase commits can go on top. The remote may be behind that
-# cut (an earlier replay that was not pushed), never ahead of it.
-pr_branch_takes_fixes() {
-    local approved remote
-    [ -f "$STATE_DIR/cut.ok" ] || return 1
-    approved="$(state_get cut.ok pr_branch)"
-    remote="$(remote_tip "$PR_BRANCH")"
-    [ -n "$remote" ] && [ "$(branch_tip "$PR_BRANCH")" = "$approved" ] &&
-        git merge-base --is-ancestor "$remote" "$approved" 2>/dev/null
+# write_state <name> <source> <PR branch tip>: replaces the file whole, so an interrupted
+# run leaves the old one or the new one, never part of one.
+write_state() {
+    printf 'source=%s\npr_branch=%s\n' "$2" "$3" >"$STATE_DIR/$1.tmp"
+    mv -f -- "$STATE_DIR/$1.tmp" "$STATE_DIR/$1"
 }
 
-# Sets NEVER_UPSTREAM to pathspecs excluding what cut-pr-branch.sh never replays: its
-# FORBIDDEN_PATHS and the phase branch's `only` paths.
+# pr_branch_takes_fixes <remote tip>: succeeds when new phase commits can go on top of the
+# PR branch. The remote must be exactly a cut this script recorded: the one it last pushed
+# (cut.pushed), or cut.ok when a run was killed between its push and that record. The local
+# branch must be that cut or a later replay that was not pushed (cut.made). Sets
+# PUSHED_SOURCE and PUSHED_TIP to the cut on the remote and LOCAL_TIP to the local branch.
+pr_branch_takes_fixes() {
+    local remote="$1" file
+    [ -n "$remote" ] || return 1
+    for file in cut.pushed cut.ok; do
+        [ -f "$STATE_DIR/$file" ] && [ "$(state_get "$file" pr_branch)" = "$remote" ] || continue
+        PUSHED_SOURCE="$(state_get "$file" source)"
+        PUSHED_TIP="$remote"
+        LOCAL_TIP="$(branch_tip "$PR_BRANCH")"
+        [ "$LOCAL_TIP" = "$remote" ] && return 0
+        [ -n "$LOCAL_TIP" ] && [ -f "$STATE_DIR/cut.made" ] &&
+            [ "$(state_get cut.made pr_branch)" = "$LOCAL_TIP" ]
+        return
+    done
+    return 1
+}
+
+# read_never_upstream <phase tip>: sets NEVER_UPSTREAM to pathspecs excluding what
+# cut-pr-branch.sh never replays: its FORBIDDEN_PATHS and that commit's `only` paths. The manifest is read with a
+# here-string, as the cutter does, so a last line without a newline counts.
 read_never_upstream() {
-    local builtin kind entry
+    local source="$1"
+    local builtin listed manifest="" kind entry
     local paths=()
     builtin="$(sed -n 's/^FORBIDDEN_PATHS=(\(.*\))$/\1/p' "$REPO_ROOT/scripts/cut-pr-branch.sh")"
     read -r -a paths <<<"$builtin"
     [ "${#paths[@]}" -gt 0 ] || die "could not read FORBIDDEN_PATHS from scripts/cut-pr-branch.sh"
+    listed="$(git ls-tree --name-only "$source" -- .workspace-divergence)"
+    if [ -n "$listed" ]; then
+        manifest="$(git show "$source:.workspace-divergence")"
+    fi
     while read -r kind entry _; do
         [ "$kind" != only ] || [ -z "$entry" ] || paths+=("$entry")
-    done < <(git show "$PHASE_BRANCH:.workspace-divergence" 2>/dev/null || true)
+    done <<<"$manifest"
     NEVER_UPSTREAM=()
     for entry in "${paths[@]}"; do
         NEVER_UPSTREAM+=(":(top,exclude,literal)${entry%/}")
     done
 }
 
-# replay_fixes <phase tip>: puts every commit the phase branch gained since the last
-# approved cut on top of the PR branch, minus its never-upstream paths (#666). The commits
-# are built on a detached HEAD, so the PR branch moves only when all of them applied.
+# replay_fixes <phase tip>: puts every commit the phase branch gained since the cut on the
+# remote on top of that cut, minus its never-upstream paths (#666). An earlier replay that
+# was not pushed is replaced. The commits are built on a detached HEAD, so the PR branch
+# moves only when all of them applied. Each git answer is read on its own line: inside a
+# test or before `||`, a git failure would read as an answer.
 replay_fixes() {
     local source="$1" path="$REPO_ROOT/$PUSH_WORKTREE_REL" patch="$STATE_DIR/fix.patch"
-    local cut_source old new commits commit count=0
-    cut_source="$(state_get cut.ok source)"
-    old="$(state_get cut.ok pr_branch)"
-    git merge-base --is-ancestor "$cut_source" "$source" 2>/dev/null ||
-        die "$PHASE_BRANCH was rewritten since $PR_BRANCH was cut from $cut_source, so its new commits cannot be told apart; put the fix on $PR_BRANCH yourself"
-    [ -z "$(git rev-list --merges "$cut_source..$source")" ] ||
-        die "$PHASE_BRANCH gained a merge commit since $PR_BRANCH was cut from $cut_source; replay handles plain commits only, so put the fix on $PR_BRANCH yourself"
+    local merges worktrees holder commits commit new tree head_tree count=0
+    git merge-base --is-ancestor "$PUSHED_SOURCE" "$source" ||
+        die "$PHASE_BRANCH was rewritten since $PR_BRANCH was cut from $PUSHED_SOURCE, so its new commits cannot be told apart; put the fix on $PR_BRANCH yourself"
+    merges="$(git rev-list --merges "$PUSHED_SOURCE..$source")"
+    [ -z "$merges" ] ||
+        die "$PHASE_BRANCH gained a merge commit since $PR_BRANCH was cut from $PUSHED_SOURCE; replay handles plain commits only, so put the fix on $PR_BRANCH yourself"
     [ "${#INCLUDE_ARGS[@]}" -eq 0 ] || say "Fixes: --include is not needed here; every new commit is replayed"
-    read_never_upstream
-    commits="$(git rev-list --reverse "$cut_source..$source")"
+    read_never_upstream "$source"
+    commits="$(git rev-list --reverse "$PUSHED_SOURCE..$source")"
     remove_push_worktree
+    worktrees="$(git worktree list --porcelain)"
+    holder="$(awk -v b="branch refs/heads/$PR_BRANCH" '
+        index($0, "worktree ") == 1 { current = substr($0, 10) }
+        $0 == b { print current }' <<<"$worktrees")"
+    [ -z "$holder" ] ||
+        die "$PR_BRANCH is checked out in $holder, which would be left out of step; switch that worktree to another branch and re-run"
     trap remove_push_worktree EXIT
-    git worktree add --quiet --detach "$path" "$old"
+    git worktree add --quiet --detach "$path" "$PUSHED_TIP"
     for commit in $commits; do
         git diff-tree -p --binary --full-index --no-renames --no-ext-diff --no-textconv \
             "$commit^" "$commit" -- ':(top)' "${NEVER_UPSTREAM[@]}" >"$patch"
         [ -s "$patch" ] || continue
         git -C "$path" apply --index --3way --whitespace=nowarn "$patch" ||
             die "$commit does not apply to $PR_BRANCH, which is unchanged; put the fix on it yourself"
-        ! git -C "$path" diff --cached --quiet || continue
+        tree="$(git -C "$path" write-tree)"
+        head_tree="$(git -C "$path" rev-parse 'HEAD^{tree}')"
+        [ "$tree" != "$head_tree" ] || continue
         git -C "$path" -c core.hooksPath=/dev/null commit --quiet --no-verify -C "$commit"
         count=$((count + 1))
     done
     new="$(git -C "$path" rev-parse HEAD)"
     remove_push_worktree
     trap - EXIT
-    git update-ref "refs/heads/$PR_BRANCH" "$new" "$old"
-    printf 'source=%s\npr_branch=%s\n' "$source" "$new" | tee "$STATE_DIR/cut.made" >"$STATE_DIR/cut.ok"
-    say "Fixes: replayed $count commit(s) made since the cut onto $PR_BRANCH ($old..$new)"
+    # In this order a run killed at any point leaves the PR branch at the cut on the remote
+    # or at the one cut.made records, and pr_branch_takes_fixes accepts both. cut.pushed is
+    # written before cut.ok is replaced, since cut.ok may be its only record so far. The
+    # branch moves only from the tip that was checked.
+    write_state cut.pushed "$PUSHED_SOURCE" "$PUSHED_TIP"
+    git update-ref "refs/heads/$PR_BRANCH" "$PUSHED_TIP" "$LOCAL_TIP"
+    write_state cut.made "$source" "$new"
+    git update-ref "refs/heads/$PR_BRANCH" "$new" "$PUSHED_TIP"
+    write_state cut.ok "$source" "$new"
+    say "Fixes: replayed $count commit(s) made since the cut onto $PR_BRANCH ($PUSHED_TIP..$new)"
     [ "$count" -eq 0 ] ||
         say "Fixes: an earlier review note still satisfies the note check below, so make sure these commits were reviewed too"
 }
@@ -439,13 +480,14 @@ rerun_step() {
 # PR branch); cut.ok records only a cut with no problems, and alone lets pr push.
 # cut.made needs only the cutter's exit status, so it is written even when the log failed.
 cut_step() {
-    local source worktree rc=0 problems="" lines grc=0 pr_tip log="$STATE_DIR/cut.log" fix_log cutter_status
+    local source remote worktree rc=0 problems="" lines grc=0 pr_tip log="$STATE_DIR/cut.log" fix_log cutter_status
     source="$(git rev-parse "$PHASE_BRANCH")"
     if cut_approved "$source"; then
         say "Cut: skipped, $PR_BRANCH already cut from $source"
         return
     fi
-    if pr_branch_takes_fixes; then
+    remote="$(remote_tip "$PR_BRANCH")"
+    if pr_branch_takes_fixes "$remote"; then
         replay_fixes "$source"
         return
     fi
@@ -455,7 +497,7 @@ cut_step() {
     run_logged cut.log in_dir "$worktree" "$CUTTER" --phase "$PHASE" ${INCLUDE_ARGS[@]+"${INCLUDE_ARGS[@]}"} || rc=$?
     pr_tip="$(branch_tip "$PR_BRANCH")"
     if [ "$LOGGED_STATUS" = 0 ] && [ -n "$pr_tip" ]; then
-        printf 'source=%s\npr_branch=%s\n' "$source" "$pr_tip" >"$STATE_DIR/cut.made"
+        write_state cut.made "$source" "$pr_tip"
     fi
     fix_log="make $log a file this script can write and read (remove it if it is not one)"
     if [ "$LOG_WRITE_FAILED" -eq 1 ]; then
@@ -473,7 +515,7 @@ cut_step() {
         die "the cut left out commits or reported paths that differ; re-run with scripts/close-phase.sh pr $PHASE --include <sha> for each commit to replay, or resolve them yourself. Log: $STATE_DIR/cut.log"
     fi
     [ -n "$(branch_tip "$PR_BRANCH")" ] || die "the cut reported success but $PR_BRANCH does not exist"
-    printf 'source=%s\npr_branch=%s\n' "$source" "$(branch_tip "$PR_BRANCH")" >"$STATE_DIR/cut.ok"
+    write_state cut.ok "$source" "$(branch_tip "$PR_BRANCH")"
 }
 
 # ---- pr: push ---------------------------------------------------------------
@@ -542,17 +584,27 @@ carry_review_note() {
     return 1
 }
 
+# Pushes the approved cut, only over nothing or over the cut this script last pushed, and
+# records it as cut.pushed, the base for later fixes.
 push_pr_branch() {
-    local path="$REPO_ROOT/$PUSH_WORKTREE_REL"
-    if [ "$(branch_tip "$PR_BRANCH")" = "$(remote_tip "$PR_BRANCH")" ]; then
+    local path="$REPO_ROOT/$PUSH_WORKTREE_REL" source tip remote
+    source="$(state_get cut.ok source)"
+    tip="$(state_get cut.ok pr_branch)"
+    remove_push_worktree
+    remote="$(remote_tip "$PR_BRANCH")"
+    if [ "$remote" = "$tip" ]; then
         say "Push: skipped, $REMOTE already has $PR_BRANCH at its tip"
+        write_state cut.pushed "$source" "$tip"
         return
     fi
-    remove_push_worktree
+    if [ -n "$remote" ] && { [ ! -f "$STATE_DIR/cut.pushed" ] || [ "$(state_get cut.pushed pr_branch)" != "$remote" ]; }; then
+        die "$REMOTE has $PR_BRANCH at $remote, a tip that this script did not push; find out who moved it before you re-run"
+    fi
     trap remove_push_worktree EXIT
     git worktree add --quiet "$path" "$PR_BRANCH"
     say "Push: $PR_BRANCH from $path (pre-push hook runs here)"
     push_branch "$path" "$PR_BRANCH" push.log
+    write_state cut.pushed "$source" "$tip"
     remove_push_worktree
     trap - EXIT
 }
@@ -687,7 +739,8 @@ run_pr() {
     wait_for_ruleset_workflows
     report_graphify_review
     source="$(state_get cut.ok source)"
-    printf 'number=%s\nhead=%s\nphase_tip=%s\n' "$PR_NUMBER" "$PR_HEAD" "$source" >"$STATE_DIR/pr"
+    printf 'number=%s\nhead=%s\nphase_tip=%s\n' "$PR_NUMBER" "$PR_HEAD" "$source" >"$STATE_DIR/pr.tmp"
+    mv -f -- "$STATE_DIR/pr.tmp" "$STATE_DIR/pr"
     echo
     echo "Next: merge the PR yourself (read any Graphify review above first; it is optional):"
     echo "  gh pr merge $PR_NUMBER --merge --match-head-commit $PR_HEAD"
@@ -747,7 +800,9 @@ sync_develop() {
 }
 
 push_workspace() {
-    if [ "$(git rev-parse HEAD)" = "$(remote_tip "$WORKSPACE_BRANCH")" ]; then
+    local remote
+    remote="$(remote_tip "$WORKSPACE_BRANCH")"
+    if [ "$(git rev-parse HEAD)" = "$remote" ]; then
         say "Push: skipped, $REMOTE already has $WORKSPACE_BRANCH at HEAD"
         return
     fi
