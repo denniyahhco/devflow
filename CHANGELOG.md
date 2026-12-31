@@ -1,22 +1,57 @@
 # Changelog
 
-## Unreleased
+## 4.0.0-alpha.5 — 2026-12-31
+
+The fifth pre-release of the v4.0 line, carrying Phases 55, 55.1, 55.2 and 56 and the fixes merged since 4.0.0-alpha.4.
+A quota denial at any stage now hands the run to the next agent in a rotation, a passing Validate can be reviewed by
+external reviewers before the run finishes, auto-answer's thresholds are set by hand and checked against your own
+answers, and `devflow init` sets a project up in one step.
+
+`devflow-core` is a published library; `cargo semver-checks` against 4.0.0-alpha.4 reports 5 major checks failed, all
+from the OpenCode and Hermes removal listed under Breaking.
 
 ### Breaking
 
+- The rate-limit fallback is a rotation (Phase 55). In `devflow.toml`, the single-value `fallback_agent` key is no longer
+  read: a file that still has it makes `devflow start` refuse and name the rename to `fallback_agents`, a list.
+  A run started by an earlier version keeps no fallback: give it one with `devflow resume --fallback-agent`
+- `devflow calibration approve` and the automatic threshold proposals are removed (Phase 55.2). The thresholds in force
+  are the `[auto_answer]` keys in `devflow.toml`, or the defaults; an earlier approved proposal no longer applies.
+  `.devflow/calibration.jsonl` is left in place
+- With an `[auto_answer]` model other than the default, Jev decides only when `impact_threshold` is set too, beside
+  `threshold` and `pre_check_threshold` (Phase 55.2)
 - The OpenCode and Hermes agents are removed (#648). `devflow start` already refused both, as the main agent and as a
   fallback, because neither has a `devflow_ask` registration. `--agent opencode` and `--agent hermes` are now unknown
   agents, a state file that names either no longer loads, and `devflow doctor` no longer checks for them. The code as it
   was is kept at the tag `archive/opencode-hermes`
   - `devflow-core`: `AgentKind::OpenCode`, `AgentKind::Hermes`, `agents::opencode`, `agents::hermes`, `OpenCodeDriver`
     and `HermesDriver` are gone
-  - A Codex quota `turn.failed` is no longer set aside by an OpenCode step or error event in the same capture
-- `devflow start` refuses more before it creates anything (Phase 56, #261): a base branch with no local branch, the
-  default `develop` included; a project directory that is not a git work tree; and, in `--mode auto`, a base without a
-  usable `.planning/config.json` (a note in supervise). The dry run makes the same checks
+- `devflow start` refuses more before it creates anything (Phase 56, #261): the default base `develop` when it has no
+  local branch, as a configured base already was; a project directory that is not a git work tree; and, in `--mode auto`,
+  a base without a usable `.planning/config.json` (a note in supervise). The dry run makes the same checks
 
 ### Added
 
+- Phase 55: a quota denial at Plan, Code or Validate hands the run to the next unused agent of its fallback rotation, in
+  the same worktree. The rotation is `fallback_agents` in `devflow.toml` or a repeated `--fallback-agent`; each member is
+  used once, and a rotation with none left waits at the rate-limit gate. The agent taking over is told whose work it
+  inherits, why, and to keep the uncommitted changes
+- Phase 55: `rotate_at_utilization` in `devflow.toml` moves the run on before a denial, at a stage boundary, when Claude
+  reports a quota utilization at or above it. Off unless set
+- Phase 55.1: with a `[review]` table that names a command, a passing Validate is reviewed by that command before the run
+  can finish. Blocking findings go to a fix pass and Validate runs again, for up to `rounds` rounds; at the cap the run
+  waits for your decision. A failed review, or a phase that changed a file its reviewer runs, also stops at a gate.
+  `rounds` is 3 and `min_lanes`, the reviews a round needs, is 2 unless set; `--reviewers` and `--review-rounds` on
+  `start` and `resume` override the table for one run. A run whose project has no command has no review; one started with a
+  command needs it to the end
+- Phase 55.2: a second Jev check sends a question with material impact to you however confident Jev is
+  (`impact_threshold`, 0.5 by default). It covers the architecture, the primary functionality and the safety of work and
+  data, so a question about deleting or overwriting work normally goes to you. It is a score, not a guarantee (#652)
+- Phase 55.2: when two of the last five results show Jev was wrong, it stops deciding and only scores until you have
+  answered 20 questions it scored; `devflow status` then shows how often you took its option. `gate show` and `status`
+  now say what Jev scored, or why it was never asked, as `ledger` does
+- A Validate gate that takes a sign-off says whether the newest `refs/notes/external-review` note covers the code at
+  `HEAD`, and warns when code changed after it. A repository without those notes sees nothing (#644)
 - `devflow init` sets a GSD project up in one step: it names the base branch in `devflow.toml` and commits the ignore
   rules a run needs. It checks what it can before it writes, a refusal changes nothing, and it never pushes or creates
   a branch. The base is `--base <branch>`, else the `base_branch` in `devflow.toml`, else `develop` when it has GSD's
@@ -30,23 +65,34 @@
   a finished run apart. The exit codes do not change (#423, part 1; chaining phases is not part of this)
 - `devflow-core`: `git::Revision`, `git::MeasureStart`, `git::measure_start`, `GitFlow::resolve_local_branch`,
   `GitFlow::feature_start_at`, `agent_result::phase_commit_count_from`, `agent_result::phase_source_commit_count_from`,
-  `Gates::open_registered_with_approve_clause`, `gates::approve_clause_from_gate_text` and `State::base_fork_commit`
+  `Gates::open_registered_with_approve_clause`, `gates::approve_clause_from_gate_text` and `State::base_fork_commit`;
+  from Phases 55 to 55.2, the `recalibration` module, `config::fallback_agents`, `config::rotate_at_utilization`,
+  `auto_answer::check_impact`, `state::HandoffNote`, and new fields on `State` among others. `config::fallback_agent`,
+  `State::fallback_agent` and `State::fallback_consumed` are deprecated
 
 ### Changed
 
+- The gate of a question that `audit_rate` sends to you says it is a test. Every question without an answer hides Jev's
+  pick but shows its scores (Phase 55.2)
+- `devflow cleanup` also removes a finished run that has no worktree left, and is the verb every message names for a
+  finished run. `devflow discard` on a finished run warns that its results leave the recalibration check (#643)
+- When Validate passes and GSD reports `passed`, DevFlow commits the phase's own uncommitted planning files through GSD's
+  commit, instead of running Validate again. It commits nothing when any other file changed (#611)
+- An agent's health check is limited to 5 seconds, and one that hangs counts as a refusal (#287)
 - A verification gate says what `approve` does for the GSD status it opened over: at `gaps_found` it runs a gap-closure
   pass and does not finish the run. `devflow wait` shows a short form, and `devflow status` names the kind of gate. No
   route changed (#541, #459)
-- When a run's base branch is deleted, its commits and its review are measured from the commit it forked from.
-  `devflow cleanup` and `devflow discard` keep the phase's branch and say that the merge cannot be checked, also with
-  `--delete-unmerged-branch`, until the base is recreated (#186)
+- When a run's base branch is deleted, its commits and its review are measured from the commit it forked from. While the
+  phase's branch exists, `devflow cleanup` keeps such a run and `devflow discard` refuses it, also with
+  `--delete-unmerged-branch`, and both say that the merge cannot be checked until the base is recreated. A run started
+  by an earlier version has no recorded fork commit (#186)
 - The refusals of a stale or diverged base name a command that works while another worktree has the base checked out
-- The impact check also covers the safety of work and data, so a question about deleting or overwriting work normally goes
-  to you instead of being decided by Jev. It is a score, not a guarantee. The `devflow_ask` tool tells agents that a
-  `blocking-human` question is never auto-answered (#652)
+- The `devflow_ask` tool tells agents that a `blocking-human` question is never auto-answered (#652)
 
 ### Fixed
 
+- A last line left half-written is classified as torn, never as a rate limit, also when a process that outlived the agent
+  still holds its output open (#169, #548). A Codex quota `turn.failed` is a rate limit instead of a plain failure
 - A base name always means the local branch of that name. A tag or another ref with the same name no longer changes what
   a run forks from, is measured against or counts as merged (#207)
 - `devflow start` finds a zero-padded phase heading in the ROADMAP, such as `### Phase 07.1:` (#478, #556)
@@ -79,6 +125,8 @@
   the branch it points to, also under a checkout (#661)
 - For a base named `@`, which git reads as `HEAD`, the same refusals no longer name a `git checkout` or `git switch`. A
   merge or rebase after that checkout changed whatever branch was checked out (#659)
+- Tooling: `check-in-container.sh` caps the container at 8 GB and says when a check ran out of memory (#654), and takes a
+  turn in a host `buildq` where there is one; `check.sh` runs the source scans before the full suite (#667)
 
 ## 4.0.0-alpha.4 — 2026-12-14
 
