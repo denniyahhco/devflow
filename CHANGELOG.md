@@ -70,6 +70,13 @@
   command that would replace your untracked `devflow.toml`. Git does that without a word where the file is ignored and
   the base or `origin/<base>` has one. They now ask you to move yours aside first (#659). The refusals of `start` end on
   running it again with `--base <base>`, because a plain `start` could then fork from `develop` without a word (#662)
+- Two more cases of that move are named (#661): a diverged base whose own commits once had a `devflow.toml`, which the
+  rebase that `devflow start` names can replay over yours, and `devflow init` on a detached `HEAD`, where
+  `git switch <branch>` can check out a branch that only a remote has
+- `devflow start` no longer moves a base that another process changed after `start` compared it with origin. It could
+  drop a commit made in that moment from the branch; now it refuses and leaves the branch as it is (#653)
+- For a base that is a symbolic ref and lacks commits of origin's, `devflow start` refuses and says so. An update moved
+  the branch it points to, also under a checkout (#661)
 - For a base named `@`, which git reads as `HEAD`, the same refusals no longer name a `git checkout` or `git switch`. A
   merge or rebase after that checkout changed whatever branch was checked out (#659)
 

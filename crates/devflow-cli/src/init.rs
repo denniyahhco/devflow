@@ -157,11 +157,7 @@ fn decide(root: &Path, flag: Option<&str>, env: Option<&OsStr>) -> Result<Plan, 
     // 2. HEAD: a branch with a commit.
     let Some(checked_out) = checked_out(root) else {
         // Which branch is the operator's to say, so this is about any that has the file.
-        let branches: Vec<_> = local_branches(root)?
-            .iter()
-            .map(|name| Revision::local_branch(name))
-            .collect();
-        let aside = setup::settings_aside(root, IN_THE_PROJECT, &branches);
+        let aside = setup::settings_aside_for_any_branch(root, IN_THE_PROJECT);
         let first = aside.map(|aside| {
             format!("Before a branch that has a `{DEVFLOW_TOML}` of its own, {aside}. ")
         });
