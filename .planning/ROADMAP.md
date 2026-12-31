@@ -1305,20 +1305,43 @@ Plans:
 **Wave 10** *(blocked on Wave 9 completion)*
 - [x] 56-17-PLAN.md — Operator docs and the full gate
 
-### Phase 57: Multi-phase chaining
+### Phase 57: Run exceptions and the stop observer
 
-**Goal:** DevFlow chains phases itself (`devflow start --phase N --through M`): phase N+1 starts only once phase N
-has finished, and a gate pauses the chain. Split out of Phase 56 by the operator 2026-12-18.
-Open before planning: #423 asks that N+1 start only when DevFlow's own records show N merged into the base, and since
-Phase 52 DevFlow has no merge step (a run ends after Validate; close-out merges outside it). The discuss step settles
-whether the chain waits for an outside merge, stacks N+1 on N's unmerged branch through Phase 56's `--base`, or takes
-another route.
-**Requirements**: GitHub issue #423 part 2 (`--through` multi-phase chaining)
+**Goal:** A run on a project that is not DevFlow no longer needs the three by-hand exceptions seen in December 2026,
+and every stop reaches the operator even when the session that started the run is gone. The Plan stage accepts a phase
+whose plans are committed and already partly or fully executed (#628); the commit that clears a leaked auto-chain flag
+passes a hook that requires an issue reference on a fix (#670); a GSD phase completion that times out or fails to
+commit at the end of a run is named and shown with the command to repeat (#640); and a read-only observer reports each
+stop once, and each dead runner, without answering a gate (#638).
+Re-scoped by the operator 2026-12-31. The phase held `--through` multi-phase chaining (#423 part 2) until then.
+Chaining is unscheduled: it waits for the decision on moving git work to wsx
+(`.planning/spikes/002-wsx-git-offload/README.md`), because DevFlow has no merge step to chain on (Phase 56 D-18).
+Open before planning, for the discuss step: the fix shape for each defect, and whether the observer is a new DevFlow
+command under a systemd user unit. A new command changes DevFlow's surface and needs the operator's word.
+**Requirements**: GitHub issues #628 (Plan gate blocks a phase with committed plans and completed work), #670
+(auto-chain repair commit refused by issue-reference hooks), #640 (GSD phase completion can time out at the end of a
+run), #638 (independent read-only stop observer)
 **Depends on:** Phase 56
 **Plans:** 0 plans
 
 Plans:
 - [ ] TBD (run /gsd-plan-phase 57 to break down)
+
+### Phase 58: Antigravity over ACP
+
+**Goal:** A DevFlow stage can run on Antigravity with the `devflow_ask` question channel registered, so a Plan stage
+with no CONTEXT.md can ask its questions there as it can on Claude and Codex. Antigravity's `--settings` cannot carry
+MCP servers, so the channel goes over ACP (#353).
+Added by the operator 2026-12-31. The phase starts with a spike of a few real turns on three unknowns: whether a tool
+call can be held open for an answer, what the event stream reports on completion and on a quota denial, and whether
+permissions can be granted unattended. The driver follows the spike and its shape may change with the result.
+Sequenced after Phase 57; it does not build on Phase 57's code.
+**Requirements**: GitHub issue #353 (antigravity: register `devflow_ask` over ACP)
+**Depends on:** Phase 57
+**Plans:** 0 plans
+
+Plans:
+- [ ] TBD (run /gsd-plan-phase 58 to break down)
 
 ## ✅ v2.8.0 milestone (CLOSED 2026-09-03 — Remaining Harness Support + Pi Dogfood)
 
@@ -1492,7 +1515,8 @@ exists to fix, only the (unused-by-HYGIENE-03) plans-total figure.
 | 55.1. Review loop before a run finishes | 11/11 | Complete    | 2026-12-20 |
 | 55.2. Auto-answer reach and calibration on evidence | 12/12 | Complete    | 2026-12-22 |
 | 56. devflow init and run chaining | 18/18 | Complete    | 2026-12-28 |
-| 57. Multi-phase chaining | 0/0 | Not started | - |
+| 57. Run exceptions and the stop observer | 0/0 | Not started | - |
+| 58. Antigravity over ACP | 0/0 | Not started | - |
 
 ## v2.4.0 milestone (CLOSED 2026-08-06 — Resume Unattended Dogfooding)
 

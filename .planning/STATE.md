@@ -6,16 +6,16 @@ current_phase: 57
 current_phase_name: Multi-phase chaining
 status: planning
 stopped_at: Phase 56 complete, ready to plan Phase 57
-last_updated: "2026-12-29T20:29:17.018Z"
+last_updated: "2026-12-31T22:25:55.719Z"
 last_activity: 2026-12-29
 last_activity_desc: Phase 56 complete, transitioned to Phase 57
-state_head: 36670deb688e16f120db5d9f5fdd1c76e47c2b19
+state_head: 93224db699ca37da96eb2162e319a23c29335ce6
 progress:
-  total_phases: 20
+  total_phases: 21
   completed_phases: 1
   total_plans: 328
   completed_plans: 328
-  percent: 95
+  percent: 90
 last_gate_trip: 54.8-43/1
 ---
 
@@ -83,7 +83,7 @@ See: `.planning/PROJECT.md` (updated 2026-12-28)
 **Core value:** a coding session that outlives any one agent — the session is the repository, so another agent
 continues the same work when one runs out of quota or budget, and the run asks a human only for the decisions nothing
 else can make (restated by the operator 2026-11-08).
-**Current focus:** Phase 57 — Multi-phase chaining
+**Current focus:** Phase 57 — Run exceptions and the stop observer
 
 ## Operator Next Steps
 
@@ -1975,3 +1975,5 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - Phase 55.1 inserted after Phase 55: Review loop before a run finishes (#289 post-execute); operator 2026-12-18, asap, as simple as possible (URGENT)
 - Phase 55.2 inserted after Phase 55: Auto-answer reach and calibration on evidence (#601, #570); operator 2026-12-18 (URGENT)
 - Phase 55.2 edited: edited fields: requirements (+#437, #545), success_criteria (new), scope note (operator approved 2026-12-20)
+- Phase 57 edited: re-scoped by the operator 2026-12-31: run exceptions and the stop observer (#628, #670, #640, #638); multi-phase chaining (#423 part 2) unscheduled until the wsx git-offload decision
+- Phase 58 added: Antigravity over ACP (#353), operator 2026-12-31; starts with a spike, sequenced after Phase 57
