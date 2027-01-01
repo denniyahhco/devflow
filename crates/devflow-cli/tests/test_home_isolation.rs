@@ -1002,8 +1002,9 @@ fn suites_using_common_set_path_only_through_hermetic_path() {
     // `scripts/check.sh service` runs against the real user manager: every
     // test in it that talks to a unit must be ignored, so no default run reaches
     // that manager. The pure `settle_unit_reads` tests read only closures and the
-    // pure `stop_outcome` tests only recorded journal records (#279), so they run
-    // everywhere (F11) and are the only unignored ones.
+    // pure `stop_outcome` tests only recorded journal records (#279), and the pure
+    // drop-in tests only strings (#682), so they run everywhere (F11) and are the
+    // only unignored ones.
     const PURE_SERVICE_TESTS: &[&str] = &[
         "fn a_failed_read_before_inactive_is_reported_with_its_result()",
         "fn an_inactive_read_after_deactivating_settles()",
@@ -1011,6 +1012,8 @@ fn suites_using_common_set_path_only_through_hermetic_path() {
         "fn a_stop_recorded_with_a_unit_result_reads_as_failed()",
         "fn a_stop_recorded_without_a_unit_result_reads_as_clean()",
         "fn a_stop_not_yet_recorded_done_is_still_pending()",
+        "fn shared_drop_in_dirs_go_from_the_most_specific_to_every_service()",
+        "fn without_on_failure_keeps_every_other_line()",
     ];
     let service = code_only(&read_source(&tests_dir.join("service_e2e.rs")));
     for pure in PURE_SERVICE_TESTS {

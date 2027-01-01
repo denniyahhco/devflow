@@ -84,28 +84,112 @@ fn journal_of(unit: &str) -> String {
         .unwrap_or_else(|err| format!("<journalctl failed: {err}>"))
 }
 
-/// Stops and resets one recorded unit when dropped, then checks it is gone.
+/// The user manager's runtime unit directory, where a test may write a drop-in.
+fn runtime_unit_dir() -> PathBuf {
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR").expect("XDG_RUNTIME_DIR is set");
+    PathBuf::from(runtime).join("systemd/user")
+}
+
+/// The drop-in directories systemd reads for `unit` besides its own, the more specific
+/// first: `a-b.service` has `a-.service.d` and `service.d`.
+fn shared_drop_in_dirs(unit: &str) -> Vec<String> {
+    let stem = unit.strip_suffix(".service").expect("a service unit");
+    let mut dirs: Vec<String> = stem
+        .match_indices('-')
+        .map(|(at, _)| format!("{}.service.d", &stem[..=at]))
+        .filter(|dir| *dir != format!("{unit}.d"))
+        .collect();
+    dirs.reverse();
+    dirs.push("service.d".to_string());
+    dirs
+}
+
+/// `drop_in` without its `OnFailure=` settings, `None` when it has none. A setting runs
+/// on over every line that ends in a backslash.
+fn without_on_failure(drop_in: &str) -> Option<String> {
+    let mut kept = String::new();
+    let (mut found, mut dropping) = (false, false);
+    for line in drop_in.lines() {
+        dropping |= line
+            .split_once('=')
+            .is_some_and(|(key, _)| key.trim() == "OnFailure");
+        if dropping {
+            found = true;
+            dropping = line.ends_with('\\');
+        } else {
+            kept.push_str(line);
+            kept.push('\n');
+        }
+    }
+    found.then_some(kept)
+}
+
+/// Keeps the host's `OnFailure=` off `unit` (#682): these tests fail units on purpose,
+/// and a host may alert on every failed user service. `systemd-run -p` cannot clear
+/// `OnFailure=`, but a drop-in in the unit's own directory replaces a shared one of the
+/// same file name, so each shared drop-in that sets it is copied there without it.
+/// Only `unit` is affected. Returns the unit's drop-in directory when it wrote one.
+fn hide_host_on_failure(unit: &str) -> Option<PathBuf> {
+    let out = systemctl(&["show", "-p", "UnitPath", "--value"]);
+    assert!(
+        out.status.success(),
+        "could not read the manager's UnitPath: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let unit_path = String::from_utf8_lossy(&out.stdout).to_string();
+    let own_dir = runtime_unit_dir().join(format!("{unit}.d"));
+    let mut seen = std::collections::HashSet::new();
+    let mut wrote = false;
+    // The first file of a name wins: the more specific directory, then the earlier root.
+    for dir in shared_drop_in_dirs(unit) {
+        for root in unit_path.split_whitespace() {
+            let Ok(entries) = fs::read_dir(Path::new(root).join(&dir)) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().is_none_or(|ext| ext != "conf")
+                    || !seen.insert(entry.file_name())
+                {
+                    continue;
+                }
+                // A name masked with a link to /dev/null reads empty and sets nothing.
+                let Some(kept) = fs::read_to_string(&path)
+                    .ok()
+                    .and_then(|text| without_on_failure(&text))
+                else {
+                    continue;
+                };
+                fs::create_dir_all(&own_dir).expect("create the unit's drop-in directory");
+                fs::write(own_dir.join(entry.file_name()), kept).expect("write the drop-in");
+                wrote = true;
+            }
+        }
+    }
+    wrote.then_some(own_dir)
+}
+
+/// Stops and resets one recorded unit when dropped, then checks it is gone. It also
+/// keeps the host's `OnFailure=` off the unit, so create it before the unit starts.
 struct UnitGuard {
     unit: String,
+    drop_ins: Option<PathBuf>,
 }
 
 impl UnitGuard {
     /// A unit name unique to this test process and `phase`.
     fn for_phase(phase: PhaseId) -> Self {
-        Self {
-            unit: format!(
-                "devflow-test-{}-{}.service",
-                std::process::id(),
-                phase.padded()
-            ),
-        }
+        Self::named(format!(
+            "devflow-test-{}-{}.service",
+            std::process::id(),
+            phase.padded()
+        ))
     }
-}
 
-impl UnitGuard {
     /// A guard for `unit`, the name `start` derives for a phase (`service::unit_name`).
     fn named(unit: String) -> Self {
-        Self { unit }
+        let drop_ins = hide_host_on_failure(&unit);
+        Self { unit, drop_ins }
     }
 }
 
@@ -129,6 +213,9 @@ impl Drop for UnitGuard {
             load_state_now = load_state();
         }
         let load_state = load_state_now;
+        if let Some(dir) = &self.drop_ins {
+            let _ = fs::remove_dir_all(dir);
+        }
         if std::thread::panicking() {
             if load_state != "not-found" {
                 eprintln!("unit {} left with LoadState={load_state}", self.unit);
@@ -141,6 +228,98 @@ impl Drop for UnitGuard {
             );
         }
     }
+}
+
+/// #682: systemd's order of shared drop-in directories, for both kinds of test unit name.
+#[test]
+fn shared_drop_in_dirs_go_from_the_most_specific_to_every_service() {
+    assert_eq!(
+        shared_drop_in_dirs("devflow-test-12-72.service"),
+        [
+            "devflow-test-12-.service.d",
+            "devflow-test-.service.d",
+            "devflow-.service.d",
+            "service.d"
+        ]
+    );
+}
+
+/// #682: only `OnFailure=` is dropped, and a drop-in without it is left alone.
+#[test]
+fn without_on_failure_keeps_every_other_line() {
+    let text = "[Unit]\nOnFailure=alert@%n.service\nOnFailureJobMode=fail\n# OnFailure\n[Service]\nMemoryMax=8G\n";
+    assert_eq!(
+        without_on_failure(text).as_deref(),
+        Some("[Unit]\nOnFailureJobMode=fail\n# OnFailure\n[Service]\nMemoryMax=8G\n")
+    );
+    assert_eq!(
+        without_on_failure("[Unit]\nOnFailure=a.service \\\n  b.service\nAfter=c.service\n")
+            .as_deref(),
+        Some("[Unit]\nAfter=c.service\n")
+    );
+    assert_eq!(without_on_failure("[Service]\nMemoryMax=8G\n"), None);
+}
+
+/// Removes a directory when dropped.
+struct RemoveDir(PathBuf);
+
+impl Drop for RemoveDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// #682: a guarded unit that fails triggers no `OnFailure=` a host sets for its services,
+/// and keeps the rest of that drop-in. The control is a unit of the same host drop-in
+/// without that override, which does get the `OnFailure=`.
+#[test]
+#[ignore = "needs a systemd user manager; run by scripts/check.sh service"]
+fn a_guarded_unit_does_not_get_the_hosts_on_failure() {
+    assert_manager_answers();
+    let pid = std::process::id();
+    let handler = format!("devflow-no-such-handler-{pid}.service");
+    // Read only for units of this test process: systemd applies it by name prefix.
+    let host_dir = RemoveDir(runtime_unit_dir().join(format!("devflow-test-{pid}-.service.d")));
+    fs::create_dir_all(&host_dir.0).unwrap();
+    fs::write(
+        host_dir.0.join("10-alert.conf"),
+        format!("[Unit]\nOnFailure={handler}\n[Service]\nSyslogIdentifier=devflow-kept\n"),
+    )
+    .unwrap();
+    let fail = |unit: &str| {
+        let out = manager_tool("systemd-run")
+            .args(["--user", "--quiet", "--unit", unit, "--", "false"])
+            .output()
+            .expect("spawn systemd-run");
+        assert!(out.status.success(), "systemd-run failed: {}", text(&out));
+        wait_until(
+            || unit_property(unit, "ActiveState") == "failed",
+            unit,
+            "the unit failing",
+        );
+    };
+
+    // Only this test's override goes, so the control does not alert on the real host.
+    let control = UnitGuard::for_phase(PhaseId::new(93));
+    let own_dir = control
+        .drop_ins
+        .as_ref()
+        .expect("the guard wrote a drop-in");
+    fs::remove_file(own_dir.join("10-alert.conf")).unwrap();
+    fail(&control.unit);
+    let on_failure = unit_property(&control.unit, "OnFailure");
+    assert!(
+        on_failure.split_whitespace().any(|unit| unit == handler),
+        "the control did not get the host's OnFailure=: {on_failure:?}"
+    );
+
+    let guard = UnitGuard::for_phase(PhaseId::new(94));
+    fail(&guard.unit);
+    assert_eq!(unit_property(&guard.unit, "OnFailure"), "");
+    assert_eq!(
+        unit_property(&guard.unit, "SyslogIdentifier"),
+        "devflow-kept"
+    );
 }
 
 fn git(root: &Path, args: &[&str]) {
