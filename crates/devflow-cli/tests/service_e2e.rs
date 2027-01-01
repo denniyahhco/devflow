@@ -84,15 +84,15 @@ fn journal_of(unit: &str) -> String {
         .unwrap_or_else(|err| format!("<journalctl failed: {err}>"))
 }
 
-/// The user manager's runtime unit directory, where a test may write a drop-in.
-fn runtime_unit_dir() -> PathBuf {
+/// The user manager's runtime unit root `name`, where a test may write a drop-in.
+fn runtime_unit_root(name: &str) -> PathBuf {
     let runtime = std::env::var_os("XDG_RUNTIME_DIR").expect("XDG_RUNTIME_DIR is set");
-    PathBuf::from(runtime).join("systemd/user")
+    PathBuf::from(runtime).join("systemd").join(name)
 }
 
-/// The drop-in directories systemd reads for `unit` besides its own, the more specific
-/// first: `a-b.service` has `a-.service.d` and `service.d`.
-fn shared_drop_in_dirs(unit: &str) -> Vec<String> {
+/// The name-prefix drop-in directories systemd reads for `unit`, the more specific
+/// first: `a-b-c.service` has `a-b-.service.d` and `a-.service.d`.
+fn prefix_drop_in_dirs(unit: &str) -> Vec<String> {
     let stem = unit.strip_suffix(".service").expect("a service unit");
     let mut dirs: Vec<String> = stem
         .match_indices('-')
@@ -100,12 +100,11 @@ fn shared_drop_in_dirs(unit: &str) -> Vec<String> {
         .filter(|dir| *dir != format!("{unit}.d"))
         .collect();
     dirs.reverse();
-    dirs.push("service.d".to_string());
     dirs
 }
 
 /// `drop_in` without its `OnFailure=` settings, `None` when it has none. A setting runs
-/// on over every line that ends in a backslash.
+/// on over every line that ends in a backslash, and over comments in between.
 fn without_on_failure(drop_in: &str) -> Option<String> {
     let mut kept = String::new();
     let (mut found, mut dropping) = (false, false);
@@ -115,7 +114,7 @@ fn without_on_failure(drop_in: &str) -> Option<String> {
             .is_some_and(|(key, _)| key.trim() == "OnFailure");
         if dropping {
             found = true;
-            dropping = line.ends_with('\\');
+            dropping = line.ends_with('\\') || line.trim_start().starts_with(['#', ';']);
         } else {
             kept.push_str(line);
             kept.push('\n');
@@ -127,7 +126,9 @@ fn without_on_failure(drop_in: &str) -> Option<String> {
 /// Keeps the host's `OnFailure=` off `unit` (#682): these tests fail units on purpose,
 /// and a host may alert on every failed user service. `systemd-run -p` cannot clear
 /// `OnFailure=`, but a drop-in in the unit's own directory replaces a shared one of the
-/// same file name, so each shared drop-in that sets it is copied there without it.
+/// same file name, so each shared drop-in that sets it is copied there without it. The
+/// copy goes to `user.control`, because an earlier root wins even with a less specific
+/// directory, and only the persistent `user.control` comes before that one.
 /// Only `unit` is affected. Returns the unit's drop-in directory when it wrote one.
 fn hide_host_on_failure(unit: &str) -> Option<PathBuf> {
     let out = systemctl(&["show", "-p", "UnitPath", "--value"]);
@@ -137,36 +138,46 @@ fn hide_host_on_failure(unit: &str) -> Option<PathBuf> {
         String::from_utf8_lossy(&out.stderr)
     );
     let unit_path = String::from_utf8_lossy(&out.stdout).to_string();
-    let own_dir = runtime_unit_dir().join(format!("{unit}.d"));
+    let own_dir = runtime_unit_root("user.control").join(format!("{unit}.d"));
     let mut seen = std::collections::HashSet::new();
     let mut wrote = false;
-    // The first file of a name wins: the more specific directory, then the earlier root.
-    for dir in shared_drop_in_dirs(unit) {
-        for root in unit_path.split_whitespace() {
-            let Ok(entries) = fs::read_dir(Path::new(root).join(&dir)) else {
+    // The first file of a name wins: the prefix directories root by root, then `service.d`.
+    let roots: Vec<&Path> = unit_path.split_whitespace().map(Path::new).collect();
+    let prefix_dirs = prefix_drop_in_dirs(unit);
+    let dirs = roots
+        .iter()
+        .flat_map(|root| prefix_dirs.iter().map(move |dir| root.join(dir)))
+        .chain(roots.iter().map(|root| root.join("service.d")));
+    for dir in dirs {
+        let Ok(entries) = fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().is_none_or(|ext| ext != "conf") || !seen.insert(entry.file_name()) {
+                continue;
+            }
+            // A name masked with a link to /dev/null reads empty and sets nothing.
+            let Some(kept) = fs::read_to_string(&path)
+                .ok()
+                .and_then(|text| without_on_failure(&text))
+            else {
                 continue;
             };
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.extension().is_none_or(|ext| ext != "conf")
-                    || !seen.insert(entry.file_name())
-                {
-                    continue;
-                }
-                // A name masked with a link to /dev/null reads empty and sets nothing.
-                let Some(kept) = fs::read_to_string(&path)
-                    .ok()
-                    .and_then(|text| without_on_failure(&text))
-                else {
-                    continue;
-                };
-                fs::create_dir_all(&own_dir).expect("create the unit's drop-in directory");
-                fs::write(own_dir.join(entry.file_name()), kept).expect("write the drop-in");
-                wrote = true;
-            }
+            fs::create_dir_all(&own_dir).expect("create the unit's drop-in directory");
+            fs::write(own_dir.join(entry.file_name()), kept).expect("write the drop-in");
+            wrote = true;
         }
     }
-    wrote.then_some(own_dir)
+    if !wrote {
+        return None;
+    }
+    // systemd lists its roots again only when one it watches changes, and it does not watch
+    // `user.control`. A directory made and removed in the watched `user` root is a change.
+    let change = runtime_unit_root("user").join(format!("{unit}.changed"));
+    fs::create_dir_all(&change).expect("change the watched unit root");
+    fs::remove_dir(&change).expect("remove the change again");
+    Some(own_dir)
 }
 
 /// Stops and resets one recorded unit when dropped, then checks it is gone. It also
@@ -230,16 +241,15 @@ impl Drop for UnitGuard {
     }
 }
 
-/// #682: systemd's order of shared drop-in directories, for both kinds of test unit name.
+/// #682: systemd's order of name-prefix drop-in directories.
 #[test]
-fn shared_drop_in_dirs_go_from_the_most_specific_to_every_service() {
+fn prefix_drop_in_dirs_go_from_the_most_specific_to_the_least() {
     assert_eq!(
-        shared_drop_in_dirs("devflow-test-12-72.service"),
+        prefix_drop_in_dirs("devflow-test-12-72.service"),
         [
             "devflow-test-12-.service.d",
             "devflow-test-.service.d",
-            "devflow-.service.d",
-            "service.d"
+            "devflow-.service.d"
         ]
     );
 }
@@ -253,8 +263,10 @@ fn without_on_failure_keeps_every_other_line() {
         Some("[Unit]\nOnFailureJobMode=fail\n# OnFailure\n[Service]\nMemoryMax=8G\n")
     );
     assert_eq!(
-        without_on_failure("[Unit]\nOnFailure=a.service \\\n  b.service\nAfter=c.service\n")
-            .as_deref(),
+        without_on_failure(
+            "[Unit]\nOnFailure=a.service \\\n# note\n  b.service\nAfter=c.service\n"
+        )
+        .as_deref(),
         Some("[Unit]\nAfter=c.service\n")
     );
     assert_eq!(without_on_failure("[Service]\nMemoryMax=8G\n"), None);
@@ -278,8 +290,10 @@ fn a_guarded_unit_does_not_get_the_hosts_on_failure() {
     assert_manager_answers();
     let pid = std::process::id();
     let handler = format!("devflow-no-such-handler-{pid}.service");
-    // Read only for units of this test process: systemd applies it by name prefix.
-    let host_dir = RemoveDir(runtime_unit_dir().join(format!("devflow-test-{pid}-.service.d")));
+    // Read only for units of this test process: systemd applies it by name prefix. Its root
+    // comes before the runtime `user` one, as the `~/.config` root of a real host does.
+    let host_dir =
+        RemoveDir(runtime_unit_root("transient").join(format!("devflow-test-{pid}-.service.d")));
     fs::create_dir_all(&host_dir.0).unwrap();
     fs::write(
         host_dir.0.join("10-alert.conf"),

@@ -1012,7 +1012,7 @@ fn suites_using_common_set_path_only_through_hermetic_path() {
         "fn a_stop_recorded_with_a_unit_result_reads_as_failed()",
         "fn a_stop_recorded_without_a_unit_result_reads_as_clean()",
         "fn a_stop_not_yet_recorded_done_is_still_pending()",
-        "fn shared_drop_in_dirs_go_from_the_most_specific_to_every_service()",
+        "fn prefix_drop_in_dirs_go_from_the_most_specific_to_the_least()",
         "fn without_on_failure_keeps_every_other_line()",
     ];
     let service = code_only(&read_source(&tests_dir.join("service_e2e.rs")));
