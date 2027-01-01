@@ -24,6 +24,7 @@ Shapes that have shipped a false green, or a gate that fails correct work, here.
 - The CLI package is `devflow`, not `devflow-cli`.
 - Prefer a named Rust test to any shell pipeline; keep shell to the invocation.
 - Every literal `std::env::var("DEVFLOW_…"` / `var_os(` / `env_value(` read under `crates/` (tests included) and every `Command` variant must be named in README/ARCHITECTURE/CONTRIBUTING/OPERATIONS.md or `docs/guides/`, or allowlisted in `doc-check-allowlist.toml`, in the same change; otherwise `doc_check` fails `scripts/check.sh all`.
+- Some tests compare the source tree with hand-kept lists, so a change in one file fails a test in another and targeted tests miss it. Run `scripts/check.sh scans` once before the push when a change adds a `set_permissions` call, a write to the process environment, a `devflow` spawn or `PATH` change in a test, a git call that takes the base branch's name, or a new `DEVFLOW_*` variable or `Command` variant. It compiles the test binaries and waits its turn in `buildq`.
 - `crates/devflow-cli/build.rs` embeds the commit and dirty flag, so a rebuilt binary's sha256 changes after every commit: never compare it with a stored one.
 - `core.fileMode=false`: set an executable bit with `git add <f> && git update-index --chmod=+x <f>`; `--chmod` alone exits 128 on an untracked file.
 
