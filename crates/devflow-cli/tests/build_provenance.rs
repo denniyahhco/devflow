@@ -253,8 +253,8 @@ fn build_dirty_flips_false_to_true_across_a_working_tree_edit_after_rebuild() {
 
     // `cargo check`, not `cargo build`: cargo decides whether to rerun a build
     // script the same way for both, and a check skips code generation for most
-    // dependencies (not build scripts or proc macros) and all linking, which
-    // took a third of this test's time (#633). No binary is built.
+    // dependencies (not build scripts or proc macros) and never links devflow
+    // itself, which took a third of this test's time (#633).
 
     run(
         clone_dir.path(),

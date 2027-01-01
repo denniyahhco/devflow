@@ -6347,7 +6347,8 @@ exit 0
         /// The agent's child is a shell of its own until its `exec sleep`: it
         /// publishes its file with `mv` and waits for that, with a shell's
         /// masks, after the file this test waits for exists (#383). It is
-        /// sampled until it runs `sleep`, 30 s at most as `STAGE_CHILD_WAIT`.
+        /// sampled until it runs `sleep`: 1500 samples 20 ms apart, about the 30 s
+        /// of `STAGE_CHILD_WAIT`, and longer on a loaded host.
         const CHILD_EXEC_SAMPLES: usize = 1500;
 
         /// The agent was handed no blocked signal. Its leader (a shell, which
