@@ -32,3 +32,15 @@ slow-timeout = { period = "60s", terminate-after = 5 }
 # 54.5-05-SUMMARY.md shows a runner surviving its test with no leak status.
 # No recorded-PID runner leak check is claimed here.
 leak-timeout = { period = "1s", result = "fail" }
+
+# #633: this one test runs `cargo check -p devflow` twice in a fresh target
+# directory, the first from nothing. Alone on a quiet 4-core host that takes
+# about 45 s. While it still ran `cargo build` (68 s alone, the 81.4 s above in
+# the container) it passed 300 s five times on a host that other projects'
+# builds were loading, while making progress. It gets 900 s, which a check on
+# such a host has not been measured against. Every other test keeps 300 s.
+# A renamed test falls back to 300 s without an error; a renamed file makes
+# nextest refuse this configuration.
+[[profile.default.overrides]]
+filter = 'binary(build_provenance) & test(=build_dirty_flips_false_to_true_across_a_working_tree_edit_after_rebuild)'
+slow-timeout = { period = "60s", terminate-after = 15 }
