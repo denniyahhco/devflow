@@ -131,31 +131,49 @@ pub(crate) fn init(project: &Path, base: Option<&str>) -> Result<(), CliError> {
 /// dropped or the process ends. Without it one could commit the `.gitignore` the other had just
 /// emptied to rewrite. The file is in git's directory: `.devflow/` may not exist yet, and a
 /// refused `init` makes nothing in the checkout. It is never removed, because a `flock` belongs
-/// to an inode. A git hook does not inherit it.
+/// to an inode. A git hook does not inherit it. A file that cannot be opened to read and write,
+/// such as one another user's `init` left, is a refusal: it is not removed for the user, who
+/// cannot know from here whether an `init` holds it.
 fn only_init(root: &Path, again: &str) -> Result<std::fs::File, Refusal> {
     let path = setup::git_read(root, &["rev-parse", "--git-path", INIT_LOCK])
         .map_err(Refusal::unanswered)?;
-    let path = path.strip_suffix(b"\n").unwrap_or(&path);
-    let unlocked = |err| {
-        Refusal::new(
-            format!("the lock file `{INIT_LOCK}` in git's directory cannot be used: {err}"),
-            format!("Make that file writable, then run `{again}` again."),
-        )
-    };
+    let path = root.join(OsStr::from_bytes(path.strip_suffix(b"\n").unwrap_or(&path)));
     let file = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
-        .open(root.join(OsStr::from_bytes(path)))
-        .map_err(unlocked)?;
+        .open(&path)
+        .map_err(|err| {
+            // Advice only where the cause is known: a permission, on the file or for making it.
+            let denied = err.kind() == std::io::ErrorKind::PermissionDenied;
+            let way_on = match path.symlink_metadata() {
+                Ok(_) if denied => format!(
+                    "`init` opens that file to read and write: change its permissions to allow \
+                     that, then run `{again}` again."
+                ),
+                Err(none) if denied && none.kind() == std::io::ErrorKind::NotFound => format!(
+                    "`init` makes that file: allow writing in git's directory, then run \
+                     `{again}` again."
+                ),
+                _ => format!("When that is fixed, run `{again}` again."),
+            };
+            Refusal::new(
+                format!("the lock file `{INIT_LOCK}` in git's directory cannot be opened: {err}"),
+                way_on,
+            )
+        })?;
     match file.try_lock() {
         Ok(()) => Ok(file),
         Err(std::fs::TryLockError::WouldBlock) => Err(Refusal::new(
             "another `devflow init` is running in this project",
             format!("When it has finished, run `{again}` again."),
         )),
-        Err(std::fs::TryLockError::Error(err)) => Err(unlocked(err)),
+        // No repair to name: the file opened.
+        Err(std::fs::TryLockError::Error(err)) => Err(Refusal::new(
+            format!("the lock file `{INIT_LOCK}` in git's directory cannot be locked: {err}"),
+            "",
+        )),
     }
 }
 
