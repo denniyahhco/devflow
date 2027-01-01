@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- Two `devflow init` at the same moment in one project can no longer leave two commits, one of them with an empty
+  `.gitignore` (#676). While one runs, another is refused, changes nothing and says to run it again
+
 ## 4.0.0-alpha.5 — 2026-12-31
 
 The fifth pre-release of the v4.0 line, carrying Phases 55, 55.1, 55.2 and 56 and the fixes merged since 4.0.0-alpha.4.

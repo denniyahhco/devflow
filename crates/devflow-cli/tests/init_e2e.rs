@@ -2596,12 +2596,83 @@ fn two_inits_at_once_leave_one_commit_and_one_line() {
     }
 
     let text = init_ok(&home, &[], root);
-    assert_eq!(commit_count(root), commits + 1, "{text}");
+    let log = git_answer(root, &["log", "-p", "--", ".gitignore"]);
+    assert_eq!(commit_count(root), commits + 1, "{text}\n{log}");
     assert_eq!(git_answer(root, &["show", "HEAD:.gitignore"]), RULES);
     assert_eq!(
         std::fs::read_to_string(root.join("devflow.toml")).unwrap(),
         "base_branch = \"develop\"\n"
     );
+}
+
+/// An `init` that a hook holds until the file `go` exists. Dropping it lets `init` go on and
+/// waits for it, so a failed assertion leaves no process behind.
+struct HeldInit {
+    child: std::process::Child,
+    go: std::path::PathBuf,
+}
+
+impl HeldInit {
+    fn finish(&mut self) -> std::process::ExitStatus {
+        std::fs::write(&self.go, "").unwrap();
+        self.child.wait().unwrap()
+    }
+}
+
+impl Drop for HeldInit {
+    fn drop(&mut self) {
+        let _ = std::fs::write(&self.go, "");
+        let _ = self.child.wait();
+    }
+}
+
+/// #676: while one `init` is at its commit, another is refused and changes nothing, so neither
+/// commits a `.gitignore` the other is writing. Control: when the first has ended, the next one
+/// goes on, though the lock file is still there.
+#[test]
+fn a_second_init_is_refused_while_one_is_running() {
+    let home = HermeticHome::new();
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    gsd_repo(root, "develop");
+    let commits = commit_count(root);
+    let hooks = tempfile::tempdir().unwrap();
+    let (reached, go) = (hooks.path().join("reached"), hooks.path().join("go"));
+    // The wait has an end, for a test that is killed.
+    let body = format!(
+        "touch '{}'\ni=0\nwhile [ ! -e '{}' ] && [ $i -lt 1200 ]; do sleep 0.05; i=$((i + 1)); done",
+        reached.display(),
+        go.display()
+    );
+    install_hook(root, hooks.path(), "pre-commit", &body);
+
+    let child = devflow(&home, &["init"], root)
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn devflow");
+    let mut first = HeldInit { child, go };
+    let started = std::time::Instant::now();
+    while !reached.exists() {
+        assert!(
+            first.child.try_wait().unwrap().is_none() && started.elapsed().as_secs() < 60,
+            "the first init never reached its commit"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+
+    let text = refused(&home, &[], root);
+    assert_says(
+        &text,
+        &[
+            "another `devflow init` is running in this project",
+            "When it has finished, run `devflow init` again.",
+        ],
+    );
+
+    assert!(first.finish().success());
+    assert_eq!(commit_count(root), commits + 1);
+    assert_eq!(git_answer(root, &["show", "HEAD:.gitignore"]), RULES);
+    assert_says(&init_ok(&home, &[], root), &["already set up"]);
 }
 
 /// IN-51: a base that `devflow.toml` names and that never had planning files is more likely
