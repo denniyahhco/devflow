@@ -2596,12 +2596,168 @@ fn two_inits_at_once_leave_one_commit_and_one_line() {
     }
 
     let text = init_ok(&home, &[], root);
-    assert_eq!(commit_count(root), commits + 1, "{text}");
+    let log = git_answer(root, &["log", "-p", "--", ".gitignore"]);
+    assert_eq!(commit_count(root), commits + 1, "{text}\n{log}");
     assert_eq!(git_answer(root, &["show", "HEAD:.gitignore"]), RULES);
     assert_eq!(
         std::fs::read_to_string(root.join("devflow.toml")).unwrap(),
         "base_branch = \"develop\"\n"
     );
+}
+
+/// An `init` that a hook holds until the file `go` exists. Dropping it lets `init` go on and
+/// waits for it, so a failed assertion does not wait without end. One that is stuck
+/// elsewhere or slow is killed after ten seconds; a git or hook it started then ends alone.
+struct HeldInit {
+    child: std::process::Child,
+    go: std::path::PathBuf,
+}
+
+impl HeldInit {
+    fn finish(&mut self) -> std::process::ExitStatus {
+        std::fs::write(&self.go, "").unwrap();
+        self.child.wait().unwrap()
+    }
+}
+
+impl Drop for HeldInit {
+    fn drop(&mut self) {
+        let _ = std::fs::write(&self.go, "");
+        for _ in 0..200 {
+            if matches!(self.child.try_wait(), Ok(Some(_))) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// #676: while one `init` is at its commit, another is refused and changes nothing, so neither
+/// commits a `.gitignore` the other is writing. Control: when the first has ended, the next one
+/// goes on, though the lock file is still there.
+#[test]
+fn a_second_init_is_refused_while_one_is_running() {
+    let home = HermeticHome::new();
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    gsd_repo(root, "develop");
+    let commits = commit_count(root);
+    let hooks = tempfile::tempdir().unwrap();
+    let (reached, go) = (hooks.path().join("reached"), hooks.path().join("go"));
+    // The wait has an end, for a test that is killed.
+    let body = format!(
+        "touch '{}'\ni=0\nwhile [ ! -e '{}' ] && [ $i -lt 1200 ]; do sleep 0.05; i=$((i + 1)); done",
+        reached.display(),
+        go.display()
+    );
+    install_hook(root, hooks.path(), "pre-commit", &body);
+
+    let child = devflow(&home, &["init"], root)
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn devflow");
+    let mut first = HeldInit { child, go };
+    let started = std::time::Instant::now();
+    while !reached.exists() {
+        assert!(
+            first.child.try_wait().unwrap().is_none() && started.elapsed().as_secs() < 60,
+            "the first init never reached its commit"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+
+    let text = refused(&home, &[], root);
+    assert_says(
+        &text,
+        &[
+            "another `devflow init` is running in this project",
+            "When it has finished, run `devflow init` again.",
+        ],
+    );
+    // The lock comes before the other checks, which would refuse this base for itself.
+    let text = refused(&home, &["--base", "no-such-branch"], root);
+    assert_says(
+        &text,
+        &["another `devflow init` is running in this project"],
+    );
+
+    assert!(first.finish().success());
+    assert!(root.join(".git/devflow-init.lock").exists());
+    assert_eq!(commit_count(root), commits + 1);
+    assert_eq!(git_answer(root, &["show", "HEAD:.gitignore"]), RULES);
+    assert_says(&init_ok(&home, &[], root), &["already set up"]);
+}
+
+/// #676: a lock file that cannot be opened is a refusal that names the error, with advice only
+/// for a permission: on the file when one is there, on git's directory when none is. A
+/// directory in the file's place is no permission and fails for root too. Permissions do not
+/// stop root, which CI's tests run as, so those two cases run only for another user.
+#[test]
+fn a_lock_file_that_cannot_be_opened_is_refused_with_advice_that_fits() {
+    use std::os::unix::fs::PermissionsExt;
+    /// Gives the path its mode back, also when an assertion fails, so it can be removed.
+    struct Restored(std::path::PathBuf, u32);
+    impl Drop for Restored {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(self.1));
+        }
+    }
+    let limit = |path: &Path, mode| {
+        let restored = Restored(
+            path.to_path_buf(),
+            path.metadata().unwrap().permissions().mode(),
+        );
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        restored
+    };
+    let home = HermeticHome::new();
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    gsd_repo(root, "develop");
+    let git_dir = root.join(".git");
+    let lock = git_dir.join("devflow-init.lock");
+    let opened = "the lock file `devflow-init.lock` in git's directory cannot be opened: ";
+    let (file_advice, directory_advice) = (
+        "`init` opens that file to read and write: its owner can change its permissions to allow \
+         that. Then run `devflow init` again.",
+        "`init` makes that file: allow writing in git's directory, then run `devflow init` again.",
+    );
+
+    std::fs::create_dir(&lock).unwrap();
+    let text = refused(&home, &[], root);
+    assert_says(
+        &text,
+        &[
+            opened,
+            "(os error ",
+            "When that is fixed, run `devflow init` again.",
+        ],
+    );
+    assert_never_says(&text, &["permissions", "allow writing"]);
+    std::fs::remove_dir(&lock).unwrap();
+
+    let limited = limit(&git_dir, 0o555);
+    let probe = git_dir.join("probe");
+    if std::fs::write(&probe, "").is_ok() {
+        std::fs::remove_file(&probe).unwrap();
+        drop(limited);
+    } else {
+        let text = refused(&home, &[], root);
+        assert_says(&text, &[opened, "(os error ", directory_advice]);
+        assert_never_says(&text, &[file_advice]);
+        assert!(!lock.exists());
+        drop(limited);
+
+        std::fs::write(&lock, "").unwrap();
+        let limited = limit(&lock, 0o444);
+        let text = refused(&home, &[], root);
+        assert_says(&text, &[opened, "(os error ", file_advice]);
+        assert_never_says(&text, &[directory_advice]);
+        drop(limited);
+    }
+    init_ok(&home, &[], root);
 }
 
 /// IN-51: a base that `devflow.toml` names and that never had planning files is more likely

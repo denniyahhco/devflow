@@ -21,6 +21,9 @@ use std::path::Path;
 /// The subject of the one commit `init` makes.
 const COMMIT_SUBJECT: &str = "chore: ignore DevFlow and GSD run files";
 
+/// The file in git's directory that a running `init` holds a lock on.
+const INIT_LOCK: &str = "devflow-init.lock";
+
 /// What the texts call the checkout `init` runs in.
 const IN_THE_PROJECT: &str = "the project's directory";
 
@@ -92,15 +95,18 @@ pub(crate) fn init(project: &Path, base: Option<&str>) -> Result<(), CliError> {
         Some(note) => format!("{text} {note}"),
         None => text,
     };
-    let env = std::env::var_os("DEVFLOW_BASE_BRANCH");
-    let plan = decide(&root, base, env.as_deref()).map_err(|refusal| {
+    let refuse = |refusal: Refusal| {
         let text = refusal.to_string();
         CliError::Message(if refusal.way_on.is_empty() {
             text
         } else {
             noted(text)
         })
-    })?;
+    };
+    // Held until this returns, so no other `init` changes what `decide` reads.
+    let _only = only_init(&root, &rerun(base)).map_err(refuse)?;
+    let env = std::env::var_os("DEVFLOW_BASE_BRANCH");
+    let plan = decide(&root, base, env.as_deref()).map_err(refuse)?;
     if plan.ignore.is_none() && plan.settings.is_none() {
         println!(
             "already set up: devflow.toml names `{0}`, the branch phases start from, and `{0}` has \
@@ -119,6 +125,56 @@ pub(crate) fn init(project: &Path, base: Option<&str>) -> Result<(), CliError> {
         println!("{}", noted(notice));
     }
     Ok(())
+}
+
+/// The lock that lets one `init` at a time work in `root` (#676), released when the file is
+/// dropped or the process ends. Without it one could commit the `.gitignore` the other had just
+/// emptied to rewrite. The file is in git's directory: `.devflow/` may not exist yet, and a
+/// refused `init` makes nothing in the checkout. It is never removed, because a `flock` belongs
+/// to an inode. A git hook does not inherit it. A file that cannot be opened to read and write,
+/// such as one another user's `init` left, is a refusal: it is not removed for the user, who
+/// cannot know from here whether an `init` holds it.
+fn only_init(root: &Path, again: &str) -> Result<std::fs::File, Refusal> {
+    let path = setup::git_read(root, &["rev-parse", "--git-path", INIT_LOCK])
+        .map_err(Refusal::unanswered)?;
+    let path = root.join(OsStr::from_bytes(path.strip_suffix(b"\n").unwrap_or(&path)));
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .map_err(|err| {
+            // Advice only where the cause is known: a permission, on a regular file or for making it.
+            let denied = err.kind() == std::io::ErrorKind::PermissionDenied;
+            let way_on = match path.symlink_metadata() {
+                Ok(there) if denied && there.file_type().is_file() => format!(
+                    "`init` opens that file to read and write: its owner can change its \
+                     permissions to allow that. Then run `{again}` again."
+                ),
+                Err(none) if denied && none.kind() == std::io::ErrorKind::NotFound => format!(
+                    "`init` makes that file: allow writing in git's directory, then run \
+                     `{again}` again."
+                ),
+                _ => format!("When that is fixed, run `{again}` again."),
+            };
+            Refusal::new(
+                format!("the lock file `{INIT_LOCK}` in git's directory cannot be opened: {err}"),
+                way_on,
+            )
+        })?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => Err(Refusal::new(
+            "another `devflow init` is running in this project",
+            format!("When it has finished, run `{again}` again."),
+        )),
+        // No repair to name: the file opened.
+        Err(std::fs::TryLockError::Error(err)) => Err(Refusal::new(
+            format!("the lock file `{INIT_LOCK}` in git's directory cannot be locked: {err}"),
+            "",
+        )),
+    }
 }
 
 /// Where the commands `init` and `doctor` print are to be run, when that is not here. `project`
@@ -143,7 +199,7 @@ pub(crate) fn directory_note(project: &Path, root: &Path) -> Option<String> {
 
 /// Every check of `init`, in order, and what they leave to write. It changes nothing.
 /// `env` is `DEVFLOW_BASE_BRANCH`. Check 1, that `root` is the top of the main work tree, was
-/// made before.
+/// made before, and [`only_init`] holds its lock.
 ///
 /// Checks 2 to 7 ask whether this setup can work, and 9 to 15 protect a write. 9 is before 11
 /// and 13 because a `--no-worktree` run has its phase branch checked out, and `git switch`

@@ -1836,6 +1836,18 @@ mod tests {
             "gives devflow.toml an unusual mode so the test sees init keep it; nothing is \
              executed",
         ),
+        (
+            "crates/devflow-cli/tests/init_e2e.rs",
+            "(path, std::fs::Permissions::from_mode(mode))",
+            "takes write access from git's directory or the init lock file so the test sees \
+             init's refusal; nothing is executed",
+        ),
+        (
+            "crates/devflow-cli/tests/init_e2e.rs",
+            "(&self.0, std::fs::Permissions::from_mode(self.1))",
+            "gives that directory or file its mode back so the temporary project can be \
+             removed; nothing is executed",
+        ),
     ];
 
     /// `path: line` for each non-comment line of `sources` that calls
