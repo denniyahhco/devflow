@@ -103,7 +103,7 @@ pub(crate) fn init(project: &Path, base: Option<&str>) -> Result<(), CliError> {
             noted(text)
         })
     };
-    // Held until this returns, so no other `init` changes what `decide` read.
+    // Held until this returns, so no other `init` changes what `decide` reads.
     let _only = only_init(&root, &rerun(base)).map_err(refuse)?;
     let env = std::env::var_os("DEVFLOW_BASE_BRANCH");
     let plan = decide(&root, base, env.as_deref()).map_err(refuse)?;
@@ -139,7 +139,7 @@ fn only_init(root: &Path, again: &str) -> Result<std::fs::File, Refusal> {
     let unlocked = |err| {
         Refusal::new(
             format!("the lock file `{INIT_LOCK}` in git's directory cannot be used: {err}"),
-            "",
+            format!("Make that file writable, then run `{again}` again."),
         )
     };
     let file = std::fs::OpenOptions::new()

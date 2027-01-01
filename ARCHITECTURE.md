@@ -155,7 +155,7 @@ gate wait (D-08):
   `devflow stop` never signals it, and refuses while it is held and no runner is
   live.
 - **Init lock** (`devflow-init.lock` in git's directory, `init.rs`) — a `flock`
-  `devflow init` holds from before its checks of the project until it ends, so a second
+  `devflow init` holds from before it decides what to do until it ends, so a second
   one is refused instead of committing a `.gitignore` the first is writing (#676). It is
   not in `.devflow/`, which may not exist yet, and is never removed.
 - **Runner lock** (`.devflow/.runner-{phase:02}`, `liveness.rs`) — the foreground

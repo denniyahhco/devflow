@@ -2668,8 +2668,15 @@ fn a_second_init_is_refused_while_one_is_running() {
             "When it has finished, run `devflow init` again.",
         ],
     );
+    // The lock comes before the other checks, which would refuse this base for itself.
+    let text = refused(&home, &["--base", "no-such-branch"], root);
+    assert_says(
+        &text,
+        &["another `devflow init` is running in this project"],
+    );
 
     assert!(first.finish().success());
+    assert!(root.join(".git/devflow-init.lock").exists());
     assert_eq!(commit_count(root), commits + 1);
     assert_eq!(git_answer(root, &["show", "HEAD:.gitignore"]), RULES);
     assert_says(&init_ok(&home, &[], root), &["already set up"]);
