@@ -145,12 +145,12 @@ fn only_init(root: &Path, again: &str) -> Result<std::fs::File, Refusal> {
         .truncate(false)
         .open(&path)
         .map_err(|err| {
-            // Advice only where the cause is known: a permission, on the file or for making it.
+            // Advice only where the cause is known: a permission, on a regular file or for making it.
             let denied = err.kind() == std::io::ErrorKind::PermissionDenied;
             let way_on = match path.symlink_metadata() {
-                Ok(_) if denied => format!(
-                    "`init` opens that file to read and write: change its permissions to allow \
-                     that, then run `{again}` again."
+                Ok(there) if denied && there.file_type().is_file() => format!(
+                    "`init` opens that file to read and write: its owner can change its \
+                     permissions to allow that. Then run `{again}` again."
                 ),
                 Err(none) if denied && none.kind() == std::io::ErrorKind::NotFound => format!(
                     "`init` makes that file: allow writing in git's directory, then run \

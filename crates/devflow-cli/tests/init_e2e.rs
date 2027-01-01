@@ -2720,8 +2720,8 @@ fn a_lock_file_that_cannot_be_opened_is_refused_with_advice_that_fits() {
     let lock = git_dir.join("devflow-init.lock");
     let opened = "the lock file `devflow-init.lock` in git's directory cannot be opened: ";
     let (file_advice, directory_advice) = (
-        "`init` opens that file to read and write: change its permissions to allow that, then \
-         run `devflow init` again.",
+        "`init` opens that file to read and write: its owner can change its permissions to allow \
+         that. Then run `devflow init` again.",
         "`init` makes that file: allow writing in git's directory, then run `devflow init` again.",
     );
 
@@ -2729,7 +2729,11 @@ fn a_lock_file_that_cannot_be_opened_is_refused_with_advice_that_fits() {
     let text = refused(&home, &[], root);
     assert_says(
         &text,
-        &[opened, "When that is fixed, run `devflow init` again."],
+        &[
+            opened,
+            "(os error ",
+            "When that is fixed, run `devflow init` again.",
+        ],
     );
     assert_never_says(&text, &["permissions", "allow writing"]);
     std::fs::remove_dir(&lock).unwrap();
@@ -2741,7 +2745,7 @@ fn a_lock_file_that_cannot_be_opened_is_refused_with_advice_that_fits() {
         drop(limited);
     } else {
         let text = refused(&home, &[], root);
-        assert_says(&text, &[opened, directory_advice]);
+        assert_says(&text, &[opened, "(os error ", directory_advice]);
         assert_never_says(&text, &[file_advice]);
         assert!(!lock.exists());
         drop(limited);
@@ -2749,7 +2753,7 @@ fn a_lock_file_that_cannot_be_opened_is_refused_with_advice_that_fits() {
         std::fs::write(&lock, "").unwrap();
         let limited = limit(&lock, 0o444);
         let text = refused(&home, &[], root);
-        assert_says(&text, &[opened, file_advice]);
+        assert_says(&text, &[opened, "(os error ", file_advice]);
         assert_never_says(&text, &[directory_advice]);
         drop(limited);
     }
