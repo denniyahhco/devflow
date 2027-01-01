@@ -4659,6 +4659,16 @@ kill -9 $$
         signal_mask_at(Path::new(&format!("/proc/{pid}/status")), field)
     }
 
+    /// The name of the program `pid` runs, from `/proc/<pid>/comm`. An
+    /// unreadable file is an `Err`.
+    #[cfg(target_os = "linux")]
+    fn program_name(pid: u32) -> Result<String, String> {
+        let comm = format!("/proc/{pid}/comm");
+        std::fs::read_to_string(&comm)
+            .map(|name| name.trim_end().to_string())
+            .map_err(|error| format!("cannot read {comm}: {error}"))
+    }
+
     /// The named signal mask of a `status` file laid out as
     /// `/proc/<pid>/status` is. An unreadable file, an absent field or a
     /// value that is not hex is an `Err`, never a clear mask.
@@ -6334,19 +6344,59 @@ exit 0
         const SIGBLK_SAMPLES: usize = 100;
         const SIGBLK_SAMPLE_GAP: Duration = Duration::from_millis(20);
 
+        /// The agent's child is a shell of its own until its `exec sleep`: it
+        /// publishes its file with `mv` and waits for that, with a shell's
+        /// masks, after the file this test waits for exists (#383). It is
+        /// sampled until it runs `sleep`: 1500 samples 20 ms apart, about the 30 s
+        /// of `STAGE_CHILD_WAIT`, and longer on a loaded host.
+        const CHILD_EXEC_SAMPLES: usize = 1500;
+
         /// The agent was handed no blocked signal. Its leader (a shell, which
         /// blocks SIGCHLD itself while it waits, and nearly everything for an
         /// instant while it forks) is sampled within a bound until `SigBlk`
         /// has no TERM or INT bit. A child the shell runs inherits the mask
         /// the agent was handed: that is the property, and its `SigBlk` is
-        /// read once and must be empty.
+        /// read once and must be empty. The read waits for the child's
+        /// `exec sleep`, because a shell's own mask is not the inherited one.
+        /// Not seen: a blocked SIGCHLD where `sh` unblocks it at its start,
+        /// as bash does.
         pub(super) fn sigblk_clear(agent_pid: u32, grandchild_pid: u32) -> Result<(), String> {
             sigblk_clear_by(
                 || super::signal_mask(agent_pid, "SigBlk"),
-                || super::signal_mask(grandchild_pid, "SigBlk"),
+                || {
+                    runs_by(
+                        || super::program_name(grandchild_pid),
+                        "sleep",
+                        CHILD_EXEC_SAMPLES,
+                        SIGBLK_SAMPLE_GAP,
+                    )?;
+                    super::signal_mask(grandchild_pid, "SigBlk")
+                },
                 SIGBLK_SAMPLES,
                 SIGBLK_SAMPLE_GAP,
             )
+        }
+
+        /// Samples the name of the program a process runs until it is
+        /// `program`, within the bound. A process that still runs another
+        /// after the bound, or whose name cannot be read, is an `Err`.
+        pub(super) fn runs_by(
+            mut name: impl FnMut() -> Result<String, String>,
+            program: &str,
+            samples: usize,
+            gap: Duration,
+        ) -> Result<(), String> {
+            let mut last = name()?;
+            for _ in 1..samples {
+                if last == program {
+                    break;
+                }
+                std::thread::sleep(gap);
+                last = name()?;
+            }
+            (last == program)
+                .then_some(())
+                .ok_or_else(|| format!("the agent's child runs `{last}`, not `{program}`"))
         }
 
         /// [`sigblk_clear`] over mask samplers, so a sequence of leader masks
@@ -6454,6 +6504,52 @@ exit 0
             verdict,
             Err("SigBlk leader 0000000000010000, inherited 0000000000004002".to_string())
         );
+    }
+
+    /// #383: the agent's child is a shell until its `exec sleep`; one seen as
+    /// `sh` twice and then as `sleep` is waited for.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_child_that_becomes_the_program_within_the_bound_is_waited_for() {
+        use responsibilities as r;
+        let names = ["sh", "sh", "sleep"];
+        let mut next = 0;
+        let verdict = r::runs_by(
+            || {
+                next += 1;
+                Ok(names[next - 1].to_string())
+            },
+            "sleep",
+            5,
+            Duration::ZERO,
+        );
+        assert_eq!(verdict, Ok(()));
+        assert_eq!(next, 3, "sampling stops at the program");
+    }
+
+    /// #383: a child that never becomes the program fails after the bound's
+    /// number of samples, and a name that cannot be read is its own error.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_child_that_never_becomes_the_program_fails_after_the_bound() {
+        use responsibilities as r;
+        let mut calls = 0;
+        let verdict = r::runs_by(
+            || {
+                calls += 1;
+                Ok("sh".to_string())
+            },
+            "sleep",
+            5,
+            Duration::ZERO,
+        );
+        assert_eq!(
+            verdict,
+            Err("the agent's child runs `sh`, not `sleep`".to_string())
+        );
+        assert_eq!(calls, 5, "the child is sampled exactly the bound");
+        let gone = r::runs_by(|| Err("gone".to_string()), "sleep", 5, Duration::ZERO);
+        assert_eq!(gone, Err("gone".to_string()));
     }
 
     /// #383: a status file that disappears while the leader is polled is

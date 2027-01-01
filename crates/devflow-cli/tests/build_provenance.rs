@@ -85,7 +85,7 @@ fn version_prints_the_embedded_commit_and_dirty_flag() {
 //
 // The fix makes `build.rs` always rerun. This test reproduces the
 // reviewer's exact scenario end-to-end: a fresh, packed-refs checkout,
-// built, edited, and built again — and asserts the build script's own
+// checked, edited, and checked again — and asserts the build script's own
 // CACHED output actually changed. Reading `env!(...)` from this test
 // binary would only tell us what got embedded into ITS OWN compile; the
 // only way to observe whether `build.rs` re-ran is to inspect the
@@ -106,7 +106,7 @@ fn workspace_root() -> PathBuf {
 
 fn run(dir: &Path, program: &str, args: &[&str]) {
     // Hermetic for `cargo` as well as `git`: this fixture runs a nested
-    // `cargo build`, whose build.rs shells out to git and would inherit an
+    // `cargo check`, whose build.rs shells out to git and would inherit an
     // ambient GIT_DIR straight through to the real repository (999.37).
     let output = devflow_core::test_support::hermetic_command(program, dir)
         .args(args)
@@ -251,10 +251,15 @@ fn build_dirty_flips_false_to_true_across_a_working_tree_edit_after_rebuild() {
 
     let target_dir_str = target_dir.path().to_str().expect("target dir is utf8");
 
+    // `cargo check`, not `cargo build`: cargo decides whether to rerun a build
+    // script the same way for both, and a check skips code generation for most
+    // dependencies (not build scripts or proc macros) and never links devflow
+    // itself, which took a third of this test's time (#633).
+
     run(
         clone_dir.path(),
         "cargo",
-        &["build", "-p", "devflow", "--target-dir", target_dir_str],
+        &["check", "-p", "devflow", "--target-dir", target_dir_str],
     );
     let before = read_cached_dirty_flag(target_dir.path());
     assert_eq!(
@@ -272,12 +277,12 @@ fn build_dirty_flips_false_to_true_across_a_working_tree_edit_after_rebuild() {
     run(
         clone_dir.path(),
         "cargo",
-        &["build", "-p", "devflow", "--target-dir", target_dir_str],
+        &["check", "-p", "devflow", "--target-dir", target_dir_str],
     );
     let after = read_cached_dirty_flag(target_dir.path());
     assert_eq!(
         after, "true",
-        "build.rs must re-run on every `cargo build` so DEVFLOW_BUILD_DIRTY \
+        "build.rs must re-run on every cargo run so DEVFLOW_BUILD_DIRTY \
          reflects the working tree's CURRENT state — if this reads \
          \"false\", build.rs's rerun trigger went stale again (CR-02)"
     );
