@@ -2,7 +2,7 @@
 //! commits the ignore rules a run needs on it, and names it in `devflow.toml`.
 //!
 //! Gather, decide, write: [`decide`] reads the project and holds every check, so a refusal
-//! has changed nothing, and [`write`] makes the changes. It judges a project with the
+//! has changed nothing in the checkout, and [`write`] makes the changes. It judges a project with the
 //! checks of [`crate::setup`], as `doctor` and `start` do, so after an `init` that
 //! succeeded they find nothing wrong.
 

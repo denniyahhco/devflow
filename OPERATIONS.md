@@ -1375,7 +1375,8 @@ Close the branch out first (merge it into the base), then run `devflow cleanup`.
 
 After a finish records `workflow_finished`, DevFlow asks GSD to mark the phase
 complete, in the run's evidence root (the worktree in worktree mode). DevFlow
-edits no planning file itself; it runs GSD's own tools, each bounded to 60 s:
+edits no planning file itself; it runs GSD's own tools, the read bounded to 60 s and each
+writer to 300 s:
 
 1. `gsd_run query planning.inspect`, to read where GSD will write. A planning
    directory GSD resolves under a `GSD_PROJECT` or workstream scope is refused
@@ -1406,12 +1407,22 @@ success; a refusal or failure is printed to stderr with GSD's full text. The
 | `{"ok":false,"step":"planning_root","failure":"scoped_planning_dir","reason":null,"message":"<dir>"}` | GSD resolves a scoped planning directory; nothing ran after the read |
 | `{"ok":false,"step":"<step>","failure":"<label>","reason":"<GSD's reason or null>","message":"<GSD's text or null>"}` | `phase.complete` refused (for example `phase_verification_incomplete` when the verification went stale), or GSD could not be read; no commit runs |
 
-`step` names the call that did not go through: `find_gsd` (no GSD launcher), `planning_root` (the read before any
-writer) or `phase_complete` (GSD's writer or its reply). A read is killed after 60 seconds and each of GSD's writers
-(`phase.complete`, the Progress-row update, the commit) after 300; a killed call records `gsd_reader_timed_out`.
-DevFlow does not repeat a call. While the finished run's record is kept, `devflow status` prints a
-`GSD completion:` line for an `ok: false` event and for a failed commit, with `gsd_run query phase.complete <N>`
-as the command to repeat; it reports what the finish recorded, not what GSD holds now.
+`step` names the call that did not go through: `find_gsd` (no GSD launcher was found, or `HOME` is unset),
+`planning_root` (the read before any writer) or `phase_complete` (GSD's writer or its reply). A failed Progress-row
+update or commit names no step: the event's `progress_row_failure` or `commit_failure` carries it. A read is killed
+after 60 seconds and each of GSD's writers (`phase.complete`, the Progress-row update, the commit) after 300; a
+killed call records `gsd_reader_timed_out`. The commit of Validate's artifacts, before the finish, is the same
+writer and has the same 300 seconds. DevFlow does not repeat a call.
+
+The finish is recorded before these calls, so while they run (16 minutes at the most: one read and three writers
+at their limits) `devflow wait` and `devflow status` already report the run finished, the runner is still alive,
+and `devflow cleanup` refuses the phase. A `devflow stop` in that time can kill a writer part way.
+
+While the finished run's record is kept, `devflow status` prints a `GSD completion:` line when the run's own
+finish recorded an `ok: false` event, a failed Progress-row update or a failed commit. It names
+`gsd_run query phase.complete <N>` as the command to run when no writer ran, and says to look at the phase in GSD
+first when `phase.complete` itself failed or was killed, because GSD may have written before that. It reports
+what the finish recorded, not what GSD holds now.
 
 A non-null `progress_row_failure` is the label of a failed Progress-row update,
 after which the commit still ran with what `phase.complete` wrote and the
