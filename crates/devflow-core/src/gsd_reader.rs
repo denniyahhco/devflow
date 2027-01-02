@@ -317,6 +317,8 @@ struct ReaderOutput {
 /// whether the child itself was still running or had exited while a process
 /// it started held a pipe open past the deadline.
 fn run_bounded(mut cmd: Command, timeout: Duration) -> Result<ReaderOutput, ReaderFailure> {
+    #[cfg(test)]
+    LAST_LIMIT.with(|last| last.set(Some(timeout)));
     let deadline = Instant::now() + timeout;
     let mut child = spawn_reader(&mut cmd)?;
     // Read before `try_wait` reaps the child: through `process_group(0)` the
@@ -491,7 +493,7 @@ fn kill_group(group: u32) {
 
 #[cfg(test)]
 thread_local! {
-    /// The limit [`read_json`] was last given on this thread, for the test that
+    /// The limit [`run_bounded`] last enforced on this thread, for the test that
     /// says which calls get a writer's limit.
     static LAST_LIMIT: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
 }
@@ -506,8 +508,6 @@ fn read_json(
     args: &[&OsStr],
     timeout: Duration,
 ) -> Result<Value, ReaderFailure> {
-    #[cfg(test)]
-    LAST_LIMIT.with(|last| last.set(Some(timeout)));
     let launcher = locate_launcher(home)?;
     let output = run_bounded(
         reader_command(&launcher, home, evidence_root, args),

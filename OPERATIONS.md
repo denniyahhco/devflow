@@ -1414,19 +1414,24 @@ after 60 seconds and each of GSD's writers (`phase.complete`, the Progress-row u
 killed call records `gsd_reader_timed_out`. The commit of Validate's artifacts, before the finish, is the same
 writer and has the same 300 seconds. DevFlow does not repeat a call.
 
-The finish is recorded before these calls, so while they run (16 minutes at the most: one read and three writers
-at their limits) `devflow wait` and `devflow status` already report the run finished, the runner is still alive,
-and `devflow cleanup` refuses the phase. A `devflow stop` in that time can kill a writer part way.
+The finish is recorded before these calls, and the runner stays alive until they end: at their limits, one read
+and three writers add up to 16 minutes. In that time `devflow status` still shows the phase as running, with the
+finished stop reason under it; `devflow wait` keeps waiting for the runner, and a wait that reaches its own
+deadline first reports the finish with "(its runner is still exiting)"; `devflow cleanup` keeps the phase because
+its runner holds the runner lock. A `devflow stop` in that time stops the unit and can kill a writer part way
+(#685).
 
-While the finished run's record is kept, `devflow status` prints a `GSD completion:` line when the run's own
-finish recorded an `ok: false` event, a failed Progress-row update or a failed commit. It names
-`gsd_run query phase.complete <N>` as the command to run when no writer ran, and says to look at the phase in GSD
-first when `phase.complete` itself failed or was killed, because GSD may have written before that. It reports
-what the finish recorded, not what GSD holds now.
+Every `gsd_phase_complete` event carries the run's `launch_id`. While the finished run's record is kept,
+`devflow status` prints a `GSD completion:` line when the event of that launch is `ok: false`, or names a failed
+Progress-row update or a failed commit; an event of another launch of the phase is not shown. The line says what
+DevFlow saw, and each command it names (`gsd_run query phase.complete <N>`,
+`gsd_run query roadmap.update-plan-progress <N>`) is conditional on the phase still needing it: when
+`phase.complete` itself failed or was killed, GSD may have written all the same, and the line says to look first.
+It reports what the finish recorded, not what GSD holds now.
 
 A non-null `progress_row_failure` is the label of a failed Progress-row update,
-after which the commit still ran with what `phase.complete` wrote and the
-repository's hooks judged it.
+after which the commit still ran with what `phase.complete` wrote, when it
+reported a file it wrote, and the repository's hooks judged it.
 
 The `message` is only GSD's own text, cut to 450 characters, with the
 evidence root replaced by `.` and the GSD home by `~` (each as given and as

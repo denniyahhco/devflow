@@ -575,7 +575,7 @@ fn gsd_written_files(reply: &Value) -> Result<Vec<&'static str>, ReaderFailure> 
 /// recorded.
 pub(crate) fn record_gsd_phase_complete(project_root: &Path, state: &State) {
     let root = evidence_root(project_root, state);
-    let payload = match gsd_home(&root) {
+    let mut payload = match gsd_home(&root) {
         Some(home) => complete_phase_in_gsd(&home, &root, state.phase),
         None => completion_refused(
             state.phase,
@@ -587,6 +587,9 @@ pub(crate) fn record_gsd_phase_complete(project_root: &Path, state: &State) {
             None,
         ),
     };
+    // The run the completion belongs to: the event log outlives the run's state, and
+    // `status` shows a failure only under the launch that recorded it (#640).
+    payload["launch_id"] = serde_json::json!(state.launch_id);
     events::emit(project_root, state.phase, "gsd_phase_complete", payload);
 }
 
@@ -633,19 +636,20 @@ impl CompletionStep {
     pub(crate) fn words(self) -> &'static str {
         match self {
             Self::FindGsd => "no GSD launcher was found",
-            Self::PlanningRoot => "the read of GSD's planning root did not go through",
+            Self::PlanningRoot => "the read of GSD's planning root failed",
             Self::PhaseComplete => {
                 "`phase.complete` failed, was killed or gave a reply DevFlow could not use"
             }
         }
     }
 
-    /// The step of a failed planning-root read: a launcher that was not found
-    /// is [`Self::FindGsd`], whichever call looked for it.
-    fn of_planning_root_failure(failure: &ReaderFailure) -> Self {
+    /// The step of a `failure` at the call `self`: a launcher that was not found
+    /// is [`Self::FindGsd`] whichever call looked for it, as in a release build,
+    /// where the planning-root read is the first to look.
+    fn or_no_launcher(self, failure: &ReaderFailure) -> Self {
         match failure {
             ReaderFailure::LauncherNotFound { .. } => Self::FindGsd,
-            _ => Self::PlanningRoot,
+            _ => self,
         }
     }
 }
@@ -661,7 +665,7 @@ fn complete_phase_in_gsd(home: &Path, root: &Path, phase: PhaseId) -> Value {
         Err(failure) => {
             return completion_refused(
                 phase,
-                CompletionStep::of_planning_root_failure(&failure),
+                CompletionStep::PlanningRoot.or_no_launcher(&failure),
                 &failure,
                 root,
                 Some(home),
@@ -678,7 +682,7 @@ fn complete_phase_in_gsd(home: &Path, root: &Path, phase: PhaseId) -> Value {
         }
         Err(failure) => completion_refused(
             phase,
-            CompletionStep::PhaseComplete,
+            CompletionStep::PhaseComplete.or_no_launcher(&failure),
             &failure,
             root,
             Some(home),
@@ -9206,24 +9210,41 @@ mod tests {
     }
 
     /// A launcher that was not found is `find_gsd` also when the planning-root
-    /// read is what looked for it, as in a release build with `HOME` set.
-    /// Control: any other failure of that read is `planning_root`.
+    /// read is what looked for it: a GSD home that exists and holds no launcher,
+    /// as in a release build with `HOME` set. Control: any other failure keeps the
+    /// step of its call.
     #[test]
     fn a_missing_launcher_at_the_planning_root_read_is_find_gsd() {
-        let missing = ReaderFailure::LauncherNotFound {
-            home: PathBuf::from("/nonexistent"),
-        };
-        assert_eq!(
-            CompletionStep::of_planning_root_failure(&missing),
-            CompletionStep::FindGsd
-        );
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let root = dir.path().join("root");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&root).unwrap();
+
+        let payload = complete_phase_in_gsd(&home, &root, PhaseId::new(54));
+
+        assert_eq!(payload["ok"], false, "{payload}");
+        assert_eq!(payload["failure"], "gsd_launcher_not_found", "{payload}");
+        assert_eq!(payload["step"], "find_gsd", "{payload}");
+
         let other = ReaderFailure::MissingField {
             key: "planning_root".to_owned(),
         };
-        assert_eq!(
-            CompletionStep::of_planning_root_failure(&other),
-            CompletionStep::PlanningRoot
-        );
+        for step in CompletionStep::ALL {
+            assert_eq!(step.or_no_launcher(&other), step, "control");
+        }
+    }
+
+    /// The event carries the run's launch id, which `status` matches on.
+    #[test]
+    fn the_completion_event_carries_the_runs_launch_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let phase = PhaseId::new(54);
+        let (mut state, _) = finished_completion_setup(dir.path(), phase);
+        state.launch_id = Some("00000000000000ab".to_owned());
+        record_gsd_phase_complete(dir.path(), &state);
+        let events = events_named(dir.path(), phase, "gsd_phase_complete");
+        assert_eq!(events[0]["launch_id"], "00000000000000ab", "{}", events[0]);
     }
 
     /// With no GSD home at all the event's step is `find_gsd`, and a scoped

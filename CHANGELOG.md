@@ -7,10 +7,10 @@
 - The commit that clears a leaked auto-chain flag is now `chore(gsd): …`, so a `commit-msg` hook that asks every fix
   for an issue reference no longer refuses it (#670). A hook that asks every commit for one still does
 - GSD's writers at the end of a run (`phase.complete`, the Progress-row update and the commit) may run for 300
-  seconds, not 60, before they are killed; so may the commit of Validate's artifacts. A completion that stops before
-  the phase is marked complete names its call in the `gsd_phase_complete` event's new `step` key, and
+  seconds, not 60, before they are killed; so may the commit of Validate's artifacts. An `ok: false` `gsd_phase_complete` event names
+  the call that did not go through in a new `step` key, every such event carries the run's `launch_id`, and
   `devflow status` says when a finished run's completion, Progress-row update or commit did not go through, and
-  what to do (#640). `devflow-core` gains `GSD_WRITER_TIMEOUT`
+  what to look at (#640). `devflow-core` gains `GSD_WRITER_TIMEOUT`
 - A refused `devflow init` says "nothing in the checkout was changed": it may have made its lock file in git's
   directory (#679)
 - Two `devflow init` at the same moment in one project can no longer leave two commits, one of them with an empty

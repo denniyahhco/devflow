@@ -34,8 +34,8 @@ devflow doctor
 that branch holds the planning files. For another branch, run
 `devflow init --base <branch>`; `init` lists the ones that have the files. It adds the ignore rules a run needs to `.gitignore` as one local
 commit on that branch, and never pushes: when `origin` lacks that commit it prints
-the `git push` line for you. If something is in the way it changes nothing and
-says what to do. `devflow.toml` stays out of git, so run `devflow init` once in
+the `git push` line for you. If something is in the way it changes nothing in the
+checkout and says what to do. `devflow.toml` stays out of git, so run `devflow init` once in
 each clone. `doctor` lists what is missing in a `setup` section, with the
 repair.
 
