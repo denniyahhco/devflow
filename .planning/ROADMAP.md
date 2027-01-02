@@ -1347,6 +1347,26 @@ Sequenced after Phase 57; it does not build on Phase 57's code.
 Plans:
 - [ ] TBD (run /gsd-plan-phase 58 to break down)
 
+### Phase 59: Git floor and shared worktrees
+
+**Goal:** DevFlow keeps only the git work a run needs and can share a worktree with another tool without calling it.
+The run state records its branch and reads it back wherever the name is derived from the phase number today; `start`
+uses an existing worktree when asked to explicitly, and still refuses a leftover branch; `cleanup` and `resume` give
+a plain answer when another tool removed the worktree or branch; a refusal about the base names the state and prints
+no git repair command; the git API of `devflow-core` that nothing calls is removed while 4.0.0 is a pre-release; and a
+source scan keeps wsx out of DevFlow's code.
+Added 2027-01-02 from the operator's decisions on `.planning/proposals/2027-01-02-devflow-wsx-boundary.md`: DevFlow
+and wsx stay separate, meet at a worktree, and neither calls the other (decisions 1 to 3). Chaining (#423 part 2) no
+longer waits for wsx; whether it belongs in v4.0 is decided after this phase (decision 4). The open items of #661,
+#662, #656 and #657 are re-triaged here: those about printed git commands go with the commands. Placed after Phase 58
+by default; the operator has not confirmed the position.
+**Requirements**: the boundary proposal above, sections 4 and 6; GitHub issues #661, #662, #656, #657 (re-triage)
+**Depends on:** Phase 58
+**Plans:** 0 plans
+
+Plans:
+- [ ] TBD (run /gsd-plan-phase 59 to break down)
+
 ## ✅ v2.8.0 milestone (CLOSED 2026-09-03 — Remaining Harness Support + Pi Dogfood)
 
 **Declared 2026-08-18, closed 2026-09-03.** Onboarded the last coding harnesses onto the modular
@@ -1521,6 +1541,7 @@ exists to fix, only the (unused-by-HYGIENE-03) plans-total figure.
 | 56. devflow init and run chaining | 18/18 | Complete    | 2026-12-28 |
 | 57. Run exceptions and the stop observer | 0/0 | Not started | - |
 | 58. Antigravity over ACP | 0/0 | Not started | - |
+| 59. Git floor and shared worktrees | 0/0 | Not started | - |
 
 ## v2.4.0 milestone (CLOSED 2026-08-06 — Resume Unattended Dogfooding)
 
