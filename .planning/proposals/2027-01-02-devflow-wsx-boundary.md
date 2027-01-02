@@ -1,7 +1,7 @@
 # DevFlow and wsx: the boundary, and what it changes in both plans
 
-**Date:** 2027-01-02. **Status:** decisions 1 to 4 of section 6 were made by the operator on 2027-01-02, as
-recommended; decisions 5 to 7 are open. The operator had already decided that the two projects stay separate.
+**Date:** 2027-01-02. **Status:** decisions 1 to 5 of section 6 were made by the operator on 2027-01-02;
+decisions 6 and 7 are open. The operator had already decided that the two projects stay separate.
 DevFlow's roadmap carries the result as Phase 59. The wsx changes in section 5 are still only proposed.
 **Supersedes:** the recommendation in `.planning/spikes/002-wsx-git-offload/README.md` to require wsx with no
 fallback.
@@ -112,7 +112,10 @@ tooling, not the product calling wsx.
 ## 6. Decisions for the operator
 
 Decided 2027-01-02, as recommended: 1 (neither tool calls the other), 2 (`start` uses an existing worktree when
-asked explicitly), 3 (no printed git repair commands), 4 (chaining decided after Phase 59). Open: 5, 6, 7.
+asked explicitly), 3 (no printed git repair commands), 4 (chaining decided after Phase 59). Decision 5, also
+2027-01-02: the operator withdrew the requirement that wsx owns agent hooks; they stay in the separate agent-hooks
+project and neither DevFlow nor wsx owns them. The wsx document changes are queued as https://github.com/denniyahhco/wsx/issues/168 for after
+wsx's Phase 15 run. Open: 6, 7.
 
 1. **The boundary rule.** Neither tool calls or names the other; they meet at a worktree. Alternative: DevFlow calls
    wsx when the repository is configured. Recommended: neither calls.
