@@ -1,0 +1,49 @@
+// Renovate for devflow. The shared rules (monthly grouped PR, 7-day wait,
+// majors and Rust on their own, no automerge) live in the private config repo.
+// Renovate reads this file from the default branch, `develop`.
+{
+  $schema: 'https://docs.renovatebot.com/renovate-schema.json',
+  baseBranchPatterns: ['develop'],
+  customManagers: [
+    {
+      // The devcontainer image is repeated in devcontainer.json, ci.yml and
+      // scheduled-deps.yml, and ci_parity_guards.rs requires them to match.
+      // Renovate finds all of them by itself except these two script arguments.
+      description: 'Image passed to scripts/assert-image-parity.sh',
+      customType: 'regex',
+      managerFilePatterns: ['/^\\.github/workflows/ci\\.yml$/'],
+      matchStrings: [
+        'assert-image-parity\\.sh "(?<depName>mcr\\.microsoft\\.com/[^:"\\s]+):(?<currentValue>[^"\\s]+)"',
+      ],
+      datasourceTemplate: 'docker',
+    },
+    {
+      // semver, because the crate default reads 0.20.2 as a range and would
+      // write 0.22.0 where 0.22.3 is meant.
+      description: 'cargo-deny in scripts/install-dep-tools.sh',
+      customType: 'regex',
+      managerFilePatterns: ['/^scripts/install-dep-tools\\.sh$/'],
+      matchStrings: ['CARGO_DENY_VERSION=(?<currentValue>\\S+)'],
+      depNameTemplate: 'cargo-deny',
+      datasourceTemplate: 'crate',
+      versioningTemplate: 'semver',
+    },
+    {
+      description: 'cargo-machete in scripts/install-dep-tools.sh',
+      customType: 'regex',
+      managerFilePatterns: ['/^scripts/install-dep-tools\\.sh$/'],
+      matchStrings: ['CARGO_MACHETE_VERSION=(?<currentValue>\\S+)'],
+      depNameTemplate: 'cargo-machete',
+      datasourceTemplate: 'crate',
+      versioningTemplate: 'semver',
+    },
+  ],
+  packageRules: [
+    {
+      description: 'The two dependency-check tools share one PR',
+      matchFileNames: ['scripts/install-dep-tools.sh'],
+      groupName: 'dependency check tools',
+      groupSlug: 'dep-tools',
+    },
+  ],
+}
