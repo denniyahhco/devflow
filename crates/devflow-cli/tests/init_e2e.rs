@@ -146,7 +146,8 @@ fn snapshot(dir: &Path) -> Vec<(&'static str, String)> {
     ]
 }
 
-/// `devflow init <args> <root>`, which must refuse, say that nothing was changed, and leave
+/// `devflow init <args> <root>`, which must refuse, say that nothing in the checkout was changed (#679: a
+/// refused `init` may have made its lock file in git's directory), and leave
 /// [`snapshot`] as it was. Gives the message.
 fn refused(home: &HermeticHome, args: &[&str], root: &Path) -> String {
     refused_by(devflow(home, &[&["init"], args].concat(), root), &[root])
@@ -159,7 +160,7 @@ fn refused_by(command: Command, dirs: &[&Path]) -> String {
     let (ok, text) = run(command);
     assert!(!ok, "init was not refused: {text}");
     assert!(
-        text.contains("init refused: ") && text.contains("nothing was changed"),
+        text.contains("init refused: ") && text.contains("; nothing in the checkout was changed"),
         "{text}"
     );
     assert_eq!(snapshots(), before, "a refused init wrote: {text}");
@@ -373,7 +374,7 @@ fn init_names_its_commit_when_a_later_step_fails() {
     let id = git_answer(root, &["rev-parse", "--short", "HEAD"]);
     let named = format!("init committed .gitignore on develop as {}", id.trim());
     assert_says(&text, &[&named, "devflow.toml was not written"]);
-    assert_never_says(&text, &["nothing was changed"]);
+    assert_never_says(&text, &["nothing in the checkout was changed"]);
     let left = std::fs::read_dir(root.join(".devflow")).unwrap();
     let left: Vec<_> = left.map(|entry| entry.unwrap().file_name()).collect();
     assert_eq!(left, [".gitignore"], "a temp file stayed behind");
@@ -428,7 +429,7 @@ fn an_edit_made_while_init_commits_is_kept() {
                 "Run `devflow init` again",
             ],
         );
-        assert_never_says(&text, &["nothing was changed"]);
+        assert_never_says(&text, &["nothing in the checkout was changed"]);
 
         git(root, &["config", "core.hooksPath", "/dev/null"]);
         init_ok(&home, &[], root);
@@ -464,7 +465,10 @@ fn init_says_what_it_wrote_when_the_commit_fails() {
             "devflow.toml was not written",
         ],
     );
-    assert_never_says(&text, &["nothing was changed", "init committed"]);
+    assert_never_says(
+        &text,
+        &["nothing in the checkout was changed", "init committed"],
+    );
 }
 
 /// D-08: git also succeeds with nothing to commit, here because a filter gives it the
@@ -492,7 +496,10 @@ fn init_claims_no_commit_when_git_had_nothing_to_commit() {
             "nothing was committed",
         ],
     );
-    assert_never_says(&text, &["nothing was changed", "init committed"]);
+    assert_never_says(
+        &text,
+        &["nothing in the checkout was changed", "init committed"],
+    );
 }
 
 /// D-08: the base is asked again after the commit, so `init` does not finish on a base that

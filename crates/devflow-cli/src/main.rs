@@ -99,7 +99,7 @@ enum Command {
     ///
     /// It makes at most one local commit, of `.gitignore` alone, on the base branch. It
     /// never pushes and never creates or switches a branch. When it refuses, it has
-    /// changed nothing and says what to do.
+    /// changed nothing in the checkout and says what to do.
     Init {
         /// The branch phases start from. Without it: the `base_branch` already in
         /// `devflow.toml`, else `develop`, else the only branch with the planning files.

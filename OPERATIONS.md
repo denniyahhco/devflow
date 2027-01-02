@@ -1375,7 +1375,8 @@ Close the branch out first (merge it into the base), then run `devflow cleanup`.
 
 After a finish records `workflow_finished`, DevFlow asks GSD to mark the phase
 complete, in the run's evidence root (the worktree in worktree mode). DevFlow
-edits no planning file itself; it runs GSD's own tools, each bounded to 60 s:
+edits no planning file itself; it runs GSD's own tools, the read bounded to 60 s and each
+writer to 300 s:
 
 1. `gsd_run query planning.inspect`, to read where GSD will write. A planning
    directory GSD resolves under a `GSD_PROJECT` or workstream scope is refused
@@ -1403,12 +1404,34 @@ success; a refusal or failure is printed to stderr with GSD's full text. The
 | `{"ok":true,"committed":true,"commit_failure":null,"progress_row_failure":null}` | GSD marked the phase complete and committed what it wrote |
 | `{"ok":true,"committed":false,"commit_failure":null,"progress_row_failure":null}` | GSD marked the phase complete but updated no file, or its commit committed nothing |
 | `{"ok":true,"committed":false,"commit_failure":"<label>","progress_row_failure":null}` | GSD marked the phase complete and its commit failed (a hook, signing or a timeout): commit its files by hand |
-| `{"ok":false,"failure":"scoped_planning_dir","reason":null,"message":"<dir>"}` | GSD resolves a scoped planning directory; nothing ran after the read |
-| `{"ok":false,"failure":"<label>","reason":"<GSD's reason or null>","message":"<GSD's text or null>"}` | `phase.complete` refused (for example `phase_verification_incomplete` when the verification went stale), or GSD could not be read; no commit runs |
+| `{"ok":false,"step":"planning_root","failure":"scoped_planning_dir","reason":null,"message":"<dir>"}` | GSD resolves a scoped planning directory; nothing ran after the read |
+| `{"ok":false,"step":"<step>","failure":"<label>","reason":"<GSD's reason or null>","message":"<GSD's text or null>"}` | `phase.complete` refused (for example `phase_verification_incomplete` when the verification went stale), or GSD could not be read; no commit runs |
+
+`step` names the call that did not go through: `find_gsd` (no GSD launcher was found, or `HOME` is unset),
+`planning_root` (the read before any writer) or `phase_complete` (GSD's writer or its reply). A failed Progress-row
+update or commit names no step: the event's `progress_row_failure` or `commit_failure` carries it. A read is killed
+after 60 seconds and each of GSD's writers (`phase.complete`, the Progress-row update, the commit) after 300; a
+killed call records `gsd_reader_timed_out`. The commit of Validate's artifacts, before the finish, is the same
+writer and has the same 300 seconds. DevFlow does not repeat a call.
+
+The finish is recorded before these calls, and the runner stays alive until they end: at their limits, one read
+and three writers add up to 16 minutes. In that time `devflow status` still shows the phase as running, with the
+finished stop reason under it; `devflow wait` keeps waiting for the runner, and a wait that reaches its own
+deadline first reports the finish with "(its runner is still exiting)"; `devflow cleanup` keeps the phase because
+its runner holds the runner lock. A `devflow stop` in that time stops the unit and can kill a writer part way
+(#685).
+
+Every `gsd_phase_complete` event carries the run's `launch_id`. While the finished run's record is kept,
+`devflow status` prints a `GSD completion:` line when the event of that launch is `ok: false`, or names a failed
+Progress-row update or a failed commit; an event of another launch of the phase is not shown. The line says what
+DevFlow saw, and each command it names (`gsd_run query phase.complete <N>`,
+`gsd_run query roadmap.update-plan-progress <N>`) is conditional on the phase still needing it: when
+`phase.complete` itself failed or was killed, GSD may have written all the same, and the line says to look first.
+It reports what the finish recorded, not what GSD holds now.
 
 A non-null `progress_row_failure` is the label of a failed Progress-row update,
-after which the commit still ran with what `phase.complete` wrote and the
-repository's hooks judged it.
+after which the commit still ran with what `phase.complete` wrote, when it
+reported a file it wrote, and the repository's hooks judged it.
 
 The `message` is only GSD's own text, cut to 450 characters, with the
 evidence root replaced by `.` and the GSD home by `~` (each as given and as

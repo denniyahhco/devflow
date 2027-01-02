@@ -378,8 +378,14 @@ pub fn force_clear_auto_chain(root: &Path) -> Result<ClearOutcome, GsdConfigErro
 /// The commit the repair writes on the operator's behalf. A Conventional
 /// Commit subject under 72 characters, and a body that says what a stale flag
 /// MEANS rather than merely that a value changed.
+///
+/// The type is `chore`, not `fix` (#670): a `commit-msg` hook that asks every
+/// fix for an issue reference refused the repair, and the repair corrects
+/// DevFlow's own bookkeeping flag, not a defect of the project. A hook that
+/// asks every commit for a reference still refuses it, and the refusal is
+/// reported as before.
 const REPAIR_COMMIT_MESSAGE: &str = "\
-fix(gsd): clear a leaked auto-chain flag before launch
+chore(gsd): clear a leaked auto-chain flag before launch
 
 A previous run for this phase was killed before its in-process guard could
 clear workflow._auto_chain_active, and the leaked value reached this branch.
@@ -764,9 +770,57 @@ mod tests {
         assert!(outcome.repaired_anything());
         let subject = head_subject(&root);
         assert!(
-            subject.starts_with("fix(gsd): clear a leaked auto-chain flag before launch"),
+            subject.starts_with(REPAIR_SUBJECT),
             "the leak repair keeps its own commit message: {subject}"
         );
+    }
+
+    /// The subject of the commit `force_clear_auto_chain` writes when it
+    /// repairs a leak.
+    const REPAIR_SUBJECT: &str = "chore(gsd): clear a leaked auto-chain flag before launch";
+
+    /// A `commit-msg` hook that refuses a `fix` subject whose message names no
+    /// issue, as a repository that tracks its defects in issues installs.
+    const FIX_NEEDS_AN_ISSUE_HOOK: &str = "case \"$(head -n 1 \"$1\")\" in\n\
+        fix*) grep -Eq '#[0-9]+' \"$1\" || { echo 'this fix names no issue' >&2; exit 1; } ;;\n\
+        esac";
+
+    /// #670: the leak repair passes a hook that asks every fix for an issue
+    /// reference. Control: the same hook refuses a commit under the subject the
+    /// repair had before.
+    #[test]
+    fn the_leak_repair_passes_a_hook_that_wants_an_issue_on_every_fix() {
+        let (_dir, root) = git_project();
+        write_config(&root, &real_shape(true));
+        commit_config(&root, "add gsd config carrying the leak");
+        write_config(&root, &real_shape(false));
+        install_hook(&root, "commit-msg", FIX_NEEDS_AN_ISSUE_HOOK);
+        let head_before = head_sha(&root);
+        let old_subject = REPAIR_SUBJECT.replacen("chore", "fix", 1);
+        let refused = crate::git::git_command(&root)
+            .args(["commit", "-q", "--allow-empty", "-m", &old_subject])
+            .output()
+            .expect("spawn git");
+        assert!(
+            !refused.status.success() && head_sha(&root) == head_before,
+            "control: the hook refuses a fix that names no issue"
+        );
+        assert!(
+            String::from_utf8_lossy(&refused.stderr).contains("this fix names no issue"),
+            "control: the refusal is the hook's own: {}",
+            String::from_utf8_lossy(&refused.stderr)
+        );
+
+        let outcome = force_clear_auto_chain(&root).unwrap();
+
+        assert_eq!(
+            outcome.commit_refused, None,
+            "the hook let the repair through"
+        );
+        assert!(outcome.committed_tree_repaired);
+        assert_eq!(flag_at_head(&root), Value::Bool(false));
+        let subject = head_subject(&root);
+        assert!(subject.starts_with(REPAIR_SUBJECT), "{subject}");
     }
 
     /// The subject of the commit `force_clear_auto_chain` writes when it

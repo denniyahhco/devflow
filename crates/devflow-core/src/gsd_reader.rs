@@ -1,7 +1,8 @@
 //! The one seam through which DevFlow asks GSD about a phase's verification,
-//! reads where GSD writes ([`planning_root`]), and runs GSD's two writers DevFlow
-//! uses at a finish: `phase.complete` ([`phase_complete`]) and GSD's own commit
-//! ([`commit_files`]; D-10).
+//! reads where GSD writes ([`planning_root`]), and runs the three GSD writers
+//! DevFlow uses: `phase.complete` ([`phase_complete`]), the Progress-row update
+//! ([`update_plan_progress`]) and GSD's own commit ([`commit_files`]; D-10),
+//! which also commits Validate's artifacts before a finish.
 //!
 //! **DevFlow does not own the answer.** GSD writes `VERIFICATION.md`, decides
 //! what its frontmatter means and computes whether it is stale. This module
@@ -22,8 +23,9 @@
 //! 2. **One hermetic, bounded call.** The launcher runs by argv (never
 //!    `sh -c`), in the evidence root, with every repo-local `GIT_*` variable
 //!    removed and `HOME` set to the home it was found under. The call is
-//!    killed after [`GSD_READER_TIMEOUT`]; there is no env var or config key
-//!    for it.
+//!    killed after [`GSD_READER_TIMEOUT`], or after [`GSD_WRITER_TIMEOUT`]
+//!    when it is one of GSD's writers; there is no env var or config key for
+//!    either.
 //! 3. **No path in an event.** GSD's messages hold absolute paths
 //!    (Pitfall 11). [`ReaderFailure::label`] is the event-safe name; the
 //!    message stays in the variant, for the gate context and stderr only.
@@ -44,6 +46,13 @@ use std::time::{Duration, Instant};
 
 /// How long one GSD reader call may run before it is killed.
 pub const GSD_READER_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How long one call of a GSD writer may run before it is killed (#640):
+/// `phase.complete`, the Progress-row update and GSD's commit, which runs the
+/// repository's hooks, at a finish and for Validate's artifacts. Longer than a
+/// read's limit: a `phase.complete` was killed at that limit on a loaded host,
+/// and a killed writer may leave GSD's files part-written.
+pub const GSD_WRITER_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// How often a running reader is polled for exit.
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
@@ -308,6 +317,8 @@ struct ReaderOutput {
 /// whether the child itself was still running or had exited while a process
 /// it started held a pipe open past the deadline.
 fn run_bounded(mut cmd: Command, timeout: Duration) -> Result<ReaderOutput, ReaderFailure> {
+    #[cfg(test)]
+    LAST_LIMIT.with(|last| last.set(Some(timeout)));
     let deadline = Instant::now() + timeout;
     let mut child = spawn_reader(&mut cmd)?;
     // Read before `try_wait` reaps the child: through `process_group(0)` the
@@ -478,6 +489,13 @@ fn kill_group(group: u32) {
     }
     #[cfg(not(unix))]
     let _ = group;
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The limit [`run_bounded`] last enforced on this thread, for the test that
+    /// says which calls get a writer's limit.
+    static LAST_LIMIT: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
 }
 
 /// Run one reader under `home` in `evidence_root` and parse its stdout.
@@ -736,7 +754,7 @@ pub fn phase_complete(
         OsStr::new(&phase),
         OsStr::new("--json-errors"),
     ];
-    let value = read_json(home, evidence_root, &args, GSD_READER_TIMEOUT)?;
+    let value = read_json(home, evidence_root, &args, GSD_WRITER_TIMEOUT)?;
     refuse_gsd_error(&value)?;
     Ok(value)
 }
@@ -763,7 +781,7 @@ pub fn update_plan_progress(
         OsStr::new(&phase),
         OsStr::new("--json-errors"),
     ];
-    let value = read_json(home, evidence_root, &args, GSD_READER_TIMEOUT)?;
+    let value = read_json(home, evidence_root, &args, GSD_WRITER_TIMEOUT)?;
     refuse_gsd_error(&value)?;
     value["updated"]
         .as_bool()
@@ -795,7 +813,7 @@ pub fn commit_files(
         OsStr::new("--files"),
     ];
     args.extend(files.iter().map(OsStr::new));
-    let value = read_json(home, evidence_root, &args, GSD_READER_TIMEOUT)?;
+    let value = read_json(home, evidence_root, &args, GSD_WRITER_TIMEOUT)?;
     refuse_gsd_error(&value)?;
     if !value["committed"].is_boolean() {
         return Err(ReaderFailure::MissingField {
@@ -900,6 +918,43 @@ mod tests {
                     .trim_end(),
             )
         }
+    }
+
+    /// #640: each of GSD's three writers runs under the writer's limit, which is
+    /// 300 s and longer than a read's. Control: a read runs under the read's.
+    #[test]
+    fn each_gsd_writer_runs_under_the_writers_limit() {
+        assert_eq!(GSD_WRITER_TIMEOUT, Duration::from_secs(300));
+        assert!(GSD_WRITER_TIMEOUT > GSD_READER_TIMEOUT);
+        let limit_of = |call: &dyn Fn(&Fixture)| {
+            let fx = Fixture::new();
+            fx.plant_printing(r#"{"updated":true,"committed":true}"#, 0);
+            LAST_LIMIT.with(|last| last.set(None));
+            call(&fx);
+            assert!(!fx.argv().is_empty(), "premise: the call reached GSD");
+            LAST_LIMIT.with(std::cell::Cell::get)
+        };
+        let phase = PhaseId::new(7);
+        assert_eq!(
+            limit_of(&|fx| drop(phase_complete(&fx.home, &fx.root, phase))),
+            Some(GSD_WRITER_TIMEOUT),
+            "phase.complete"
+        );
+        assert_eq!(
+            limit_of(&|fx| drop(update_plan_progress(&fx.home, &fx.root, phase))),
+            Some(GSD_WRITER_TIMEOUT),
+            "the Progress-row update"
+        );
+        assert_eq!(
+            limit_of(&|fx| drop(commit_files(&fx.home, &fx.root, "docs: x", &["a"]))),
+            Some(GSD_WRITER_TIMEOUT),
+            "GSD's commit"
+        );
+        assert_eq!(
+            limit_of(&|fx| drop(planning_root(&fx.home, &fx.root))),
+            Some(GSD_READER_TIMEOUT),
+            "control: a read keeps the read's limit"
+        );
     }
 
     #[test]

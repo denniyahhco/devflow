@@ -5603,6 +5603,7 @@ fn brief_phase_lines(
                 state.stop_reason.as_deref().unwrap_or("none recorded")
             ));
         }
+        lines.extend(gsd_completion_line(project_root, state));
         if let Some(path) = &state.worktree_path {
             if missing_worktree(state).is_some() {
                 lines.push(format!(
@@ -5725,6 +5726,106 @@ fn question_lines(
     lines
 }
 
+/// #640: for a finished run whose GSD completion did not go through, what happened and
+/// what is left to do, from the `gsd_phase_complete` event the run's own launch recorded.
+/// It reports what the finish recorded, not what GSD holds now. `None` for a run that is
+/// not finished, for a completion that went through, and for a finish that recorded no
+/// such event (one still running its completion, or a runner killed before it).
+fn gsd_completion_line(project_root: &Path, state: &State) -> Option<String> {
+    if !state.finished {
+        return None;
+    }
+    let event = completion_event_of_launch(project_root, state.phase, state.launch_id.as_deref()?)?;
+    gsd_completion_text(&event, state.phase).map(|text| format!("  GSD completion: {text}"))
+}
+
+/// `phase`'s last `gsd_phase_complete` event that names `launch_id`. The event log outlives
+/// `cleanup` and `discard`, so the phase's last such event can be an earlier run's; an
+/// event that names another launch, or none, is not this run's.
+fn completion_event_of_launch(
+    project_root: &Path,
+    phase: PhaseId,
+    launch_id: &str,
+) -> Option<serde_json::Value> {
+    let contents = std::fs::read_to_string(events::events_path(project_root)).ok()?;
+    contents
+        .lines()
+        .rev()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .find(|value| {
+            phase.matches_json(value.get("phase"))
+                && value["event"] == "gsd_phase_complete"
+                && value["launch_id"] == launch_id
+        })
+}
+
+/// [`gsd_completion_line`]'s sentence for one `gsd_phase_complete` event. It says what
+/// DevFlow saw, and every command it names is conditional on what GSD holds now: the
+/// event is a record of the finish, and the operator may have acted since.
+fn gsd_completion_text(event: &serde_json::Value, phase: PhaseId) -> Option<String> {
+    use crate::pipeline_outcomes::CompletionStep;
+    if event["ok"] == false {
+        let failure = event["failure"].as_str().unwrap_or("no failure recorded");
+        let step = event["step"].as_str().and_then(CompletionStep::from_label);
+        let scoped = failure == "scoped_planning_dir";
+        let what = match step {
+            _ if scoped => format!(
+                ": GSD keeps the phase's planning files in a scoped directory, where \
+                 DevFlow completes no phase ({failure})"
+            ),
+            Some(step) => format!(": {} ({failure})", step.words()),
+            None => format!(" ({failure})"),
+        };
+        let command = format!("`gsd_run query phase.complete {phase}`");
+        let advice = match step {
+            _ if scoped => format!(
+                "no GSD writer ran; if the phase is still open in GSD, run {command} in \
+                 that scope and commit the planning files it writes"
+            ),
+            Some(CompletionStep::FindGsd | CompletionStep::PlanningRoot) => format!(
+                "no GSD writer ran; if the phase is still open in GSD, run {command} in \
+                 the run's checkout and commit the planning files it writes"
+            ),
+            Some(CompletionStep::PhaseComplete) | None => format!(
+                "GSD may have written all the same; look at the phase in GSD and at the \
+                 run's checkout for uncommitted planning files, and only if the phase is \
+                 still open run {command} there and commit the planning files it writes"
+            ),
+        };
+        return Some(format!(
+            "it did not go through when the run finished{what}; {advice}"
+        ));
+    }
+    let row = event["progress_row_failure"].as_str();
+    let commit = event["commit_failure"].as_str();
+    let row_advice = format!(
+        "if the phase's Progress row in ROADMAP.md is not Complete, run `gsd_run query \
+         roadmap.update-plan-progress {phase}` in the run's checkout and commit ROADMAP.md"
+    );
+    let commit_advice = "commit the planning files that are still uncommitted";
+    let (failed, advice) = match (row, commit) {
+        (None, None) => return None,
+        (Some(row), None) => (
+            format!("the Progress row update failed ({row})"),
+            row_advice,
+        ),
+        (None, Some(commit)) => (
+            format!("the commit of the planning files failed ({commit})"),
+            commit_advice.to_owned(),
+        ),
+        (Some(row), Some(commit)) => (
+            format!(
+                "the Progress row update failed ({row}) and the commit of the planning \
+                 files failed ({commit})"
+            ),
+            format!("{commit_advice}; then, {row_advice}"),
+        ),
+    };
+    Some(format!(
+        "GSD marked the phase complete when the run finished, but {failed}; {advice}"
+    ))
+}
+
 /// `status`'s lines about a loaded state under its row: what the run is recorded as,
 /// the write lock, the stage's progress and the last action.
 fn status_state_lines(
@@ -5769,6 +5870,7 @@ fn status_state_lines(
     }
     lines.push(started_line(&state.started_at, local_utc_offset_secs));
     lines.extend(status_run_lines(state));
+    lines.extend(gsd_completion_line(project_root, state));
     lines.extend(status_write_lock_line(project_root, state.phase));
     lines.push(render_stage_progress_line(
         state.stage,
@@ -24825,6 +24927,165 @@ mod tests {
             guarded.mode,
             Mode::Auto,
             "control: what was on disk differed"
+        );
+    }
+
+    /// #640: `status` says, in both views, that GSD's completion did not go through when
+    /// the finished run's own launch recorded that: it says what DevFlow saw, names each
+    /// command on the condition that GSD still needs it, and says a failed commit and a
+    /// failed Progress row apart. Controls: no completion event; a failure another launch
+    /// of the phase recorded, and one that names no launch; a completion that went
+    /// through; and the same failure under a run that is not finished, or that has no
+    /// launch id, all print nothing.
+    #[test]
+    fn status_says_when_gsds_completion_did_not_go_through() {
+        const LAUNCH: &str = "00000000000000ab";
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5640);
+        let mut state = State::new(
+            phase,
+            AgentKind::Claude,
+            Mode::Supervise,
+            root.to_path_buf(),
+        );
+        state.finished = true;
+        state.stopped = true;
+        state.stop_reason = Some(crate::pipeline_gate::FINISHED_STOP_REASON.to_string());
+        state.launch_id = Some(LAUNCH.to_owned());
+        workflow::save_state(&state).unwrap();
+        let complete = |launch: Option<&str>, mut fields: serde_json::Value| {
+            if let Some(launch) = launch {
+                fields["launch_id"] = serde_json::json!(launch);
+            }
+            events::emit(root, phase, "gsd_phase_complete", fields);
+        };
+        let views = || [false, true].map(|verbose| status_report(root, verbose, false).unwrap());
+        let timed_out = || {
+            serde_json::json!({
+                "ok": false, "step": "phase_complete", "failure": "gsd_reader_timed_out",
+                "reason": null, "message": null
+            })
+        };
+        let shown = |state: &State| gsd_completion_line(root, state);
+
+        assert_eq!(shown(&state), None, "control: no completion event, no line");
+        complete(Some("00000000000000aa"), timed_out());
+        complete(None, timed_out());
+        assert_eq!(
+            shown(&state),
+            None,
+            "control: a failure of another launch, or of none, is not this run's"
+        );
+        for text in views() {
+            assert!(!text.contains("GSD completion"), "control: {text}");
+        }
+
+        complete(Some(LAUNCH), timed_out());
+        let line = shown(&state).expect("a failed completion is shown");
+        assert_eq!(
+            line,
+            "  GSD completion: it did not go through when the run finished: `phase.complete` \
+             failed, was killed or gave a reply DevFlow could not use (gsd_reader_timed_out); \
+             GSD may have written all the same; look at the phase in GSD and at the run's \
+             checkout for uncommitted planning files, and only if the phase is still open \
+             run `gsd_run query phase.complete 5640` there and commit the planning files it \
+             writes"
+        );
+        for (view, text) in ["brief", "verbose"].into_iter().zip(views()) {
+            assert!(
+                text.contains("GSD completion: it did not go through"),
+                "the {view} view carries it: {text}"
+            );
+        }
+        let mut other = state.clone();
+        other.finished = false;
+        assert_eq!(shown(&other), None, "control: a run that is not finished");
+        other.finished = true;
+        other.launch_id = None;
+        assert_eq!(shown(&other), None, "control: a run with no launch id");
+
+        complete(
+            Some(LAUNCH),
+            serde_json::json!({
+                "ok": true, "committed": true, "commit_failure": null,
+                "progress_row_failure": null
+            }),
+        );
+        assert_eq!(
+            shown(&state),
+            None,
+            "control: a later completion that went through prints nothing"
+        );
+
+        let text_of = |fields: serde_json::Value| {
+            gsd_completion_text(&fields, phase).expect("a failure has a sentence")
+        };
+        assert_eq!(
+            text_of(serde_json::json!({
+                "ok": false, "step": "find_gsd", "failure": "gsd_launcher_not_found"
+            })),
+            "it did not go through when the run finished: no GSD launcher was found \
+             (gsd_launcher_not_found); no GSD writer ran; if the phase is still open in GSD, \
+             run `gsd_run query phase.complete 5640` in the run's checkout and commit the \
+             planning files it writes"
+        );
+        assert_eq!(
+            text_of(serde_json::json!({
+                "ok": false, "step": "planning_root", "failure": "gsd_reader_exit"
+            })),
+            "it did not go through when the run finished: the read of GSD's planning root \
+             failed (gsd_reader_exit); no GSD writer ran; if the phase is still open in GSD, \
+             run `gsd_run query phase.complete 5640` in the run's checkout and commit the \
+             planning files it writes"
+        );
+        assert_eq!(
+            text_of(serde_json::json!({
+                "ok": false, "step": "planning_root", "failure": "scoped_planning_dir"
+            })),
+            "it did not go through when the run finished: GSD keeps the phase's planning \
+             files in a scoped directory, where DevFlow completes no phase \
+             (scoped_planning_dir); no GSD writer ran; if the phase is still open in GSD, run \
+             `gsd_run query phase.complete 5640` in that scope and commit the planning files \
+             it writes"
+        );
+        let no_step = text_of(serde_json::json!({ "ok": false, "failure": "gsd_reader_exit" }));
+        assert!(
+            no_step.starts_with(
+                "it did not go through when the run finished (gsd_reader_exit); GSD may have \
+                 written all the same; "
+            ),
+            "an event that names no step reads without one: {no_step}"
+        );
+        assert_eq!(
+            text_of(serde_json::json!({
+                "ok": true, "committed": false, "commit_failure": "gsd_reader_timed_out",
+                "progress_row_failure": null
+            })),
+            "GSD marked the phase complete when the run finished, but the commit of the \
+             planning files failed (gsd_reader_timed_out); commit the planning files that are \
+             still uncommitted"
+        );
+        assert_eq!(
+            text_of(serde_json::json!({
+                "ok": true, "committed": true, "commit_failure": null,
+                "progress_row_failure": "gsd_reader_timed_out"
+            })),
+            "GSD marked the phase complete when the run finished, but the Progress row \
+             update failed (gsd_reader_timed_out); if the phase's Progress row in ROADMAP.md \
+             is not Complete, run `gsd_run query roadmap.update-plan-progress 5640` in the \
+             run's checkout and commit ROADMAP.md"
+        );
+        assert_eq!(
+            text_of(serde_json::json!({
+                "ok": true, "committed": false, "commit_failure": "gsd_reader_exit",
+                "progress_row_failure": "gsd_reader_timed_out"
+            })),
+            "GSD marked the phase complete when the run finished, but the Progress row \
+             update failed (gsd_reader_timed_out) and the commit of the planning files failed \
+             (gsd_reader_exit); commit the planning files that are still uncommitted; then, \
+             if the phase's Progress row in ROADMAP.md is not Complete, run `gsd_run query \
+             roadmap.update-plan-progress 5640` in the run's checkout and commit ROADMAP.md"
         );
     }
 

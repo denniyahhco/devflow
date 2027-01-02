@@ -575,10 +575,11 @@ fn gsd_written_files(reply: &Value) -> Result<Vec<&'static str>, ReaderFailure> 
 /// recorded.
 pub(crate) fn record_gsd_phase_complete(project_root: &Path, state: &State) {
     let root = evidence_root(project_root, state);
-    let payload = match gsd_home(&root) {
+    let mut payload = match gsd_home(&root) {
         Some(home) => complete_phase_in_gsd(&home, &root, state.phase),
         None => completion_refused(
             state.phase,
+            CompletionStep::FindGsd,
             &ReaderFailure::LauncherNotFound {
                 home: PathBuf::from("$HOME (unset)"),
             },
@@ -586,7 +587,71 @@ pub(crate) fn record_gsd_phase_complete(project_root: &Path, state: &State) {
             None,
         ),
     };
+    // The run the completion belongs to: the event log outlives the run's state, and
+    // `status` shows a failure only under the launch that recorded it (#640).
+    payload["launch_id"] = serde_json::json!(state.launch_id);
     events::emit(project_root, state.phase, "gsd_phase_complete", payload);
+}
+
+/// The call that did not go through when GSD's completion stopped before it
+/// marked the phase complete (#640): the `step` of an `ok: false`
+/// `gsd_phase_complete` event, so a timeout says which call it killed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CompletionStep {
+    /// No GSD launcher was found.
+    FindGsd,
+    /// The read of GSD's planning root, before any writer ran.
+    PlanningRoot,
+    /// GSD's `phase.complete` writer, or its reply.
+    PhaseComplete,
+}
+
+impl CompletionStep {
+    /// Every step, for a test that walks them.
+    #[cfg(test)]
+    pub(crate) const ALL: [Self; 3] = [Self::FindGsd, Self::PlanningRoot, Self::PhaseComplete];
+
+    /// The step's name in the event.
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::FindGsd => "find_gsd",
+            Self::PlanningRoot => "planning_root",
+            Self::PhaseComplete => "phase_complete",
+        }
+    }
+
+    /// The step read back from an event; `None` for a name no step has.
+    pub(crate) fn from_label(label: &str) -> Option<Self> {
+        match label {
+            "find_gsd" => Some(Self::FindGsd),
+            "planning_root" => Some(Self::PlanningRoot),
+            "phase_complete" => Some(Self::PhaseComplete),
+            _ => None,
+        }
+    }
+
+    /// What happened at the step, as a clause. It claims only what DevFlow
+    /// saw: a `phase.complete` that was killed, or whose reply could not be
+    /// used, may still have written.
+    pub(crate) fn words(self) -> &'static str {
+        match self {
+            Self::FindGsd => "no GSD launcher was found",
+            Self::PlanningRoot => "the read of GSD's planning root failed",
+            Self::PhaseComplete => {
+                "`phase.complete` failed, was killed or gave a reply DevFlow could not use"
+            }
+        }
+    }
+
+    /// The step of a `failure` at the call `self`: a launcher that was not found
+    /// is [`Self::FindGsd`] whichever call looked for it, as in a release build,
+    /// where the planning-root read is the first to look.
+    fn or_no_launcher(self, failure: &ReaderFailure) -> Self {
+        match failure {
+            ReaderFailure::LauncherNotFound { .. } => Self::FindGsd,
+            _ => self,
+        }
+    }
 }
 
 /// The planning-root check, `phase.complete`, GSD's Progress-row update and
@@ -597,7 +662,15 @@ fn complete_phase_in_gsd(home: &Path, root: &Path, phase: PhaseId) -> Value {
             return scoped_planning_refusal(phase, &planning, root, home);
         }
         Ok(_) => {}
-        Err(failure) => return completion_refused(phase, &failure, root, Some(home)),
+        Err(failure) => {
+            return completion_refused(
+                phase,
+                CompletionStep::PlanningRoot.or_no_launcher(&failure),
+                &failure,
+                root,
+                Some(home),
+            );
+        }
     }
     match gsd_reader::phase_complete(home, root, phase).and_then(|reply| gsd_written_files(&reply))
     {
@@ -607,7 +680,13 @@ fn complete_phase_in_gsd(home: &Path, root: &Path, phase: PhaseId) -> Value {
             payload["progress_row_failure"] = serde_json::json!(progress_row_failure);
             payload
         }
-        Err(failure) => completion_refused(phase, &failure, root, Some(home)),
+        Err(failure) => completion_refused(
+            phase,
+            CompletionStep::PhaseComplete.or_no_launcher(&failure),
+            &failure,
+            root,
+            Some(home),
+        ),
     }
 }
 
@@ -661,6 +740,7 @@ fn scoped_planning_refusal(phase: PhaseId, planning: &Path, root: &Path, home: &
     );
     serde_json::json!({
         "ok": false,
+        "step": CompletionStep::PlanningRoot.label(),
         "failure": "scoped_planning_dir",
         "reason": null,
         "message": event_safe_text(&planning.display().to_string(), root, Some(home)),
@@ -702,14 +782,20 @@ fn commit_completion(home: &Path, root: &Path, phase: PhaseId, files: &[&str]) -
 /// stderr, and an event with the failure's label, GSD's reason code and
 /// GSD's own message made event-safe (D-10). Only GSD's text enters the
 /// event: every other failure class records its label with `message: null`.
-/// No commit runs, and the run stays finished.
+/// No commit runs, and the run stays finished. `step` names the call that
+/// did not go through (#640).
 fn completion_refused(
     phase: PhaseId,
+    step: CompletionStep,
     failure: &ReaderFailure,
     root: &Path,
     home: Option<&Path>,
 ) -> Value {
-    eprintln!("GSD did not mark phase {phase} complete; the run is still finished: {failure}");
+    eprintln!(
+        "GSD's completion of phase {phase} did not go through ({}); the run is still finished: \
+         {failure}",
+        step.words()
+    );
     let (reason, message) = match failure {
         ReaderFailure::Exit { message, .. } => gsd_refusal_text(message),
         ReaderFailure::GsdError { message } => (None, Some(message.clone())),
@@ -717,6 +803,7 @@ fn completion_refused(
     };
     serde_json::json!({
         "ok": false,
+        "step": step.label(),
         "failure": failure.label(),
         "reason": reason,
         "message": message.map(|text| event_safe_text(&text, root, home)),
@@ -9079,6 +9166,111 @@ mod tests {
             event["progress_row_failure"].is_string(),
             "the failed update is recorded by its label: {event}"
         );
+    }
+
+    /// #640: an `ok: false` completion names the call that did not go through:
+    /// the planning-root read when GSD fails there, and `phase.complete` when
+    /// the read passed and the writer failed.
+    #[test]
+    fn a_completion_that_did_not_go_through_names_its_step() {
+        const GSD_FAILS: &str = "!exit 1\n{\"ok\":false,\"reason\":\"x\",\"message\":\"y\"}";
+        for (failing_call, step) in [(1, "planning_root"), (2, "phase_complete")] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let phase = PhaseId::new(54);
+            let (state, inspect) = finished_completion_setup(root, phase);
+            let replies: Vec<&str> = if failing_call == 1 {
+                vec![GSD_FAILS]
+            } else {
+                vec![&inspect, GSD_FAILS]
+            };
+            let gsd = GsdStub::answering(root, &replies);
+
+            record_gsd_phase_complete(root, &state);
+
+            assert_eq!(
+                gsd.calls().len(),
+                failing_call,
+                "{step}: no call follows the one that failed"
+            );
+            let events = events_named(root, phase, "gsd_phase_complete");
+            assert_eq!(events.len(), 1, "{step}: {events:?}");
+            assert_eq!(events[0]["ok"], false, "{step}: {}", events[0]);
+            assert_eq!(events[0]["step"], step, "{}", events[0]);
+        }
+    }
+
+    /// Every step's event name reads back as that step, and no other name does.
+    #[test]
+    fn a_completion_step_reads_back_from_its_label() {
+        for step in CompletionStep::ALL {
+            assert_eq!(CompletionStep::from_label(step.label()), Some(step));
+        }
+        assert_eq!(CompletionStep::from_label("commit"), None);
+    }
+
+    /// A launcher that was not found is `find_gsd` also when the planning-root
+    /// read is what looked for it: a GSD home that exists and holds no launcher,
+    /// as in a release build with `HOME` set. Control: any other failure keeps the
+    /// step of its call.
+    #[test]
+    fn a_missing_launcher_at_the_planning_root_read_is_find_gsd() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let root = dir.path().join("root");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&root).unwrap();
+
+        let payload = complete_phase_in_gsd(&home, &root, PhaseId::new(54));
+
+        assert_eq!(payload["ok"], false, "{payload}");
+        assert_eq!(payload["failure"], "gsd_launcher_not_found", "{payload}");
+        assert_eq!(payload["step"], "find_gsd", "{payload}");
+
+        let other = ReaderFailure::MissingField {
+            key: "planning_root".to_owned(),
+        };
+        for step in CompletionStep::ALL {
+            assert_eq!(step.or_no_launcher(&other), step, "control");
+        }
+    }
+
+    /// The event carries the run's launch id, which `status` matches on.
+    #[test]
+    fn the_completion_event_carries_the_runs_launch_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let phase = PhaseId::new(54);
+        let (mut state, _) = finished_completion_setup(dir.path(), phase);
+        state.launch_id = Some("00000000000000ab".to_owned());
+        record_gsd_phase_complete(dir.path(), &state);
+        let events = events_named(dir.path(), phase, "gsd_phase_complete");
+        assert_eq!(events[0]["launch_id"], "00000000000000ab", "{}", events[0]);
+    }
+
+    /// With no GSD home at all the event's step is `find_gsd`, and a scoped
+    /// planning directory's is `planning_root`.
+    #[test]
+    fn a_completion_with_no_gsd_or_a_scoped_directory_names_its_step() {
+        let phase = PhaseId::new(54);
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _) = finished_completion_setup(dir.path(), phase);
+        record_gsd_phase_complete(dir.path(), &state);
+        let events = events_named(dir.path(), phase, "gsd_phase_complete");
+        assert_eq!(events[0]["step"], "find_gsd", "{}", events[0]);
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (state, _) = finished_completion_setup(root, phase);
+        let scoped = serde_json::json!({
+            "generated_from": { "cwd": root, "planning_root": root.join(".planning/scoped") }
+        })
+        .to_string();
+        let gsd = GsdStub::answering(root, &[&scoped]);
+        record_gsd_phase_complete(root, &state);
+        assert_eq!(gsd.calls().len(), 1, "no writer ran");
+        let events = events_named(root, phase, "gsd_phase_complete");
+        assert_eq!(events[0]["failure"], "scoped_planning_dir", "{}", events[0]);
+        assert_eq!(events[0]["step"], "planning_root", "{}", events[0]);
     }
 
     /// The position of the first event of `phase` named `name`.
