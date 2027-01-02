@@ -201,8 +201,12 @@ So:
   history:
 
   ```
-  fix(gsd): clear a leaked auto-chain flag before launch
+  chore(gsd): clear a leaked auto-chain flag before launch
   ```
+
+  The commit runs your hooks. Its type is `chore`, so a hook that asks every
+  `fix` for an issue reference lets it through; a hook that refuses it leaves
+  the branch tip as it was, and the refusal is printed and recorded.
 
   The body explains what the leaked value meant. The repair is also recorded as
   an `auto_chain_flag_repaired` entry in `.devflow/events.jsonl`. A commit that

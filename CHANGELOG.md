@@ -4,6 +4,8 @@
 
 ### Fixed
 
+- The commit that clears a leaked auto-chain flag is now `chore(gsd): …`, so a `commit-msg` hook that asks every fix
+  for an issue reference no longer refuses it (#670). A hook that asks every commit for one still does
 - Two `devflow init` at the same moment in one project can no longer leave two commits, one of them with an empty
   `.gitignore` (#676). While one runs, another is refused, changes nothing and says to run it again
 
