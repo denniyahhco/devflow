@@ -1316,11 +1316,15 @@ stop once, and each dead runner, without answering a gate (#638).
 Re-scoped by the operator 2026-12-31. The phase held `--through` multi-phase chaining (#423 part 2) until then.
 Chaining is unscheduled: it waits for the decision on moving git work to wsx
 (`.planning/spikes/002-wsx-git-offload/README.md`), because DevFlow has no merge step to chain on (Phase 56 D-18).
-Open before planning, for the discuss step: the fix shape for each defect, and whether the observer is a new DevFlow
-command under a systemd user unit. A new command changes DevFlow's surface and needs the operator's word.
+Before the discuss step the operator decides the observer's form, so that the context document is reviewed with it
+settled (recommended, not decided: a new DevFlow command under a systemd user unit; a new command changes DevFlow's
+surface and needs the operator's word). Open for the discuss step: the fix shape for each defect. The three defect
+fixes and #679 may ship earlier on small fix branches if a run on another project is due before this phase closes,
+which would leave the phase as the observer alone; that is the operator's call and is open (2027-01-01).
 **Requirements**: GitHub issues #628 (Plan gate blocks a phase with committed plans and completed work), #670
 (auto-chain repair commit refused by issue-reference hooks), #640 (GSD phase completion can time out at the end of a
-run), #638 (independent read-only stop observer)
+run), #638 (independent read-only stop observer), #679 (`init`'s refusal says nothing was changed after it made its
+lock file; a wording fix added 2027-01-01, beside #640's reporting work)
 **Depends on:** Phase 56
 **Plans:** 0 plans
 

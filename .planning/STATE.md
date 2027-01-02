@@ -3,13 +3,13 @@ gsd_state_version: "1.0"
 milestone: v4.0
 milestone_name: milestone (ACTIVE — Session Continuity)
 current_phase: 57
-current_phase_name: Multi-phase chaining
+current_phase_name: Run exceptions and the stop observer
 status: planning
 stopped_at: Phase 56 complete, ready to plan Phase 57
-last_updated: "2026-12-31T22:25:55.719Z"
+last_updated: "2027-01-02T01:32:26.409Z"
 last_activity: 2026-12-29
 last_activity_desc: Phase 56 complete, transitioned to Phase 57
-state_head: 93224db699ca37da96eb2162e319a23c29335ce6
+state_head: 57bbf46f7213ba4537afcd66895011d04580eb67
 progress:
   total_phases: 21
   completed_phases: 1
@@ -179,7 +179,7 @@ change earns 2.0.
 
 ## Current Position
 
-Phase: 57 — Multi-phase chaining
+Phase: 57 — Run exceptions and the stop observer
 Plan: Not started
 Status: Ready to plan
 Last activity: 2026-12-29 — Phase 56 complete, transitioned to Phase 57
@@ -1977,3 +1977,4 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - Phase 55.2 edited: edited fields: requirements (+#437, #545), success_criteria (new), scope note (operator approved 2026-12-20)
 - Phase 57 edited: re-scoped by the operator 2026-12-31: run exceptions and the stop observer (#628, #670, #640, #638); multi-phase chaining (#423 part 2) unscheduled until the wsx git-offload decision
 - Phase 58 added: Antigravity over ACP (#353), operator 2026-12-31; starts with a spike, sequenced after Phase 57
+- Phase 57 edited: 2027-01-01: #679 added (init refusal wording); the operator decides the observer's form before discuss; the defect fixes may ship earlier on fix branches, operator's call, open
