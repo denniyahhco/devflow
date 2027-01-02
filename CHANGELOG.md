@@ -10,6 +10,8 @@
   seconds, not 60, before they are killed. A completion that does not go through names its call in the
   `gsd_phase_complete` event's new `step` key, and `devflow status` says so with the command to repeat (#640).
   `devflow-core` gains `GSD_WRITER_TIMEOUT`
+- A refused `devflow init` says "nothing in the checkout was changed": it may have made its lock file in git's
+  directory (#679)
 - Two `devflow init` at the same moment in one project can no longer leave two commits, one of them with an empty
   `.gitignore` (#676). While one runs, another is refused, changes nothing and says to run it again
 

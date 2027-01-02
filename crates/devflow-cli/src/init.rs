@@ -51,7 +51,7 @@ impl Refusal {
 impl std::fmt::Display for Refusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let text = format!(
-            "init refused: {}; nothing was changed. {}",
+            "init refused: {}; nothing in the checkout was changed. {}",
             self.why, self.way_on
         );
         f.write_str(text.trim_end())
@@ -1099,7 +1099,7 @@ fn commit_name(root: &Path) -> String {
 
 /// Carry `plan` out (D-08): `.gitignore` first and `devflow.toml` last, because that file is
 /// what says the project is set up. The error says how far `init` got; only a [`Refusal`]
-/// says that nothing was changed.
+/// says that nothing in the checkout was changed.
 fn write(root: &Path, plan: &Plan, flag: Option<&str>) -> Result<(), String> {
     // First, while nothing else has changed: a new project has no `.devflow/`, and the temp
     // file below needs it.
