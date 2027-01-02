@@ -1403,8 +1403,15 @@ success; a refusal or failure is printed to stderr with GSD's full text. The
 | `{"ok":true,"committed":true,"commit_failure":null,"progress_row_failure":null}` | GSD marked the phase complete and committed what it wrote |
 | `{"ok":true,"committed":false,"commit_failure":null,"progress_row_failure":null}` | GSD marked the phase complete but updated no file, or its commit committed nothing |
 | `{"ok":true,"committed":false,"commit_failure":"<label>","progress_row_failure":null}` | GSD marked the phase complete and its commit failed (a hook, signing or a timeout): commit its files by hand |
-| `{"ok":false,"failure":"scoped_planning_dir","reason":null,"message":"<dir>"}` | GSD resolves a scoped planning directory; nothing ran after the read |
-| `{"ok":false,"failure":"<label>","reason":"<GSD's reason or null>","message":"<GSD's text or null>"}` | `phase.complete` refused (for example `phase_verification_incomplete` when the verification went stale), or GSD could not be read; no commit runs |
+| `{"ok":false,"step":"planning_root","failure":"scoped_planning_dir","reason":null,"message":"<dir>"}` | GSD resolves a scoped planning directory; nothing ran after the read |
+| `{"ok":false,"step":"<step>","failure":"<label>","reason":"<GSD's reason or null>","message":"<GSD's text or null>"}` | `phase.complete` refused (for example `phase_verification_incomplete` when the verification went stale), or GSD could not be read; no commit runs |
+
+`step` names the call that did not go through: `find_gsd` (no GSD launcher), `planning_root` (the read before any
+writer) or `phase_complete` (GSD's writer or its reply). A read is killed after 60 seconds and each of GSD's writers
+(`phase.complete`, the Progress-row update, the commit) after 300; a killed call records `gsd_reader_timed_out`.
+DevFlow does not repeat a call. While the finished run's record is kept, `devflow status` prints a
+`GSD completion:` line for an `ok: false` event and for a failed commit, with `gsd_run query phase.complete <N>`
+as the command to repeat; it reports what the finish recorded, not what GSD holds now.
 
 A non-null `progress_row_failure` is the label of a failed Progress-row update,
 after which the commit still ran with what `phase.complete` wrote and the

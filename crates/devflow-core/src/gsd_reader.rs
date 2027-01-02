@@ -22,8 +22,9 @@
 //! 2. **One hermetic, bounded call.** The launcher runs by argv (never
 //!    `sh -c`), in the evidence root, with every repo-local `GIT_*` variable
 //!    removed and `HOME` set to the home it was found under. The call is
-//!    killed after [`GSD_READER_TIMEOUT`]; there is no env var or config key
-//!    for it.
+//!    killed after [`GSD_READER_TIMEOUT`], or after [`GSD_WRITER_TIMEOUT`]
+//!    when it is one of GSD's writers; there is no env var or config key for
+//!    either.
 //! 3. **No path in an event.** GSD's messages hold absolute paths
 //!    (Pitfall 11). [`ReaderFailure::label`] is the event-safe name; the
 //!    message stays in the variant, for the gate context and stderr only.
@@ -44,6 +45,13 @@ use std::time::{Duration, Instant};
 
 /// How long one GSD reader call may run before it is killed.
 pub const GSD_READER_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How long one call of a GSD writer may run before it is killed (#640):
+/// `phase.complete`, the Progress-row update and GSD's commit, which runs the
+/// repository's hooks. Longer than a read's limit: a `phase.complete` was
+/// killed at that limit on a loaded host, and a killed writer may leave
+/// GSD's files part-written.
+pub const GSD_WRITER_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// How often a running reader is polled for exit.
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
@@ -736,7 +744,7 @@ pub fn phase_complete(
         OsStr::new(&phase),
         OsStr::new("--json-errors"),
     ];
-    let value = read_json(home, evidence_root, &args, GSD_READER_TIMEOUT)?;
+    let value = read_json(home, evidence_root, &args, GSD_WRITER_TIMEOUT)?;
     refuse_gsd_error(&value)?;
     Ok(value)
 }
@@ -763,7 +771,7 @@ pub fn update_plan_progress(
         OsStr::new(&phase),
         OsStr::new("--json-errors"),
     ];
-    let value = read_json(home, evidence_root, &args, GSD_READER_TIMEOUT)?;
+    let value = read_json(home, evidence_root, &args, GSD_WRITER_TIMEOUT)?;
     refuse_gsd_error(&value)?;
     value["updated"]
         .as_bool()
@@ -795,7 +803,7 @@ pub fn commit_files(
         OsStr::new("--files"),
     ];
     args.extend(files.iter().map(OsStr::new));
-    let value = read_json(home, evidence_root, &args, GSD_READER_TIMEOUT)?;
+    let value = read_json(home, evidence_root, &args, GSD_WRITER_TIMEOUT)?;
     refuse_gsd_error(&value)?;
     if !value["committed"].is_boolean() {
         return Err(ReaderFailure::MissingField {
